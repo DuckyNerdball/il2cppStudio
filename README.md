@@ -4,6 +4,9 @@ Il2CppStudio is a high-performance, 100% MIT-licensed, pure-C# decompiler and bi
 
 The tool itself is vibe-coded (and I admit it!), so it won't always output textbook-perfect C# on every edge case yet, but it already compiles massive commercial `Assembly-CSharp` projects with zero errors and operates at blazing speeds.
 
+> [!TIP]
+> **Looking to build IL2CPP mods?** Check out my companion tool, **[EasyModMaker](https://github.com/ningengit/EasyModMaker)**, to go from decompiled C# in Il2CppStudio straight to working Unity IL2CPP mods.
+
 ## Why Il2CppStudio?
 
 - **100% Pure C# Core (Zero Native Dependencies):** All 6 lifters (`x86`, `x64`, `ARMv7/Thumb-2`, `ARM64`, `Wasm32`, and `asm.js`), archive extractors, and the mobile syntax highlighter are written in pure managed C#. No `capstone.dll`, no `libonigwrap.so`, and no platform-specific native headaches—compile once, run anywhere.
@@ -43,6 +46,10 @@ il2cppstudio load "path/to/game.pkg" --passcode "0000000000000000000000000000000
 
 - **Supported:** Windows (`x64`/`x86`/`arm64`), Linux (`x64`), Android (`arm64-v8a`/`armeabi-v7a`, `.apk`/`.xapk`/Split APKs), WebGL (`.wasm` & `asm.js`), PlayStation 4 (`.pkg`/`.prx`), and Nintendo Switch (`main` NSO / `.nsp`).
 - **Experimental (needs further testing):** iOS (`.ipa`) and macOS (`.app`).
+
+## Companion Tools
+
+- **[EasyModMaker](https://github.com/ningengit/EasyModMaker)** — A companion modding tool for Unity IL2CPP games. Use Il2CppStudio to inspect types, fields, and decompiled C# code, then use EasyModMaker to build and apply your IL2CPP mods without the usual boilerplate.
 
 ## Repositories & Reference Material
 
