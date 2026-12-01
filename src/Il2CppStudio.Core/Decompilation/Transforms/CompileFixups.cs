@@ -671,6 +671,22 @@ public static class CompileFixups
             var cast = casts[i];
             if (cast.Parent is null or UncheckedExpression || HasUncheckedAncestor(cast)) continue;
             if (HasIdentMemberOrCall(cast.Expression)) continue;
+            var kw = ((PrimitiveType)cast.Type).Keyword;
+            if (!AstWalk.HasAny<DefaultValueExpression>(cast.Expression))
+            {
+                if (TryEvalConstInt(cast.Expression, out var intVal))
+                {
+                    if (IsIntInTargetRange(kw, intVal)) continue;
+                }
+                else if (TryEvalConstFloat(cast.Expression, out var dblVal)
+                    && double.IsFinite(dblVal)
+                    && TryConvertFloatInRange(kw, dblVal, out var folded))
+                {
+                    if (Unwrap(cast.Expression) is BinaryOperatorExpression or UnaryOperatorExpression)
+                        cast.ReplaceWith(new PrimitiveExpression(folded));
+                    continue;
+                }
+            }
             if (HasPrimOrDefault(cast.Expression))
                 cast.ReplaceWith(new UncheckedExpression(cast.Clone()));
         }
@@ -1692,6 +1708,77 @@ public static class CompileFixups
                     case BinaryOperatorType.ExclusiveOr: value = lv ^ rv; return true;
                     case BinaryOperatorType.Divide when rv != 0: value = unchecked(lv / rv); return true;
                     case BinaryOperatorType.Modulus when rv != 0: value = unchecked(lv % rv); return true;
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsIntInTargetRange(string keyword, long value) => keyword switch
+    {
+        "sbyte" => value is >= sbyte.MinValue and <= sbyte.MaxValue,
+        "byte" => value is >= byte.MinValue and <= byte.MaxValue,
+        "short" => value is >= short.MinValue and <= short.MaxValue,
+        "ushort" => value is >= ushort.MinValue and <= ushort.MaxValue,
+        "int" => value is >= int.MinValue and <= int.MaxValue,
+        "uint" => value is >= uint.MinValue and <= uint.MaxValue,
+        "long" => true,
+        "ulong" => value >= 0,
+        _ => false,
+    };
+
+    private static bool TryConvertFloatInRange(string keyword, double value, out object converted)
+    {
+        converted = 0;
+        var t = Math.Truncate(value);
+        switch (keyword)
+        {
+            case "sbyte" when t is >= sbyte.MinValue and <= sbyte.MaxValue: converted = (sbyte)t; return true;
+            case "byte" when t is >= byte.MinValue and <= byte.MaxValue: converted = (byte)t; return true;
+            case "short" when t is >= short.MinValue and <= short.MaxValue: converted = (short)t; return true;
+            case "ushort" when t is >= ushort.MinValue and <= ushort.MaxValue: converted = (ushort)t; return true;
+            case "int" when t is >= int.MinValue and <= int.MaxValue: converted = (int)t; return true;
+            case "uint" when t is >= uint.MinValue and <= uint.MaxValue: converted = (uint)t; return true;
+            case "ulong" when t is >= 0.0 and < 18446744073709551616.0: converted = (ulong)t; return true;
+            default: return false;
+        }
+    }
+
+    private static bool TryEvalConstFloat(Expression expr, out double value)
+    {
+        value = 0;
+        switch (expr)
+        {
+            case ParenthesizedExpression p:
+                return TryEvalConstFloat(p.Expression, out value);
+            case PrimitiveExpression { Value: float or double or byte or sbyte or short or ushort or int or uint or long or ulong } pe:
+                value = Convert.ToDouble(pe.Value);
+                return true;
+            case UnaryOperatorExpression u when TryEvalConstFloat(u.Expression, out var uv):
+                if (u.Operator == UnaryOperatorType.Plus) { value = uv; return true; }
+                if (u.Operator == UnaryOperatorType.Minus) { value = -uv; return true; }
+                return false;
+            case CastExpression c when c.Type is PrimitiveType pt && TryEvalConstFloat(c.Expression, out var cv):
+                switch (pt.Keyword)
+                {
+                    case "float": value = (float)cv; return true;
+                    case "double": value = cv; return true;
+                    case "int" when double.IsFinite(cv) && Math.Truncate(cv) is >= int.MinValue and <= int.MaxValue:
+                        value = (int)cv; return true;
+                    case "uint" when double.IsFinite(cv) && Math.Truncate(cv) is >= uint.MinValue and <= uint.MaxValue:
+                        value = (uint)cv; return true;
+                    case "long" when double.IsFinite(cv) && Math.Truncate(cv) is >= -9223372036854775808.0 and < 9223372036854775808.0:
+                        value = (long)cv; return true;
+                }
+                return false;
+            case BinaryOperatorExpression b when TryEvalConstFloat(b.Left, out var lv) && TryEvalConstFloat(b.Right, out var rv):
+                switch (b.Operator)
+                {
+                    case BinaryOperatorType.Add: value = lv + rv; return true;
+                    case BinaryOperatorType.Subtract: value = lv - rv; return true;
+                    case BinaryOperatorType.Multiply: value = lv * rv; return true;
+                    case BinaryOperatorType.Divide when rv != 0: value = lv / rv; return true;
                 }
                 return false;
             default:

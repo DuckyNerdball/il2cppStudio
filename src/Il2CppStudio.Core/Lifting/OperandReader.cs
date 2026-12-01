@@ -132,9 +132,16 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         }
         if (ins.MemoryIndex == Register.None && disp != 0 && mem.ResolveFieldAddress(sum, disp) is { } fieldAddr)
             return fieldAddr;
-        if (ins.MemoryIndex != Register.None && sum.Type is SzArrayTypeSignature arr
-            && mem.Load(sum, regs.Get(ins.MemoryIndex), ins.MemoryIndexScale, disp, mem.ValueSize(arr.BaseType)) is ArrayElementExpr elem)
-            return new AddressExpr(elem);
+        var indexExpr = ins.MemoryIndex == Register.None ? null : regs.Get(ins.MemoryIndex);
+        if (indexExpr is not null)
+        {
+            if (sum.Type is SzArrayTypeSignature arr
+                && mem.Load(sum, indexExpr, ins.MemoryIndexScale, disp, mem.ValueSize(arr.BaseType)) is ArrayElementExpr elem)
+                return new AddressExpr(elem);
+            if (ins.MemoryIndexScale == 1 && indexExpr.Type is SzArrayTypeSignature arrIdx
+                && mem.Load(indexExpr, sum, 1, disp, mem.ValueSize(arrIdx.BaseType)) is ArrayElementExpr elemSwapped)
+                return new AddressExpr(elemSwapped);
+        }
         var arithKind = is32 ? ValueKind.I4 : ValueKind.I8;
         if (ins.MemoryIndex != Register.None)
         {

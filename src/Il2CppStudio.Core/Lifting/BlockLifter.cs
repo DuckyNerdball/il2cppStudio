@@ -6,7 +6,8 @@ namespace Il2CppStudio.Core.Lifting;
 public sealed class BlockLifter(
     BlockGraph graph, RegisterTracker regs, InstructionTranslators arith, BranchTranslator branch,
     CallDispatcher calls, ReturnEmitter returns, Func<NativeBlock, bool> isInitPath,
-    LoadMaterializer? loads = null, Func<ulong, Runtime.RuntimeHelperKind>? helperKind = null)
+    LoadMaterializer? loads = null, Func<ulong, Runtime.RuntimeHelperKind>? helperKind = null,
+    IReadOnlySet<NativeBlock>? inlineJoinBlocks = null)
 {
     public int Unsupported { get; private set; }
 
@@ -67,11 +68,13 @@ public sealed class BlockLifter(
                         return true;
                     }
                     if (graph.BlockAt(ins.NearBranchTarget) is { } dup && !dup.IsTrap && depth < 2
-                        && dup.Predecessors.Count > 1 && dup.End - dup.Start <= 25
-                        && dup.LiveIn.Any(r => r is not (Register.RSP or Register.RBP) && regs.TryGet(r, out var v) && !RegisterTracker.IsStorable(v)))
+                        && ((inlineJoinBlocks is not null && inlineJoinBlocks.Contains(dup))
+                            || (dup.Predecessors.Count > 1 && dup.End - dup.Start <= 25
+                                && dup.LiveIn.Any(r => r is not (Register.RSP or Register.RBP) && regs.TryGet(r, out var v) && !RegisterTracker.IsStorable(v)))))
                     {
-                        if (!Lift(ctx, dup, null, depth + 1) && graph.BlockAt(graph.Instructions[dup.End - 1].NextIP) is { } ft && !ft.IsTrap)
-                            ctx.IL.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Br, ft.Label);
+                        var dupNext = graph.BlockAt(graph.Instructions[dup.End - 1].NextIP);
+                        if (!Lift(ctx, dup, dupNext, depth + 1) && dupNext is { IsTrap: false })
+                            ctx.IL.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Br, dupNext.Label);
                         return true;
                     }
                     regs.SpillLiveOut(ctx, block);
@@ -112,6 +115,13 @@ public sealed class BlockLifter(
             Unsupported++;
             ConversionLog.Record(ctx, $"unsupported instruction at 0x{ins.IP:X}: {ins}");
             if (ins.Op0Kind == OpKind.Register && ins.OpCount > 0) regs.Set(ins.Op0Register, new NativeExpr(ins.ToString()));
+        }
+        if (next is not null && !next.IsTrap && depth < 2 && inlineJoinBlocks is not null && inlineJoinBlocks.Contains(next))
+        {
+            var afterNext = graph.BlockAt(graph.Instructions[next.End - 1].NextIP);
+            if (!Lift(ctx, next, afterNext, depth + 1) && afterNext is { IsTrap: false })
+                ctx.IL.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Br, afterNext.Label);
+            return true;
         }
         regs.SpillLiveOut(ctx, block);
         return false;

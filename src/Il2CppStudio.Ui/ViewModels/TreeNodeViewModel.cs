@@ -51,6 +51,15 @@ public sealed partial class TreeNodeViewModel : ObservableObject
             _children = [PlaceholderNode];
     }
 
+    public TreeNodeViewModel(NodeKind kind, string text, IEnumerable<TreeNodeViewModel> eagerChildren, bool isExpanded = false)
+    {
+        Kind = kind;
+        Text = text;
+        _children = new ObservableCollection<TreeNodeViewModel>(eagerChildren);
+        _childrenLoaded = true;
+        _isExpanded = isExpanded;
+    }
+
     partial void OnIsExpandedChanged(bool value)
     {
         if (!value || _childrenLoaded || _childFactory is null || _children is null) return;

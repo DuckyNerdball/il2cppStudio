@@ -30,6 +30,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private WorkspaceSearchIndex? _searchIndex;
     private CancellationTokenSource? _renderCts;
     private CancellationTokenSource? _searchCts;
+    private long _searchGeneration;
     private long _selectionVersion;
     private (long Version, string? Cpp, string? Il, string? Cs) _renderedTabs;
     private int _pendingRuntimeLogRefresh;
@@ -48,6 +49,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     internal RuntimeDiagnosticsLog RuntimeLog => _runtimeLog;
     internal PerformanceMonitorService PerfMonitor => _perfMonitor;
+    internal Task CurrentSearchTask { get; private set; } = Task.CompletedTask;
 
     [ObservableProperty] private string _title = "Il2CppStudio";
     [ObservableProperty] private string _modeLabel = "No folder loaded";
@@ -61,6 +63,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _isSearching;
     [ObservableProperty] private string _searchSummary = "";
     [ObservableProperty] private IReadOnlyList<TreeNodeViewModel> _searchResults = Array.Empty<TreeNodeViewModel>();
+    [ObservableProperty] private IReadOnlyList<TreeNodeViewModel> _filteredRoots = Array.Empty<TreeNodeViewModel>();
     [ObservableProperty] private bool _isBusy;
     [ObservableProperty] private bool _substituteBcl = true;
     [ObservableProperty] private int _selectedCodeTabIndex;
@@ -451,6 +454,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         IsSearching = false;
         SearchSummary = "";
         SearchResults = Array.Empty<TreeNodeViewModel>();
+        ReleaseNodes(FilteredRoots);
+        FilteredRoots = Array.Empty<TreeNodeViewModel>();
         SearchText = "";
         ReleaseTree();
 
@@ -548,7 +553,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             TriggerRender(SelectedNode, isTabSwitch: true);
     }
 
-    // ------------------------------------------------------------------ tree & flat search
+    // ------------------------------------------------------------------ tree & filtered search
 
     partial void OnSearchTextChanged(string value)
     {
@@ -560,8 +565,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
+        var generation = Interlocked.Increment(ref _searchGeneration);
         var cts = ReplaceSearchCts();
-        _ = RunDebouncedSearchAsync(index, filter, cts);
+        CurrentSearchTask = RunDebouncedSearchAsync(index, filter, cts, generation);
     }
 
     private CancellationTokenSource ReplaceSearchCts()
@@ -577,6 +583,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void CancelSearch()
     {
+        Interlocked.Increment(ref _searchGeneration);
         var old = Interlocked.Exchange(ref _searchCts, null);
         if (old is not null)
         {
@@ -591,19 +598,27 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         IsSearching = false;
         SearchSummary = "";
         SearchResults = Array.Empty<TreeNodeViewModel>();
+        ReleaseNodes(FilteredRoots);
+        FilteredRoots = Array.Empty<TreeNodeViewModel>();
     }
 
-    private async Task RunDebouncedSearchAsync(WorkspaceSearchIndex index, string filter, CancellationTokenSource cts)
+    private static void ReleaseNodes(IReadOnlyList<TreeNodeViewModel> nodes)
+    {
+        foreach (var node in nodes)
+            node.ReleaseChildren();
+    }
+
+    private async Task RunDebouncedSearchAsync(WorkspaceSearchIndex index, string filter, CancellationTokenSource cts, long generation)
     {
         var token = cts.Token;
         try
         {
             await Task.Delay(SearchDebounceMs, token);
             var ws = _ws;
-            if (ws is null || token.IsCancellationRequested || !ReferenceEquals(_searchCts, cts)) return;
+            if (ws is null || token.IsCancellationRequested || generation != Volatile.Read(ref _searchGeneration)) return;
 
             var result = await Task.Run(() => index.Search(filter, MaxSearchResults, token), token);
-            if (token.IsCancellationRequested || !ReferenceEquals(_searchCts, cts)) return;
+            if (token.IsCancellationRequested || generation != Volatile.Read(ref _searchGeneration)) return;
 
             var nodes = new TreeNodeViewModel[result.Matches.Count];
             for (var i = 0; i < result.Matches.Count; i++)
@@ -636,7 +651,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 }
             }
 
-            if (token.IsCancellationRequested || !ReferenceEquals(_searchCts, cts)) return;
+            if (token.IsCancellationRequested || generation != Volatile.Read(ref _searchGeneration)) return;
+
+            var filteredTree = BuildFilteredTree(ws, result.Matches, token);
+            if (token.IsCancellationRequested || generation != Volatile.Read(ref _searchGeneration)) return;
 
             var summary = result.IsTruncated
                 ? $"Showing {nodes.Length:N0} of {result.TotalMatches:N0} matches — refine search"
@@ -644,10 +662,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             void Apply()
             {
-                if (token.IsCancellationRequested || !ReferenceEquals(_searchCts, cts)) return;
+                if (_disposed || generation != Volatile.Read(ref _searchGeneration) || !ReferenceEquals(_ws, ws)) return;
                 SelectedSearchNode = null;
                 SearchSummary = summary;
                 SearchResults = nodes;
+                ReleaseNodes(FilteredRoots);
+                FilteredRoots = filteredTree;
                 IsSearching = true;
             }
 
@@ -669,6 +689,105 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Interlocked.CompareExchange(ref _searchCts, null, cts);
             cts.Dispose();
         }
+    }
+
+    private TreeNodeViewModel[] BuildFilteredTree(Il2CppWorkspace ws, IReadOnlyList<SearchMatch> matches, CancellationToken ct)
+    {
+        if (matches.Count == 0) return [];
+
+        var asmList = new List<AssemblyModel>();
+        var nsByAsm = new Dictionary<AssemblyModel, List<(string NsName, List<TypeModel> RootTypes)>>();
+        var nsLookup = new Dictionary<(AssemblyModel, string), List<TypeModel>>();
+        var methodsByType = new Dictionary<TypeModel, List<MethodModel>>();
+        var nestedByType = new Dictionary<TypeModel, List<TypeModel>>();
+        var seenTypes = new HashSet<TypeModel>();
+
+        void EnsureTypeChain(AssemblyModel asm, TypeModel t)
+        {
+            if (!seenTypes.Add(t)) return;
+            if (t.DeclaringType is { } parent)
+            {
+                EnsureTypeChain(asm, parent);
+                if (!nestedByType.TryGetValue(parent, out var list))
+                    nestedByType[parent] = list = [];
+                list.Add(t);
+            }
+            else
+            {
+                var nsName = string.IsNullOrEmpty(t.Namespace) ? "-" : t.Namespace;
+                if (!nsLookup.TryGetValue((asm, nsName), out var roots))
+                {
+                    roots = [];
+                    nsLookup[(asm, nsName)] = roots;
+                    if (!nsByAsm.TryGetValue(asm, out var asmNs))
+                    {
+                        asmNs = [];
+                        nsByAsm[asm] = asmNs;
+                        asmList.Add(asm);
+                    }
+                    asmNs.Add((nsName, roots));
+                }
+                roots.Add(t);
+            }
+        }
+
+        for (var i = 0; i < matches.Count; i++)
+        {
+            if ((i & 63) == 0) ct.ThrowIfCancellationRequested();
+            var m = matches[i];
+            EnsureTypeChain(m.Assembly, m.Type);
+            if (m.Method is { } method)
+            {
+                if (!methodsByType.TryGetValue(m.Type, out var mlist))
+                    methodsByType[m.Type] = mlist = [];
+                mlist.Add(method);
+            }
+        }
+
+        TreeNodeViewModel BuildTypeNode(AssemblyModel asm, TypeModel t)
+        {
+            nestedByType.TryGetValue(t, out var nested);
+            methodsByType.TryGetValue(t, out var methods);
+            if (nested is null && methods is null)
+                return TypeNode(t);
+
+            var children = new List<TreeNodeViewModel>((nested?.Count ?? 0) + (methods?.Count ?? 0));
+            if (nested is not null)
+            {
+                foreach (var nt in nested)
+                    children.Add(BuildTypeNode(asm, nt));
+            }
+            if (methods is not null)
+            {
+                foreach (var method in methods)
+                {
+                    var rva = ws.GetMethodRva(method);
+                    var text = $"{method.DisplaySignature}{(rva != 0 ? $"  @0x{rva:X}" : "")}";
+                    children.Add(new TreeNodeViewModel(NodeKind.Method, text) { Assembly = asm, Type = t, Method = method });
+                }
+            }
+            return new TreeNodeViewModel(NodeKind.Type, t.DisplayName, children, isExpanded: true) { Assembly = asm, Type = t };
+        }
+
+        var result = new TreeNodeViewModel[asmList.Count];
+        for (var a = 0; a < asmList.Count; a++)
+        {
+            var asm = asmList[a];
+            var nsEntries = nsByAsm[asm];
+            var nsNodes = new TreeNodeViewModel[nsEntries.Count];
+            for (var n = 0; n < nsEntries.Count; n++)
+            {
+                var (nsName, rootTypes) = nsEntries[n];
+                var typeNodes = new TreeNodeViewModel[rootTypes.Count];
+                for (var t = 0; t < rootTypes.Count; t++)
+                    typeNodes[t] = BuildTypeNode(asm, rootTypes[t]);
+                nsNodes[n] = new TreeNodeViewModel(NodeKind.Namespace, nsName, typeNodes, isExpanded: true);
+            }
+            var bcl = ws.SubstituteBcl && Core.Decompilation.BclReferenceProvider.IsBclAssembly(asm.Name);
+            var asmLabel = $"{asm.Name} ({asm.Version}){(bcl ? "  [BCL]" : "")}";
+            result[a] = new TreeNodeViewModel(NodeKind.Assembly, asmLabel, nsNodes, isExpanded: true) { Assembly = asm };
+        }
+        return result;
     }
 
     private void ReleaseTree()
@@ -998,6 +1117,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         CancelRender();
         _searchIndex = null;
         SearchResults = Array.Empty<TreeNodeViewModel>();
+        ReleaseNodes(FilteredRoots);
+        FilteredRoots = Array.Empty<TreeNodeViewModel>();
         ReleaseTree();
         _perfMonitor.Dispose();
         _runtimeLog.Dispose();

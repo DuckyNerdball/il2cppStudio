@@ -468,6 +468,15 @@ public sealed class BlockGraph
     private static Register[] CallClobbers => CallEmitter.Volatile;
     private Register[][]? _reads, _writes;
 
+    private bool IsTailCall(int i, in Instruction ins) =>
+        (ins.FlowControl == FlowControl.UnconditionalBranch
+            && ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+            && !_indexOfVa.ContainsKey(ins.NearBranchTarget))
+        || (ins.FlowControl == FlowControl.IndirectBranch
+            && !JumpTables.ContainsKey(i)
+            && ins.Op0Kind == OpKind.Memory
+            && ins.MemoryIndex == Register.None);
+
     private void RecordInstructionRegisters(int i, in Instruction ins, InstructionInfo info, bool zeroIdiom)
     {
         _reads ??= new Register[Instructions.Count][];
@@ -481,7 +490,7 @@ public sealed class BlockGraph
             if (!zeroIdiom && u.Access is OpAccess.Read or OpAccess.ReadWrite or OpAccess.CondRead or OpAccess.ReadCondWrite) reads.Add(r);
             if (u.Access is OpAccess.Write or OpAccess.ReadWrite) writes.Add(r);
         }
-        if (ins.FlowControl == FlowControl.Call) { reads.AddRange(_callReads(ins)); writes.AddRange(CallClobbers); }
+        if (ins.FlowControl == FlowControl.Call || IsTailCall(i, ins)) { reads.AddRange(_callReads(ins)); writes.AddRange(CallClobbers); }
         if (ins.FlowControl == FlowControl.Return) reads.AddRange(_returnRegs);
         if (ins.FlowControl == FlowControl.IndirectBranch && JumpTables.TryGetValue(i, out var jt))
         {
@@ -548,7 +557,7 @@ public sealed class BlockGraph
                     var r = Normalize(u.Register);
                     if (IsTracked(r) && u.Access is OpAccess.Write or OpAccess.ReadWrite) b.Def.Add(r);
                 }
-                if (ins.FlowControl == FlowControl.Call)
+                if (ins.FlowControl == FlowControl.Call || IsTailCall(i, ins))
                 {
                     foreach (var r in _callReads(ins))
                         if (!b.Def.Contains(r)) b.Use.Add(r);

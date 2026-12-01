@@ -338,6 +338,87 @@ public sealed class DiagnosticsAndStabilityTests
         Assert.Contains("RAM:", vm.RamSummary, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task MainViewModel_SearchText_FiltersExpandedTreeByTypeAndMethod_WithAsyncPost()
+    {
+        var dir = Target("template il2cpp 6000.3 win64");
+        var ui = new AsyncHeadlessUiServices();
+        using var vm = new MainViewModel { Ui = ui };
+        await vm.LoadFolderAsync(dir);
+        Assert.NotEmpty(vm.Roots);
+        Assert.Contains(vm.Roots, r => r.Assembly?.Name == "Assembly-CSharp");
+
+        // 1. Type-name search (dispatched asynchronously like Avalonia's UI thread)
+        vm.SearchText = "CameraScript";
+        await vm.CurrentSearchTask;
+        await ui.DrainAsync();
+
+        Assert.True(vm.IsSearching);
+        var acsTypeRoot = Assert.Single(vm.FilteredRoots, r => r.Assembly?.Name == "Assembly-CSharp");
+        Assert.True(acsTypeRoot.IsExpanded);
+        var nsTypeNode = Assert.Single(acsTypeRoot.Children);
+        Assert.True(nsTypeNode.IsExpanded);
+        var camNode = Assert.Single(nsTypeNode.Children, n => n.Kind == NodeKind.Type && n.Type?.Name == "CameraScript");
+        Assert.Equal("CameraScript", camNode.Type?.Name);
+
+        // 2. Method-name search
+        vm.SearchText = "GetActionKey";
+        await vm.CurrentSearchTask;
+        await ui.DrainAsync();
+
+        Assert.True(vm.IsSearching);
+        var acsMethodRoot = Assert.Single(vm.FilteredRoots, r => r.Assembly?.Name == "Assembly-CSharp");
+        Assert.True(acsMethodRoot.IsExpanded);
+        var nsMethodNode = Assert.Single(acsMethodRoot.Children);
+        Assert.True(nsMethodNode.IsExpanded);
+        var inputMgrNode = Assert.Single(nsMethodNode.Children, n => n.Kind == NodeKind.Type && n.Type?.Name == "InputManager");
+        Assert.True(inputMgrNode.IsExpanded);
+        Assert.Contains(inputMgrNode.Children, m => m.Kind == NodeKind.Method && m.Method?.Name == "GetActionKey");
+
+        // 3. Clearing search restores full assembly tree
+        vm.SearchText = "";
+        await ui.DrainAsync();
+        Assert.False(vm.IsSearching);
+        Assert.Empty(vm.FilteredRoots);
+        Assert.Contains(vm.Roots, r => r.Assembly?.Name == "Assembly-CSharp");
+    }
+
+    private sealed class AsyncHeadlessUiServices : IUiServices
+    {
+        private readonly Lock _gate = new();
+        private Task _tail = Task.CompletedTask;
+
+        public Task<string?> PickFolderAsync(string title) => Task.FromResult<string?>(null);
+        public Task<string?> PickFileAsync(string title) => Task.FromResult<string?>(null);
+        public Task<string?> PickKeysetFileAsync(string title) => Task.FromResult<string?>(null);
+        public Task<InstalledAndroidApp?> PickInstalledAppAsync() => Task.FromResult<InstalledAndroidApp?>(null);
+        public Task<string?> PromptTextAsync(string title, string message, string watermark, bool maskInput = false) => Task.FromResult<string?>(null);
+        public Task<string?> SaveFileAsync(string title, string suggestedName, string extension) => Task.FromResult<string?>(null);
+        public Task<string?> SaveTextFileAsync(string title, string suggestedName, string extension, string content) => Task.FromResult<string?>(null);
+        public Task SetClipboardAsync(string text) => Task.CompletedTask;
+        public Task ShowBootConfigDialogAsync(BootConfigViewModel vm) => Task.CompletedTask;
+
+        public void Post(Action action)
+        {
+            lock (_gate)
+                _tail = _tail.ContinueWith(_ => action(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        }
+
+        public async Task DrainAsync()
+        {
+            while (true)
+            {
+                Task snapshot;
+                lock (_gate) snapshot = _tail;
+                await snapshot;
+                lock (_gate)
+                {
+                    if (ReferenceEquals(_tail, snapshot)) return;
+                }
+            }
+        }
+    }
+
     private sealed class HeadlessUiServices : IUiServices
     {
         public Task<string?> PickFolderAsync(string title) => Task.FromResult<string?>(null);

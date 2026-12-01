@@ -164,7 +164,7 @@
         <Grid x:Name="WorkspaceGrid" ColumnDefinitions="380,4,*">
         <!-- Left sidebar: assembly tree + virtualized flat search -->
         <DockPanel Grid.Column="0">
-          <TextBox DockPanel.Dock="Top" Margin="4" PlaceholderText="Search types and methods…" Text="{Binding SearchText}" />
+          <TextBox DockPanel.Dock="Top" Margin="4" PlaceholderText="Search types and methods…" Text="{Binding SearchText, Mode=TwoWay}" />
           <TextBlock DockPanel.Dock="Top"
                      Margin="6,0,6,4"
                      FontSize="11"
@@ -173,11 +173,11 @@
                      Text="{Binding SearchSummary}" />
 
           <Grid>
-            <ListBox x:Name="SearchList"
-                     ItemsSource="{Binding SearchResults}"
-                     SelectedItem="{Binding SelectedSearchNode}"
-                     IsVisible="{Binding IsSearching}">
-              <ListBox.ContextMenu>
+            <TreeView x:Name="SearchTree"
+                      ItemsSource="{Binding FilteredRoots}"
+                      SelectedItem="{Binding SelectedSearchNode, Mode=TwoWay}"
+                      IsVisible="{Binding IsSearching}">
+              <TreeView.ContextMenu>
                 <ContextMenu x:DataType="vm:MainViewModel" IsVisible="{Binding ContextHasMenu}">
                   <MenuItem Header="Copy RVA" Command="{Binding CopyRvaCommand}" IsEnabled="{Binding ContextIsMethod}" IsVisible="{Binding ContextHasCode}" />
                   <MenuItem Header="View in HxD" Command="{Binding ViewInHxdCommand}" IsEnabled="{Binding ContextIsMethod}" IsVisible="{Binding ContextHasCode}" />
@@ -187,24 +187,21 @@
                   <MenuItem Header="Export This Assembly…" Command="{Binding ExportAssemblyCommand}" IsVisible="{Binding ContextIsAssembly}" />
                   <MenuItem Header="Export Assembly + References…" Command="{Binding ExportAssemblyWithReferencesCommand}" IsVisible="{Binding ContextIsAssembly}" />
                 </ContextMenu>
-              </ListBox.ContextMenu>
-              <ListBox.ItemsPanel>
-                <ItemsPanelTemplate>
-                  <VirtualizingStackPanel />
-                </ItemsPanelTemplate>
-              </ListBox.ItemsPanel>
-              <ListBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:TreeNodeViewModel">
-                  <Grid ColumnDefinitions="20,*" Background="Transparent">
-                    <TextBlock Grid.Column="0" Text="{Binding Icon}" Foreground="#C586C0" VerticalAlignment="Center" />
-                    <StackPanel Grid.Column="1" Spacing="1">
-                      <TextBlock Text="{Binding Text}" TextTrimming="CharacterEllipsis" />
-                      <TextBlock Text="{Binding Subtitle}" FontSize="11" Foreground="#888888" TextTrimming="CharacterEllipsis" IsVisible="{Binding HasSubtitle}" />
-                    </StackPanel>
-                  </Grid>
-                </DataTemplate>
-              </ListBox.ItemTemplate>
-            </ListBox>
+              </TreeView.ContextMenu>
+              <TreeView.Styles>
+                <Style Selector="TreeViewItem" x:DataType="vm:TreeNodeViewModel">
+                  <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
+                </Style>
+              </TreeView.Styles>
+              <TreeView.ItemTemplate>
+                <TreeDataTemplate x:DataType="vm:TreeNodeViewModel" ItemsSource="{Binding Children}">
+                  <StackPanel Orientation="Horizontal" Spacing="6" Background="Transparent">
+                    <TextBlock Text="{Binding Icon}" Foreground="#C586C0" Width="16" />
+                    <TextBlock Text="{Binding Text}" />
+                  </StackPanel>
+                </TreeDataTemplate>
+              </TreeView.ItemTemplate>
+            </TreeView>
 
             <TreeView x:Name="AssemblyTree"
                       ItemsSource="{Binding Roots}"

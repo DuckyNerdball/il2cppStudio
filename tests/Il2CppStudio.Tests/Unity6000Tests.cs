@@ -318,4 +318,39 @@ public sealed class Unity6000Tests
         Assert.DoesNotContain("NativeIntrinsics", singletonCs, StringComparison.Ordinal);
         Assert.DoesNotContain("throw null;", singletonCs, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Unity6000_3_Win64_InputManager_OptionsManager_CameraScript_And_FirstPrizeSpriteScript_Fidelity()
+    {
+        var dir = Target("template il2cpp 6000.3 win64");
+        using var ws = Il2CppWorkspace.Load(dir, Sink(), new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+
+        var inputMgr = ws.FindTypes("InputManager").Single();
+        var inputCs = ws.Render(inputMgr, null, CodeView.CSharp);
+        Assert.Contains("currentKeyStates[(int)action]", inputCs, StringComparison.Ordinal);
+        Assert.Contains("previousKeyStates[(int)action]", inputCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("0L != 0", inputCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("0L == 0", inputCs, StringComparison.Ordinal);
+
+        var opts = ws.FindTypes("OptionsManager").Single();
+        var optsCs = ws.Render(opts, null, CodeView.CSharp);
+        Assert.Contains("toggle.isOn = false;", optsCs, StringComparison.Ordinal);
+        Assert.Contains("toggle.isOn = true;", optsCs, StringComparison.Ordinal);
+        Assert.Contains("PlayerPrefs.SetInt(\"AnalogMove\", 1);", optsCs, StringComparison.Ordinal);
+        Assert.Contains("PlayerPrefs.SetInt(\"AnalogMove\", 0);", optsCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("default(string)", optsCs, StringComparison.Ordinal);
+
+        var cam = ws.FindTypes("CameraScript").Single();
+        var lateUpdate = cam.Methods.Single(m => m.Name == "LateUpdate");
+        var camLateCs = ws.Render(cam, lateUpdate, CodeView.CSharp);
+        Assert.DoesNotContain("default(Quaternion)", camLateCs, StringComparison.Ordinal);
+        Assert.Contains("player.transform.rotation", camLateCs, StringComparison.Ordinal);
+        Assert.Contains("Quaternion.Euler(", camLateCs, StringComparison.Ordinal);
+
+        var sprite = ws.FindTypes("FirstPrizeSpriteScript").Single();
+        var spriteUpdate = sprite.Methods.Single(m => m.Name == "Update");
+        var spriteCs = ws.Render(sprite, spriteUpdate, CodeView.CSharp);
+        Assert.DoesNotContain("unchecked(", spriteCs, StringComparison.Ordinal);
+    }
 }

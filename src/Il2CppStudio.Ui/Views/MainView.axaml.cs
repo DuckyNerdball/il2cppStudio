@@ -46,7 +46,7 @@ public sealed partial class MainView : UserControl, IUiServices
         AttachedToVisualTree += (_, _) => Attach();
         DetachedFromVisualTree += (_, _) => Detach();
         AssemblyTree.AddHandler(Control.ContextRequestedEvent, OnNodeContextRequested, RoutingStrategies.Tunnel);
-        SearchList.AddHandler(Control.ContextRequestedEvent, OnNodeContextRequested, RoutingStrategies.Tunnel);
+        SearchTree.AddHandler(Control.ContextRequestedEvent, OnNodeContextRequested, RoutingStrategies.Tunnel);
         AddHandler(InputElement.KeyDownEvent, OnViewKeyDown, RoutingStrategies.Tunnel);
 
         PromptOkButton.Click += (_, _) => ResolvePrompt(PromptBox.Text?.Trim());

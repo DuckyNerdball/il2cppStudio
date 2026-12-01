@@ -617,6 +617,12 @@ public sealed class MemoryResolver
 
         var kind = baseExpr.Kind;
         var type = baseExpr.Type;
+        if (type is not SzArrayTypeSignature && scale == 1 && index is { Type: SzArrayTypeSignature })
+        {
+            (baseExpr, index) = (index, baseExpr);
+            type = baseExpr.Type;
+            kind = baseExpr.Kind;
+        }
         if (type is not SzArrayTypeSignature && baseExpr is BinaryExpr { Op.Code: CilCode.Add, Left: var bLeft, Right: var bRight } && index is null)
         {
             if (bLeft.Type is SzArrayTypeSignature) { baseExpr = bLeft; index = bRight; scale = 1; type = baseExpr.Type; kind = baseExpr.Kind; }
@@ -884,6 +890,8 @@ public sealed class MemoryResolver
             return false;
         }
 
+        if (baseExpr.Type is not SzArrayTypeSignature && scale == 1 && index is { Type: SzArrayTypeSignature })
+            (baseExpr, index) = (index, baseExpr);
         if (baseExpr.Type is not SzArrayTypeSignature && baseExpr is BinaryExpr { Op.Code: CilCode.Add, Left: var bLeft, Right: var bRight } && index is null)
         {
             if (bLeft.Type is SzArrayTypeSignature) { baseExpr = bLeft; index = bRight; scale = 1; }

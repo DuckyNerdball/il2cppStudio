@@ -1,4 +1,5 @@
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.CSharp.Syntax.PatternMatching;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
@@ -32,13 +33,14 @@ public static class UnityInlineRecognizer
             foreach (var inv in AstWalk.Collect<InvocationExpression>(tree, static i =>
                 i.Arguments.Count == 1 && i.Target is MemberReferenceExpression { MemberName: "Internal_FromEulerRad" or "Internal_ToEulerRad" or "Internal_MakePositive" or "Euler" }))
                 TryQuaternionInternal(inv);
+            FoldQuaternionMultiply(tree);
         }
     }
 
     private static void TryQuaternionInternal(InvocationExpression inv)
     {
         if (inv.Parent is null || inv.Arguments.Count != 1
-            || inv.Target is not MemberReferenceExpression { Target: TypeReferenceExpression or IdentifierExpression { Identifier: "Quaternion" } } t)
+            || inv.Target is not MemberReferenceExpression { Target: TypeReferenceExpression or MemberReferenceExpression { MemberName: "Quaternion" } or IdentifierExpression { Identifier: "Quaternion" } } t)
             return;
         if (t.MemberName == "Internal_MakePositive")
         {
@@ -76,7 +78,7 @@ public static class UnityInlineRecognizer
             arg = Unparen(d.Variables.Single().Initializer);
         }
         Expression? euler = null;
-        if (arg is ObjectCreateExpression { Type: SimpleType { Identifier: "Vector3" } } create && create.Arguments.Count == 3)
+        if (arg is ObjectCreateExpression { Type: SimpleType { Identifier: "Vector3" } or MemberType { MemberName: "Vector3" } } create && create.Arguments.Count == 3)
         {
             var stripped = create.Arguments.Select(StripDeg2Rad).ToList();
             if (!stripped.Any(s => s is null))
@@ -106,7 +108,10 @@ public static class UnityInlineRecognizer
 
     private static bool IsRad2Deg(Expression e)
     {
-        var s = Unparen(e).ToString().Replace(" ", "");
+        var u = Unparen(e);
+        if (u is PrimitiveExpression { Value: float f } && MathF.Abs(f - 57.29578f) < 1e-4f)
+            return true;
+        var s = u.ToString().Replace(" ", "");
         return s is "Mathf.Rad2Deg" or "57.29578f" or "57.295776f" or "(180f/(float)Math.PI)" or "180f/(float)Math.PI";
     }
 
@@ -143,7 +148,7 @@ public static class UnityInlineRecognizer
             }
         }
         Expression? euler = null;
-        if (arg is ObjectCreateExpression { Type: SimpleType { Identifier: "Vector3" } } create && create.Arguments.Count == 3)
+        if (arg is ObjectCreateExpression { Type: SimpleType { Identifier: "Vector3" } or MemberType { MemberName: "Vector3" } } create && create.Arguments.Count == 3)
         {
             var stripped = create.Arguments.Select(StripDeg2Rad).ToList();
             if (!stripped.Any(s => s is null))
@@ -190,14 +195,181 @@ public static class UnityInlineRecognizer
     }
 
     /// <summary><c>a * ((float)Math.PI / 180f)</c> → <c>a</c>.</summary>
-    private static Expression? StripDeg2Rad(Expression e) =>
-        e is PrimitiveExpression { Value: 0f } ? e
-        : e is BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply } m && IsDeg2Rad(m.Right) ? m.Left : null;
+    private static Expression? StripDeg2Rad(Expression e)
+    {
+        e = Unparen(e);
+        if (e is PrimitiveExpression { Value: 0f or 0 }) return e;
+        if (e is BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply } m)
+        {
+            if (IsDeg2Rad(m.Right)) return Unparen(m.Left);
+            if (IsDeg2Rad(m.Left)) return Unparen(m.Right);
+        }
+        return null;
+    }
 
     private static bool IsDeg2Rad(Expression e)
     {
+        e = Unparen(e);
+        if (e is PrimitiveExpression { Value: float f } && MathF.Abs(f - 0.0174532924f) < 1e-6f)
+            return true;
+        if (e is BinaryOperatorExpression { Operator: BinaryOperatorType.Divide, Left: var l, Right: var r })
+        {
+            var ls = Unparen(l).ToString().Replace(" ", "");
+            var rs = Unparen(r).ToString().Replace(" ", "");
+            if ((ls.EndsWith(".PI", StringComparison.Ordinal) || ls == "PI") && rs is "180f" or "180" or "180.0")
+                return true;
+        }
         var s = e.ToString().Replace(" ", "");
         return s is "((float)Math.PI/180f)" or "(float)Math.PI/180f" or "(MathF.PI/180f)" or "MathF.PI/180f" or "Mathf.Deg2Rad" or "0.0174532924f" or "0.017453292f";
+    }
+
+    private static void FoldQuaternionMultiply(SyntaxTree tree)
+    {
+        foreach (var oce in AstWalk.Collect<ObjectCreateExpression>(tree, static c =>
+            c.Arguments.Count == 4 && c.Type is SimpleType { Identifier: "Quaternion" } or MemberType { MemberName: "Quaternion" }))
+        {
+            if (oce.Parent is null) continue;
+            var args = oce.Arguments.ToList();
+            if (!TryParseQuatSum(args[0], out var xTerms) || !TryParseQuatSum(args[1], out var yTerms)
+                || !TryParseQuatSum(args[2], out var zTerms) || !TryParseQuatSum(args[3], out var wTerms))
+                continue;
+
+            var ww = wTerms.FirstOrDefault(t => t.Sign == 1 && t.L.MemberName == "w" && t.R.MemberName == "w");
+            if (ww.L is null || ww.R is null) continue;
+            var lhs = ww.L.Target;
+            var rhs = ww.R.Target;
+            if (!IsPureVectorSource(lhs) || !IsPureVectorSource(rhs)) continue;
+
+            var wExpected = new (string Ca, string Cb, int Sign)[]
+                { ("w", "w", 1), ("x", "x", -1), ("y", "y", -1), ("z", "z", -1) };
+            if (!MatchesQuatTerms(wTerms, lhs, rhs, wExpected)) continue;
+
+            var xExpected = new (string Ca, string Cb, int Sign)[]
+                { ("w", "x", 1), ("x", "w", 1), ("y", "z", 1), ("z", "y", -1) };
+            var yExpected = new (string Ca, string Cb, int Sign)[]
+                { ("w", "y", 1), ("y", "w", 1), ("z", "x", 1), ("x", "z", -1) };
+            var zExpected = new (string Ca, string Cb, int Sign)[]
+                { ("w", "z", 1), ("z", "w", 1), ("x", "y", 1), ("y", "x", -1) };
+
+            Expression? a = null, b = null;
+            if (MatchesQuatTerms(xTerms, lhs, rhs, xExpected)
+                && MatchesQuatTerms(yTerms, lhs, rhs, yExpected)
+                && MatchesQuatTerms(zTerms, lhs, rhs, zExpected))
+            {
+                a = lhs;
+                b = rhs;
+            }
+            else if (MatchesQuatTerms(xTerms, rhs, lhs, xExpected)
+                && MatchesQuatTerms(yTerms, rhs, lhs, yExpected)
+                && MatchesQuatTerms(zTerms, rhs, lhs, zExpected))
+            {
+                a = rhs;
+                b = lhs;
+            }
+            if (a is null || b is null) continue;
+
+            var parentBlock = oce.GetParent<BlockStatement>();
+            var mul = new BinaryOperatorExpression(a.Clone(), BinaryOperatorType.Multiply, b.Clone());
+            oce.ReplaceWith(mul);
+            InlineAdjacentQuaternionTemps(parentBlock);
+        }
+    }
+
+    private static bool TryParseQuatSum(Expression expr, out List<(int Sign, MemberReferenceExpression L, MemberReferenceExpression R)> terms)
+    {
+        var parsed = new List<(int Sign, MemberReferenceExpression L, MemberReferenceExpression R)>(4);
+        var ok = true;
+        void Walk(Expression e, int sign)
+        {
+            if (!ok) return;
+            e = Unparen(e);
+            switch (e)
+            {
+                case UnaryOperatorExpression { Operator: UnaryOperatorType.Minus } u:
+                    Walk(u.Expression, -sign);
+                    return;
+                case UnaryOperatorExpression { Operator: UnaryOperatorType.Plus } u:
+                    Walk(u.Expression, sign);
+                    return;
+                case BinaryOperatorExpression { Operator: BinaryOperatorType.Add } add:
+                    Walk(add.Left, sign);
+                    Walk(add.Right, sign);
+                    return;
+                case BinaryOperatorExpression { Operator: BinaryOperatorType.Subtract } sub:
+                    Walk(sub.Left, sign);
+                    Walk(sub.Right, -sign);
+                    return;
+                case BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply } mul
+                    when Unparen(mul.Left) is MemberReferenceExpression { MemberName: "x" or "y" or "z" or "w" } ml
+                    && Unparen(mul.Right) is MemberReferenceExpression { MemberName: "x" or "y" or "z" or "w" } mr:
+                    parsed.Add((sign, ml, mr));
+                    return;
+                default:
+                    ok = false;
+                    return;
+            }
+        }
+        Walk(expr, 1);
+        terms = parsed;
+        return ok && parsed.Count == 4;
+    }
+
+    private static bool MatchesQuatTerms(
+        List<(int Sign, MemberReferenceExpression L, MemberReferenceExpression R)> terms,
+        Expression a,
+        Expression b,
+        (string Ca, string Cb, int Sign)[] expected)
+    {
+        var used = new bool[4];
+        foreach (var (ca, cb, sign) in expected)
+        {
+            var matched = false;
+            for (var i = 0; i < 4; i++)
+            {
+                if (used[i] || terms[i].Sign != sign) continue;
+                var (l, r) = (terms[i].L, terms[i].R);
+                if ((l.MemberName == ca && l.Target.IsMatch(a) && r.MemberName == cb && r.Target.IsMatch(b))
+                    || (l.MemberName == cb && l.Target.IsMatch(b) && r.MemberName == ca && r.Target.IsMatch(a)))
+                {
+                    used[i] = true;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+        return true;
+    }
+
+    private static void InlineAdjacentQuaternionTemps(BlockStatement? block)
+    {
+        if (block is null) return;
+        bool changed;
+        do
+        {
+            changed = false;
+            var stmts = block.Statements.ToList();
+            for (var i = 0; i + 1 < stmts.Count; i++)
+            {
+                if (stmts[i] is not VariableDeclarationStatement { Variables.Count: 1 } decl) continue;
+                var v = decl.Variables.Single();
+                if (decl.Type is not (SimpleType { Identifier: "Quaternion" } or MemberType { MemberName: "Quaternion" })
+                    || v.Initializer.IsNull)
+                    continue;
+                if (stmts[i + 1] is not (VariableDeclarationStatement or ExpressionStatement)) continue;
+                if (AstWalk.Collect<IdentifierExpression>(block, id => id.Identifier == v.Name).ToList() is not [var use]) continue;
+                if (!IsDescendantOf(use, stmts[i + 1])) continue;
+                if (use.Parent is AssignmentExpression a && a.Left == use) continue;
+                if (use.Parent is DirectionExpression) continue;
+                var replacement = v.Initializer.Detach();
+                if (replacement is BinaryOperatorExpression && use.Parent is BinaryOperatorExpression or MemberReferenceExpression)
+                    replacement = new ParenthesizedExpression(replacement);
+                use.ReplaceWith(replacement);
+                decl.Remove();
+                changed = true;
+                break;
+            }
+        } while (changed);
     }
 
     private static VariableDeclarationStatement? FindSingleUseTemp(AstNode use, string name)

@@ -82,12 +82,13 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var returns = new ReturnEmitter(shape, regs, entry, mem);
             var loads = new LoadMaterializer(graph, regs, branch);
             mem.OnFieldStored = (val, fieldExpr) => { regs.ReplaceAll(val, fieldExpr); branch.ReplaceExpr(val, fieldExpr); };
-            var blocks = new BlockLifter(graph, regs, arith, branch, calls, returns, b => IsInitPath(graph, b), loads, helpers is null ? null : helpers.KindOf);
+            var inlineJoinBlocks = ComputeInlineJoinBlocks(graph);
+            var blocks = new BlockLifter(graph, regs, arith, branch, calls, returns, b => IsInitPath(graph, b), loads, helpers is null ? null : helpers.KindOf, inlineJoinBlocks);
 
             for (var n = 0; n < graph.Blocks.Count; n++)
             {
                 var b = graph.Blocks[n];
-                if (b.IsPadding) continue;   // unreachable alignment padding
+                if (b.IsPadding || inlineJoinBlocks.Contains(b)) continue;   // unreachable padding or inlined into every predecessor
                 b.Label.Instruction = body.Instructions.Add(CilOpCodes.Nop);
                 regs.EnterBlock(b, isEntry: n == 0);
                 if (n == 0) entry.Initialize();
@@ -185,5 +186,60 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         var live = Enumerable.Range(b.Start, b.End - b.Start).Where(i => !graph.Elided.Contains(i)).Select(i => graph.Instructions[i]).ToList();
         var calls = live.Where(i => i.FlowControl == FlowControl.Call).ToList();
         return live.Count <= 6 && calls.Count > 0 && calls.All(c => sym.Map.SymbolAt(c.NearBranchTarget) is null);
+    }
+
+    /// <summary>
+    /// Small non-loop join blocks that consume a stack-allocated struct (<c>lea reg, [rsp/rbp+disp]</c>) filled
+    /// independently in each predecessor branch: inlining them preserves pending struct stack slots across the join.
+    /// </summary>
+    private static HashSet<NativeBlock> ComputeInlineJoinBlocks(BlockGraph graph)
+    {
+        var result = new HashSet<NativeBlock>();
+        var jumpTableTargets = new HashSet<ulong>();
+        foreach (var jt in graph.JumpTables.Values)
+            foreach (var targetVa in jt.Targets)
+                jumpTableTargets.Add(targetVa);
+
+        for (var i = 1; i < graph.Blocks.Count; i++)
+        {
+            var b = graph.Blocks[i];
+            if (b.IsTrap || b.IsPadding || b.Predecessors.Count < 2 || b.End - b.Start > 25) continue;
+            if (b.Successors.Contains(b) || jumpTableTargets.Contains(b.Va)) continue;
+
+            var hasStackLea = false;
+            for (var k = b.Start; k < b.End; k++)
+            {
+                if (graph.Elided.Contains(k)) continue;
+                var ins = graph.Instructions[k];
+                if (ins.Mnemonic == Mnemonic.Lea && ins.MemoryIndex == Register.None
+                    && ins.MemoryBase is Register.RSP or Register.ESP or Register.RBP or Register.EBP)
+                {
+                    hasStackLea = true;
+                    break;
+                }
+            }
+            if (!hasStackLea) continue;
+
+            var safePreds = true;
+            foreach (var p in b.Predecessors)
+            {
+                if (p.IsTrap || p.IsPadding) { safePreds = false; break; }
+                var lastIdx = -1;
+                for (var k = p.End - 1; k >= p.Start; k--)
+                {
+                    if (!graph.Elided.Contains(k)) { lastIdx = k; break; }
+                }
+                if (lastIdx < 0) { safePreds = false; break; }
+                var last = graph.Instructions[lastIdx];
+                if (last.FlowControl is FlowControl.Return or FlowControl.Interrupt or FlowControl.IndirectBranch) { safePreds = false; break; }
+                if (last.FlowControl == FlowControl.ConditionalBranch && last.NearBranchTarget == b.Va) { safePreds = false; break; }
+                if (last.FlowControl == FlowControl.UnconditionalBranch && last.NearBranchTarget != b.Va) { safePreds = false; break; }
+            }
+            if (safePreds) result.Add(b);
+        }
+
+        // Prevent chained inlining of join blocks so depth stays bounded cleanly at 1.
+        result.RemoveWhere(b => b.Predecessors.Any(result.Contains));
+        return result;
     }
 }
