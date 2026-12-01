@@ -68,6 +68,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var writer = new OperandWriter(regs, slots, mem);
             var arith = new InstructionTranslators(regs, ops, writer, f, new ScalarIdioms(regs, ops, writer, f, sym.Registration.Reader, mem));
             var branch = new BranchTranslator(regs, ops, arith);
+            writer.OnExprMaterialized = (old, rep) => branch.ReplaceExpr(old, rep);
             var binder = new StructBinder(regs, slots, mem);
             var emitter = new CallEmitter(md, sym.Registration, stubs, stub.Module, mem, regs, slots, binder) { CurrentTypeDef = md.Methods[methodIndex].DeclaringType };
             var helperEmitter = helpers is null ? null : new Runtime.RuntimeHelperEmitter(helpers, stubs, stub.Module, regs, binder, slots, mem);
@@ -81,7 +82,9 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var entry = new EntryState(method, shape, regs, mem);
             var returns = new ReturnEmitter(shape, regs, entry, mem);
             var loads = new LoadMaterializer(graph, regs, branch);
-            mem.OnFieldStored = (val, fieldExpr) => { regs.ReplaceAll(val, fieldExpr); branch.ReplaceExpr(val, fieldExpr); };
+            regs.Slots = slots;
+            regs.Mem = mem;
+            mem.OnFieldStored = (val, fieldExpr) => { regs.ReplaceAll(val, fieldExpr); branch.ReplaceExpr(val, fieldExpr); arith.ReplaceLastResult(val, fieldExpr); };
             var inlineJoinBlocks = ComputeInlineJoinBlocks(graph);
             var blocks = new BlockLifter(graph, regs, arith, branch, calls, returns, b => IsInitPath(graph, b), loads, helpers is null ? null : helpers.KindOf, inlineJoinBlocks);
 

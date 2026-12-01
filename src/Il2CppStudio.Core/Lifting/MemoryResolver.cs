@@ -316,6 +316,8 @@ public sealed class MemoryResolver
         }
     }
 
+    internal bool IsEnum(TypeSignature sig) => IsEnumType(sig);
+
     private bool IsEnumType(TypeSignature sig) =>
         TypeDefOf(sig) is var td and >= 0 && (uint)td < (uint)_md.TypeDefinitions.Length && _md.TypeDefinitions[td].IsEnum;
 

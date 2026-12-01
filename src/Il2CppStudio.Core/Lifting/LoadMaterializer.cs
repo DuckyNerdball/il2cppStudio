@@ -80,7 +80,7 @@ public sealed class LoadMaterializer(BlockGraph graph, RegisterTracker regs, Bra
 
     /// <summary>True for instructions that may write managed memory.</summary>
     public static bool WritesMemory(in Instruction ins) =>
-        ins.FlowControl == FlowControl.Call
+        ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall
         || ins.OpCount > 0 && ins.Op0Kind == OpKind.Memory && ins.MemoryBase != Register.RSP
            && ins.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Lea or Mnemonic.Push or Mnemonic.Prefetchw);
 }

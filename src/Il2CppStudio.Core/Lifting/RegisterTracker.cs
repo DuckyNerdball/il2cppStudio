@@ -19,6 +19,11 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     private readonly Dictionary<Register, List<CilLocalVariable>> _spillLocals = [];
     private readonly Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillFloatPairs = [];
     private readonly Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillIntPairs = [];
+    private sealed record SpillRecord(CilLocalVariable Local, CilInstruction? Stloc, CilInstruction? Anchor, Expr Value, CilInstructionCollection Instructions);
+    private readonly Dictionary<NativeBlock, Dictionary<Register, List<SpillRecord>>> _exitSpills = [];
+
+    public StructSlotTable? Slots { get; set; }
+    public MemoryResolver? Mem { get; set; }
 
     /// <summary>Bytes pushed / allocated below the entry RSP (positive = deeper).</summary>
     public long RspDelta { get; set; }
@@ -118,6 +123,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 if (_exitRspDelta.TryGetValue(p, out var predDelta)) { RspDelta = predDelta; break; }
         }
         if (ArgumentLocations.Abi != NativeAbi.Win32) _slots.Clear();
+        Slots?.EnterBlock(block, isEntry);
         var preds = block.Predecessors;
         var allDone = preds.All(_exit.ContainsKey);
         foreach (var r in block.LiveIn)
@@ -153,15 +159,29 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             }
             if (values.Count > 0 && values[0] is { } first && IsRematerializable(first)
                 && (allDone || !IsStorable(first) || IsInvariantAcrossUnlifted(block, r, first)) && values.All(v => SameValue(v!, first)))
+            {
                 _regs[r] = first;
-            else if (values.OfType<LocalExpr>().Select(l => l.Local).Distinct().ToList() is [var singleLocal])
-                _regs[r] = new LocalExpr(singleLocal);
-            else if (values.FirstOrDefault(v => IsStorable(v!)) is { } storable)
-                _regs[r] = new LocalExpr(SpillLocalFor(r, SpillType(storable)));
-            else if (_spillLocals.TryGetValue(r, out var list) && list.Count > 0)
-                _regs[r] = new LocalExpr(list[^1]);
-            else if (values.FirstOrDefault() is { } any && IsRematerializable(any))
-                _regs[r] = any;   // no local exists: best available (logged by the caller when values disagree)
+            }
+            else
+            {
+                var predSpills = preds.Where(_exitSpills.ContainsKey)
+                    .Select(p => (Pred: p, Records: _exitSpills[p].GetValueOrDefault(r)))
+                    .Where(x => x.Records is { Count: > 0 })
+                    .ToList();
+                var distinctLocals = predSpills.SelectMany(x => x.Records!).Select(rec => rec.Local).Distinct().ToList();
+                if (distinctLocals.Count == 1)
+                    _regs[r] = new LocalExpr(distinctLocals[0]);
+                else if (distinctLocals.Count > 1 && TryReconcileSpills(block, r, predSpills, out var unifiedLocal))
+                    _regs[r] = new LocalExpr(unifiedLocal);
+                else if (values.OfType<LocalExpr>().Select(l => l.Local).Distinct().ToList() is [var singleLocal])
+                    _regs[r] = new LocalExpr(singleLocal);
+                else if (values.FirstOrDefault(v => IsStorable(v!)) is { } storable)
+                    _regs[r] = new LocalExpr(SpillLocalFor(r, SpillType(storable)));
+                else if (_spillLocals.TryGetValue(r, out var list) && list.Count > 0)
+                    _regs[r] = new LocalExpr(list[^1]);
+                else if (values.FirstOrDefault() is { } any && IsRematerializable(any))
+                    _regs[r] = any;   // no local exists: best available (logged by the caller when values disagree)
+            }
             if (_regs.TryGetValue(r, out var bound) && bound is LocalExpr bl)
                 (_entryLocals.TryGetValue(block, out var m) ? m : _entryLocals[block] = [])[r] = bl.Local;
         }
@@ -233,8 +253,11 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     /// </summary>
     public void SpillLiveOut(EmitContext ctx, NativeBlock block)
     {
+        Slots?.SaveExit(block);
         _exitRspDelta[block] = RspDelta;
         var exit = _exit[block] = [];
+        if (!_exitSpills.TryGetValue(block, out var blockSpills))
+            _exitSpills[block] = blockSpills = [];
         foreach (var r in block.LiveOut)
         {
             if (!_regs.TryGetValue(r, out var e)) continue;
@@ -282,11 +305,218 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             // that one, even if this value has another width (mov ebx, 1 … add rbx, 2), or the loop never sees updates.
             var local = block.Successors.Select(s => _entryLocals.GetValueOrDefault(s)?.GetValueOrDefault(r)).FirstOrDefault(l => l is not null)
                         ?? SpillLocalFor(r, type);
-            if (e is LocalExpr le && le.Local == local) continue;
-            Expr.EmitAs(ctx, e, local.VariableType);
-            ctx.IL.Add(CilOpCodes.Stloc, local);
+            var anchor = ctx.IL.Count > 0 ? ctx.IL[^1] : null;
+            CilInstruction? stlocInstr = null;
+            if (!(e is LocalExpr le && le.Local == local))
+            {
+                var emitExpr = e;
+                if (e.Kind == ValueKind.Struct && Expr.KindOf(local.VariableType) is ValueKind.I4 or ValueKind.R4 && Mem is not null
+                    && TryExtractFirstField(Mem, e, local.VariableType) is { } firstField)
+                {
+                    emitExpr = firstField;
+                }
+                Expr.EmitAs(ctx, emitExpr, local.VariableType);
+                stlocInstr = ctx.IL.Add(CilOpCodes.Stloc, local);
+            }
+            if (!blockSpills.TryGetValue(r, out var recList))
+                blockSpills[r] = recList = [];
+            if (stlocInstr is not null || recList.Count == 0 || recList[^1].Local != local)
+                recList.Add(new SpillRecord(local, stlocInstr, anchor, e, ctx.IL));
             if (!IsRematerializable(e)) exit[r] = _regs[r] = new LocalExpr(local);
         }
+    }
+
+    private bool TryReconcileSpills(
+        NativeBlock block,
+        Register r,
+        List<(NativeBlock Pred, List<SpillRecord>? Records)> predSpills,
+        out CilLocalVariable unified)
+    {
+        unified = null!;
+        var allRecs = predSpills.SelectMany(x => x.Records!).ToList();
+        var distinctLocals = allRecs.Select(rec => rec.Local).Distinct().ToList();
+
+        // Rule A: All ValueKind.I4 locals (enum/bool/int32 mismatches across branches).
+        if (distinctLocals.All(l => Expr.KindOf(l.VariableType) == ValueKind.I4))
+        {
+            unified = ChooseUnifiedI4Local(distinctLocals, allRecs);
+            RetargetI4Records(block, r, predSpills, unified);
+            return true;
+        }
+
+        // Rule B: Struct whose offset-0 field matches a scalar I4/R4 local (e.g. InputBinding vs KeyCode).
+        if (Mem is not null)
+        {
+            var scalarLocals = distinctLocals.Where(l => Expr.KindOf(l.VariableType) is ValueKind.I4 or ValueKind.R4).ToList();
+            var structLocals = distinctLocals.Where(l => Expr.KindOf(l.VariableType) == ValueKind.Struct).ToList();
+            if (scalarLocals.Count > 0 && structLocals.Count > 0
+                && scalarLocals.Count + structLocals.Count == distinctLocals.Count)
+            {
+                CilLocalVariable? phiLocal = null;
+                if (scalarLocals.Count == 1)
+                    phiLocal = scalarLocals[0];
+                else if (scalarLocals.All(l => Expr.KindOf(l.VariableType) == ValueKind.I4))
+                    phiLocal = ChooseUnifiedI4Local(scalarLocals, allRecs.Where(rec => Expr.KindOf(rec.Local.VariableType) == ValueKind.I4));
+
+                if (phiLocal is not null)
+                {
+                    var phiKind = Expr.KindOf(phiLocal.VariableType);
+                    var phiSize = Mem.ValueSize(phiLocal.VariableType);
+                    var firstFields = new Dictionary<CilLocalVariable, FieldExpr>();
+                    var allMatch = true;
+                    foreach (var sl in structLocals)
+                    {
+                        if (Mem.TypeDefOf(sl.VariableType) is var std && std >= 0
+                            && Mem.StructField(new LocalExpr(sl), std, 0, desiredSize: phiSize) is FieldExpr f0
+                            && f0.Kind == phiKind)
+                        {
+                            firstFields[sl] = f0;
+                        }
+                        else
+                        {
+                            allMatch = false;
+                            break;
+                        }
+                    }
+                    if (allMatch)
+                    {
+                        foreach (var (pred, recs) in predSpills)
+                        {
+                            if (recs is null) continue;
+                            for (var i = 0; i < recs.Count; i++)
+                            {
+                                var rec = recs[i];
+                                if (rec.Local == phiLocal) continue;
+                                var canRetargetInPlace = !pred.Successors.Any(s =>
+                                    s != block && _entryLocals.TryGetValue(s, out var em) && em.TryGetValue(r, out var sl) && sl == rec.Local);
+                                if (firstFields.TryGetValue(rec.Local, out var f0))
+                                {
+                                    if (rec.Stloc is not null && canRetargetInPlace)
+                                    {
+                                        var idx = rec.Instructions.IndexOf(rec.Stloc);
+                                        if (idx >= 0)
+                                        {
+                                            rec.Instructions.Insert(idx, new CilInstruction(CilOpCodes.Ldfld, f0.Field));
+                                            rec.Stloc.Operand = phiLocal;
+                                            recs[i] = rec with { Local = phiLocal };
+                                            continue;
+                                        }
+                                    }
+                                    InsertAfter(rec.Instructions, rec.Stloc ?? rec.Anchor,
+                                        new CilInstruction(CilOpCodes.Ldloc, rec.Local),
+                                        new CilInstruction(CilOpCodes.Ldfld, f0.Field),
+                                        new CilInstruction(CilOpCodes.Stloc, phiLocal));
+                                    recs[i] = rec with { Local = phiLocal };
+                                }
+                                else if (rec.Stloc is not null && canRetargetInPlace)
+                                {
+                                    rec.Stloc.Operand = phiLocal;
+                                    recs[i] = rec with { Local = phiLocal };
+                                }
+                                else
+                                {
+                                    InsertAfter(rec.Instructions, rec.Stloc ?? rec.Anchor,
+                                        new CilInstruction(CilOpCodes.Ldloc, rec.Local),
+                                        new CilInstruction(CilOpCodes.Stloc, phiLocal));
+                                    recs[i] = rec with { Local = phiLocal };
+                                }
+                            }
+                        }
+                        unified = phiLocal;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Rule C: Ref local + ConstExpr(0) null spill.
+        var refLocals = distinctLocals.Where(l => Expr.KindOf(l.VariableType) == ValueKind.Ref).ToList();
+        if (refLocals.Count == 1)
+        {
+            var refLocal = refLocals[0];
+            if (allRecs.All(rec => rec.Local == refLocal || rec.Value is ConstExpr { Value: 0 }))
+            {
+                foreach (var (_, recs) in predSpills)
+                {
+                    if (recs is null) continue;
+                    for (var i = 0; i < recs.Count; i++)
+                    {
+                        var rec = recs[i];
+                        if (rec.Local == refLocal) continue;
+                        InsertAfter(rec.Instructions, rec.Stloc ?? rec.Anchor,
+                            new CilInstruction(CilOpCodes.Ldnull),
+                            new CilInstruction(CilOpCodes.Stloc, refLocal));
+                        recs[i] = rec with { Local = refLocal };
+                    }
+                }
+                unified = refLocal;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private CilLocalVariable ChooseUnifiedI4Local(List<CilLocalVariable> distinctLocals, IEnumerable<SpillRecord> records)
+    {
+        var enumLocals = distinctLocals.Where(l => Mem?.IsEnum(l.VariableType) == true).ToList();
+        if (enumLocals.Count == 1)
+            return enumLocals[0];
+
+        var boolLocal = distinctLocals.FirstOrDefault(l => l.VariableType.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Boolean);
+        if (boolLocal is not null
+            && records.All(rec => rec.Local == boolLocal || rec.Value is ConstExpr { Value: 0 or 1 } or CompareExpr))
+            return boolLocal;
+
+        return distinctLocals.FirstOrDefault(l => l.VariableType.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I4) ?? distinctLocals[0];
+    }
+
+    private void RetargetI4Records(
+        NativeBlock block,
+        Register r,
+        List<(NativeBlock Pred, List<SpillRecord>? Records)> predSpills,
+        CilLocalVariable unified)
+    {
+        foreach (var (pred, recs) in predSpills)
+        {
+            if (recs is null) continue;
+            for (var i = 0; i < recs.Count; i++)
+            {
+                var rec = recs[i];
+                if (rec.Local == unified) continue;
+                var canRetargetInPlace = !pred.Successors.Any(s =>
+                    s != block && _entryLocals.TryGetValue(s, out var em) && em.TryGetValue(r, out var sl) && sl == rec.Local);
+                if (rec.Stloc is not null && canRetargetInPlace)
+                {
+                    rec.Stloc.Operand = unified;
+                    recs[i] = rec with { Local = unified };
+                }
+                else
+                {
+                    InsertAfter(rec.Instructions, rec.Stloc ?? rec.Anchor,
+                        new CilInstruction(CilOpCodes.Ldloc, rec.Local),
+                        new CilInstruction(CilOpCodes.Stloc, unified));
+                    recs[i] = rec with { Local = unified };
+                }
+            }
+        }
+    }
+
+    private static void InsertAfter(CilInstructionCollection list, CilInstruction? anchor, params CilInstruction[] instrs)
+    {
+        var idx = anchor is null ? 0 : list.IndexOf(anchor) + 1;
+        if (idx <= 0 && anchor is not null) idx = list.Count;
+        foreach (var ins in instrs)
+            list.Insert(idx++, ins);
+    }
+
+    private static Expr? TryExtractFirstField(MemoryResolver mem, Expr structExpr, TypeSignature targetType)
+    {
+        if (structExpr.Type is null || mem.TypeDefOf(structExpr.Type) is not (var td and >= 0)) return null;
+        var targetSize = mem.ValueSize(targetType);
+        return mem.StructField(structExpr, td, 0, desiredSize: targetSize) is FieldExpr f0 && f0.Kind == Expr.KindOf(targetType)
+            ? f0
+            : null;
     }
 
     /// <summary>Locals each lifted block reads its live-in registers from (decided in <see cref="EnterBlock"/>).</summary>

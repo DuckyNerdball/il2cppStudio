@@ -472,10 +472,17 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         var gcCs = ws.Render(Assert.Single(ws.FindTypes("GameControllerScript")), null, CodeView.CSharp);
         Assert.Contains("\"/7 Notebooks\"", gcCs);
         Assert.Contains("\" Notebooks\"", gcCs);
+        Assert.Contains("if (itemSelected < 0)", gcCs);
+        Assert.DoesNotContain("itemSelected - 1 < 0", gcCs);
 
         var mathCs = ws.Render(Assert.Single(ws.FindTypes("MathGameScript")), null, CodeView.CSharp);
         Assert.Contains("tMP_InputField.text + value", mathCs);
         Assert.DoesNotContain("int num = default(int)", mathCs);
+        Assert.DoesNotContain("questionText3.text = default(string)", mathCs);
+
+        var detentionCs = ws.Render(Assert.Single(ws.FindTypes("DetentionTextScript")), null, CodeView.CSharp);
+        Assert.Contains("string.Empty", detentionCs);
+        Assert.DoesNotContain("default(string)", detentionCs);
 
         var inputMgrCs = ws.Render(Assert.Single(ws.FindTypes("InputManager")), null, CodeView.CSharp);
         Assert.Contains("new List<KeyCode>(simulatedKeys.Keys).GetEnumerator()", inputMgrCs);
@@ -487,6 +494,24 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         Assert.Contains("value.primaryKey = (KeyCode)primaryKey;", inputMgrCs);
         Assert.Contains("value.secondaryKey = (KeyCode)secondaryKey;", inputMgrCs);
         Assert.DoesNotContain("\t\t\tprimaryKey = default(int);", inputMgrCs);
+        Assert.Contains("value.primaryKey = KeyCode.None;", inputMgrCs);
+        Assert.Contains("value.secondaryKey = KeyCode.None;", inputMgrCs);
+        Assert.DoesNotContain("0L >>> 32", inputMgrCs);
+        Assert.Contains("(newKey == KeyCode.None) ? value.primaryKey : newKey", inputMgrCs);
+        Assert.Contains("(secondaryKey == KeyCode.None) ? value.secondaryKey : secondaryKey", inputMgrCs);
+        Assert.Contains("value.currentFrame = true;", inputMgrCs);
+        Assert.DoesNotContain("value2.previousFrame = false;", inputMgrCs);
+        Assert.Contains("flag = true;", inputMgrCs);
+        Assert.Contains("GetKeyState(value.secondaryKey)", inputMgrCs);
+        Assert.Contains("return KeyCodeToDisplayString(key);", inputMgrCs);
+        Assert.DoesNotContain("return KeyCodeToDisplayString(inputBinding.primaryKey);", inputMgrCs);
+
+        var controlsCs = ws.Render(Assert.Single(ws.FindTypes("ControlsMenu")), null, CodeView.CSharp);
+        Assert.Contains("value.secondaryKey = KeyCode.None;", controlsCs);
+        Assert.Contains("value.primaryKey = KeyCode.None;", controlsCs);
+        Assert.DoesNotContain("0L >>> 32", controlsCs);
+        Assert.Contains("+ 323", controlsCs);
+        Assert.Contains("value.secondaryKey = ((keyCode2 == KeyCode.None) ? value.secondaryKey : keyCode2);", controlsCs);
 
         var playerCs = ws.Render(Assert.Single(ws.FindTypes("PlayerScript")), null, CodeView.CSharp);
         Assert.Contains(".normalized", playerCs);

@@ -116,6 +116,7 @@ internal static class NativeEscapeSanitizer
 
     private static void ReplaceInlineAsmCalls(SyntaxTree tree)
     {
+        CollapseSpilledAsmReinterprets(tree);
         foreach (var inv in tree.Descendants.OfType<InvocationExpression>().ToList())
         {
             if (inv.Parent is null || !IsAsmCall(inv, out _)) continue;
@@ -137,6 +138,101 @@ internal static class NativeEscapeSanitizer
             inv.ReplaceWith(new PrimitiveExpression(0L));
         }
     }
+
+    private static void CollapseSpilledAsmReinterprets(SyntaxTree tree)
+    {
+        var candidates = new HashSet<(BlockStatement Body, string VarName)>();
+        foreach (var inv in tree.Descendants.OfType<InvocationExpression>())
+        {
+            if (inv.Parent is null || !IsAsmCall(inv, out _)) continue;
+            AstNode anchor = inv;
+            while (anchor.Parent is ParenthesizedExpression paren) anchor = paren;
+            string? varName = anchor.Parent switch
+            {
+                VariableInitializer vi when vi.Initializer == anchor => vi.Name,
+                AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression id } ae when ae.Right == anchor => id.Identifier,
+                _ => null,
+            };
+            if (varName is null) continue;
+            var body = anchor.Ancestors.OfType<EntityDeclaration>().Select(GetBody).FirstOrDefault(b => b is not null);
+            if (body is not null) candidates.Add((body, varName));
+        }
+
+        foreach (var (body, varName) in candidates)
+        {
+            var decls = body.Descendants.OfType<VariableDeclarationStatement>()
+                .Where(v => v.Variables.Any(vi => vi.Name == varName))
+                .ToList();
+            if (decls.Count == 0) continue;
+
+            var valid = true;
+            foreach (var decl in decls)
+            {
+                foreach (var vi in decl.Variables)
+                {
+                    if (vi.Name != varName || vi.Initializer.IsNull) continue;
+                    var u = Unwrap(vi.Initializer);
+                    if (!IsAsmCall(u, out _) && u is not DefaultValueExpression && u is not PrimitiveExpression { Value: 0 or 0L })
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (!valid) break;
+            }
+            if (!valid) continue;
+
+            var writesToRemove = new List<ExpressionStatement>();
+            var readsToReplace = new List<(InvocationExpression Call, AstType TypeArg)>();
+            foreach (var id in body.Descendants.OfType<IdentifierExpression>())
+            {
+                if (id.Identifier != varName || id.TypeArguments.Count > 0) continue;
+                if (id.Parent is AssignmentExpression { Operator: AssignmentOperatorType.Assign } ae && ae.Left == id)
+                {
+                    var rhs = Unwrap(ae.Right);
+                    if ((IsAsmCall(rhs, out _) || rhs is DefaultValueExpression or PrimitiveExpression { Value: 0 or 0L })
+                        && ae.Parent is ExpressionStatement es)
+                    {
+                        writesToRemove.Add(es);
+                        continue;
+                    }
+                    valid = false;
+                    break;
+                }
+                AstNode p = id;
+                while (p.Parent is ParenthesizedExpression pe) p = pe;
+                if (p.Parent is InvocationExpression outerCall
+                    && outerCall.Arguments.Count == 1 && outerCall.Arguments.Single() == p
+                    && outerCall.Target is MemberReferenceExpression { MemberName: "Reinterpret" } mre
+                    && mre.TypeArguments.Count == 1 && IsNativeIntrinsicsTarget(mre.Target))
+                {
+                    readsToReplace.Add((outerCall, mre.TypeArguments.First()));
+                    continue;
+                }
+                valid = false;
+                break;
+            }
+            if (!valid || readsToReplace.Count == 0) continue;
+
+            foreach (var (call, typeArg) in readsToReplace)
+                if (call.Parent is not null)
+                    call.ReplaceWith(new DefaultValueExpression(typeArg.Clone()));
+            foreach (var es in writesToRemove)
+                if (es.Parent is not null)
+                    es.Remove();
+            foreach (var decl in decls)
+                if (decl.Parent is not null && decl.Variables.Count == 1)
+                    decl.Remove();
+        }
+    }
+
+    private static BlockStatement? GetBody(EntityDeclaration decl) => decl switch
+    {
+        MethodDeclaration m => m.Body.IsNull ? null : m.Body,
+        ConstructorDeclaration c => c.Body.IsNull ? null : c.Body,
+        Accessor a => a.Body.IsNull ? null : a.Body,
+        _ => null,
+    };
 
     internal static bool IsAsmCall(Expression e, out string? argText)
     {

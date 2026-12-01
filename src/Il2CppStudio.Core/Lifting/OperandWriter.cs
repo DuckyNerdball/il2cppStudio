@@ -1,3 +1,4 @@
+using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
 
@@ -10,6 +11,7 @@ namespace Il2CppStudio.Core.Lifting;
 public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, MemoryResolver mem)
 {
     public int Fallbacks { get; private set; }
+    public Action<Expr, Expr>? OnExprMaterialized { get; set; }
 
     public void Write(EmitContext ctx, in Instruction ins, Expr value)
     {
@@ -47,6 +49,36 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             : null;
         if (key is { } k)
         {
+            if (value is not StructChunkExpr
+                && slots.TryFind(k, out var existingLocal, out var fieldOffset, out var isMutableLvalue)
+                && isMutableLvalue
+                && Expr.KindOf(existingLocal.VariableType) == ValueKind.Struct)
+            {
+                var structSize = mem.ValueSize(existingLocal.VariableType);
+                if (fieldOffset == 0 && size >= structSize && value is ConstExpr { Value: 0 })
+                {
+                    MaterializeReferencesTo(ctx, existingLocal, 0, structSize, ref value);
+                    ctx.IL.Add(CilOpCodes.Ldloca, existingLocal);
+                    ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(existingLocal.VariableType));
+                    for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner);
+                    return;
+                }
+                if (structSize > 0 && fieldOffset >= 0 && fieldOffset + size <= structSize && size < structSize
+                    && mem.TypeDefOf(existingLocal.VariableType) is var std and >= 0
+                    && mem.StructField(new LocalExpr(existingLocal), std, fieldOffset, desiredSize: size) is FieldExpr targetField
+                    && targetField.Type is not null
+                    && (value is ConstExpr { Value: 0 }
+                        || (mem.ValueSize(targetField.Type) == size && value.Kind == targetField.Kind)))
+                {
+                    MaterializeReferencesTo(ctx, existingLocal, (int)fieldOffset, size, ref value);
+                    if (mem.Store(ctx, new AddressExpr(new LocalExpr(existingLocal)), null, 1, fieldOffset, size, value))
+                    {
+                        for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner);
+                        return;
+                    }
+                }
+            }
+
             // A store into a stack slot starts building a new value: keep it pending (materialized into a fresh
             // struct local when a call consumes the slot) and leave the previous struct local untouched.
             slots.Forget(k);
@@ -104,5 +136,110 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
         Fallbacks++;
         ctx.IL.Add(CilOpCodes.Ldstr, $"{ins} ; value = {value.Describe()}");
         ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+    }
+
+    private void MaterializeReferencesTo(EmitContext ctx, CilLocalVariable target, int mutOffset, int mutSize, ref Expr storedValue)
+    {
+        CilLocalVariable? copiedStruct = null;
+        foreach (var (_, e) in regs.Registers)
+        {
+            if (e is AddressExpr || !ReferencesLocal(e, target, mutOffset, mutSize)) continue;
+            if (e is StructChunkExpr ch && ch.Source is LocalExpr chl && chl.Local == target)
+            {
+                copiedStruct ??= SnapshotStructLocal(ctx, target);
+                var repChunk = new StructChunkExpr(new LocalExpr(copiedStruct), ch.Offset, ch.Size);
+                regs.ReplaceAll(e, repChunk);
+                OnExprMaterialized?.Invoke(e, repChunk);
+                if (ReferenceEquals(storedValue, e)) storedValue = repChunk;
+                continue;
+            }
+            if (e is PackedFloatsExpr pf)
+            {
+                var single = pf.Type!;
+                var l0 = ReferencesLocal(pf.Lane0, target, mutOffset, mutSize) ? MaterializeScalar(ctx, pf.Lane0, single) : pf.Lane0;
+                var l1 = ReferencesLocal(pf.Lane1, target, mutOffset, mutSize) ? MaterializeScalar(ctx, pf.Lane1, single) : pf.Lane1;
+                var mat = new PackedFloatsExpr(l0, l1, single, pf.WholeSource);
+                regs.ReplaceAll(e, mat);
+                OnExprMaterialized?.Invoke(e, mat);
+                if (ReferenceEquals(storedValue, e)) storedValue = mat;
+                continue;
+            }
+            if (e is PackedIntsExpr pi)
+            {
+                var i32 = regs.TypeFor(new ConstExpr(0, ValueKind.I4));
+                var lo = ReferencesLocal(pi.Lo, target, mutOffset, mutSize) ? MaterializeScalar(ctx, pi.Lo, pi.Lo.Type ?? i32) : pi.Lo;
+                var hi = ReferencesLocal(pi.Hi, target, mutOffset, mutSize) ? MaterializeScalar(ctx, pi.Hi, pi.Hi.Type ?? i32) : pi.Hi;
+                var mat = new PackedIntsExpr(lo, hi, pi.WholeSource);
+                regs.ReplaceAll(e, mat);
+                OnExprMaterialized?.Invoke(e, mat);
+                if (ReferenceEquals(storedValue, e)) storedValue = mat;
+                continue;
+            }
+            var rep = MaterializeScalar(ctx, e, regs.TypeFor(e));
+            regs.ReplaceAll(e, rep);
+            OnExprMaterialized?.Invoke(e, rep);
+            if (ReferenceEquals(storedValue, e)) storedValue = rep;
+        }
+        if (storedValue is not AddressExpr && storedValue is not StructChunkExpr && ReferencesLocal(storedValue, target, mutOffset, mutSize))
+        {
+            var rep = MaterializeScalar(ctx, storedValue, regs.TypeFor(storedValue));
+            OnExprMaterialized?.Invoke(storedValue, rep);
+            storedValue = rep;
+        }
+    }
+
+    private CilLocalVariable SnapshotStructLocal(EmitContext ctx, CilLocalVariable target)
+    {
+        var tmp = regs.NewLocal(target.VariableType);
+        ctx.IL.Add(CilOpCodes.Ldloc, target);
+        ctx.IL.Add(CilOpCodes.Stloc, tmp);
+        return tmp;
+    }
+
+    private Expr MaterializeScalar(EmitContext ctx, Expr expr, AsmResolver.DotNet.Signatures.TypeSignature targetType)
+    {
+        var tmp = regs.NewLocal(expr.Type ?? targetType);
+        Expr.EmitAs(ctx, expr, tmp.VariableType);
+        ctx.IL.Add(CilOpCodes.Stloc, tmp);
+        return new LocalExpr(tmp);
+    }
+
+    private bool ReferencesLocal(Expr e, CilLocalVariable target, int mutOffset, int mutSize) => e switch
+    {
+        LocalExpr l => l.Local == target,
+        StructChunkExpr ch when ch.Source is LocalExpr chl && chl.Local == target =>
+            ch.Offset < mutOffset + mutSize && mutOffset < ch.Offset + ch.Size,
+        FieldExpr f when f.Instance is LocalExpr fl && fl.Local == target =>
+            FieldOverlaps(target.VariableType, f, mutOffset, mutSize),
+        FieldExpr f => ReferencesLocal(f.Instance, target, mutOffset, mutSize),
+        BinaryExpr b => ReferencesLocal(b.Left, target, mutOffset, mutSize) || ReferencesLocal(b.Right, target, mutOffset, mutSize),
+        UnaryExpr u => ReferencesLocal(u.Operand, target, mutOffset, mutSize),
+        ConvExpr c => ReferencesLocal(c.Operand, target, mutOffset, mutSize),
+        CompareExpr c => ReferencesLocal(c.Left, target, mutOffset, mutSize) || ReferencesLocal(c.Right, target, mutOffset, mutSize),
+        CondSelectExpr cs => ReferencesLocal(cs.Cond, target, mutOffset, mutSize)
+            || ReferencesLocal(cs.TrueVal, target, mutOffset, mutSize)
+            || ReferencesLocal(cs.FalseVal, target, mutOffset, mutSize),
+        PackedFloatsExpr pf => ReferencesLocal(pf.Lane0, target, mutOffset, mutSize) || ReferencesLocal(pf.Lane1, target, mutOffset, mutSize),
+        PackedIntsExpr pi => ReferencesLocal(pi.Lo, target, mutOffset, mutSize) || ReferencesLocal(pi.Hi, target, mutOffset, mutSize),
+        PackedBytesExpr pb => ReferencesLocal(pb.Lo, target, mutOffset, mutSize) || ReferencesLocal(pb.Hi, target, mutOffset, mutSize),
+        StructChunkExpr ch => ReferencesLocal(ch.Source, target, mutOffset, mutSize),
+        ArrayElementExpr ae => ReferencesLocal(ae.Array, target, mutOffset, mutSize) || ReferencesLocal(ae.Index, target, mutOffset, mutSize),
+        _ => false,
+    };
+
+    private bool FieldOverlaps(AsmResolver.DotNet.Signatures.TypeSignature structType, FieldExpr f, int mutOffset, int mutSize)
+    {
+        var td = mem.TypeDefOf(structType);
+        if (td < 0) return true;
+        foreach (var rf in mem.FieldsOf(td, structType))
+        {
+            if (rf.IsStatic || mem.FieldRef(rf, structType) is not { } fr) continue;
+            if (fr.Name == f.Field.Name)
+            {
+                var fSize = Math.Max(1, mem.ValueSize(f.Type ?? mem.FieldType(rf, structType)));
+                return rf.Offset < mutOffset + mutSize && mutOffset < rf.Offset + fSize;
+            }
+        }
+        return true;
     }
 }

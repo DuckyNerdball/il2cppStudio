@@ -70,18 +70,18 @@ public sealed class StructBinder(RegisterTracker regs, StructSlotTable slots, Me
         StackAddrPlaceholder p when !slots.TryFind(p.Key, out _, out _)
             && regs.GetSlot(p.Key) is ArgExpr arg
             && SignatureComparer.Default.Equals(arg.Type, structType) => new AddressExpr(arg),
-        StackAddrPlaceholder p => new AddressExpr(new LocalExpr(Materialize(ctx, p.Key, structType))),
+        StackAddrPlaceholder p => new AddressExpr(new LocalExpr(Materialize(ctx, p.Key, structType, isMutableLvalue: true))),
         _ => pointer,
     };
 
     /// <summary>Creates (or reuses) the struct local for a stack slot and copies pending scalar stores into it.</summary>
-    public AsmResolver.DotNet.Code.Cil.CilLocalVariable Materialize(EmitContext ctx, long key, TypeSignature structType)
+    public AsmResolver.DotNet.Code.Cil.CilLocalVariable Materialize(EmitContext ctx, long key, TypeSignature structType, bool isMutableLvalue = false)
     {
         // A struct local still bound to the slot (no store hit it since) is the slot's current value: reuse it, so an
         // `out` argument and later reads of the same stack struct refer to one variable.
         if (slots.TryFind(key, out var existing, out var at) && at == 0 && SignatureComparer.Default.Equals(existing.VariableType, structType))
             return existing;
-        var local = slots.GetOrCreate(key, structType, mem.ValueSize(structType));
+        var local = slots.GetOrCreate(key, structType, mem.ValueSize(structType), isMutableLvalue);
         if (regs.GetSlot(key) is { Type: { } pt } whole && SignatureComparer.Default.Equals(pt, structType))
         {
             whole.Emit(ctx);

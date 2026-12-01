@@ -513,7 +513,7 @@ public sealed class BlockGraph
             if (!zeroIdiom && u.Access is OpAccess.Read or OpAccess.ReadWrite or OpAccess.CondRead or OpAccess.ReadCondWrite) reads.Add(r);
             if (u.Access is OpAccess.Write or OpAccess.ReadWrite) writes.Add(r);
         }
-        if (ins.FlowControl == FlowControl.Call || IsTailCall(i, ins)) { reads.AddRange(_callReads(ins)); writes.AddRange(CallClobbers); }
+        if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || IsTailCall(i, ins)) { reads.AddRange(_callReads(ins)); writes.AddRange(CallClobbers); }
         if (ins.FlowControl == FlowControl.Return) reads.AddRange(_returnRegs);
         if (ins.FlowControl == FlowControl.IndirectBranch && JumpTables.TryGetValue(i, out var jt))
         {
@@ -580,7 +580,7 @@ public sealed class BlockGraph
                     var r = Normalize(u.Register);
                     if (IsTracked(r) && u.Access is OpAccess.Write or OpAccess.ReadWrite) b.Def.Add(r);
                 }
-                if (ins.FlowControl == FlowControl.Call || IsTailCall(i, ins))
+                if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || IsTailCall(i, ins))
                 {
                     foreach (var r in _callReads(ins))
                         if (!b.Def.Contains(r)) b.Use.Add(r);

@@ -13,6 +13,11 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
 {
     public Expr? LastResult { get; private set; }
 
+    public void ReplaceLastResult(Expr old, Expr replacement)
+    {
+        if (ReferenceEquals(LastResult, old)) LastResult = replacement;
+    }
+
     public bool Translate(EmitContext ctx, in Instruction ins)
     {
         var m = ins.Mnemonic;
@@ -26,7 +31,7 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             case Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd:
             {
                 var extSrc = ops.Read(ins, 1);
-                Write(ctx, ins, m == Mnemonic.Movzx && extSrc is PackedBytesExpr && !ins.Op0Register.IsGPR64()
+                Write(ctx, ins, m == Mnemonic.Movzx && (extSrc is PackedBytesExpr || extSrc.Kind == ValueKind.Struct) && !ins.Op0Register.IsGPR64()
                     ? extSrc
                     : new ConvExpr(extSrc, ins.Op0Register.IsGPR64() ? f.Int64 : f.Int32));
                 return true;
