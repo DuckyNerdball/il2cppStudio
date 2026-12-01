@@ -105,6 +105,12 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 if (td >= 0 && mem.StructField(ch.Source, td, ch.Offset + d) is { } sf) return sf;
                 return new StructChunkExpr(ch.Source, ch.Offset + d, Math.Min(size, ch.Size - d));
             }
+            if (regs.GetSlot(key - d) is { Kind: ValueKind.Struct, Type: not null } sv && d < mem.ValueSize(sv.Type))
+            {
+                var td = mem.TypeDefOf(sv.Type);
+                if (td >= 0 && mem.StructField(sv, td, d, desiredSize: size) is { } sf) return sf;
+                return new StructChunkExpr(sv, d, Math.Min(size, mem.ValueSize(sv.Type) - d));
+            }
         }
         return new NativeExpr($"stack[0x{key:X}]", size == 4 ? ValueKind.I4 : ValueKind.I8);
     }

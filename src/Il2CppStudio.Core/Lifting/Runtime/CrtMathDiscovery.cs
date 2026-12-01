@@ -91,11 +91,17 @@ public static class CrtMathDiscovery
                     targetVa = fn.Instructions[0].NearBranchTarget;
                 else break;
             }
-            var subFn = disasm.Disassemble(targetVa, 0x100);
-            if (stats.RcxSetJustBefore == 0 && stats.Xmm0SetBefore > 0 && stats.Xmm1SetBefore == 0 && stats.RaxUsedAfter == 0
+            var subFn = disasm.Disassemble(targetVa, 0x180);
+            if (stats.Xmm0SetBefore > 0 && stats.RaxUsedAfter == 0
                 && TryMatchTrigSingle(subFn.Instructions, reader, out var trigName))
             {
                 map.ExportNames.TryAdd(otherVa, trigName);
+                continue;
+            }
+            if (stats.RcxSetJustBefore == 0 && stats.Xmm0SetBefore > 0 && stats.Xmm1SetBefore > 0
+                && TryMatchFmodSingle(subFn.Instructions))
+            {
+                map.ExportNames.TryAdd(otherVa, "fmodf");
                 continue;
             }
             var round = FindRound(subFn.Instructions);
@@ -153,5 +159,28 @@ public static class CrtMathDiscovery
         if (hasSinS3 && hasSinS5) { name = "sinf"; return true; }
         if (hasCosC2 && !hasSinS3) { name = "cosf"; return true; }
         return false;
+    }
+
+    private static bool TryMatchFmodSingle(IReadOnlyList<Instruction> insns)
+    {
+        var cvts = 0;
+        var hasAbsMask = false;
+        var hasExpMask = false;
+        var hasExpRange = false;
+        var hasSignOrScale = false;
+        foreach (var x in insns)
+        {
+            if (x.Mnemonic is Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd) cvts++;
+            if (x.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate8to64
+                or OpKind.Immediate32 or OpKind.Immediate32to64 or OpKind.Immediate64)
+            {
+                var imm = x.GetImmediate(1);
+                if (imm == 0x7FFFFFFFFFFFFFFFUL) hasAbsMask = true;
+                else if (imm == 0x7FFUL) hasExpMask = true;
+                else if (imm is 0x7FEUL or 0x7FDUL) hasExpRange = true;
+                else if (imm is 0x8000000000000000UL or 0x3E70000000000000UL) hasSignOrScale = true;
+            }
+        }
+        return cvts >= 2 && hasAbsMask && hasExpMask && hasExpRange && hasSignOrScale;
     }
 }

@@ -38,8 +38,8 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
             case Mnemonic.Shufps or Mnemonic.Vshufps when ins.OpCount >= 3:
             {
                 var imm = (int)ins.GetImmediate(ins.OpCount - 1);
-                var a = ops.Read(ins, ins.OpCount == 3 ? 1 : 0);
-                var b = ops.Read(ins, ins.OpCount == 3 ? 2 : 1);
+                var a = ops.Read(ins, ins.OpCount == 4 ? 1 : 0);
+                var b = ops.Read(ins, ins.OpCount == 4 ? 2 : 1);
                 var l0 = SelectLane(a, imm & 3);
                 var l1 = SelectLane(a, (imm >> 2) & 3);
                 if (l0 is not null && l1 is not null)
@@ -59,6 +59,42 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 }
                 return false;
             }
+            case Mnemonic.Psrldq when ins.Op0Kind == OpKind.Register && ins.Op0Register.IsXMM() && ins.Op1Kind == OpKind.Immediate8:
+            {
+                var shift = (int)ins.Immediate8;
+                var src = regs.Get(ins.Op0Register);
+                switch (src)
+                {
+                    case StructChunkExpr ch when shift > 0 && shift < ch.Size:
+                        regs.Set(ins.Op0Register, new StructChunkExpr(ch.Source, ch.Offset + shift, ch.Size - shift));
+                        return true;
+                    case { Kind: ValueKind.Struct, Type: not null } when shift > 0 && shift < mem.ValueSize(src.Type):
+                        regs.Set(ins.Op0Register, new StructChunkExpr(src, shift, mem.ValueSize(src.Type) - shift));
+                        return true;
+                    case PackedFloatsExpr pf when shift == 4:
+                        regs.Set(ins.Op0Register, pf.Lane1);
+                        return true;
+                    case PackedIntsExpr pi when shift == 4:
+                        regs.Set(ins.Op0Register, pi.Hi);
+                        return true;
+                    case VectorConstExpr vc when shift > 0 && shift % 4 == 0:
+                    {
+                        var k = shift / 4;
+                        var shifted = new uint[4];
+                        for (var j = 0; j + k < Math.Min(4, vc.Lanes.Count); j++) shifted[j] = vc.Lanes[j + k];
+                        regs.Set(ins.Op0Register, new VectorConstExpr(shifted, f.Single));
+                        return true;
+                    }
+                    default:
+                        return false;
+                }
+            }
+            case Mnemonic.Movd when ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR32()
+                                  && ins.Op1Kind == OpKind.Register && ins.Op1Register.IsXMM()
+                                  && regs.Get(ins.Op1Register) is StructChunkExpr chMovd
+                                  && ResolveFieldAt(chMovd.Source, chMovd.Offset, 4) is { } f4:
+                regs.Set(ins.Op0Register, f4);
+                return true;
             case Mnemonic.Movshdup when ops.Read(ins, 1) is PackedFloatsExpr sp2:
                 writer.Write(ctx, ins, sp2.Lane1); return true;
             case Mnemonic.Movlhps when ins.Op0Kind == OpKind.Register:
@@ -140,11 +176,24 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
 
     private Expr? SelectLane(Expr e, int lane) => lane switch
     {
-        0 => Lane0(e),
+        0 => e is StructChunkExpr ch0 && ch0.Size >= 4 ? ResolveFieldAt(ch0.Source, ch0.Offset, 4) ?? Lane0(e) : Lane0(e),
         1 => Split2(e).Item2,
-        2 or 3 => e is VectorConstExpr vc && lane < vc.Lanes.Count ? vc.Lane(lane) : null,
+        2 or 3 => e switch
+        {
+            VectorConstExpr vc when lane < vc.Lanes.Count => vc.Lane(lane),
+            StructChunkExpr ch when lane * 4 + 4 <= ch.Size => ResolveFieldAt(ch.Source, ch.Offset + lane * 4, 4),
+            { Kind: ValueKind.Struct, Type: not null } when lane * 4 + 4 <= mem.ValueSize(e.Type) => ResolveFieldAt(e, lane * 4, 4),
+            _ => null,
+        },
         _ => null,
     };
+
+    private Expr? ResolveFieldAt(Expr structValue, int offset, int desiredSize)
+    {
+        if (structValue.Type is null) return null;
+        var td = mem.TypeDefOf(structValue.Type);
+        return td >= 0 ? mem.StructField(structValue, td, offset, desiredSize: desiredSize) : null;
+    }
 
     private (Expr?, Expr?) Split2(Expr e) => e switch
     {

@@ -392,7 +392,14 @@ public sealed class CallEmitter(
                 regs.Set(retRegs[c], MethodShape.SysVChunkExpr(localExpr, ret, c, classes[c], mem, module.CorLibTypeFactory));
             return;
         }
-        regs.Set(MethodShape.IsFloat(ret) ? Register.XMM0 : Register.RAX, new LocalExpr(result));
+        var winRet = new LocalExpr(result);
+        if (ArgumentLocations.Abi != NativeAbi.SysV && Expr.KindOf(ret) == ValueKind.Struct && mem.ValueSize(ret) == 8
+            && mem.TryLoadFloatPair(new AddressExpr(winRet), 0) is PackedFloatsExpr retPair)
+        {
+            regs.Set(Register.RAX, new PackedFloatsExpr(retPair.Lane0, retPair.Lane1, module.CorLibTypeFactory.Single, winRet));
+            return;
+        }
+        regs.Set(MethodShape.IsFloat(ret) ? Register.XMM0 : Register.RAX, winRet);
     }
 
     internal static void EmitStructFromChunks(EmitContext ctx, TypeSignature type, IReadOnlyList<Expr> chunks, MemoryResolver mem, RegisterTracker regs)

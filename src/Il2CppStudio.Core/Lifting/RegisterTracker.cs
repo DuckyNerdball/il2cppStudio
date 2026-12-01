@@ -95,6 +95,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         if (value is LocalExpr le) _slotLocals[key] = le.Local;
     }
 
+    public void SetSlotLocal(long key, CilLocalVariable local) => _slotLocals[key] = local;
+
     // ------------------------------------------------------------------ block boundaries
 
     /// <summary>
@@ -105,7 +107,12 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     /// </summary>
     public void EnterBlock(NativeBlock block, bool isEntry)
     {
-        if (!isEntry) _regs.Clear();
+        if (!isEntry)
+        {
+            _regs.Clear();
+            foreach (var p in block.Predecessors)
+                if (_exitRspDelta.TryGetValue(p, out var predDelta)) { RspDelta = predDelta; break; }
+        }
         if (ArgumentLocations.Abi != NativeAbi.Win32) _slots.Clear();
         var preds = block.Predecessors;
         var allDone = preds.All(_exit.ContainsKey);
@@ -141,7 +148,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 continue;
             }
             if (values.Count > 0 && values[0] is { } first && IsRematerializable(first)
-                && (allDone || !IsStorable(first)) && values.All(v => SameValue(v!, first)))
+                && (allDone || !IsStorable(first) || IsInvariantAcrossUnlifted(block, r, first)) && values.All(v => SameValue(v!, first)))
                 _regs[r] = first;
             else if (values.OfType<LocalExpr>().Select(l => l.Local).Distinct().ToList() is [var singleLocal])
                 _regs[r] = new LocalExpr(singleLocal);
@@ -162,24 +169,55 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         (AddressExpr x, AddressExpr y) => SameValue(x.Target, y.Target),
         (StackAddrPlaceholder x, StackAddrPlaceholder y) => x.Key == y.Key,
         (ConstExpr x, ConstExpr y) => x.Value == y.Value && x.Kind == y.Kind,
+        (FloatExpr x, FloatExpr y) => BitConverter.DoubleToInt64Bits(x.Value) == BitConverter.DoubleToInt64Bits(y.Value) && x.Kind == y.Kind,
         (ArgExpr x, ArgExpr y) => x.Parameter == y.Parameter,
         (MarkerExpr x, MarkerExpr y) => x.Marker == y.Marker && x.Index == y.Index && x.Describe() == y.Describe(),
         (StringExpr x, StringExpr y) => x.Describe() == y.Describe(),
+        (FieldExpr x, FieldExpr y) => x.Field == y.Field && SameValue(x.Instance, y.Instance),
+        (ArrayElementExpr x, ArrayElementExpr y) => SameValue(x.Array, y.Array) && SameValue(x.Index, y.Index),
+        (StructChunkExpr x, StructChunkExpr y) => x.Offset == y.Offset && x.Size == y.Size && SameValue(x.Source, y.Source),
         (PackedFloatsExpr x, PackedFloatsExpr y) => SameValue(x.Lane0, y.Lane0) && SameValue(x.Lane1, y.Lane1),
         (PackedIntsExpr x, PackedIntsExpr y) => SameValue(x.Lo, y.Lo) && SameValue(x.Hi, y.Hi),
         _ => false,
     };
 
+    private bool IsInvariantAcrossUnlifted(NativeBlock block, Register r, Expr first)
+    {
+        if (block.Def.Contains(r)) return false;
+        var seen = new HashSet<NativeBlock>();
+        var stack = new Stack<NativeBlock>();
+        foreach (var p in block.Predecessors)
+            if (!_exit.ContainsKey(p) && p != block && seen.Add(p))
+                stack.Push(p);
+        while (stack.Count > 0)
+        {
+            var cur = stack.Pop();
+            if (cur.Def.Contains(r)) return false;
+            foreach (var pp in cur.Predecessors)
+            {
+                if (_exit.TryGetValue(pp, out var ppExit))
+                {
+                    if (!ppExit.TryGetValue(r, out var pv) || !SameValue(pv, first))
+                        return false;
+                }
+                else if (pp != block && seen.Add(pp))
+                    stack.Push(pp);
+            }
+        }
+        return true;
+    }
+
     /// <summary>Side-effect-free, stable values that are re-created in successors instead of being stored to a local.</summary>
     private static bool IsRematerializable(Expr e) =>
         e is AddressExpr or StackAddrPlaceholder or MarkerExpr or ConstExpr or FloatExpr or StringExpr or ArgExpr
-            or StructChunkExpr { Source: LocalExpr };   // chunk of an (immutable) struct local
+            or StructChunkExpr;
 
     /// <summary>Values that can also be kept in an ordinary typed local (addresses and runtime markers cannot).</summary>
     public static bool IsStorable(Expr e) => e is not (AddressExpr or StackAddrPlaceholder or MarkerExpr or StructChunkExpr);
 
-    /// <summary>Register values at the end of each lifted block (after spilling).</summary>
+    /// <summary>Register values and stack frame depth at the end of each lifted block (after spilling).</summary>
     private readonly Dictionary<NativeBlock, Dictionary<Register, Expr>> _exit = [];
+    private readonly Dictionary<NativeBlock, long> _exitRspDelta = [];
 
     /// <summary>Current register → expression bindings (copy), e.g. to detect which values a spill replaced by locals.</summary>
     public Dictionary<Register, Expr> Snapshot() => new(_regs);
@@ -191,6 +229,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     /// </summary>
     public void SpillLiveOut(EmitContext ctx, NativeBlock block)
     {
+        _exitRspDelta[block] = RspDelta;
         var exit = _exit[block] = [];
         foreach (var r in block.LiveOut)
         {

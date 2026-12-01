@@ -123,7 +123,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 return false;
             if (Runtime.CrtMath.Build(name, regs, ctx.Module.CorLibTypeFactory) is { } math)
             {
-                var result = regs.NewLocal(math.Type!);
+                var resultType = math.Type ?? (math.Kind == ValueKind.R4 ? ctx.Module.CorLibTypeFactory.Single : ctx.Module.CorLibTypeFactory.Double);
+                var result = regs.NewLocal(resultType);
                 math.Emit(ctx);
                 ctx.IL.Add(CilOpCodes.Stloc, result);
                 regs.ClobberVolatiles(CallEmitter.Volatile);

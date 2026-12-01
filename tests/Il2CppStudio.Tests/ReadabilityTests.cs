@@ -426,4 +426,58 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         Assert.Contains("Quaternion.Euler(", vertexShakeBCs);
         Assert.DoesNotContain("Mathf.Rad2Deg", vertexShakeBCs);
     }
+
+    [Fact]
+    public void NoBackup_2022Win_ZeroErrorLogs_AndCleanLifting()
+    {
+        var root = TemplateBuildFixture.RepositoryRoot;
+        if (root is null) Assert.Skip("Repository root not found.");
+
+        var dir2022 = Path.Combine(root!, "testdata", "template il2cpp 2022 win");
+        if (!Directory.Exists(dir2022)) Assert.Skip($"Test target '{dir2022}' not found.");
+
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var ws = Il2CppWorkspace.Load(dir2022, sink, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"il2cpp_test_2022_{Guid.NewGuid():N}");
+        try
+        {
+            var summary = ExportService.ExportAll(
+                ws,
+                tempDir,
+                includeIl: false,
+                filter: a => string.Equals(Path.GetFileNameWithoutExtension(a.Name), "Assembly-CSharp", StringComparison.OrdinalIgnoreCase));
+            Assert.Single(summary.Assemblies);
+            var errLog = Path.Combine(tempDir, "Assembly-CSharp_Error_Logs.txt");
+            Assert.False(File.Exists(errLog), File.Exists(errLog) ? File.ReadAllText(errLog) : string.Empty);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+
+        var moveCs = ws.Render(Assert.Single(ws.FindTypes("PlayerMovement")), null, CodeView.CSharp);
+        Assert.Contains(".normalized", moveCs);
+        Assert.DoesNotContain("new Ray(", moveCs);
+        Assert.DoesNotContain("NativeIntrinsics", moveCs);
+
+        var playerCs = ws.Render(Assert.Single(ws.FindTypes("PlayerScript")), null, CodeView.CSharp);
+        Assert.Contains(".normalized", playerCs);
+        Assert.DoesNotContain("new Ray(", playerCs);
+        Assert.DoesNotContain("NativeIntrinsics", playerCs);
+
+        var pickupCs = ws.Render(Assert.Single(ws.FindTypes("PickupAnimationScript")), null, CodeView.CSharp);
+        Assert.Contains("Math.Sin", pickupCs);
+        Assert.DoesNotContain("NativeIntrinsics", pickupCs);
+
+        var simpleCs = ws.Render(Assert.Single(ws.FindTypes("SimpleScript")), null, CodeView.CSharp);
+        Assert.Contains("% 1000f", simpleCs);
+        Assert.DoesNotContain("CallNative", simpleCs);
+        Assert.DoesNotContain("NativeIntrinsics", simpleCs);
+
+        var validatorCs = ws.Render(Assert.Single(ws.FindTypes("TMP_PhoneNumberValidator")), null, CodeView.CSharp);
+        Assert.Contains("switch (", validatorCs);
+        Assert.DoesNotContain("NativeIntrinsics", validatorCs);
+    }
 }

@@ -32,6 +32,7 @@ public sealed class RuntimeHelperMap
         var stats = CallSiteScanner.Scan(sym, disasm, abi);
         var map = new RuntimeHelperMap { Stats = stats };
         var arrayLenOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayLengthOffset64 : 0x0C;
+        var arrayDataOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayDataOffset64 : 0x10;
 
         foreach (var (va, s) in stats)
         {
@@ -59,6 +60,8 @@ public sealed class RuntimeHelperMap
                     $"body has no return path (no ret / indirect tail jump); result unused at {s.Sites - s.RaxUsedAfter}/{s.Sites} sites", s.Sites);
             else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && Ratio(s.RaxUsedAfter, s) >= 0.5 && IsArrayElementAddress(disasm, va, arrayLenOff))
                 map.Add(va, RuntimeHelperKind.ArrayElementAddress, $"bounds-checked [reg+0x{arrayLenOff:X}] array element address", s.Sites);
+            else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && IsArrayElementCopy(disasm, va, arrayLenOff, arrayDataOff))
+                map.Add(va, RuntimeHelperKind.ArrayElementCopy, $"bounds-checked [reg+0x{arrayLenOff:X}] array element copy", s.Sites);
             if (exportNames.TryGetValue(va, out var api)) map.ExportNames[va] = api;
         }
 
@@ -161,6 +164,62 @@ public sealed class RuntimeHelperMap
                     return true;
             }
             return false;
+        }
+        return false;
+    }
+
+    private static bool IsArrayElementCopy(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset)
+    {
+        for (var hop = 0; hop < 3; hop++)
+        {
+            var fn = disasm.Disassemble(va, 0x140).Instructions;
+            if (fn.Count == 0) return false;
+            if (fn.Count <= 2 && fn[0].Mnemonic == Iced.Intel.Mnemonic.Jmp && fn[0].Op0Kind is Iced.Intel.OpKind.NearBranch64 or Iced.Intel.OpKind.NearBranch32)
+            { va = fn[0].NearBranchTarget; continue; }
+
+            var retIdx = -1;
+            for (var k = 0; k < fn.Count; k++)
+            {
+                if (fn[k].Mnemonic is Iced.Intel.Mnemonic.Ret or Iced.Intel.Mnemonic.Retf) { retIdx = k; break; }
+                if (fn[k].Mnemonic == Iced.Intel.Mnemonic.Call) return false;
+            }
+            if (retIdx < 4) return false;
+            var startIp = fn[0].IP;
+            var retIp = fn[retIdx].IP;
+            var hasBounds = false;
+            var hasDataOffset = false;
+            var hasStore = false;
+            for (var k = 0; k < retIdx; k++)
+            {
+                var ins = fn[k];
+                if (ins.Mnemonic == Iced.Intel.Mnemonic.Jmp
+                    && ins.Op0Kind is Iced.Intel.OpKind.NearBranch64 or Iced.Intel.OpKind.NearBranch32
+                    && (ins.NearBranchTarget < startIp || ins.NearBranchTarget > retIp))
+                    return false;
+                if (ins.Mnemonic is Iced.Intel.Mnemonic.Inc or Iced.Intel.Mnemonic.Dec && ins.Op0Kind == Iced.Intel.OpKind.Memory)
+                    return false;
+                if (ins.Mnemonic == Iced.Intel.Mnemonic.Cmp && k + 1 < retIdx)
+                {
+                    var memOp = ins.Op0Kind == Iced.Intel.OpKind.Memory ? 0 : ins.Op1Kind == Iced.Intel.OpKind.Memory ? 1 : -1;
+                    if (memOp >= 0 && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Iced.Intel.Register.None
+                        && (long)ins.MemoryDisplacement64 == arrayLenOffset)
+                    {
+                        var j = fn[k + 1];
+                        if (j.Mnemonic is Iced.Intel.Mnemonic.Jae or Iced.Intel.Mnemonic.Ja or Iced.Intel.Mnemonic.Jb or Iced.Intel.Mnemonic.Jbe
+                            && j.Op0Kind is Iced.Intel.OpKind.NearBranch64 or Iced.Intel.OpKind.NearBranch32
+                            && j.NearBranchTarget > retIp)
+                            hasBounds = true;
+                    }
+                }
+                if ((ins.Mnemonic == Iced.Intel.Mnemonic.Add && ins.Op1Kind is Iced.Intel.OpKind.Immediate8 or Iced.Intel.OpKind.Immediate8to64 or Iced.Intel.OpKind.Immediate32 or Iced.Intel.OpKind.Immediate32to64
+                        && (long)ins.GetImmediate(1) == arrayDataOffset)
+                    || (ins.Op1Kind == Iced.Intel.OpKind.Memory && !ins.IsIPRelativeMemoryOperand && (long)ins.MemoryDisplacement64 >= arrayDataOffset))
+                    hasDataOffset = true;
+                if (ins.Op0Kind == Iced.Intel.OpKind.Memory && !ins.IsIPRelativeMemoryOperand && ins.MemoryBase != Iced.Intel.Register.RSP
+                    && ins.Mnemonic is Iced.Intel.Mnemonic.Movups or Iced.Intel.Mnemonic.Movdqu or Iced.Intel.Mnemonic.Movaps or Iced.Intel.Mnemonic.Movsd or Iced.Intel.Mnemonic.Movq or Iced.Intel.Mnemonic.Mov)
+                    hasStore = true;
+            }
+            return hasBounds && hasDataOffset && hasStore;
         }
         return false;
     }

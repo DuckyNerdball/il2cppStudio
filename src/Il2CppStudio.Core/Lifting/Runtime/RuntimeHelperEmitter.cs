@@ -39,6 +39,38 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.Set(Register.RAX, Expr.KindOf(elemArr.BaseType) == ValueKind.Struct ? new AddressExpr(elemExpr) : elemExpr);
                 return HelperOutcome.Handled;
             }
+            case RuntimeHelperKind.ArrayElementCopy when rcx.Type is SzArrayTypeSignature copyArr && mem is not null && slots is not null:
+            {
+                var idx = ArgumentLocations.ReadHelperArg(regs, 2);
+                var elemType = copyArr.BaseType;
+                var elemExpr = new ArrayElementExpr(rcx, idx, elemType);
+                if (rdx is StackAddrPlaceholder sp)
+                {
+                    var elemSize = mem.ValueSize(elemType);
+                    for (var k = sp.Key; k < sp.Key + elemSize; k++) regs.ClearSlot(k);
+                    var local = slots.GetOrCreate(sp.Key, elemType, elemSize);
+                    elemExpr.Emit(ctx);
+                    ctx.IL.Add(CilOpCodes.Stloc, local);
+                    regs.ClobberVolatiles(CallEmitter.Volatile);
+                    regs.Set(Register.RAX, new AddressExpr(new LocalExpr(local)));
+                }
+                else if (rdx is AddressExpr { Target: LocalExpr l })
+                {
+                    elemExpr.Emit(ctx);
+                    ctx.IL.Add(CilOpCodes.Stloc, l.Local);
+                    regs.ClobberVolatiles(CallEmitter.Volatile);
+                    regs.Set(Register.RAX, rdx);
+                }
+                else
+                {
+                    var temp = regs.NewLocal(elemType);
+                    elemExpr.Emit(ctx);
+                    ctx.IL.Add(CilOpCodes.Stloc, temp);
+                    regs.ClobberVolatiles(CallEmitter.Volatile);
+                    regs.Set(Register.RAX, new AddressExpr(new LocalExpr(temp)));
+                }
+                return HelperOutcome.Handled;
+            }
             case RuntimeHelperKind.ObjectNew when TypeOf(rcx) is { } t:
                 regs.ClobberVolatiles(CallEmitter.Volatile);
                 regs.Set(Register.RAX, new NewObjExpr(t, TypeDefOf(rcx), regs));

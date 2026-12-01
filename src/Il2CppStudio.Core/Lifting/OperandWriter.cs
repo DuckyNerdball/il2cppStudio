@@ -53,7 +53,16 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             // A wide store (movsd/movq 8 bytes, movaps 16) overwrites every narrower value inside it: drop them, or a
             // later struct bind replays a stale field (EnvMapAnimator: scale.y = euler.y after movsd [rsp+30h]).
             for (var inner = k + 1; inner < k + size; inner++) { regs.ClearSlot(inner); slots.Forget(inner); }
+            for (var prev = 1; prev < 16; prev++)
+            {
+                if (regs.GetSlot(k - prev) is LocalExpr prevLocal
+                    && Expr.KindOf(prevLocal.Type) == ValueKind.Struct
+                    && mem.ValueSize(prevLocal.Type) > prev)
+                    regs.ClearSlot(k - prev);
+            }
             regs.SetSlot(k, value);
+            if (value is StructChunkExpr { Offset: 0, Source: LocalExpr wholeLocal } && mem.ValueSize(wholeLocal.Local.VariableType) <= size)
+                regs.SetSlotLocal(k, wholeLocal.Local);
             return;
         }
         if (!ins.IsIPRelativeMemoryOperand)

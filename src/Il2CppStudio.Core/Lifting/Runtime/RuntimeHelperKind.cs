@@ -32,6 +32,8 @@ public enum RuntimeHelperKind
     ScopeCleanup,
     /// <summary>Bounds-checked array element address helper (arr, index) → <c>ref arr[index]</c>.</summary>
     ArrayElementAddress,
+    /// <summary>Bounds-checked struct array element copy helper (arr, dst, index) → <c>dst = arr[index]</c>, returns <c>dst</c>.</summary>
+    ArrayElementCopy,
 }
 
 /// <summary>Classification of one helper address with the evidence used (logged for verification).</summary>

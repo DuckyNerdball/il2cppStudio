@@ -256,11 +256,12 @@ public sealed class BlockGraph
 
             var leaIdx = -1;
             var baseVa = 0UL;
-            for (var j = loadIdx - 1; j >= 0 && loadIdx - j <= 6; j--)
+            for (var j = loadIdx - 1; j >= 0 && loadIdx - j <= 12; j--)
             {
                 if (Elided.Contains(j)) continue;
                 var x = Instructions[j];
-                if (x.FlowControl != FlowControl.Next) break;
+                if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall or FlowControl.Return
+                    or FlowControl.UnconditionalBranch or FlowControl.IndirectBranch) break;
                 if (x.Mnemonic == Mnemonic.Lea && x.Op0Kind == OpKind.Register
                     && Normalize(x.Op0Register) == baseReg && x.IsIPRelativeMemoryOperand)
                 {
@@ -268,16 +269,19 @@ public sealed class BlockGraph
                     baseVa = x.IPRelativeMemoryAddress;
                     break;
                 }
+                if (x.Op0Kind == OpKind.Register && Normalize(x.Op0Register) == baseReg && x.FlowControl == FlowControl.Next)
+                    break;
             }
             if (leaIdx < 0 || baseVa == 0) continue;
 
             var defaultVa = 0UL;
             var count = 0;
-            for (var j = leaIdx - 1; j >= 0 && leaIdx - j <= 12; j--)
+            for (var j = loadIdx - 1; j >= 0 && loadIdx - j <= 16; j--)
             {
-                if (Elided.Contains(j)) continue;
+                if (Elided.Contains(j) || j == leaIdx) continue;
                 var x = Instructions[j];
-                if (x.FlowControl == FlowControl.Call || x.FlowControl == FlowControl.Return) break;
+                if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall or FlowControl.Return
+                    or FlowControl.UnconditionalBranch or FlowControl.IndirectBranch) break;
                 if (x.Mnemonic is Mnemonic.Ja or Mnemonic.Jae && j > 0 && Instructions[j - 1].Mnemonic == Mnemonic.Cmp
                     && Instructions[j - 1].Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate8to64)
                 {
@@ -324,7 +328,26 @@ public sealed class BlockGraph
                     break;
                 }
             }
-            if (!baseUsedBetween) Elided.Add(leaIdx);
+            var baseUsedElsewhere = baseUsedBetween;
+            if (!baseUsedElsewhere)
+            {
+                for (var k = i + 1; k < Instructions.Count; k++)
+                {
+                    var later = Instructions[k];
+                    if (later.Op0Kind == OpKind.Register && Normalize(later.Op0Register) == baseReg
+                        && later.Mnemonic is Mnemonic.Mov or Mnemonic.Lea or Mnemonic.Xor or Mnemonic.Pop)
+                        break;
+                    if (later.Op0Kind == OpKind.Register && Normalize(later.Op0Register) == baseReg
+                        || later.Op1Kind == OpKind.Register && Normalize(later.Op1Register) == baseReg
+                        || later.Op0Kind == OpKind.Memory && (Normalize(later.MemoryBase) == baseReg || Normalize(later.MemoryIndex) == baseReg)
+                        || later.Op1Kind == OpKind.Memory && (Normalize(later.MemoryBase) == baseReg || Normalize(later.MemoryIndex) == baseReg))
+                    {
+                        baseUsedElsewhere = true;
+                        break;
+                    }
+                }
+            }
+            if (!baseUsedElsewhere) Elided.Add(leaIdx);
         }
     }
 

@@ -171,7 +171,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     or Runtime.RuntimeHelperKind.Box or Runtime.RuntimeHelperKind.Cast
                     or Runtime.RuntimeHelperKind.ArrayElementAddress:
                     return [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1)];
-                case Runtime.RuntimeHelperKind.Unbox or Runtime.RuntimeHelperKind.InterfaceLookup:
+                case Runtime.RuntimeHelperKind.Unbox or Runtime.RuntimeHelperKind.InterfaceLookup or Runtime.RuntimeHelperKind.ArrayElementCopy:
                     return [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2)];
             }
             if (helpers.ExportNames.TryGetValue(target, out var name) && Runtime.CrtMath.ArgCount(name) is > 0 and var n)

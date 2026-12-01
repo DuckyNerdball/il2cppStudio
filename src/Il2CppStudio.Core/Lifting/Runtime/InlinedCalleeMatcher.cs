@@ -24,7 +24,7 @@ public static class InlinedCalleeMatcher
             if (fn.Truncated || fn.Instructions.Count < 8) continue;
             var (tokens, convs) = Extract(fn, null);
             if (tokens.Count < 4) continue;
-            var sig = Format(tokens, convs);
+            var sig = Format(tokens, convs, EntryArgReadMask(fn));
             (bySig.TryGetValue(sig, out var list) ? list : bySig[sig] = []).Add((va, fn.Instructions.Count));
         }
         if (bySig.Count == 0) return [];
@@ -42,10 +42,14 @@ public static class InlinedCalleeMatcher
             if (hData.Tokens.Count == 0) return;
             var (tokens, convs) = Extract(fn, (h, hData));
             if (tokens.Count < 4) return;
-            if (bySig.TryGetValue(Format(tokens, convs), out var copies))
+            if (bySig.TryGetValue(Format(tokens, convs, EntryArgReadMask(fn)), out var copies))
                 foreach (var c in copies) matches.Add(new InlineCopyMatch(c.Va, s, c.Count));
         });
-        return [.. matches.GroupBy(m => m.Va).Select(g => g.OrderBy(m => m.Original.MethodSpecIndex >= 0 ? 1 : 0).ThenBy(m => m.Original.DisplayName.Length).First())];
+        return [.. matches.GroupBy(m => m.Va).Select(g => g
+            .OrderBy(m => m.Original.MethodSpecIndex >= 0 ? 1 : 0)
+            .ThenBy(m => m.Original.DisplayName.EndsWith("::.ctor", StringComparison.Ordinal) ? 1 : 0)
+            .ThenBy(m => m.Original.DisplayName.Length)
+            .First())];
     }
 
     private static List<ulong> NonHelperCallees(DisassembledFunction fn, RuntimeHelperMap map)
@@ -94,6 +98,52 @@ public static class InlinedCalleeMatcher
         return (tokens, convs);
     }
 
-    private static string Format(List<string> tokens, HashSet<Mnemonic> convs) =>
-        string.Join(',', tokens) + "|" + string.Join(',', convs.OrderBy(c => c));
+    private static uint EntryArgReadMask(DisassembledFunction fn)
+    {
+        var factory = new InstructionInfoFactory();
+        uint readBeforeWrite = 0;
+        uint written = 0;
+        foreach (var ins in fn.Instructions)
+        {
+            if (ins.Mnemonic == Mnemonic.Int3) break;
+            var zeroIdiom = ins.Mnemonic is Mnemonic.Xor or Mnemonic.Xorps or Mnemonic.Pxor or Mnemonic.Xorpd
+                && ins.OpCount == 2 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register;
+            var info = factory.GetInfo(ins);
+            foreach (var u in info.GetUsedRegisters())
+            {
+                var bit = ArgRegBit(BlockGraph.Normalize(u.Register));
+                if (bit == 0) continue;
+                if (!zeroIdiom && u.Access is OpAccess.Read or OpAccess.ReadWrite or OpAccess.CondRead or OpAccess.ReadCondWrite
+                    && (written & bit) == 0)
+                    readBeforeWrite |= bit;
+            }
+            foreach (var u in info.GetUsedRegisters())
+            {
+                var bit = ArgRegBit(BlockGraph.Normalize(u.Register));
+                if (bit != 0 && u.Access is OpAccess.Write or OpAccess.ReadWrite)
+                    written |= bit;
+            }
+            if (ins.FlowControl == FlowControl.Call)
+                written |= 0x3FFu;
+        }
+        return readBeforeWrite;
+    }
+
+    private static uint ArgRegBit(Register r) => r switch
+    {
+        Register.RCX => 1u << 0,
+        Register.RDX => 1u << 1,
+        Register.R8 => 1u << 2,
+        Register.R9 => 1u << 3,
+        Register.XMM0 => 1u << 4,
+        Register.XMM1 => 1u << 5,
+        Register.XMM2 => 1u << 6,
+        Register.XMM3 => 1u << 7,
+        Register.RDI => 1u << 8,
+        Register.RSI => 1u << 9,
+        _ => 0u,
+    };
+
+    private static string Format(List<string> tokens, HashSet<Mnemonic> convs, uint argMask) =>
+        string.Join(',', tokens) + "|" + string.Join(',', convs.OrderBy(c => c)) + $"|A{argMask:X}";
 }

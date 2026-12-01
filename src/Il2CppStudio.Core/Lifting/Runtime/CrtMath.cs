@@ -24,9 +24,9 @@ public static class CrtMath
         ["fmod"] = ("IEEERemainder", 2, false),
     };
 
-    public static bool IsKnown(string name) => Functions.ContainsKey(name) || name is "modf" or "modff";
+    public static bool IsKnown(string name) => Functions.ContainsKey(name) || name is "modf" or "modff" or "fmodf";
 
-    public static int ArgCount(string name) => Functions.TryGetValue(name, out var fn) ? fn.Args : name is "modf" or "modff" ? 2 : 0;
+    public static int ArgCount(string name) => Functions.TryGetValue(name, out var fn) ? fn.Args : name is "modf" or "modff" or "fmodf" ? 2 : 0;
 
     /// <summary>Emits <c>modf(x, double* intpart)</c> → stores <c>Math.Truncate(x)</c> into intpart and leaves fractional part in XMM0.</summary>
     public static bool TryEmitModF(string name, EmitContext ctx, RegisterTracker regs, MemoryResolver mem, StructSlotTable slots, CorLibTypeFactory f)
@@ -73,6 +73,8 @@ public static class CrtMath
     /// <summary>Builds the System.Math call for a CRT function, or null when the name is not a known math function.</summary>
     public static Expr? Build(string name, RegisterTracker regs, CorLibTypeFactory f)
     {
+        if (name == "fmodf")
+            return new BinaryExpr(CilOpCodes.Rem, regs.Get(Register.XMM0), regs.Get(Register.XMM1), ValueKind.R4);
         if (!Functions.TryGetValue(name, out var fn)) return null;
         // System.Math works on double; float CRT variants are wrapped in conversions.
         var args = new Expr[fn.Args];
