@@ -27,6 +27,7 @@
           </MenuItem>
           <MenuItem Header="_View">
             <MenuItem Header="Substitute BCL (Clean/Fast)" ToggleType="CheckBox" IsChecked="{Binding SubstituteBcl}" />
+            <MenuItem Header="Skip Build Backup (Pure Native)" ToggleType="CheckBox" IsChecked="{Binding SkipBuildBackup}" />
             <Separator />
             <MenuItem Header="_Debug &amp; Perf Monitor" ToggleType="CheckBox" IsChecked="{Binding IsDebugPanelOpen}" InputGesture="F12" />
           </MenuItem>
@@ -59,6 +60,7 @@
               <Button.Flyout>
                 <MenuFlyout Placement="BottomEdgeAlignedLeft">
                   <MenuItem Header="Substitute BCL (Clean/Fast)" ToggleType="CheckBox" IsChecked="{Binding SubstituteBcl}" />
+                  <MenuItem Header="Skip Build Backup (Pure Native)" ToggleType="CheckBox" IsChecked="{Binding SkipBuildBackup}" />
                   <Separator />
                   <MenuItem Header="Debug &amp; Perf Monitor" ToggleType="CheckBox" IsChecked="{Binding IsDebugPanelOpen}" />
                 </MenuFlyout>

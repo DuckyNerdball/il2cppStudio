@@ -31,7 +31,7 @@ public sealed class ReturnEmitter(MethodShape shape, RegisterTracker regs, Entry
         }
         var value = regs.Get(MethodShape.IsFloat(type) ? Register.XMM0 : Register.RAX);
         if (ArgumentLocations.Abi != NativeAbi.SysV && kind == ValueKind.Struct && mem is not null
-            && (value is PackedFloatsExpr or PackedIntsExpr or ConstExpr) && mem.ValueSize(type) <= 8
+            && (value is PackedFloatsExpr or PackedIntsExpr or PackedBytesExpr or ConstExpr) && mem.ValueSize(type) <= 8
             && (value.Type is null || !SignatureComparer.Default.Equals(value.Type, type)))
         {
             CallEmitter.EmitStructFromChunks(ctx, type, [value], mem, regs);

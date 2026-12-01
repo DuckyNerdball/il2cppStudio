@@ -459,8 +459,34 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
 
         var moveCs = ws.Render(Assert.Single(ws.FindTypes("PlayerMovement")), null, CodeView.CSharp);
         Assert.Contains(".normalized", moveCs);
+        Assert.Contains("walkSpeed", moveCs);
+        Assert.Contains("runSpeed", moveCs);
+        Assert.DoesNotContain("default(int)", moveCs);
         Assert.DoesNotContain("new Ray(", moveCs);
         Assert.DoesNotContain("NativeIntrinsics", moveCs);
+
+        var startBtnCs = ws.Render(Assert.Single(ws.FindTypes("StartButton")), null, CodeView.CSharp);
+        Assert.Contains("\"story\"", startBtnCs);
+        Assert.Contains("\"endless\"", startBtnCs);
+
+        var gcCs = ws.Render(Assert.Single(ws.FindTypes("GameControllerScript")), null, CodeView.CSharp);
+        Assert.Contains("\"/7 Notebooks\"", gcCs);
+        Assert.Contains("\" Notebooks\"", gcCs);
+
+        var mathCs = ws.Render(Assert.Single(ws.FindTypes("MathGameScript")), null, CodeView.CSharp);
+        Assert.Contains("tMP_InputField.text + value", mathCs);
+        Assert.DoesNotContain("int num = default(int)", mathCs);
+
+        var inputMgrCs = ws.Render(Assert.Single(ws.FindTypes("InputManager")), null, CodeView.CSharp);
+        Assert.Contains("new List<KeyCode>(simulatedKeys.Keys).GetEnumerator()", inputMgrCs);
+        Assert.DoesNotContain("default(System.Collections.Generic.ICollection<", inputMgrCs);
+        Assert.Contains("value.previousFrame = simulatedKeyState.currentFrame;", inputMgrCs);
+        Assert.Contains("out var result", inputMgrCs);
+        Assert.Contains("primaryKey = result;", inputMgrCs);
+        Assert.Contains("secondaryKey = result2;", inputMgrCs);
+        Assert.Contains("value.primaryKey = (KeyCode)primaryKey;", inputMgrCs);
+        Assert.Contains("value.secondaryKey = (KeyCode)secondaryKey;", inputMgrCs);
+        Assert.DoesNotContain("\t\t\tprimaryKey = default(int);", inputMgrCs);
 
         var playerCs = ws.Render(Assert.Single(ws.FindTypes("PlayerScript")), null, CodeView.CSharp);
         Assert.Contains(".normalized", playerCs);

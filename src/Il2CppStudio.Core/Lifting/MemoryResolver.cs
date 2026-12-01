@@ -675,6 +675,17 @@ public sealed class MemoryResolver
             return new StringLengthExpr(baseExpr);
 
         var td = TypeDefOf(type);
+        if (td >= 0 && index is not null && scale > 0 && IsBoolSelectIndex(index))
+        {
+            if (FindInstanceField(td, disp) is { } f0 && FieldRef(f0, type) is { } fr0
+                && FindInstanceField(td, disp + scale) is { } f1 && FieldRef(f1, type) is { } fr1)
+            {
+                var ft0 = FieldType(f0, type);
+                var ft1 = FieldType(f1, type);
+                if (SignatureComparer.Default.Equals(ft0, ft1) && ValueSize(ft0) == size)
+                    return new CondSelectExpr(index, new FieldExpr(baseExpr, fr1, ft1), new FieldExpr(baseExpr, fr0, ft0), ft0);
+            }
+        }
         if (td < 0 || index is not null) return null;
         if (FindInstanceField(td, disp) is { } f && FieldRef(f) is { } fr)
         {
@@ -705,9 +716,30 @@ public sealed class MemoryResolver
         return null;
     }
 
+    public PackedIntsExpr? TryLoadIntPair(Expr baseExpr, long disp)
+    {
+        if (Load(baseExpr, null, 1, disp, 4) is { Kind: ValueKind.I4 } lo
+            && Load(baseExpr, null, 1, disp + 4, 4) is { Kind: ValueKind.I4 } hi)
+            return new PackedIntsExpr(lo, hi);
+        return null;
+    }
+
     private ResolvedField? FindContainingInstance(int td, long disp) =>
         FieldsOf(td).Where(f => !f.IsStatic && disp > f.Offset).Select(f => (f, t: _stubs.ToSig(_module, f.TypeIndex)))
             .Where(x => Expr.KindOf(x.t) == ValueKind.Struct && disp < x.f.Offset + ValueSize(x.t)).Select(x => (ResolvedField?)x.f).FirstOrDefault();
+
+    private static bool IsBoolSelectIndex(Expr e) => e switch
+    {
+        CompareExpr => true,
+        FieldExpr { Type.ElementType: AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Boolean } => true,
+        ArgExpr { Type.ElementType: AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Boolean } => true,
+        LocalExpr { Type.ElementType: AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Boolean } => true,
+        ConvExpr ce => IsBoolSelectIndex(ce.Operand),
+        BinaryExpr { Op.Code: CilCode.And or CilCode.Or } b =>
+            (IsBoolSelectIndex(b.Left) && (IsBoolSelectIndex(b.Right) || b.Right is ConstExpr { Value: 0 or 1 }))
+            || (b.Left is ConstExpr { Value: 0 or 1 } && IsBoolSelectIndex(b.Right)),
+        _ => false,
+    };
 
     private Expr? ResolveRgctxLoad(MarkerExpr m, int slot)
     {

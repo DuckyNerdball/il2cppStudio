@@ -66,6 +66,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private IReadOnlyList<TreeNodeViewModel> _filteredRoots = Array.Empty<TreeNodeViewModel>();
     [ObservableProperty] private bool _isBusy;
     [ObservableProperty] private bool _substituteBcl = true;
+    [ObservableProperty] private bool _skipBuildBackup;
     [ObservableProperty] private int _selectedCodeTabIndex;
     [ObservableProperty] private TreeNodeViewModel? _selectedNode;
     [ObservableProperty] private TreeNodeViewModel? _selectedTreeNode;
@@ -467,6 +468,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             var ws = Il2CppWorkspace.Load(folder, _sink, new WorkspaceOptions
             {
                 SubstituteBcl = SubstituteBcl,
+                UseBuildBackup = !SkipBuildBackup,
                 SwitchKeysetPath = switchKeysetPath,
                 Ps4PkgPasscode = ps4Passcode,
                 AdditionalApkPaths = additionalApkPaths,

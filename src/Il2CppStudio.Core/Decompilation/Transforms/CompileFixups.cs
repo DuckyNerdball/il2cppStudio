@@ -1314,6 +1314,12 @@ public static class CompileFixups
                 && InheritanceHelper.GetBaseMembers(member, includeImplementedInterfaces: false).Any(bm => bm.ParentModule != enclosingTd.ParentModule);
             if ((crossAsm || lockedProtectedOverride) && member.Accessibility != Accessibility.Public)
             {
+                var isRewrittenExplicitImpl = (member.IsExplicitInterfaceImplementation
+                        || (mr.MemberName != member.Name && member.Name.EndsWith("." + mr.MemberName, StringComparison.Ordinal)))
+                    && (mr.Target is ParenthesizedExpression { Expression: CastExpression }
+                        || HasAccessibleMember(member.DeclaringType, mr.MemberName, enclosingTd));
+                if (isRewrittenExplicitImpl)
+                    continue;
                 var derivedOk = !lockedProtectedOverride && member.Accessibility is Accessibility.Protected or Accessibility.ProtectedOrInternal
                     && (enclosingTd.Equals(declTd) || IsStrictDerivedType(enclosingTd, declTd));
                 if (!derivedOk)

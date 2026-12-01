@@ -24,7 +24,13 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
                 or Mnemonic.Movupd or Mnemonic.Movdqa or Mnemonic.Movdqu or Mnemonic.Movq or Mnemonic.Movd:
                 Write(ctx, ins, MoveTyping.Retype(ins, ops.Read(ins, 1))); return true;
             case Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd:
-                Write(ctx, ins, new ConvExpr(ops.Read(ins, 1), ins.Op0Register.IsGPR64() ? f.Int64 : f.Int32)); return true;
+            {
+                var extSrc = ops.Read(ins, 1);
+                Write(ctx, ins, m == Mnemonic.Movzx && extSrc is PackedBytesExpr && !ins.Op0Register.IsGPR64()
+                    ? extSrc
+                    : new ConvExpr(extSrc, ins.Op0Register.IsGPR64() ? f.Int64 : f.Int32));
+                return true;
+            }
             case Mnemonic.Cdqe: regs.Set(Register.RAX, new ConvExpr(regs.Get(Register.EAX), f.Int64)); return true;
             case Mnemonic.Cwde: regs.Set(Register.EAX, new ConvExpr(regs.Get(Register.AX), f.Int32)); return true;
             case Mnemonic.Lea:

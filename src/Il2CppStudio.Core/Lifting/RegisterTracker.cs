@@ -15,6 +15,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     private readonly Dictionary<Register, Expr> _regs = [];
     private readonly Dictionary<long, Expr> _slots = [];
     private readonly Dictionary<long, CilLocalVariable> _slotLocals = [];
+    private readonly Dictionary<long, ArgExpr> _slotArgs = [];
     private readonly Dictionary<Register, List<CilLocalVariable>> _spillLocals = [];
     private readonly Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillFloatPairs = [];
     private readonly Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillIntPairs = [];
@@ -84,18 +85,21 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     /// <summary>Canonical slot key for [rsp+disp] at the current frame depth (independent of later pushes).</summary>
     public long SlotKey(long rspDisplacement) => rspDisplacement - RspDelta;
 
-    public Expr? GetSlot(long key) => _slots.GetValueOrDefault(key) ?? (_slotLocals.TryGetValue(key, out var l) ? new LocalExpr(l) : null);
+    public Expr? GetSlot(long key) => _slots.GetValueOrDefault(key)
+        ?? (_slotLocals.TryGetValue(key, out var l) ? new LocalExpr(l) : _slotArgs.TryGetValue(key, out var a) ? a : null);
 
     /// <summary>Forgets the value tracked at a stack slot (it was overwritten by a wider store).</summary>
-    public void ClearSlot(long key) { _slots.Remove(key); _slotLocals.Remove(key); }
+    public void ClearSlot(long key) { _slots.Remove(key); _slotLocals.Remove(key); _slotArgs.Remove(key); }
 
     public void SetSlot(long key, Expr value)
     {
         _slots[key] = value;
-        if (value is LocalExpr le) _slotLocals[key] = le.Local;
+        if (value is LocalExpr le) { _slotLocals[key] = le.Local; _slotArgs.Remove(key); }
+        else if (value is ArgExpr ae) { _slotArgs[key] = ae; _slotLocals.Remove(key); }
+        else { _slotLocals.Remove(key); _slotArgs.Remove(key); }
     }
 
-    public void SetSlotLocal(long key, CilLocalVariable local) => _slotLocals[key] = local;
+    public void SetSlotLocal(long key, CilLocalVariable local) { _slotLocals[key] = local; _slotArgs.Remove(key); }
 
     // ------------------------------------------------------------------ block boundaries
 
@@ -172,7 +176,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         (FloatExpr x, FloatExpr y) => BitConverter.DoubleToInt64Bits(x.Value) == BitConverter.DoubleToInt64Bits(y.Value) && x.Kind == y.Kind,
         (ArgExpr x, ArgExpr y) => x.Parameter == y.Parameter,
         (MarkerExpr x, MarkerExpr y) => x.Marker == y.Marker && x.Index == y.Index && x.Describe() == y.Describe(),
-        (StringExpr x, StringExpr y) => x.Describe() == y.Describe(),
+        (StringExpr x, StringExpr y) => string.Equals(x.Value, y.Value, StringComparison.Ordinal),
         (FieldExpr x, FieldExpr y) => x.Field == y.Field && SameValue(x.Instance, y.Instance),
         (ArrayElementExpr x, ArrayElementExpr y) => SameValue(x.Array, y.Array) && SameValue(x.Index, y.Index),
         (StructChunkExpr x, StructChunkExpr y) => x.Offset == y.Offset && x.Size == y.Size && SameValue(x.Source, y.Source),

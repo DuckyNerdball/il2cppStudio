@@ -142,7 +142,9 @@ public sealed class CallEmitter(
         if (type is ByReferenceTypeSignature byRef)
         {
             var ptr = ArgumentLocations.Read(regs, position, false);
-            var bound = Expr.KindOf(byRef.BaseType) == ValueKind.Struct ? binder.BindAddress(ctx, ptr, byRef.BaseType) : ptr;
+            var bound = Expr.KindOf(byRef.BaseType) == ValueKind.Struct || ptr is StackAddrPlaceholder
+                ? binder.BindAddress(ctx, ptr, byRef.BaseType)
+                : ptr;
             bound.Emit(ctx);
             return;
         }
@@ -175,7 +177,7 @@ public sealed class CallEmitter(
         if (v is StructChunkExpr { Offset: 0 } c && Expr.KindOf(type) == ValueKind.Struct) v = c.Source;
         // Windows x64 passes small structs (<= 8 bytes) in a GPR: Vector2 via unpcklps/movsd, InputBinding/SimulatedKeyState via packed ints or constants.
         if (Expr.KindOf(type) == ValueKind.Struct && !MethodShape.PassedByPointer(type, mem)
-            && (v is PackedFloatsExpr or PackedIntsExpr
+            && (v is PackedFloatsExpr or PackedIntsExpr or PackedBytesExpr
                 || (v is ConstExpr && mem.ValueSize(type) <= 8)
                 || (v.Kind is ValueKind.I4 or ValueKind.I8 && mem.ValueSize(type) <= 8 && (v.Type is null || !SignatureComparer.Default.Equals(v.Type, type)) && CanUnpackScalarStruct(type, mem))))
         {
@@ -393,11 +395,18 @@ public sealed class CallEmitter(
             return;
         }
         var winRet = new LocalExpr(result);
-        if (ArgumentLocations.Abi != NativeAbi.SysV && Expr.KindOf(ret) == ValueKind.Struct && mem.ValueSize(ret) == 8
-            && mem.TryLoadFloatPair(new AddressExpr(winRet), 0) is PackedFloatsExpr retPair)
+        if (ArgumentLocations.Abi != NativeAbi.SysV && Expr.KindOf(ret) == ValueKind.Struct && mem.ValueSize(ret) == 8)
         {
-            regs.Set(Register.RAX, new PackedFloatsExpr(retPair.Lane0, retPair.Lane1, module.CorLibTypeFactory.Single, winRet));
-            return;
+            if (mem.TryLoadFloatPair(new AddressExpr(winRet), 0) is PackedFloatsExpr retPair)
+            {
+                regs.Set(Register.RAX, new PackedFloatsExpr(retPair.Lane0, retPair.Lane1, module.CorLibTypeFactory.Single, winRet));
+                return;
+            }
+            if (mem.TryLoadIntPair(new AddressExpr(winRet), 0) is PackedIntsExpr intPair)
+            {
+                regs.Set(Register.RAX, new PackedIntsExpr(intPair.Lo, intPair.Hi, winRet));
+                return;
+            }
         }
         regs.Set(MethodShape.IsFloat(ret) ? Register.XMM0 : Register.RAX, winRet);
     }
@@ -414,6 +423,12 @@ public sealed class CallEmitter(
             && ws.Type is { } wt && SignatureComparer.Default.Equals(wt, type))
         {
             ws.Emit(ctx);
+            return;
+        }
+        if (chunks.Count > 0 && chunks[0] is PackedIntsExpr { WholeSource: { } iws }
+            && iws.Type is { } iwt && SignatureComparer.Default.Equals(iwt, type))
+        {
+            iws.Emit(ctx);
             return;
         }
         if (chunks.Count == 1 && chunks[0] is PackedFloatsExpr p0 && type.FullName == "UnityEngine.Vector2")
@@ -449,6 +464,11 @@ public sealed class CallEmitter(
             {
                 mem.Store(ctx, addr, null, 0, off, 4, pi.Lo);
                 if (off + 4 < size) mem.Store(ctx, addr, null, 0, off + 4, 4, pi.Hi);
+            }
+            else if (ch is PackedBytesExpr pb)
+            {
+                mem.Store(ctx, addr, null, 0, off, 1, pb.Lo);
+                if (off + 1 < size) mem.Store(ctx, addr, null, 0, off + 1, 1, pb.Hi);
             }
             else if (ch is VectorConstExpr vc)
             {

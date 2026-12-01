@@ -1,6 +1,7 @@
 using Il2CppStudio.Core.Accuracy;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Lifting.Runtime;
+using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Tests;
 
@@ -18,11 +19,25 @@ public sealed class PipelineTests(TemplateBuildFixture fx)
     public void Registration_IsFoundAndComplete()
     {
         var ws = fx.Workspace;
-        Assert.True(ws.IsEnhanced);
+        if (ws.Backup is not null) Assert.True(ws.IsEnhanced);
         Assert.NotNull(ws.Registration);
         Assert.Equal(ws.Metadata.Images.Length, ws.Registration!.CodeGenModules.Count);
         Assert.True(ws.AddressMap!.ResolvedMethodCount > 45_000);
         Assert.True(ws.Registration.MetadataUsages.Count > 30_000);
+    }
+
+    [Fact]
+    public void SkipBuildBackup_LoadsInNativeHeuristicMode()
+    {
+        var dir = TemplateBuildFixture.TestBuild;
+        if (dir is null || !Directory.Exists(dir)) Assert.Skip("Test build not found.");
+        var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var ws = Il2CppWorkspace.Load(dir, sink, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+        Assert.Null(ws.Backup);
+        Assert.False(ws.IsEnhanced);
+        Assert.NotNull(ws.Registration);
+        Assert.True(ws.AddressMap!.ResolvedMethodCount > 45_000);
     }
 
     [Fact]

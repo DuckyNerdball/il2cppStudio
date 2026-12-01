@@ -67,6 +67,9 @@ public sealed class StructBinder(RegisterTracker regs, StructSlotTable slots, Me
     /// <summary>The address an argument pointer denotes, as an lvalue address expression when possible.</summary>
     public Expr BindAddress(EmitContext ctx, Expr pointer, TypeSignature structType) => pointer switch
     {
+        StackAddrPlaceholder p when !slots.TryFind(p.Key, out _, out _)
+            && regs.GetSlot(p.Key) is ArgExpr arg
+            && SignatureComparer.Default.Equals(arg.Type, structType) => new AddressExpr(arg),
         StackAddrPlaceholder p => new AddressExpr(new LocalExpr(Materialize(ctx, p.Key, structType))),
         _ => pointer,
     };
@@ -83,6 +86,15 @@ public sealed class StructBinder(RegisterTracker regs, StructSlotTable slots, Me
         {
             whole.Emit(ctx);
             ctx.IL.Add(CilOpCodes.Stloc, local);
+            return local;
+        }
+        if (Expr.KindOf(structType) != ValueKind.Struct)
+        {
+            if (regs.GetSlot(key) is { } initVal && initVal is not ConstExpr { Value: 0 })
+            {
+                Expr.EmitAs(ctx, initVal, structType);
+                ctx.IL.Add(CilOpCodes.Stloc, local);
+            }
             return local;
         }
         if (WholeCopySource(key, structType) is { } copySrc)

@@ -341,6 +341,7 @@ public sealed class StringExpr(string value, TypeSignature stringType) : Expr
     public override TypeSignature Type => stringType;
     public override ValueKind Kind => ValueKind.Ref;
     public override void Emit(EmitContext ctx) => ctx.IL.Add(CilOpCodes.Ldstr, value);
+    public override string Describe() => $"\"{value}\"";
 }
 
 public sealed class ArrayLengthExpr(Expr array) : Expr

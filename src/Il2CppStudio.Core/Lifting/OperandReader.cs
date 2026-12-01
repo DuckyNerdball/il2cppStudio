@@ -95,6 +95,8 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 return new PackedFloatsExpr(direct, hi, corlib.Single);
             if (size == 8 && direct.Kind == ValueKind.I4 && regs.GetSlot(key + 4) is { Kind: ValueKind.I4 } hiInt)
                 return new PackedIntsExpr(direct, hiInt);
+            if (size == 2 && direct.Kind == ValueKind.I4 && regs.GetSlot(key + 1) is { Kind: ValueKind.I4 } hiByte)
+                return new PackedBytesExpr(direct, hiByte);
             return direct;
         }
         for (var d = 1; d < 16; d++)

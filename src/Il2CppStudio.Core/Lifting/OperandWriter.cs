@@ -61,8 +61,39 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                     regs.ClearSlot(k - prev);
             }
             regs.SetSlot(k, value);
-            if (value is StructChunkExpr { Offset: 0, Source: LocalExpr wholeLocal } && mem.ValueSize(wholeLocal.Local.VariableType) <= size)
-                regs.SetSlotLocal(k, wholeLocal.Local);
+            if (value is StructChunkExpr { Source: LocalExpr srcLocal } ch)
+            {
+                var dstBase = k - ch.Offset;
+                var structSize = mem.ValueSize(srcLocal.Local.VariableType);
+                if (structSize > 0)
+                {
+                    var covered = 0;
+                    while (covered < structSize)
+                    {
+                        if (regs.GetSlot(dstBase + covered) is StructChunkExpr c
+                            && c.Offset == covered
+                            && c.Source is LocalExpr sl
+                            && sl.Local == srcLocal.Local
+                            && c.Size > 0)
+                            covered += c.Size;
+                        else
+                            break;
+                    }
+                    if (covered >= structSize)
+                    {
+                        var sameExisting = slots.TryFind(dstBase, out var existingDst, out var existingOff)
+                            && existingOff == 0 && existingDst == srcLocal.Local;
+                        if (!sameExisting)
+                        {
+                            for (var off = 0; off < structSize; off++) regs.ClearSlot(dstBase + off);
+                            var dstLocal = slots.GetOrCreate(dstBase, srcLocal.Local.VariableType, structSize);
+                            srcLocal.Emit(ctx);
+                            ctx.IL.Add(CilOpCodes.Stloc, dstLocal);
+                            regs.SetSlotLocal(dstBase, dstLocal);
+                        }
+                    }
+                }
+            }
             return;
         }
         if (!ins.IsIPRelativeMemoryOperand)

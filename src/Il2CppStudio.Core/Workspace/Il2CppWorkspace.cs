@@ -121,6 +121,11 @@ public sealed partial class Il2CppWorkspace : IDisposable
                 var cv = (pe as PeBinaryImage)?.GetCodeView();
                 backup = BuildBackupDetector.Detect(files.Root, cv is null ? null : new PdbIdentity(cv.Guid, cv.Age), sink);
             }
+            else
+            {
+                sink.Info(DiagnosticCategory.BuildBackup, DiagnosticCodes.BackupNotPresent,
+                    $"Build backup skipped. {BuildBackupDetector.BareModeLabel}", new() { File = files.Root });
+            }
 
             var env = EnvironmentDetector.Detect(files.Root, files.DataFolder, files.BinaryPath, model, sink, files.Archive);
             var ws = new Il2CppWorkspace(files, options, sink, md, model, pe, backup, env);
