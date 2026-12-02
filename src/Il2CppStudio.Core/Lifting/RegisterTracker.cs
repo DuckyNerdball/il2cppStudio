@@ -20,7 +20,22 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     private readonly Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillFloatPairs = [];
     private readonly Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillIntPairs = [];
     private sealed record SpillRecord(CilLocalVariable Local, CilInstruction? Stloc, CilInstruction? Anchor, Expr Value, CilInstructionCollection Instructions);
+    private sealed class SlotExitRecord(
+        Dictionary<long, Expr> slots,
+        Dictionary<long, CilLocalVariable> slotLocals,
+        Dictionary<long, ArgExpr> slotArgs,
+        EmitContext ctx,
+        CilInstruction? anchor)
+    {
+        public Dictionary<long, Expr> Slots { get; } = slots;
+        public Dictionary<long, CilLocalVariable> SlotLocals { get; } = slotLocals;
+        public Dictionary<long, ArgExpr> SlotArgs { get; } = slotArgs;
+        public EmitContext Ctx { get; } = ctx;
+        public CilInstruction? Anchor { get; set; } = anchor;
+    }
     private readonly Dictionary<NativeBlock, Dictionary<Register, List<SpillRecord>>> _exitSpills = [];
+    private readonly Dictionary<NativeBlock, SlotExitRecord> _exitSlotRecords = [];
+    private readonly Dictionary<NativeBlock, Dictionary<long, CilLocalVariable>> _entrySlotLocals = [];
 
     public StructSlotTable? Slots { get; set; }
     public MemoryResolver? Mem { get; set; }
@@ -123,6 +138,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 if (_exitRspDelta.TryGetValue(p, out var predDelta)) { RspDelta = predDelta; break; }
         }
         if (ArgumentLocations.Abi != NativeAbi.Win32) _slots.Clear();
+        else if (!isEntry) RestoreWin32Slots(block, block.Predecessors.All(_exit.ContainsKey));
         Slots?.EnterBlock(block, isEntry);
         var preds = block.Predecessors;
         var allDone = preds.All(_exit.ContainsKey);
@@ -324,6 +340,218 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 recList.Add(new SpillRecord(local, stlocInstr, anchor, e, ctx.IL));
             if (!IsRematerializable(e)) exit[r] = _regs[r] = new LocalExpr(local);
         }
+        if (ArgumentLocations.Abi == NativeAbi.Win32)
+            SaveWin32Slots(ctx, block);
+    }
+
+    private void SaveWin32Slots(EmitContext ctx, NativeBlock block)
+    {
+        if (_exitSlotRecords.ContainsKey(block)) return;
+
+        foreach (var s in block.Successors)
+        {
+            if (!_entrySlotLocals.TryGetValue(s, out var entryMap)) continue;
+            foreach (var (k, phiLocal) in entryMap)
+            {
+                if (!_slots.TryGetValue(k, out var val) || !IsStorable(val) || val is NativeExpr) continue;
+                if (val is LocalExpr le && le.Local == phiLocal) continue;
+                if (ChooseSlotPhiType([new LocalExpr(phiLocal), val]) is null) continue;
+                EmitSlotPhiValue(ctx, val, phiLocal.VariableType);
+                ctx.IL.Add(CilOpCodes.Stloc, phiLocal);
+                _slots[k] = new LocalExpr(phiLocal);
+                _slotLocals[k] = phiLocal;
+                _slotArgs.Remove(k);
+            }
+        }
+
+        var minKey = -RspDelta;
+        var snapSlots = _slots.Where(kv => kv.Key >= minKey).ToDictionary(kv => kv.Key, kv => kv.Value);
+        var snapLocals = _slotLocals.Where(kv => kv.Key >= minKey).ToDictionary(kv => kv.Key, kv => kv.Value);
+        var snapArgs = _slotArgs.Where(kv => kv.Key >= minKey).ToDictionary(kv => kv.Key, kv => kv.Value);
+        _exitSlotRecords[block] = new SlotExitRecord(snapSlots, snapLocals, snapArgs, ctx, ctx.IL.Count > 0 ? ctx.IL[^1] : null);
+    }
+
+    private void RestoreWin32Slots(NativeBlock block, bool allDone)
+    {
+        _slots.Clear();
+        _slotLocals.Clear();
+        _slotArgs.Clear();
+
+        var records = block.Predecessors
+            .Where(_exitSlotRecords.ContainsKey)
+            .Select(p => _exitSlotRecords[p])
+            .ToList();
+        if (records.Count == 0) return;
+
+        if (records.Count == 1)
+        {
+            var rec = records[0];
+            foreach (var (k, v) in rec.Slots) _slots[k] = v;
+            foreach (var (k, l) in rec.SlotLocals) _slotLocals[k] = l;
+            foreach (var (k, a) in rec.SlotArgs) _slotArgs[k] = a;
+
+            if (!allDone)
+            {
+                var entryMap = _entrySlotLocals.TryGetValue(block, out var em) ? em : _entrySlotLocals[block] = [];
+                foreach (var k in rec.Slots.Keys.Where(k => k >= -RspDelta))
+                {
+                    if (rec.Slots[k] is LocalExpr le)
+                        entryMap[k] = le.Local;
+                }
+            }
+            return;
+        }
+
+        var minKey = -RspDelta;
+        var commonKeys = records[0].Slots.Keys
+            .Where(k => k >= minKey && records.All(r => r.Slots.ContainsKey(k)))
+            .ToList();
+
+        foreach (var k in commonKeys)
+        {
+            var vals = records.Select(r => r.Slots[k]).ToList();
+            var first = vals[0];
+            if (vals.All(v => SameValue(v, first)))
+            {
+                _slots[k] = first;
+                if (records.All(r => r.SlotLocals.ContainsKey(k))
+                    && records.Select(r => r.SlotLocals[k]).Distinct().ToList() is [var commonLocal])
+                    _slotLocals[k] = commonLocal;
+                if (records.All(r => r.SlotArgs.ContainsKey(k))
+                    && records.Select(r => r.SlotArgs[k]).Distinct().ToList() is [var commonArg])
+                    _slotArgs[k] = commonArg;
+                if (!allDone && first is LocalExpr le)
+                    (_entrySlotLocals.TryGetValue(block, out var em) ? em : _entrySlotLocals[block] = [])[k] = le.Local;
+                continue;
+            }
+
+            if (vals.All(v => v is PackedFloatsExpr))
+            {
+                var pairs = vals.Cast<PackedFloatsExpr>().ToList();
+                var single = pairs[0].Type ?? corlib.Single;
+                var lo = NewLocal(single);
+                var hi = NewLocal(single);
+                foreach (var rec in records)
+                {
+                    var pf = (PackedFloatsExpr)rec.Slots[k];
+                    SpliceSlotPhiStore(rec, pf.Lane0, lo);
+                    SpliceSlotPhiStore(rec, pf.Lane1, hi);
+                }
+                _slots[k] = new PackedFloatsExpr(new LocalExpr(lo), new LocalExpr(hi), single);
+                continue;
+            }
+
+            if (vals.All(v => v is PackedIntsExpr))
+            {
+                var pairs = vals.Cast<PackedIntsExpr>().ToList();
+                var lo = NewLocal(corlib.Int32);
+                var hi = NewLocal(corlib.Int32);
+                foreach (var rec in records)
+                {
+                    var pi = (PackedIntsExpr)rec.Slots[k];
+                    SpliceSlotPhiStore(rec, pi.Lo, lo);
+                    SpliceSlotPhiStore(rec, pi.Hi, hi);
+                }
+                _slots[k] = new PackedIntsExpr(new LocalExpr(lo), new LocalExpr(hi));
+                continue;
+            }
+
+            if (vals.All(v => IsStorable(v) && v is not NativeExpr))
+            {
+                var phiType = ChooseSlotPhiType(vals);
+                if (phiType is null) continue;
+                var phiLocal = NewLocal(phiType);
+                (_entrySlotLocals.TryGetValue(block, out var em) ? em : _entrySlotLocals[block] = [])[k] = phiLocal;
+                foreach (var rec in records)
+                {
+                    var val = rec.Slots[k];
+                    if (val is LocalExpr le && le.Local == phiLocal) continue;
+                    SpliceSlotPhiStore(rec, val, phiLocal);
+                }
+                _slots[k] = new LocalExpr(phiLocal);
+                _slotLocals[k] = phiLocal;
+            }
+        }
+    }
+
+    private TypeSignature? ChooseSlotPhiType(IReadOnlyList<Expr> vals)
+    {
+        if (vals.Any(v => v is NativeExpr))
+            return null;
+
+        if (vals.Any(v => v is StringExpr || v.Type?.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.String)
+            && vals.All(v => v is StringExpr or ConstExpr { Value: 0 } || v.Type?.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.String))
+            return corlib.String;
+
+        if (vals.Any(v => v.Kind == ValueKind.Ref)
+            && vals.All(v => v.Kind == ValueKind.Ref || v is ConstExpr { Value: 0 }))
+        {
+            var specificRef = vals.Select(v => v.Type)
+                .FirstOrDefault(t => t is not null && Expr.KindOf(t) == ValueKind.Ref && t.FullName != "System.Object");
+            return specificRef ?? vals.Select(v => v.Type).FirstOrDefault(t => t is not null && Expr.KindOf(t) == ValueKind.Ref) ?? corlib.Object;
+        }
+
+        if (vals.Any(v => v.Kind == ValueKind.R4)
+            && vals.All(v => v.Kind == ValueKind.R4 || v is ConstExpr { Kind: ValueKind.I4 }))
+            return corlib.Single;
+
+        if (vals.Any(v => v.Kind == ValueKind.R8)
+            && vals.All(v => v.Kind == ValueKind.R8 || v is ConstExpr { Kind: ValueKind.I8 }))
+            return corlib.Double;
+
+        if (vals.All(v => v.Kind == ValueKind.I4))
+        {
+            var enumTypes = vals.Select(v => v.Type)
+                .Where(t => t is not null && Mem?.IsEnum(t) == true)
+                .Cast<TypeSignature>()
+                .Distinct(SignatureComparer.Default)
+                .ToList();
+            if (enumTypes.Count == 1 && vals.All(v => v is ConstExpr || (v.Type is not null && SignatureComparer.Default.Equals(v.Type, enumTypes[0]))))
+                return enumTypes[0]!;
+
+            if (vals.Any(v => v.Type?.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Boolean)
+                && vals.All(v => v.Type?.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Boolean
+                                 || v is CompareExpr or ConstExpr { Value: 0 or 1 }))
+                return corlib.Boolean;
+
+            return corlib.Int32;
+        }
+
+        if (vals.Any(v => v.Kind == ValueKind.I8)
+            && vals.All(v => v.Kind == ValueKind.I8 || v is ConstExpr { Kind: ValueKind.I4 or ValueKind.I8 }))
+            return corlib.Int64;
+
+        if (vals.All(v => v.Kind == ValueKind.Struct && v.Type is not null)
+            && vals.Select(v => v.Type!).Distinct(SignatureComparer.Default).Count() == 1)
+            return vals[0].Type!;
+
+        return null;
+    }
+
+    private static List<CilInstruction> SpliceSlotPhiStore(SlotExitRecord rec, Expr val, CilLocalVariable phiLocal)
+    {
+        var tempBody = new CilMethodBody();
+        var tempCtx = new EmitContext(tempBody.Instructions, rec.Ctx.Module, rec.Ctx.Intrinsics)
+        {
+            Log = rec.Ctx.Log,
+            InfoLog = rec.Ctx.InfoLog,
+        };
+        EmitSlotPhiValue(tempCtx, val, phiLocal.VariableType);
+        tempBody.Instructions.Add(CilOpCodes.Stloc, phiLocal);
+        var instrs = tempBody.Instructions.ToArray();
+        InsertAfter(rec.Ctx.IL, rec.Anchor, instrs);
+        if (instrs.Length > 0) rec.Anchor = instrs[^1];
+        return [.. instrs];
+    }
+
+    private static void EmitSlotPhiValue(EmitContext ctx, Expr val, TypeSignature targetType)
+    {
+        if (targetType.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.R4 && val is ConstExpr c)
+        {
+            new FloatExpr(BitConverter.Int32BitsToSingle(unchecked((int)c.Value)), single: true).Emit(ctx);
+            return;
+        }
+        Expr.EmitAs(ctx, val, targetType);
     }
 
     private bool TryReconcileSpills(
@@ -393,7 +621,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                                 {
                                     if (rec.Stloc is not null && canRetargetInPlace)
                                     {
-                                        var idx = rec.Instructions.IndexOf(rec.Stloc);
+                                        var idx = IndexOfRef(rec.Instructions, rec.Stloc);
                                         if (idx >= 0)
                                         {
                                             rec.Instructions.Insert(idx, new CilInstruction(CilOpCodes.Ldfld, f0.Field));
@@ -502,9 +730,16 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         }
     }
 
+    private static int IndexOfRef(CilInstructionCollection list, CilInstruction item)
+    {
+        for (var i = 0; i < list.Count; i++)
+            if (ReferenceEquals(list[i], item)) return i;
+        return -1;
+    }
+
     private static void InsertAfter(CilInstructionCollection list, CilInstruction? anchor, params CilInstruction[] instrs)
     {
-        var idx = anchor is null ? 0 : list.IndexOf(anchor) + 1;
+        var idx = anchor is null ? 0 : IndexOfRef(list, anchor) + 1;
         if (idx <= 0 && anchor is not null) idx = list.Count;
         foreach (var ins in instrs)
             list.Insert(idx++, ins);

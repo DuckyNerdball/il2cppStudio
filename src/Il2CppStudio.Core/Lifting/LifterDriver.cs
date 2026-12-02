@@ -191,7 +191,19 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     return abi == NativeAbi.Win32 ? [Register.RCX] : [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2)];
             }
             if (helpers.ExportNames.TryGetValue(target, out var name) && Runtime.CrtMath.ArgCount(name) is > 0 and var n)
+            {
+                if (name == "__dtol3") return [Register.XMM0];
+                if (abi == NativeAbi.Win32 && helpers.Win32MathAbis.TryGetValue(target, out var mAbi))
+                {
+                    return mAbi switch
+                    {
+                        Runtime.Win32MathAbi.XmmToXmm => n == 1 ? [Register.XMM0] : [Register.XMM0, Register.XMM1],
+                        Runtime.Win32MathAbi.X87ToSt0 => n == 1 ? [Register.ST0] : [Register.ST0, Register.ST1],
+                        _ => [],
+                    };
+                }
                 return name is "modf" or "modff" ? [Register.XMM0, ArgumentLocations.IntArg(1)] : n == 1 ? [Register.XMM0] : [Register.XMM0, Register.XMM1];
+            }
         }
         return AllCallArgs;
     }

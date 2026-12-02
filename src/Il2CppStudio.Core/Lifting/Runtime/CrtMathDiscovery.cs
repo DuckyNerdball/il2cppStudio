@@ -71,6 +71,12 @@ public static class CrtMathDiscovery
                     map.ExportNames.TryAdd(callee, name);
                     var resolved = RuntimeHelperAnchors.ResolveImplementation(reader, callee);
                     if (resolved != callee) map.ExportNames.TryAdd(resolved, name);
+                    if (reader.PointerSize == 4)
+                    {
+                        var mAbi = ClassifyWin32MathAbi(disasm, resolved != 0 ? resolved : callee);
+                        map.Win32MathAbis[callee] = mAbi;
+                        if (resolved != callee) map.Win32MathAbis[resolved] = mAbi;
+                    }
                 }
             }
         }
@@ -93,16 +99,25 @@ public static class CrtMathDiscovery
             }
             var subFn = disasm.Disassemble(targetVa, 0x180);
             var isWin32 = reader.PointerSize == 4;
+            if (isWin32 && TryMatchWin32Dtol3(subFn.Instructions))
+            {
+                map.ExportNames.TryAdd(otherVa, "__dtol3");
+                if (targetVa != otherVa) map.ExportNames.TryAdd(targetVa, "__dtol3");
+                map.Win32MathAbis[otherVa] = Win32MathAbi.XmmToInt64;
+                continue;
+            }
             if ((stats.Xmm0SetBefore > 0 || (isWin32 && stats.FollowedByInt3 == 0)) && stats.RaxUsedAfter == 0
                 && TryMatchTrigSingle(subFn.Instructions, reader, out var trigName))
             {
                 map.ExportNames.TryAdd(otherVa, trigName);
+                if (isWin32) map.Win32MathAbis[otherVa] = ClassifyWin32MathAbi(disasm, targetVa);
                 continue;
             }
             if ((isWin32 || (stats.RcxSetJustBefore == 0 && stats.Xmm0SetBefore > 0 && stats.Xmm1SetBefore > 0))
                 && stats.FollowedByInt3 == 0 && TryMatchFmodSingle(subFn.Instructions))
             {
                 map.ExportNames.TryAdd(otherVa, "fmodf");
+                if (isWin32) map.Win32MathAbis[otherVa] = ClassifyWin32MathAbi(disasm, targetVa);
                 continue;
             }
             var round = FindRound(subFn.Instructions);
@@ -116,13 +131,26 @@ public static class CrtMathDiscovery
                 var imm = round.Immediate8 & 3;
                 var single = round.Mnemonic is Mnemonic.Roundps or Mnemonic.Roundss or Mnemonic.Vroundps or Mnemonic.Vroundss
                     || subFn.Instructions.Any(x => x.Mnemonic == Mnemonic.Cvtsd2ss);
-                if (imm == 2) { map.ExportNames.TryAdd(otherVa, single ? "ceilf" : "ceil"); continue; }
-                if (imm == 1) { map.ExportNames.TryAdd(otherVa, single ? "floorf" : "floor"); continue; }
+                if (imm == 2)
+                {
+                    map.ExportNames.TryAdd(otherVa, single ? "ceilf" : "ceil");
+                    if (isWin32) map.Win32MathAbis[otherVa] = ClassifyWin32MathAbi(disasm, targetVa);
+                    continue;
+                }
+                if (imm == 1)
+                {
+                    map.ExportNames.TryAdd(otherVa, single ? "floorf" : "floor");
+                    if (isWin32) map.Win32MathAbis[otherVa] = ClassifyWin32MathAbi(disasm, targetVa);
+                    continue;
+                }
             }
             if (subFn.Instructions.Count > 12 || !subFn.Instructions.Any(x => x.Mnemonic == Mnemonic.Cvtsd2ss))
             {
                 if (isWin32 && TryMatchWin32Modf(subFn.Instructions))
+                {
                     map.ExportNames.TryAdd(otherVa, "modf");
+                    map.Win32MathAbis[otherVa] = ClassifyWin32MathAbi(disasm, targetVa);
+                }
                 continue;
             }
             foreach (var x in subFn.Instructions)
@@ -130,7 +158,12 @@ public static class CrtMathDiscovery
                 if (x.Mnemonic is not (Mnemonic.Call or Mnemonic.Jmp) || x.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) continue;
                 var t = x.NearBranchTarget;
                 if (t >= subFn.StartVa && t < subFn.EndVa) continue;
-                if (map.ExportNames.TryGetValue(t, out var dName) && CrtMath.IsKnown(dName)) { map.ExportNames.TryAdd(otherVa, dName.EndsWith('f') ? dName : dName + "f"); break; }
+                if (map.ExportNames.TryGetValue(t, out var dName) && CrtMath.IsKnown(dName))
+                {
+                    map.ExportNames.TryAdd(otherVa, dName.EndsWith('f') ? dName : dName + "f");
+                    if (isWin32) map.Win32MathAbis[otherVa] = ClassifyWin32MathAbi(disasm, targetVa);
+                    break;
+                }
             }
         }
     }
@@ -204,5 +237,75 @@ public static class CrtMathDiscovery
             else if (x.Mnemonic == Mnemonic.Psrlq) hasPsrlq = true;
         }
         return hasStmxcsr && hasFnstcw && hasPsrlq;
+    }
+
+    private static bool TryMatchWin32Dtol3(IReadOnlyList<Instruction> insns)
+    {
+        var hasCvttsd2si = false;
+        var hasCdq = false;
+        var hasAvx512 = false;
+        var has41E = false;
+        var has43E = false;
+        foreach (var x in insns)
+        {
+            if (x.Mnemonic == Mnemonic.Cvttsd2si) hasCvttsd2si = true;
+            else if (x.Mnemonic == Mnemonic.Cdq) hasCdq = true;
+            else if (x.Mnemonic == Mnemonic.Vcvttpd2qq) hasAvx512 = true;
+            if (x.Op1Kind is OpKind.Immediate32 or OpKind.Immediate32to64)
+            {
+                var imm = (uint)x.GetImmediate(1);
+                if (imm == 0x41E00000u) has41E = true;
+                else if (imm == 0x43E00000u) has43E = true;
+            }
+        }
+        return hasCvttsd2si && hasCdq && (hasAvx512 || (has41E && has43E));
+    }
+
+    private static Win32MathAbi ClassifyWin32MathAbi(X64Disassembler disasm, ulong va)
+    {
+        var target = va;
+        for (var hop = 0; hop < 3; hop++)
+        {
+            var probe = disasm.Disassemble(target, 0x20);
+            if (probe.Instructions.Count > 0 && probe.Instructions[0].Mnemonic == Mnemonic.Jmp
+                && probe.Instructions[0].Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64)
+                target = probe.Instructions[0].NearBranchTarget;
+            else break;
+        }
+        var fn = disasm.Disassemble(target, 0x60);
+        long espDelta = 0;
+        var readsXmm0 = false;
+        var count = Math.Min(16, fn.Instructions.Count);
+        for (var i = 0; i < count; i++)
+        {
+            var ins = fn.Instructions[i];
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf or Mnemonic.Int3 or Mnemonic.Call or Mnemonic.Jmp) break;
+            if ((ins.Op1Kind == OpKind.Memory || ins.Mnemonic == Mnemonic.Fld)
+                && ins.MemoryBase == Register.ESP && ins.MemoryIndex == Register.None
+                && unchecked((int)ins.MemoryDisplacement32) - espDelta == 4)
+            {
+                return Win32MathAbi.StackToSt0;
+            }
+            if ((ins.Op1Kind == OpKind.Register && ins.Op1Register == Register.XMM0
+                    && !(ins.Mnemonic is Mnemonic.Pxor or Mnemonic.Xorps or Mnemonic.Xorpd && ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.XMM0))
+                || (ins.OpCount > 2 && ins.Op2Kind == OpKind.Register && ins.Op2Register == Register.XMM0)
+                || (ins.Mnemonic is Mnemonic.Comisd or Mnemonic.Ucomisd or Mnemonic.Comiss or Mnemonic.Ucomiss
+                    && ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.XMM0))
+            {
+                readsXmm0 = true;
+            }
+            if (ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.ESP)
+            {
+                if (ins.Mnemonic == Mnemonic.Sub && ins.Op1Kind != OpKind.Register)
+                    espDelta += unchecked((int)ins.GetImmediate(1));
+                else if (ins.Mnemonic == Mnemonic.Add && ins.Op1Kind != OpKind.Register)
+                    espDelta -= unchecked((int)ins.GetImmediate(1));
+                else if (ins.Mnemonic == Mnemonic.Lea && ins.MemoryBase == Register.ESP && ins.MemoryIndex == Register.None)
+                    espDelta -= unchecked((int)ins.MemoryDisplacement32);
+            }
+            else if (ins.Mnemonic == Mnemonic.Push) espDelta += 4;
+            else if (ins.Mnemonic == Mnemonic.Pop) espDelta -= 4;
+        }
+        return readsXmm0 ? Win32MathAbi.XmmToXmm : Win32MathAbi.X87ToSt0;
     }
 }

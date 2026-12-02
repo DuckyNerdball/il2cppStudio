@@ -174,14 +174,31 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         {
             if (Runtime.CrtMath.TryEmitModF(name, ctx, regs, emitter.Mem, emitter.Slots, ctx.Module.CorLibTypeFactory))
                 return false;
-            if (Runtime.CrtMath.Build(name, regs, ctx.Module.CorLibTypeFactory) is { } math)
+            var win32Abi = helperMap?.Win32MathAbis.GetValueOrDefault(target, Runtime.Win32MathAbi.StackToSt0) ?? Runtime.Win32MathAbi.StackToSt0;
+            if (Runtime.CrtMath.Build(name, regs, ctx.Module.CorLibTypeFactory, win32Abi) is { } math)
             {
                 var resultType = math.Type ?? (math.Kind == ValueKind.R4 ? ctx.Module.CorLibTypeFactory.Single : ctx.Module.CorLibTypeFactory.Double);
                 var result = regs.NewLocal(resultType);
                 math.Emit(ctx);
                 ctx.IL.Add(CilOpCodes.Stloc, result);
                 regs.ClobberVolatiles(CallEmitter.Volatile);
-                regs.Set(ArgumentLocations.Abi == NativeAbi.Win32 ? Register.ST0 : Register.XMM0, new LocalExpr(result));
+                var resExpr = new LocalExpr(result);
+                if (name == "__dtol3")
+                {
+                    regs.Set(Register.RAX, resExpr);
+                    regs.Set(Register.RDX, new ConvExpr(
+                        new BinaryExpr(CilOpCodes.Shr, resExpr, new ConstExpr(32, ValueKind.I4), ValueKind.I8),
+                        ctx.Module.CorLibTypeFactory.Int32));
+                }
+                else if (ArgumentLocations.Abi == NativeAbi.Win32 && win32Abi != Runtime.Win32MathAbi.XmmToXmm)
+                {
+                    regs.Clobber(Register.ST1);
+                    regs.Set(Register.ST0, resExpr);
+                }
+                else
+                {
+                    regs.Set(Register.XMM0, resExpr);
+                }
                 return false;
             }
         }

@@ -91,10 +91,24 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         }
         if (regs.GetSlot(key) is { } direct)
         {
-            if (size == 8 && direct.Kind == ValueKind.R4 && regs.GetSlot(key + 4) is { Kind: ValueKind.R4 } hi)
-                return new PackedFloatsExpr(direct, hi, corlib.Single);
-            if (size == 8 && direct.Kind == ValueKind.I4 && regs.GetSlot(key + 4) is { Kind: ValueKind.I4 } hiInt)
-                return new PackedIntsExpr(direct, hiInt);
+            if (size == 8 && regs.GetSlot(key + 4) is { } hi)
+            {
+                if (direct.Kind == ValueKind.R4 && hi.Kind == ValueKind.R4)
+                    return new PackedFloatsExpr(direct, hi, corlib.Single);
+                if ((direct.Kind == ValueKind.R4 && hi is ConstExpr { Kind: ValueKind.I4 })
+                    || (hi.Kind == ValueKind.R4 && direct is ConstExpr { Kind: ValueKind.I4 }))
+                {
+                    var loF = direct.Kind == ValueKind.R4
+                        ? direct
+                        : new FloatExpr(BitConverter.Int32BitsToSingle((int)((ConstExpr)direct).Value), single: true);
+                    var hiF = hi.Kind == ValueKind.R4
+                        ? hi
+                        : new FloatExpr(BitConverter.Int32BitsToSingle((int)((ConstExpr)hi).Value), single: true);
+                    return new PackedFloatsExpr(loF, hiF, corlib.Single);
+                }
+                if (direct.Kind == ValueKind.I4 && hi.Kind == ValueKind.I4)
+                    return new PackedIntsExpr(direct, hi);
+            }
             if (size == 2 && direct.Kind == ValueKind.I4 && regs.GetSlot(key + 1) is { Kind: ValueKind.I4 } hiByte)
                 return new PackedBytesExpr(direct, hiByte);
             return direct;

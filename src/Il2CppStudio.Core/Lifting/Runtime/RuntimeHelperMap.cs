@@ -4,6 +4,9 @@ using Il2CppStudio.Core.Disassembly;
 
 namespace Il2CppStudio.Core.Lifting.Runtime;
 
+/// <summary>Calling convention observed for a Win32 CRT math target.</summary>
+public enum Win32MathAbi { StackToSt0, XmmToXmm, X87ToSt0, XmmToInt64 }
+
 /// <summary>
 /// Address → runtime helper classification for one binary. API anchors win; otherwise call-site statistics
 /// decide (thresholds require ≥ 80 % of sites to agree, with at least 2 sites). Every classification is logged
@@ -21,6 +24,9 @@ public sealed class RuntimeHelperMap
 
     /// <summary>Call targets that are exported il2cpp_* API functions, by name (used to label native calls).</summary>
     public Dictionary<ulong, string> ExportNames { get; } = [];
+
+    /// <summary>Win32 CRT math entry-point calling convention (stack cdecl, XMM0/XMM1 SSE2, or x87 ST0/ST1).</summary>
+    public Dictionary<ulong, Win32MathAbi> Win32MathAbis { get; } = [];
 
     public static RuntimeHelperMap Build(NativeSymbolizer sym, X64Disassembler disasm, IEnumerable<(string Name, ulong Va)> exports, IDiagnosticSink sink, NativeAbi abi = NativeAbi.Win64)
     {

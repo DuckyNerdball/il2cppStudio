@@ -128,6 +128,117 @@ public sealed class Win32LiftingTests(Win32BuildFixture fx)
 
         var bully = Render("BullyScript", "OnTriggerEnter");
         Assert.DoesNotContain("Reinterpret<float>", bully);
+        Assert.DoesNotContain("NativeIntrinsics", bully);
+    }
+
+    [Fact]
+    public void AssemblyCSharp_Export_HasZeroErrorLogEntries()
+    {
+        var ws = fx.Workspace;
+        var tempDir = Path.Combine(Path.GetTempPath(), $"il2cpp_test_win32_{Guid.NewGuid():N}");
+        try
+        {
+            var summary = ExportService.ExportAll(
+                ws,
+                tempDir,
+                includeIl: false,
+                filter: a => string.Equals(Path.GetFileNameWithoutExtension(a.Name), "Assembly-CSharp", StringComparison.OrdinalIgnoreCase));
+            Assert.Single(summary.Assemblies);
+            var errLog = Path.Combine(tempDir, "Assembly-CSharp_Error_Logs.txt");
+            Assert.False(File.Exists(errLog), File.Exists(errLog) ? File.ReadAllText(errLog) : string.Empty);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void CrtMathConventions_And_MixedMovq_RecoverCleanly()
+    {
+        var pickupAnim = Render("PickupAnimationScript", "Update");
+        Assert.Contains("Math.Sin(", pickupAnim);
+        Assert.Contains("new Vector3(0f,", pickupAnim);
+        Assert.DoesNotContain("default(Vector3)", pickupAnim);
+
+        var bullyActivate = Render("BullyScript", "Activate");
+        Assert.Contains("magnitude < 20f", bullyActivate);
+        Assert.DoesNotContain("Math.Sqrt(0", bullyActivate);
+
+        var prizeUpdate = Render("FirstPrizeScript", "Update");
+        Assert.Contains("Math.Atan2(", prizeUpdate);
+        Assert.DoesNotContain("((Component)null)", prizeUpdate);
+        Assert.Contains("transform.LookAt(", prizeUpdate);
+        Assert.Contains("turnSpeed", prizeUpdate);
+        Assert.DoesNotContain("default(Vector3)", prizeUpdate);
+
+        var spriteUpdate = Render("FirstPrizeSpriteScript", "Update");
+        Assert.Contains("Math.Atan2(", spriteUpdate);
+        Assert.DoesNotContain("Math.Atan2(0", spriteUpdate);
+    }
+
+    [Fact]
+    public void TailMergedBranchConstants_And_EflagsAcrossX87Fstp_RecoverCleanly()
+    {
+        var startGame = Render("StartButton", "StartGame");
+        Assert.Contains("\"story\"", startGame);
+        Assert.Contains("\"endless\"", startGame);
+
+        var options = Render("OptionsManager", "Update");
+        Assert.Contains("\"Rumble\"", options);
+        Assert.Contains("rumble.isOn ? 1 : 0", options);
+
+        var uiSettings = Render("UiSettings", "UpdateState");
+        Assert.Contains("\"UiSize\"", uiSettings);
+        Assert.Contains("sAuto.isOn", uiSettings);
+        Assert.Contains("sSmall.isOn", uiSettings);
+
+        var notebookCount = Render("GameControllerScript", "UpdateNotebookCount");
+        Assert.Contains("\"/7 Notebooks\"", notebookCount);
+        Assert.Contains("\" Notebooks\"", notebookCount);
+
+        var gcUpdate = Render("GameControllerScript", "Update");
+        Assert.Contains("warning", gcUpdate);
+        Assert.Contains("SetActive(", gcUpdate);
+
+        var mathUpdate = Render("MathGameScript", "Update");
+        Assert.Contains("SetBool(\"talking\"", mathUpdate);
+
+        foreach (var (type, method) in new[]
+        {
+            ("AgentTest", "FixedUpdate"),
+            ("PlaytimeScript", "FixedUpdate"),
+            ("PrincipalScript", "FixedUpdate"),
+        })
+        {
+            var code = Render(type, method);
+            Assert.Contains("coolDown <= 0f", code);
+            Assert.DoesNotContain("default(int)", code);
+        }
+    }
+
+    [Fact]
+    public void StackStructs_And_VectorBranches_And_InputBinding_RecoverCleanly()
+    {
+        var pickup = Render("PickupScript", "Update");
+        Assert.Contains("hitInfo.transform", pickup);
+        Assert.DoesNotContain("RaycastHit*", pickup);
+
+        var move = Render("PlayerScript", "PlayerMove");
+        Assert.Contains("transform.forward", move);
+        Assert.Contains("!hugging", move);
+        Assert.DoesNotContain("NativeIntrinsics", move);
+
+        var inputLoad = Render("InputManager", "Load");
+        Assert.Contains("TryParse", inputLoad);
+        Assert.Contains("GetDefaultBinding", inputLoad);
+        Assert.Contains("(KeyCode)", inputLoad);
+
+        var inputUpdate = Render("InputManager", "Update");
+        Assert.DoesNotContain("NativeIntrinsics", inputUpdate);
+
+        var controlsUpdate = Render("ControlsMenu", "UpdateAllButtonTexts");
+        Assert.DoesNotContain("NativeIntrinsics", controlsUpdate);
     }
 
     [Fact]

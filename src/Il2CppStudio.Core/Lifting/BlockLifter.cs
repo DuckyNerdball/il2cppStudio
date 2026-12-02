@@ -10,6 +10,8 @@ public sealed class BlockLifter(
     IReadOnlySet<NativeBlock>? inlineJoinBlocks = null,
     Dictionary<NativeBlock, Register>? knownZeroOnEntry = null)
 {
+    private const RflagsBits IntegerFlags = RflagsBits.OF | RflagsBits.SF | RflagsBits.ZF | RflagsBits.AF | RflagsBits.CF | RflagsBits.PF;
+
     public int Unsupported { get; private set; }
 
     /// <summary>Helper calls that cannot modify managed fields (no need to pin earlier loads).</summary>
@@ -117,7 +119,7 @@ public sealed class BlockLifter(
             if (ins.Mnemonic == Mnemonic.Sbb && branch.EmitSbb(ctx, ins)) continue;
             if (arith.Translate(ctx, ins))
             {
-                if (ins.RflagsModified != 0) branch.NoteResult(ins.OpCount > 0 && ins.Op0Kind == OpKind.Register ? ins.Op0Register : Register.None);
+                if ((ins.RflagsModified & IntegerFlags) != 0) branch.NoteResult(ins.OpCount > 0 && ins.Op0Kind == OpKind.Register ? ins.Op0Register : Register.None);
                 else if (ins.OpCount > 0 && ins.Op0Kind == OpKind.Register) branch.OnRegisterWritten(ins.Op0Register);
                 continue;
             }

@@ -24,9 +24,9 @@ public static class CrtMath
         ["fmod"] = ("IEEERemainder", 2, false),
     };
 
-    public static bool IsKnown(string name) => Functions.ContainsKey(name) || name is "modf" or "modff" or "fmodf";
+    public static bool IsKnown(string name) => Functions.ContainsKey(name) || name is "modf" or "modff" or "fmodf" or "__dtol3";
 
-    public static int ArgCount(string name) => Functions.TryGetValue(name, out var fn) ? fn.Args : name is "modf" or "modff" or "fmodf" ? 2 : 0;
+    public static int ArgCount(string name) => Functions.TryGetValue(name, out var fn) ? fn.Args : name is "modf" or "modff" or "fmodf" ? 2 : name == "__dtol3" ? 1 : 0;
 
     /// <summary>Emits <c>modf(x, double* intpart)</c> → stores <c>Math.Truncate(x)</c> into intpart and leaves fractional part in XMM0/ST0.</summary>
     public static bool TryEmitModF(string name, EmitContext ctx, RegisterTracker regs, MemoryResolver mem, StructSlotTable slots, CorLibTypeFactory f)
@@ -71,14 +71,22 @@ public static class CrtMath
         return true;
     }
 
-    /// <summary>Builds the System.Math call for a CRT function, or null when the name is not a known math function.</summary>
-    public static Expr? Build(string name, RegisterTracker regs, CorLibTypeFactory f)
+    /// <summary>Builds the System.Math call or CRT conversion for a CRT helper, or null when unknown.</summary>
+    public static Expr? Build(string name, RegisterTracker regs, CorLibTypeFactory f, Win32MathAbi win32Abi = Win32MathAbi.StackToSt0)
     {
+        if (name == "__dtol3")
+            return new ConvExpr(regs.Get(Register.XMM0), f.Int64);
         var isWin32 = ArgumentLocations.Abi == NativeAbi.Win32;
         if (name == "fmodf")
         {
-            var a0 = isWin32 ? (regs.GetSlot(regs.SlotKey(0)) ?? regs.Get(Register.ST0)) : regs.Get(Register.XMM0);
-            var a1 = isWin32 ? (regs.GetSlot(regs.SlotKey(4)) ?? regs.Get(Register.XMM1)) : regs.Get(Register.XMM1);
+            var (a0, a1) = isWin32
+                ? win32Abi switch
+                {
+                    Win32MathAbi.XmmToXmm => (regs.Get(Register.XMM0), regs.Get(Register.XMM1)),
+                    Win32MathAbi.X87ToSt0 => (regs.Get(Register.ST1), regs.Get(Register.ST0)),
+                    _ => (regs.GetSlot(regs.SlotKey(0)) ?? regs.Get(Register.ST0), regs.GetSlot(regs.SlotKey(4)) ?? regs.Get(Register.XMM1)),
+                }
+                : (regs.Get(Register.XMM0), regs.Get(Register.XMM1));
             return new BinaryExpr(CilOpCodes.Rem, a0, a1, ValueKind.R4);
         }
         if (!Functions.TryGetValue(name, out var fn)) return null;
@@ -88,7 +96,12 @@ public static class CrtMath
         for (var i = 0; i < fn.Args; i++)
         {
             var x = isWin32
-                ? (regs.GetSlot(regs.SlotKey(width * i)) ?? regs.Get(i == 0 ? Register.ST0 : Register.XMM1))
+                ? win32Abi switch
+                {
+                    Win32MathAbi.XmmToXmm => regs.Get(i == 0 ? Register.XMM0 : Register.XMM1),
+                    Win32MathAbi.X87ToSt0 => regs.Get(fn.Args == 2 && i == 0 ? Register.ST1 : Register.ST0),
+                    _ => regs.GetSlot(regs.SlotKey(width * i)) ?? regs.Get(i == 0 ? Register.ST0 : Register.XMM1),
+                }
                 : regs.Get(i == 0 ? Register.XMM0 : Register.XMM1);
             args[i] = fn.Single ? new ConvExpr(x, f.Double) : x;
         }
