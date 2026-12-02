@@ -1,0 +1,617 @@
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Il2CppStudio.Core.Diagnostics;
+using Il2CppStudio.Core.Metadata;
+using Il2CppStudio.Core.Workspace;
+using Serilog.Core;
+using Serilog.Events;
+
+namespace Il2CppStudio.Cli.Mcp;
+
+/// <summary>
+/// Built-in stdio Model Context Protocol (MCP) server speaking newline-delimited JSON-RPC 2.0 over
+/// stdin/stdout, with all diagnostic logging directed exclusively to stderr.
+/// </summary>
+public sealed class McpServer : IDisposable
+{
+    private const string DefaultProtocolVersion = "2024-11-05";
+    private static readonly JsonSerializerOptions WireJson = new() { WriteIndented = false };
+    private static readonly JsonSerializerOptions PrettyJson = new() { WriteIndented = true };
+
+    private readonly Logger _logger;
+    private readonly DiagnosticCollector _sink;
+    private Il2CppWorkspace? _workspace;
+    private string? _workspacePath;
+
+    public McpServer()
+    {
+        var logDir = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_LOG_DIR") ?? LoggingOptions.DefaultLogDirectory;
+        _logger = LoggingSetup.CreateLogger(new LoggingOptions
+        {
+            ConsoleLevel = LogEventLevel.Warning,
+            LogDirectory = logDir,
+        });
+        _sink = new DiagnosticCollector(_logger);
+    }
+
+    public static int RunStdio()
+    {
+        Console.InputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        using var server = new McpServer();
+        server.Run(Console.In, Console.Out);
+        return 0;
+    }
+
+    public void Run(TextReader input, TextWriter output)
+    {
+        while (input.ReadLine() is { } line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            var response = HandleMessage(line);
+            if (response is not null)
+            {
+                output.WriteLine(response);
+                output.Flush();
+            }
+        }
+    }
+
+    public string? HandleMessage(string jsonLine)
+    {
+        jsonLine = jsonLine.TrimStart('\uFEFF');
+        JsonNode? doc;
+        try
+        {
+            doc = JsonNode.Parse(jsonLine);
+        }
+        catch (JsonException ex)
+        {
+            return SerializeError(null, -32700, $"Parse error: {ex.Message}");
+        }
+
+        if (doc is not JsonObject req)
+            return SerializeError(null, -32600, "Invalid Request: expected JSON object.");
+
+        var hasId = req.TryGetPropertyValue("id", out var idNode);
+        var idClone = idNode?.DeepClone();
+        var method = req["method"]?.GetValue<string>();
+        if (string.IsNullOrEmpty(method))
+            return hasId ? SerializeError(idClone, -32600, "Invalid Request: missing 'method'.") : null;
+
+        // Notifications omit "id" and must not receive a JSON-RPC response.
+        if (!hasId)
+            return null;
+
+        var @params = req["params"] as JsonObject;
+        try
+        {
+            return method switch
+            {
+                "initialize" => SerializeResult(idClone, HandleInitialize(@params)),
+                "ping" => SerializeResult(idClone, new JsonObject()),
+                "tools/list" => SerializeResult(idClone, HandleToolsList()),
+                "tools/call" => SerializeResult(idClone, HandleToolCall(@params)),
+                _ => SerializeError(idClone, -32601, $"Method not found: {method}"),
+            };
+        }
+        catch (ArgumentException ex)
+        {
+            return SerializeError(idClone, -32602, ex.Message);
+        }
+        catch (Exception ex)
+        {
+            return SerializeError(idClone, -32603, ex.Message);
+        }
+    }
+
+    private static JsonObject HandleInitialize(JsonObject? @params)
+    {
+        var requested = @params?["protocolVersion"]?.GetValue<string>();
+        var protocol = string.IsNullOrWhiteSpace(requested) ? DefaultProtocolVersion : requested;
+        var ver = typeof(McpServer).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+            ?? typeof(McpServer).Assembly.GetName().Version?.ToString()
+            ?? "2.4.0";
+        var plus = ver.IndexOf('+');
+        if (plus > 0) ver = ver[..plus];
+
+        return new JsonObject
+        {
+            ["protocolVersion"] = protocol,
+            ["capabilities"] = new JsonObject
+            {
+                ["tools"] = new JsonObject(),
+            },
+            ["serverInfo"] = new JsonObject
+            {
+                ["name"] = "il2cppstudio",
+                ["version"] = ver,
+            },
+        };
+    }
+
+    private static JsonObject HandleToolsList() => new()
+    {
+        ["tools"] = new JsonArray(
+            ToolSchema("load_workspace", "Load a Unity IL2CPP game folder or archive into the active session.",
+                Props(
+                    ("path", "string", "Path to the IL2CPP game folder or archive."),
+                    ("substitute_bcl", "boolean", "Use pristine BCL reference assemblies (default: true)."),
+                    ("no_backup", "boolean", "Ignore detected build backup folder and force native lifting (default: false).")),
+                "path"),
+            ToolSchema("list_assemblies", "List all loaded assemblies in the active workspace.", new JsonObject()),
+            ToolSchema("search_types", "Search types by name or full name across the active workspace.",
+                Props(
+                    ("query", "string", "Case-insensitive substring or exact type name."),
+                    ("assembly", "string", "Optional assembly name or image filename filter."),
+                    ("limit", "integer", "Maximum results to return (default: 50).")),
+                "query"),
+            ToolSchema("search_methods", "Search methods by name across types in the active workspace.",
+                Props(
+                    ("query", "string", "Case-insensitive method name substring (or Type::Method)."),
+                    ("type", "string", "Optional declaring type name or full name."),
+                    ("assembly", "string", "Optional assembly name or image filename filter."),
+                    ("limit", "integer", "Maximum results to return (default: 50).")),
+                "query"),
+            ToolSchema("search_strings", "Search IL2CPP metadata string literals.",
+                Props(
+                    ("query", "string", "Case-insensitive substring to search for."),
+                    ("limit", "integer", "Maximum results to return (default: 50).")),
+                "query"),
+            ToolSchema("inspect_type", "Inspect fields, offsets, properties, and methods of a type.",
+                Props(("type", "string", "Type name or full name (e.g. PlayerScript or UnityEngine.Transform).")),
+                "type"),
+            ToolSchema("decompile_type", "Decompile an entire type to C#, IL, or C++ header view.",
+                Props(
+                    ("type", "string", "Type name or full name."),
+                    ("view", "string", "Output view: csharp, il, or cpp (default: csharp).")),
+                "type"),
+            ToolSchema("decompile_method", "Decompile a specific method to C#, IL, or C++ declaration view.",
+                Props(
+                    ("type", "string", "Declaring type name or full name."),
+                    ("method", "string", "Method name or signature."),
+                    ("view", "string", "Output view: csharp, il, or cpp (default: csharp).")),
+                "type", "method"),
+            ToolSchema("disassemble_method", "Disassemble the native machine code of a method.",
+                Props(
+                    ("type", "string", "Declaring type name or full name."),
+                    ("method", "string", "Method name or signature.")),
+                "type", "method"),
+            ToolSchema("export_assembly", "Export a decompiled assembly (C#, stubs, headers, diagnostics) to disk.",
+                Props(
+                    ("assembly", "string", "Assembly name or image filename (e.g. Assembly-CSharp)."),
+                    ("output_dir", "string", "Destination output directory."),
+                    ("include_il", "boolean", "Include IL listings (default: false).")),
+                "assembly", "output_dir")
+        ),
+    };
+
+    private JsonObject HandleToolCall(JsonObject? @params)
+    {
+        if (@params is null)
+            throw new ArgumentException("Invalid params: expected JSON object.");
+
+        var name = @params["name"]?.GetValue<string>();
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Invalid params: missing tool 'name'.");
+
+        var args = @params["arguments"] as JsonObject ?? new JsonObject();
+        try
+        {
+            var text = name switch
+            {
+                "load_workspace" => ToolLoadWorkspace(args),
+                "list_assemblies" => ToolListAssemblies(),
+                "search_types" => ToolSearchTypes(args),
+                "search_methods" => ToolSearchMethods(args),
+                "search_strings" => ToolSearchStrings(args),
+                "inspect_type" => ToolInspectType(args),
+                "decompile_type" => ToolDecompileType(args),
+                "decompile_method" => ToolDecompileMethod(args),
+                "disassemble_method" => ToolDisassembleMethod(args),
+                "export_assembly" => ToolExportAssembly(args),
+                _ => throw new McpToolException($"Unknown tool '{name}'."),
+            };
+            return ToolResponse(text, isError: false);
+        }
+        catch (McpToolException ex)
+        {
+            return ToolResponse(ex.Message, isError: true);
+        }
+        catch (Exception ex)
+        {
+            return ToolResponse($"{ex.GetType().Name}: {ex.Message}", isError: true);
+        }
+    }
+
+    private string ToolLoadWorkspace(JsonObject args)
+    {
+        var path = RequireString(args, "path");
+        var substituteBcl = OptionalBool(args, "substitute_bcl", defaultValue: true);
+        var noBackup = OptionalBool(args, "no_backup", defaultValue: false);
+
+        var next = Il2CppWorkspace.Load(path, _sink, new WorkspaceOptions
+        {
+            SubstituteBcl = substituteBcl,
+            UseBuildBackup = !noBackup,
+        });
+        try
+        {
+            WorkspaceSetup.Attach(next);
+        }
+        catch
+        {
+            next.Dispose();
+            throw;
+        }
+
+        _workspace?.Dispose();
+        _workspace = next;
+        _workspacePath = path;
+
+        var s = next.Model.Statistics;
+        var result = new
+        {
+            path,
+            mode = next.ModeLabel,
+            unityVersion = next.Environment.UnityVersion,
+            metadataVersion = s.Version,
+            architecture = next.Binary?.Architecture.ToString(),
+            format = next.Binary?.Format.ToString(),
+            toolchain = next.Toolchain.Display,
+            substituteBcl = next.SubstituteBcl,
+            assemblies = s.Assemblies,
+            types = s.Types,
+            methods = s.Methods,
+            stringLiterals = s.StringLiterals,
+            resolvedMethods = next.AddressMap?.ResolvedMethodCount ?? 0,
+            genericInstances = next.AddressMap?.GenericInstanceCount ?? 0,
+        };
+        return JsonSerializer.Serialize(result, PrettyJson);
+    }
+
+    private string ToolListAssemblies()
+    {
+        var ws = RequireWorkspace();
+        var items = ws.Model.Assemblies.Select(a => new
+        {
+            name = a.Name,
+            imageName = a.ImageName,
+            version = a.Version,
+            typeCount = a.TypeCount,
+            references = a.References,
+        });
+        return JsonSerializer.Serialize(items, PrettyJson);
+    }
+
+    private string ToolSearchTypes(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var query = RequireString(args, "query");
+        var assembly = OptionalString(args, "assembly");
+        var limit = ClampLimit(OptionalInt(args, "limit", 50));
+
+        var matches = ws.Model.Types
+            .Where(t => MatchesAssembly(t.ImageName, assembly)
+                && (t.FullName.Contains(query, StringComparison.OrdinalIgnoreCase)
+                    || t.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)))
+            .Take(limit)
+            .Select(t => new
+            {
+                fullName = t.FullName,
+                displayName = t.DisplayName,
+                kind = t.Kind,
+                imageName = t.ImageName,
+                token = $"0x{t.Token:X8}",
+                methodCount = t.Methods.Count,
+                fieldCount = t.Fields.Count,
+            });
+        return JsonSerializer.Serialize(matches, PrettyJson);
+    }
+
+    private string ToolSearchMethods(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var query = RequireString(args, "query");
+        var typeFilter = OptionalString(args, "type");
+        var assembly = OptionalString(args, "assembly");
+        var limit = ClampLimit(OptionalInt(args, "limit", 50));
+
+        var sep = query.IndexOf("::", StringComparison.Ordinal);
+        if (sep > 0 && string.IsNullOrWhiteSpace(typeFilter))
+        {
+            typeFilter = query[..sep];
+            query = query[(sep + 2)..];
+        }
+
+        IEnumerable<TypeModel> scope = string.IsNullOrWhiteSpace(typeFilter)
+            ? ws.Model.Types
+            : ws.Model.Types.Where(t => t.FullName.Contains(typeFilter, StringComparison.OrdinalIgnoreCase)
+                || t.DisplayName.Contains(typeFilter, StringComparison.OrdinalIgnoreCase));
+
+        var results = new List<object>();
+        foreach (var t in scope)
+        {
+            if (!MatchesAssembly(t.ImageName, assembly)) continue;
+            foreach (var m in t.Methods)
+            {
+                if (!m.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+                    && !m.DisplaySignature.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var rva = ws.GetMethodRva(m);
+                results.Add(new
+                {
+                    type = t.FullName,
+                    imageName = t.ImageName,
+                    method = m.Name,
+                    signature = m.DisplaySignature,
+                    access = m.Access,
+                    isStatic = m.IsStatic,
+                    isVirtual = m.IsVirtual,
+                    token = $"0x{m.Token:X8}",
+                    rva = rva != 0 ? $"0x{rva:X8}" : null,
+                });
+                if (results.Count >= limit)
+                    return JsonSerializer.Serialize(results, PrettyJson);
+            }
+        }
+        return JsonSerializer.Serialize(results, PrettyJson);
+    }
+
+    private string ToolSearchStrings(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var query = RequireString(args, "query");
+        var limit = ClampLimit(OptionalInt(args, "limit", 50));
+
+        var results = new List<object>();
+        var count = ws.Metadata.StringLiterals.Length;
+        for (var i = 0; i < count && results.Count < limit; i++)
+        {
+            var value = ws.Metadata.GetStringLiteral(i);
+            if (value.Contains(query, StringComparison.OrdinalIgnoreCase))
+                results.Add(new { index = i, value });
+        }
+        return JsonSerializer.Serialize(results, PrettyJson);
+    }
+
+    private string ToolInspectType(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var type = ResolveType(ws, RequireString(args, "type"));
+
+        var fields = type.Fields.Select((f, ordinal) =>
+        {
+            var offset = ws.Registration?.GetFieldOffset(type.Index, ordinal) ?? -1;
+            return new
+            {
+                ordinal,
+                name = f.Name,
+                type = ws.Names.CSharpName(f.TypeIndex),
+                token = $"0x{f.Token:X8}",
+                offset = offset >= 0 ? $"0x{offset:X}" : null,
+            };
+        });
+
+        var properties = type.Properties.Select(p => new
+        {
+            name = p.Name,
+            getter = p.GetterName,
+            setter = p.SetterName,
+            token = $"0x{p.Token:X8}",
+        });
+
+        var methods = type.Methods.Select(m =>
+        {
+            var rva = ws.GetMethodRva(m);
+            return new
+            {
+                name = m.Name,
+                signature = m.DisplaySignature,
+                access = m.Access,
+                isStatic = m.IsStatic,
+                isVirtual = m.IsVirtual,
+                returnType = ws.Names.CSharpName(m.ReturnTypeIndex),
+                token = $"0x{m.Token:X8}",
+                rva = rva != 0 ? $"0x{rva:X8}" : null,
+            };
+        });
+
+        var result = new
+        {
+            fullName = type.FullName,
+            displayName = type.DisplayName,
+            @namespace = type.Namespace,
+            kind = type.Kind,
+            imageName = type.ImageName,
+            token = $"0x{type.Token:X8}",
+            genericParameters = type.GenericParameters,
+            fields,
+            properties,
+            methods,
+        };
+        return JsonSerializer.Serialize(result, PrettyJson);
+    }
+
+    private string ToolDecompileType(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var type = ResolveType(ws, RequireString(args, "type"));
+        var view = ParseView(OptionalString(args, "view"));
+        return ws.Render(type, null, view);
+    }
+
+    private string ToolDecompileMethod(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var type = ResolveType(ws, RequireString(args, "type"));
+        var methods = ResolveMethods(type, RequireString(args, "method"));
+        var view = ParseView(OptionalString(args, "view"));
+        return string.Join(Environment.NewLine + Environment.NewLine, methods.Select(m => ws.Render(type, m, view)));
+    }
+
+    private string ToolDisassembleMethod(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var type = ResolveType(ws, RequireString(args, "type"));
+        var methods = ResolveMethods(type, RequireString(args, "method"));
+        return string.Join(Environment.NewLine + Environment.NewLine, methods.Select(ws.DisassembleMethod));
+    }
+
+    private string ToolExportAssembly(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var asmQuery = RequireString(args, "assembly");
+        var outDir = RequireString(args, "output_dir");
+        var includeIl = OptionalBool(args, "include_il", defaultValue: false);
+
+        var target = ws.Model.Assemblies.FirstOrDefault(a =>
+            a.Name.Equals(asmQuery, StringComparison.OrdinalIgnoreCase)
+            || a.ImageName.Equals(asmQuery, StringComparison.OrdinalIgnoreCase));
+        if (target is null)
+            throw new McpToolException($"Assembly '{asmQuery}' not found. Available: {string.Join(", ", ws.Model.Assemblies.Take(20).Select(a => a.Name))}");
+
+        var summary = ExportService.ExportAll(
+            ws,
+            outDir,
+            includeIl: includeIl,
+            filter: a => a.Index == target.Index);
+        return JsonSerializer.Serialize(summary, PrettyJson);
+    }
+
+    private Il2CppWorkspace RequireWorkspace() =>
+        _workspace ?? throw new McpToolException("No workspace loaded. Call 'load_workspace' first.");
+
+    private static TypeModel ResolveType(Il2CppWorkspace ws, string typeName)
+    {
+        var types = ws.FindTypes(typeName);
+        if (types.Count == 0)
+        {
+            var suggestions = ws.Model.Types
+                .Where(t => t.FullName.Contains(typeName, StringComparison.OrdinalIgnoreCase))
+                .Take(8)
+                .Select(t => t.FullName);
+            var hint = suggestions.Any() ? $" Suggestions: {string.Join(", ", suggestions)}" : "";
+            throw new McpToolException($"Type '{typeName}' not found.{hint}");
+        }
+        if (types.Count > 1)
+            throw new McpToolException($"Type '{typeName}' is ambiguous: {string.Join(", ", types.Select(t => $"{t.FullName} [{t.ImageName}]"))}");
+        return types[0];
+    }
+
+    private static List<MethodModel> ResolveMethods(TypeModel type, string methodName)
+    {
+        var matches = type.Methods.Where(m => m.Name == methodName || m.DisplaySignature == methodName).ToList();
+        if (matches.Count == 0)
+            throw new McpToolException($"Method '{methodName}' not found on {type.FullName}. Methods: {string.Join(", ", type.Methods.Select(m => m.Name).Distinct().Take(30))}");
+        return matches;
+    }
+
+    private static CodeView ParseView(string? raw) => (raw ?? "csharp").ToLowerInvariant() switch
+    {
+        "csharp" or "cs" => CodeView.CSharp,
+        "il" => CodeView.Il,
+        "cpp" or "c++" => CodeView.Cpp,
+        _ => throw new McpToolException($"Invalid view '{raw}'. Expected 'csharp', 'il', or 'cpp'."),
+    };
+
+    private static bool MatchesAssembly(string imageName, string? filter)
+    {
+        if (string.IsNullOrWhiteSpace(filter)) return true;
+        var stem = imageName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? imageName[..^4] : imageName;
+        var want = filter.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? filter[..^4] : filter;
+        return stem.Equals(want, StringComparison.OrdinalIgnoreCase)
+            || imageName.Equals(filter, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static int ClampLimit(int value) => Math.Clamp(value, 1, 500);
+
+    private static string RequireString(JsonObject args, string key)
+    {
+        if (args[key] is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s))
+            return s;
+        throw new McpToolException($"Missing or invalid string parameter '{key}'.");
+    }
+
+    private static string? OptionalString(JsonObject args, string key) =>
+        args[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+
+    private static bool OptionalBool(JsonObject args, string key, bool defaultValue) =>
+        args[key] is JsonValue v && v.TryGetValue<bool>(out var b) ? b : defaultValue;
+
+    private static int OptionalInt(JsonObject args, string key, int defaultValue) =>
+        args[key] is JsonValue v && v.TryGetValue<int>(out var n) ? n : defaultValue;
+
+    private static JsonObject ToolSchema(string name, string description, JsonObject properties, params string[] required)
+    {
+        var schema = new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = properties,
+        };
+        if (required.Length > 0)
+            schema["required"] = new JsonArray(required.Select(r => (JsonNode)JsonValue.Create(r)!).ToArray());
+
+        return new JsonObject
+        {
+            ["name"] = name,
+            ["description"] = description,
+            ["inputSchema"] = schema,
+        };
+    }
+
+    private static JsonObject Props(params (string Name, string Type, string Description)[] items)
+    {
+        var obj = new JsonObject();
+        foreach (var (name, type, desc) in items)
+        {
+            obj[name] = new JsonObject
+            {
+                ["type"] = type,
+                ["description"] = desc,
+            };
+        }
+        return obj;
+    }
+
+    private static JsonObject ToolResponse(string text, bool isError) => new()
+    {
+        ["content"] = new JsonArray(new JsonObject
+        {
+            ["type"] = "text",
+            ["text"] = text,
+        }),
+        ["isError"] = isError,
+    };
+
+    private static string SerializeResult(JsonNode? id, JsonObject result) => new JsonObject
+    {
+        ["jsonrpc"] = "2.0",
+        ["id"] = id,
+        ["result"] = result,
+    }.ToJsonString(WireJson);
+
+    private static string SerializeError(JsonNode? id, int code, string message) => new JsonObject
+    {
+        ["jsonrpc"] = "2.0",
+        ["id"] = id,
+        ["error"] = new JsonObject
+        {
+            ["code"] = code,
+            ["message"] = message,
+        },
+    }.ToJsonString(WireJson);
+
+    public void Dispose()
+    {
+        _workspace?.Dispose();
+        _workspace = null;
+        _logger.Dispose();
+    }
+
+    private sealed class McpToolException(string message) : Exception(message);
+}

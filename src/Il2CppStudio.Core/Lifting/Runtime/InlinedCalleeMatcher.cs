@@ -34,7 +34,7 @@ public static class InlinedCalleeMatcher
         Parallel.ForEach(sym.Map.Symbols.Values, s =>
         {
             var fn = disasm.Disassemble(s.Va, 0x400);
-            if (fn.Truncated || fn.Instructions.Count is < 3 or > 45) return;
+            if (fn.Truncated || fn.Instructions.Count is < 3 or > 60) return;
             var callees = NonHelperCallees(fn, map);
             if (callees.Count != 1) return;
             var h = callees[0];
@@ -76,13 +76,15 @@ public static class InlinedCalleeMatcher
         foreach (var i in fn.Instructions)
         {
             if (i.Mnemonic == Mnemonic.Int3) break;
-            if (i.Mnemonic is Mnemonic.Cvtss2sd or Mnemonic.Cvtsd2ss or Mnemonic.Cvttsd2si or Mnemonic.Cvttss2si or Mnemonic.Cvtsi2ss or Mnemonic.Cvtsi2sd)
+            if (i.Mnemonic is Mnemonic.Cvtss2sd or Mnemonic.Cvtsd2ss or Mnemonic.Cvtps2pd or Mnemonic.Cvtpd2ps or Mnemonic.Cvttsd2si or Mnemonic.Cvttss2si or Mnemonic.Cvtsi2ss or Mnemonic.Cvtsi2sd)
                 convs.Add(i.Mnemonic);
             for (var op = 0; op < i.OpCount; op++)
             {
                 var k = i.GetOpKind(op);
                 if (k == OpKind.Memory && i.IsIPRelativeMemoryOperand && i.MemorySize != MemorySize.UInt8)
                     tokens.Add($"M{i.IPRelativeMemoryAddress:X}");
+                else if (k == OpKind.Memory && i.MemoryBase == Register.None && i.MemoryIndex == Register.None && i.MemoryDisplacement32 != 0 && i.MemorySize != MemorySize.UInt8)
+                    tokens.Add($"M{i.MemoryDisplacement32:X}");
                 else if (k is OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16
                          && i.Mnemonic is Mnemonic.Call or Mnemonic.Jmp && (i.NearBranchTarget < fn.StartVa || i.NearBranchTarget >= fn.EndVa))
                 {

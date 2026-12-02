@@ -76,8 +76,16 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var shape = MethodShape.Create(md, sym.Registration, stubs, mem, stub.Module, methodIndex, -1);
             var returnReg = Expr.KindOf(shape.ReturnType) == ValueKind.Void || shape.HasReturnBuffer
                 ? Register.None
-                : MethodShape.IsFloat(shape.ReturnType) ? Register.XMM0 : Register.RAX;
-            var returnRegs = abi == NativeAbi.SysV ? MethodShape.SysVReturnRegs(shape.ReturnType, mem) : null;
+                : MethodShape.IsFloat(shape.ReturnType)
+                    ? (abi == NativeAbi.Win32 ? Register.ST0 : Register.XMM0)
+                    : Register.RAX;
+            var returnRegs = abi == NativeAbi.SysV ? MethodShape.SysVReturnRegs(shape.ReturnType, mem)
+                : abi == NativeAbi.Win32 && MethodShape.IsFloat(shape.ReturnType)
+                    ? new[] { Register.ST0, Register.XMM0 }
+                : abi == NativeAbi.Win32 && !shape.HasReturnBuffer
+                    && (Expr.KindOf(shape.ReturnType) == ValueKind.I8 || (Expr.KindOf(shape.ReturnType) == ValueKind.Struct && mem.ValueSize(shape.ReturnType) == 8))
+                    ? new[] { Register.RAX, Register.RDX }
+                : null;
             var graph = new BlockGraph(fn.Instructions, sym.Registration, helpers is null ? null : helpers.KindOf, returnReg, ins => CallRegisters(ins, stub.Module, mem), returnRegs, targetVa => sym.Map.SymbolAt(targetVa) is not null);
             var entry = new EntryState(method, shape, regs, mem);
             var returns = new ReturnEmitter(shape, regs, entry, mem);
@@ -86,7 +94,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             regs.Mem = mem;
             mem.OnFieldStored = (val, fieldExpr) => { regs.ReplaceAll(val, fieldExpr); branch.ReplaceExpr(val, fieldExpr); arith.ReplaceLastResult(val, fieldExpr); };
             var inlineJoinBlocks = ComputeInlineJoinBlocks(graph);
-            var blocks = new BlockLifter(graph, regs, arith, branch, calls, returns, b => IsInitPath(graph, b), loads, helpers is null ? null : helpers.KindOf, inlineJoinBlocks);
+            var knownZeroOnEntry = new Dictionary<NativeBlock, Register>();
+            var blocks = new BlockLifter(graph, regs, arith, branch, calls, returns, b => IsInitPath(graph, b), loads, helpers is null ? null : helpers.KindOf, inlineJoinBlocks, knownZeroOnEntry);
 
             for (var n = 0; n < graph.Blocks.Count; n++)
             {
@@ -94,6 +103,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 if (b.IsPadding || inlineJoinBlocks.Contains(b)) continue;   // unreachable padding or inlined into every predecessor
                 b.Label.Instruction = body.Instructions.Add(CilOpCodes.Nop);
                 regs.EnterBlock(b, isEntry: n == 0);
+                if (knownZeroOnEntry.TryGetValue(b, out var zr) && regs.TryGet(zr, out var cur) && cur.Kind is ValueKind.I4 or ValueKind.I8)
+                    regs.Set(zr, new ConstExpr(0, cur.Kind));
                 if (n == 0) entry.Initialize();
                 if (b.IsTrap) { body.Instructions.Add(CilOpCodes.Ldnull); body.Instructions.Add(CilOpCodes.Throw); continue; }
                 blocks.Lift(ctx, b, n + 1 < graph.Blocks.Count ? graph.Blocks[n + 1] : null);
@@ -176,6 +187,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     return [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1)];
                 case Runtime.RuntimeHelperKind.Unbox or Runtime.RuntimeHelperKind.InterfaceLookup or Runtime.RuntimeHelperKind.ArrayElementCopy:
                     return [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2)];
+                case Runtime.RuntimeHelperKind.ArrayElementStore:
+                    return abi == NativeAbi.Win32 ? [Register.RCX] : [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2)];
             }
             if (helpers.ExportNames.TryGetValue(target, out var name) && Runtime.CrtMath.ArgCount(name) is > 0 and var n)
                 return name is "modf" or "modff" ? [Register.XMM0, ArgumentLocations.IntArg(1)] : n == 1 ? [Register.XMM0] : [Register.XMM0, Register.XMM1];
@@ -210,6 +223,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             if (b.Successors.Contains(b) || jumpTableTargets.Contains(b.Va)) continue;
 
             var hasStackLea = false;
+            var hasZeroOffsetDeref = false;
             for (var k = b.Start; k < b.End; k++)
             {
                 if (graph.Elided.Contains(k)) continue;
@@ -220,8 +234,16 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     hasStackLea = true;
                     break;
                 }
+                if (b.End - b.Start <= 15 && b.Successors.Count == 0
+                    && (ins.Op0Kind == OpKind.Memory || ins.Op1Kind == OpKind.Memory)
+                    && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0
+                    && ins.MemoryBase is not (Register.None or Register.RSP or Register.ESP or Register.RBP or Register.EBP)
+                    && b.LiveIn.Contains(BlockGraph.Normalize(ins.MemoryBase)))
+                {
+                    hasZeroOffsetDeref = true;
+                }
             }
-            if (!hasStackLea) continue;
+            if (!hasStackLea && !hasZeroOffsetDeref) continue;
 
             var safePreds = true;
             foreach (var p in b.Predecessors)

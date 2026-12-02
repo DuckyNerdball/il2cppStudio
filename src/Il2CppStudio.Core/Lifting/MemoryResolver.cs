@@ -88,7 +88,7 @@ public sealed class MemoryResolver
     public int MethodInfoRgctxOffset => _ptr == 8 ? 0x38 : 0x1C;
     public int VTableOffset => _ptr == 8
         ? (_md.Version.Major >= 108 ? VTableOffset64V108 : VTableOffset64)
-        : 0xB8;
+        : (_md.Version.Major >= 29 ? 0xC0 : 0xB8);
     public int VTableEntrySize => _ptr * 2;
     public int ElementClassOffset => _ptr == 8 ? ElementClassOffset64 : 0x20;
     public int ArrayLengthOffset => _ptr == 8 ? ArrayLengthOffset64 : 0x0C;
@@ -584,12 +584,16 @@ public sealed class MemoryResolver
                     return new MarkerExpr(MarkerKind.StaticFields, m.Index, $"{_names.TypeDefName(m.Index, true)}.static_fields", usage: m.Usage);
                 case MarkerKind.TypeInfo when disp == RgctxDataOffset && index is null && size == _ptr:
                     return new MarkerExpr(MarkerKind.RgctxData, m.Index, $"{_names.TypeDefName(m.Index, true)}.rgctx_data", usage: m.Usage);
-                case MarkerKind.TypeInfo when index is null && ((size == 1 && disp >= 0x90 && disp <= 0x180) || (size == 4 && disp is 0x70 or 0xE4 or 0xE8 or 0xEC)):
+                case MarkerKind.TypeInfo when index is null && ((size == 1 && disp >= 0x70 && disp <= 0x180) || (size == 4 && disp is 0x70 or 0x74 or 0xE4 or 0xE8 or 0xEC)):
                     return new MarkerExpr(MarkerKind.InitFlag, m.Index, $"{_names.TypeDefName(m.Index, true)}.initialized");
                 case MarkerKind.RgctxData when index is null && disp >= 0 && disp % _ptr == 0:
                     return ResolveRgctxLoad(m, (int)(disp / _ptr));
                 case MarkerKind.StaticFields when index is null:
                 {
+                    if (m.Index < 0 && disp == 0 && size == _ptr
+                        && _typeDefByName.TryGetValue("System.String", out var strTd)
+                        && FindStaticField(strTd, 0) is { } emptyField && FieldRef(emptyField) is { } emptyRef)
+                        return new StaticFieldExpr(emptyRef, _module.CorLibTypeFactory.String);
                     var ownerSig = m.Usage is { Kind: MetadataUsageKind.TypeInfo } su ? _stubs.ToSig(_module, su.Index) : null;
                     if (FindStaticField(m.Index, disp, ownerSig) is { } sf && FieldRef(sf, ownerSig) is { } sfr)
                     {
@@ -608,13 +612,20 @@ public sealed class MemoryResolver
                     // Il2CppClass::element_class - read by the array-store covariance check before stelem.ref.
                     return new MarkerExpr(MarkerKind.ElementClass, m.Index, $"{m.Describe()}.element_class", m.Base);
                 case MarkerKind.Klass when index is null && disp >= VTableOffset && (disp - VTableOffset) % VTableEntrySize == 0:
-                    return new MarkerExpr(MarkerKind.VTableEntry, (int)((disp - VTableOffset) / VTableEntrySize), $"vtable[{(disp - VTableOffset) / VTableEntrySize}]", m.Base);
+                    return new MarkerExpr(MarkerKind.VTableEntry, (int)((disp - VTableOffset) / VTableEntrySize), $"vtable[{(disp - VTableOffset) / VTableEntrySize}]", m.Base, new(0, MetadataUsageKind.TypeInfo, m.Index));
                 case MarkerKind.Klass when index is null && disp >= VTableOffset && (disp - VTableOffset) % VTableEntrySize == _ptr:
                     return new MarkerExpr(MarkerKind.MethodInfo, (int)((disp - VTableOffset) / VTableEntrySize), $"vtable[{(disp - VTableOffset) / VTableEntrySize}].method", m.Base);
+                case MarkerKind.VTableEntry when index is null && disp == 0 && size == _ptr:
+                    return m;
                 case MarkerKind.VTableEntry when index is null && disp == _ptr:
                     return new MarkerExpr(MarkerKind.MethodInfo, m.Index, $"{m.Describe()}.method", m.Base, m.Usage);
             }
             return null;
+        }
+        if (baseExpr is NativeExpr ne && ne.Describe().StartsWith("global_", StringComparison.Ordinal)
+            && index is null && disp == StaticFieldsOffset && size == _ptr)
+        {
+            return new MarkerExpr(MarkerKind.StaticFields, -1, $"{ne.Describe()}.static_fields");
         }
 
         var kind = baseExpr.Kind;
@@ -1138,7 +1149,16 @@ public sealed class MemoryResolver
         return e;
     }
 
+    public Expr? TryOffsetArrayElement(AddressExpr addr, long disp)
+    {
+        if (addr.Target is ArrayElementExpr ae && ae.Type is { } et && ValueSize(et) is > 0 and var es && disp % es == 0)
+            return new AddressExpr(new ArrayElementExpr(ae.Array, OffsetIndex(ae.Index, disp / es), et));
+        return null;
+    }
+
     private static Expr OffsetIndex(Expr index, long offset) => offset == 0 ? index
+        : index is BinaryExpr { Op.Code: CilCode.Sub, Left: var inner, Right: ConstExpr rc } && rc.Value == offset ? inner
+        : index is BinaryExpr { Op.Code: CilCode.Add, Left: var inner2, Right: ConstExpr rc2 } && rc2.Value == -offset ? inner2
         : new BinaryExpr(offset > 0 ? CilOpCodes.Add : CilOpCodes.Sub, index, new ConstExpr(Math.Abs(offset), index.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4), index.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4);
 
     private static Expr UnscaleIndex(Expr index, int ratio)

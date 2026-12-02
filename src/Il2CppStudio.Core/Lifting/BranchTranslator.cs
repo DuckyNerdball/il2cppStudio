@@ -11,17 +11,70 @@ namespace Il2CppStudio.Core.Lifting;
 public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, InstructionTranslators arith)
 {
     private FlagState _flags;
+    private FlagState _fpuFlags;
+    private FlagState _ahFloatFlags;
     public int ElidedChecks { get; private set; }
+
+    /// <summary>Register known to equal 0 when ZF == 1 immediately following <c>test r, r</c> or <c>cmp r, 0</c>.</summary>
+    public Register ZeroTestRegister { get; private set; }
+
+    /// <summary>Clears <see cref="ZeroTestRegister"/> when an instruction overwrites that register before a branch.</summary>
+    public void OnRegisterWritten(Register r)
+    {
+        if (ZeroTestRegister != Register.None && BlockGraph.Normalize(r) == BlockGraph.Normalize(ZeroTestRegister))
+            ZeroTestRegister = Register.None;
+    }
 
     /// <summary>Updates flag state; returns true if the instruction was a pure compare (no other effect).</summary>
     public bool Observe(in Instruction ins)
     {
         switch (ins.Mnemonic)
         {
-            case Mnemonic.Cmp: _flags = new(FlagSource.Compare, ops.Read(ins, 0), ops.Read(ins, 1)); return true;
-            case Mnemonic.Test: _flags = new(FlagSource.Test, ops.Read(ins, 0), ops.Read(ins, 1)); return true;
+            case Mnemonic.Cmp:
+                ZeroTestRegister = ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR()
+                    && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to16 or OpKind.Immediate8to32 or OpKind.Immediate16
+                        or OpKind.Immediate32 or OpKind.Immediate8to64 or OpKind.Immediate32to64 or OpKind.Immediate64
+                    && ins.GetImmediate(1) == 0
+                    ? ins.Op0Register : Register.None;
+                _flags = new(FlagSource.Compare, ops.Read(ins, 0), ops.Read(ins, 1));
+                return true;
+            case Mnemonic.Test when ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.AH
+                                    && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate16 or OpKind.Immediate32
+                                    && _ahFloatFlags.Source == FlagSource.FloatCompare:
+                ZeroTestRegister = Register.None;
+                _flags = new(FlagSource.FloatAhMask, _ahFloatFlags.Left, _ahFloatFlags.Right, unchecked((byte)ins.GetImmediate(1)));
+                return true;
+            case Mnemonic.Test:
+                ZeroTestRegister = ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                    && ins.Op0Register == ins.Op1Register && ins.Op0Register.IsGPR()
+                    ? ins.Op0Register : Register.None;
+                _flags = new(FlagSource.Test, ops.Read(ins, 0), ops.Read(ins, 1));
+                return true;
             case Mnemonic.Comiss or Mnemonic.Ucomiss or Mnemonic.Comisd or Mnemonic.Ucomisd:
+                ZeroTestRegister = Register.None;
                 _flags = new(FlagSource.FloatCompare, ops.Read(ins, 0), ops.Read(ins, 1)); return true;
+            case Mnemonic.Fcomi or Mnemonic.Fcomip or Mnemonic.Fucomi or Mnemonic.Fucomip:
+            {
+                ZeroTestRegister = Register.None;
+                var rhs = ins.OpCount >= 2 ? ops.Read(ins, 1) : ins.OpCount == 1 ? ops.Read(ins, 0) : regs.Get(Register.ST1);
+                _flags = new(FlagSource.FloatCompare, regs.Get(Register.ST0), rhs);
+                if (ins.Mnemonic is Mnemonic.Fcomip or Mnemonic.Fucomip) arith.PopX87();
+                return true;
+            }
+            case Mnemonic.Fcom or Mnemonic.Fcomp or Mnemonic.Fucom or Mnemonic.Fucomp or Mnemonic.Fcompp or Mnemonic.Fucompp:
+            {
+                var rhs = ins.OpCount >= 2 ? ops.Read(ins, 1) : ins.OpCount == 1 ? ops.Read(ins, 0) : regs.Get(Register.ST1);
+                _fpuFlags = new(FlagSource.FloatCompare, regs.Get(Register.ST0), rhs);
+                if (ins.Mnemonic is Mnemonic.Fcomp or Mnemonic.Fucomp) arith.PopX87();
+                else if (ins.Mnemonic is Mnemonic.Fcompp or Mnemonic.Fucompp) { arith.PopX87(); arith.PopX87(); }
+                return true;
+            }
+            case Mnemonic.Lahf:
+                _ahFloatFlags = _flags;
+                return true;
+            case Mnemonic.Fnstsw or Mnemonic.Fstsw:
+                _ahFloatFlags = _fpuFlags;
+                return true;
             default: return false;
         }
     }
@@ -29,8 +82,11 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
     /// <summary>Called after an arithmetic instruction that modifies flags.</summary>
     public void NoteResult(Register destination = Register.None)
     {
+        ZeroTestRegister = Register.None;
         _flags = new(FlagSource.Result, arith.LastResult, null);
         _resultRegister = destination;
+        if (destination is Register.RAX or Register.EAX or Register.AX or Register.AH)
+            _ahFloatFlags = default;
     }
 
     private Register _resultRegister;
@@ -64,8 +120,12 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         _preSpill = null;
     }
 
-    public void ReplaceExpr(Expr old, Expr replacement) =>
+    public void ReplaceExpr(Expr old, Expr replacement)
+    {
         _flags = _flags with { Left = ReplaceIn(_flags.Left, old, replacement), Right = ReplaceIn(_flags.Right, old, replacement) };
+        _ahFloatFlags = _ahFloatFlags with { Left = ReplaceIn(_ahFloatFlags.Left, old, replacement), Right = ReplaceIn(_ahFloatFlags.Right, old, replacement) };
+        _fpuFlags = _fpuFlags with { Left = ReplaceIn(_fpuFlags.Left, old, replacement), Right = ReplaceIn(_fpuFlags.Right, old, replacement) };
+    }
 
     /// <summary>True when <paramref name="e"/> reads <paramref name="local"/> (directly or inside arithmetic/conversions).</summary>
     private static bool ReadsLocal(Expr e, LocalExpr local) => e switch
@@ -133,6 +193,7 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
             : ConditionMapper.Map(_flags, ConditionCode.b);
         if (carry is null) return false;
 
+        ZeroTestRegister = Register.None;
         Expr res = new UnaryExpr(CilOpCodes.Neg, carry);
         if (ins.Op0Register.IsGPR64())
             res = new ConvExpr(res, ctx.Module.CorLibTypeFactory.Int64);

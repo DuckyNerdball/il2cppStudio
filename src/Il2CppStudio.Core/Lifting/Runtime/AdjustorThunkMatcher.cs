@@ -16,18 +16,18 @@ namespace Il2CppStudio.Core.Lifting.Runtime;
 /// </summary>
 public static class AdjustorThunkMatcher
 {
-    private const int ObjectHeader = 0x10;
-
     public static IReadOnlyList<InlineCopyMatch> Match(NativeSymbolizer sym, X64Disassembler disasm, IReadOnlyList<ulong> unmatched)
     {
         if (unmatched.Count == 0) return [];
+        var objectHeader = sym.Registration.Ptr * 2;
+        var is32 = sym.Registration.Ptr == 4;
         var byShape = new Dictionary<string, List<(ulong Va, List<long> Disps, int Count)>>(StringComparer.Ordinal);
         var wanted = unmatched.ToHashSet();
         foreach (var va in unmatched)
         {
             var fn = disasm.Disassemble(va, 0x2000);
             if (fn.Truncated || fn.Instructions.Count < 3) continue;
-            var (shape, disps) = Shape(fn);
+            var (shape, disps) = Shape(fn, is32);
             (byShape.TryGetValue(shape, out var l) ? l : byShape[shape] = []).Add((va, disps, fn.Instructions.Count));
         }
 
@@ -36,20 +36,26 @@ public static class AdjustorThunkMatcher
         {
             var fn = disasm.Disassemble(s.Va, 0x2000);
             if (fn.Truncated || fn.Instructions.Count == 0) return;
-            // Kept thunk: [sub rsp..] add rcx, 10h; jmp target
+            // Kept thunk: [sub rsp..] add rcx, 10h; jmp target (or Win32: add dword ptr [esp+4], 8; jmp target)
             var ins = fn.Instructions;
             for (var k = 0; k + 1 < ins.Count && k < 3; k++)
-                if (ins[k].Mnemonic == Mnemonic.Add && ins[k].Op0Register == Register.RCX && ins[k].GetImmediate(1) == ObjectHeader
-                    && ins[k + 1].Mnemonic == Mnemonic.Jmp && ins[k + 1].Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+            {
+                var isAdjust = is32
+                    ? (ins[k].Mnemonic == Mnemonic.Add && ins[k].Op0Kind == OpKind.Memory && ins[k].MemoryBase == Register.ESP
+                       && ins[k].MemoryIndex == Register.None && ins[k].MemoryDisplacement32 == 4 && ins[k].GetImmediate(1) == (ulong)objectHeader)
+                    : (ins[k].Mnemonic == Mnemonic.Add && ins[k].Op0Kind == OpKind.Register && ins[k].Op0Register == Register.RCX
+                       && ins[k].GetImmediate(1) == (ulong)objectHeader);
+                if (isAdjust && ins[k + 1].Mnemonic == Mnemonic.Jmp && ins[k + 1].Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                     && wanted.Contains(ins[k + 1].NearBranchTarget))
                 {
                     matches.Add(new InlineCopyMatch(ins[k + 1].NearBranchTarget, s, ins.Count));
                     return;
                 }
-            var (shape, disps) = Shape(fn);
+            }
+            var (shape, disps) = Shape(fn, is32);
             if (!byShape.TryGetValue(shape, out var cands)) return;
             foreach (var c in cands)
-                if (Shifted(disps, c.Disps)) matches.Add(new InlineCopyMatch(c.Va, s, c.Count));
+                if (Shifted(disps, c.Disps, objectHeader)) matches.Add(new InlineCopyMatch(c.Va, s, c.Count));
         });
         return [.. matches.GroupBy(m => m.Va).Where(g => g.Select(m => m.Original.MethodIndex).Distinct().Count() == 1).Select(g => g.First())];
     }
@@ -63,22 +69,22 @@ public static class AdjustorThunkMatcher
         return sym.Metadata.TypeDefinitions[m.DeclaringType].IsValueType;
     }
 
-    /// <summary>thunk displacement = real + 0x10 or equal, for every non-stack memory operand; at least one shifted.</summary>
-    private static bool Shifted(List<long> thunk, List<long> real)
+    /// <summary>thunk displacement = real + ObjectHeader or equal, for every non-stack memory operand; at least one shifted.</summary>
+    private static bool Shifted(List<long> thunk, List<long> real, int objectHeader)
     {
         if (thunk.Count != real.Count) return false;
         var any = false;
         for (var i = 0; i < thunk.Count; i++)
         {
             if (thunk[i] == real[i]) continue;
-            if (thunk[i] != real[i] + ObjectHeader) return false;
+            if (thunk[i] != real[i] + objectHeader) return false;
             any = true;
         }
         return any;
     }
 
     /// <summary>Instruction forms with non-stack displacements removed and internal branches by instruction index.</summary>
-    private static (string Shape, List<long> Disps) Shape(DisassembledFunction fn)
+    private static (string Shape, List<long> Disps) Shape(DisassembledFunction fn, bool is32)
     {
         var ins = fn.Instructions;
         var index = new Dictionary<ulong, int>();
@@ -101,7 +107,10 @@ public static class AdjustorThunkMatcher
                     case OpKind.Memory when i.IsIPRelativeMemoryOperand:
                         sb.Append(i.MemorySize == MemorySize.UInt8 ? "Mflag" : $"M{i.IPRelativeMemoryAddress:X}");
                         break;
-                    case OpKind.Memory when i.MemoryBase is Register.RSP or Register.RBP:
+                    case OpKind.Memory when is32 && i.MemoryBase == Register.None && i.MemoryIndex == Register.None && i.MemoryDisplacement32 != 0:
+                        sb.Append(i.MemorySize == MemorySize.UInt8 ? "Mflag" : $"M{i.MemoryDisplacement32:X}");
+                        break;
+                    case OpKind.Memory when i.MemoryBase is Register.RSP or Register.RBP or Register.ESP or Register.EBP:
                         sb.Append($"s{(int)i.MemoryBase},{(long)i.MemoryDisplacement64:X},{(int)i.MemorySize}");
                         break;
                     case OpKind.Memory:

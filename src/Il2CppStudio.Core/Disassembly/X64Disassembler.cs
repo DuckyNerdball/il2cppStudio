@@ -41,19 +41,22 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
         string? failedBytesHex = null;
         var maxBranchTarget = start;
         var maxBtPrefix = new List<ulong>(Math.Max(16, mem.Length / 4));
+        HashSet<ulong>? win32JumpTables = bitness == 32 ? [] : null;
         while (decoder.IP < stop)
         {
             var insVa = decoder.IP;
+            if (win32JumpTables is not null && win32JumpTables.Contains(insVa) && insVa >= maxBranchTarget)
+                break;
             decoder.Decode(out var instr);
             if (instr.IsInvalid)
             {
                 var off = (int)(insVa - start);
                 var tail = mem.Span[off..];
                 if (list.Count > 0 && IsTerminator(list[^1])
-                    && (tail[0] is 0x00 or 0xCC || AllPadding(tail) || IsInlineJumpTableTail(tail, insVa, imageBase, start, stop)))
+                    && (tail[0] is 0x00 or 0xCC || AllPadding(tail) || IsInlineJumpTableTail(tail, insVa, imageBase, start, stop, bitness)))
                     break;
 
-                if (TryTrimPostTerminatorJumpTable(list, maxBtPrefix, mem.Span, start, stop, imageBase))
+                if (TryTrimPostTerminatorJumpTable(list, maxBtPrefix, mem.Span, start, stop, imageBase, bitness))
                     break;
 
                 truncated = true;
@@ -61,6 +64,13 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
                 failedBytesHex = Convert.ToHexString(tail[..Math.Min(16, tail.Length)]);
                 decodeWarning = $"decoding stopped at RVA 0x{insVa - imageBase:X} after {list.Count} instruction(s) (invalid opcode or inline data)";
                 break;
+            }
+            if (win32JumpTables is not null && instr.Mnemonic == Mnemonic.Jmp && instr.Op0Kind == OpKind.Memory
+                && instr.MemoryBase == Register.None && instr.MemoryIndex != Register.None && instr.MemoryIndexScale == 4
+                && instr.MemoryDisplacement32 != 0)
+            {
+                var tv = (ulong)instr.MemoryDisplacement32;
+                if (tv > insVa && tv < stop) win32JumpTables.Add(tv);
             }
             if (instr.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
                 && instr.OpCount >= 1 && instr.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
@@ -71,19 +81,41 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
             }
             list.Add(instr);
             maxBtPrefix.Add(maxBranchTarget);
-            if (IsTerminator(instr) && decoder.IP >= maxBranchTarget)
+            if (decoder.IP >= maxBranchTarget)
             {
                 var off = (int)(decoder.IP - start);
                 var tail = mem.Span[off..];
-                if (tail.Length > 0 && (AllPadding(tail) || IsInlineJumpTableTail(tail, decoder.IP, imageBase, start, stop)))
+                if (win32JumpTables is not null && tail.Length > 0)
+                {
+                    var padLen = SkipX64Pad(tail);
+                    if (win32JumpTables.Contains(decoder.IP + (ulong)padLen))
+                        break;
+                }
+                if (bitness == 32 && instr.Mnemonic == Mnemonic.Int3)
                     break;
+                if (IsTerminator(instr))
+                {
+                    if (tail.Length > 0 && (AllPadding(tail) || IsInlineJumpTableTail(tail, decoder.IP, imageBase, start, stop, bitness)
+                        || (bitness == 32 && (tail[0] == 0xCC || StartsWin32PrologueAfterPad(tail)))))
+                        break;
+                }
             }
         }
         return new DisassembledFunction(start, stop, list, truncated, decodeWarning, failedVa, failedBytesHex);
     }
 
+    private static bool StartsWin32PrologueAfterPad(ReadOnlySpan<byte> tail)
+    {
+        var pad = SkipX64Pad(tail);
+        var rest = tail[pad..];
+        if (rest.Length >= 3 && rest[0] == 0x55 && rest[1] == 0x8B && rest[2] == 0xEC) return true;   // push ebp; mov ebp, esp
+        if (rest.Length >= 3 && rest[0] == 0x53 && rest[1] == 0x8B && rest[2] == 0xDC) return true;   // push ebx; mov ebx, esp
+        if (rest.Length >= 3 && rest[0] == 0x6A && rest[1] == 0xFF && rest[2] == 0x68) return true;   // SEH prologue: push -1; push imm32
+        return false;
+    }
+
     private static bool TryTrimPostTerminatorJumpTable(
-        List<Instruction> list, List<ulong> maxBtPrefix, ReadOnlySpan<byte> mem, ulong start, ulong stop, ulong imageBase)
+        List<Instruction> list, List<ulong> maxBtPrefix, ReadOnlySpan<byte> mem, ulong start, ulong stop, ulong imageBase, int bitness)
     {
         for (var k = list.Count - 1; k >= 0; k--)
         {
@@ -92,7 +124,7 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
             var off = (int)(prev.NextIP - start);
             if ((uint)off >= (uint)mem.Length) continue;
             var tail = mem[off..];
-            if (AllPadding(tail) || IsInlineJumpTableTail(tail, prev.NextIP, imageBase, start, stop, minEntries: 2))
+            if (AllPadding(tail) || IsInlineJumpTableTail(tail, prev.NextIP, imageBase, start, stop, bitness, minEntries: 2))
             {
                 list.RemoveRange(k + 1, list.Count - (k + 1));
                 return true;
@@ -107,7 +139,7 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
             var off = (int)(prev.NextIP - start);
             if ((uint)off >= (uint)mem.Length) continue;
             var tail = mem[off..];
-            if (IsInlineJumpTableTail(tail, prev.NextIP, imageBase, start, stop, minEntries: 4))
+            if (IsInlineJumpTableTail(tail, prev.NextIP, imageBase, start, stop, bitness, minEntries: 4))
             {
                 list.RemoveRange(k + 1, list.Count - (k + 1));
                 return true;
@@ -117,7 +149,7 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
     }
 
     private static bool IsInlineJumpTableTail(
-        ReadOnlySpan<byte> tail, ulong tailVa, ulong imageBase, ulong start, ulong stop, int minEntries = 2)
+        ReadOnlySpan<byte> tail, ulong tailVa, ulong imageBase, ulong start, ulong stop, int bitness, int minEntries = 2)
     {
         if (tail.Length < minEntries * 4) return false;
         var padEnd = SkipX64Pad(tail);
@@ -126,14 +158,14 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
         {
             if (cand >= tail.Length) break;
             if (cand > 0 && SkipX64Pad(tail[..cand]) != cand) continue;
-            if (IsValidRvaTableAt(tail, cand, tailVa, imageBase, start, stop, minEntries))
+            if (IsValidRvaTableAt(tail, cand, tailVa, imageBase, start, stop, bitness, minEntries))
                 return true;
         }
         return false;
     }
 
     private static bool IsValidRvaTableAt(
-        ReadOnlySpan<byte> tail, int startPos, ulong tailVa, ulong imageBase, ulong start, ulong stop, int minEntries)
+        ReadOnlySpan<byte> tail, int startPos, ulong tailVa, ulong imageBase, ulong start, ulong stop, int bitness, int minEntries)
     {
         var pos = startPos;
         var tables = 0;
@@ -142,8 +174,8 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
             var validEntries = 0;
             while (pos + 4 <= tail.Length)
             {
-                var rva = BinaryPrimitives.ReadUInt32LittleEndian(tail.Slice(pos, 4));
-                var target = imageBase + rva;
+                var raw = BinaryPrimitives.ReadUInt32LittleEndian(tail.Slice(pos, 4));
+                var target = bitness == 32 ? raw : imageBase + raw;
                 if (target < start || target >= stop)
                     break;
                 validEntries++;

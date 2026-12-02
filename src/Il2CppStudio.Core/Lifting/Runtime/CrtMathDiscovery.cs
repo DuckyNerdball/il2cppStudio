@@ -57,7 +57,7 @@ public static class CrtMathDiscovery
                 foreach (var ins in fn.Instructions)
                 {
                     if (ins.Mnemonic == Mnemonic.Int3) break;
-                    if (ins.Mnemonic == Mnemonic.Cvtss2sd) convertsToDouble = true;
+                    if (ins.Mnemonic is Mnemonic.Cvtss2sd or Mnemonic.Cvtps2pd) convertsToDouble = true;
                     if (ins.Mnemonic is not (Mnemonic.Call or Mnemonic.Jmp)) continue;
                     if (ins.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) continue;
                     var target = ins.NearBranchTarget;
@@ -92,14 +92,15 @@ public static class CrtMathDiscovery
                 else break;
             }
             var subFn = disasm.Disassemble(targetVa, 0x180);
-            if (stats.Xmm0SetBefore > 0 && stats.RaxUsedAfter == 0
+            var isWin32 = reader.PointerSize == 4;
+            if ((stats.Xmm0SetBefore > 0 || (isWin32 && stats.FollowedByInt3 == 0)) && stats.RaxUsedAfter == 0
                 && TryMatchTrigSingle(subFn.Instructions, reader, out var trigName))
             {
                 map.ExportNames.TryAdd(otherVa, trigName);
                 continue;
             }
-            if (stats.RcxSetJustBefore == 0 && stats.Xmm0SetBefore > 0 && stats.Xmm1SetBefore > 0
-                && TryMatchFmodSingle(subFn.Instructions))
+            if ((isWin32 || (stats.RcxSetJustBefore == 0 && stats.Xmm0SetBefore > 0 && stats.Xmm1SetBefore > 0))
+                && stats.FollowedByInt3 == 0 && TryMatchFmodSingle(subFn.Instructions))
             {
                 map.ExportNames.TryAdd(otherVa, "fmodf");
                 continue;
@@ -118,7 +119,12 @@ public static class CrtMathDiscovery
                 if (imm == 2) { map.ExportNames.TryAdd(otherVa, single ? "ceilf" : "ceil"); continue; }
                 if (imm == 1) { map.ExportNames.TryAdd(otherVa, single ? "floorf" : "floor"); continue; }
             }
-            if (subFn.Instructions.Count > 12 || !subFn.Instructions.Any(x => x.Mnemonic == Mnemonic.Cvtsd2ss)) continue;
+            if (subFn.Instructions.Count > 12 || !subFn.Instructions.Any(x => x.Mnemonic == Mnemonic.Cvtsd2ss))
+            {
+                if (isWin32 && TryMatchWin32Modf(subFn.Instructions))
+                    map.ExportNames.TryAdd(otherVa, "modf");
+                continue;
+            }
             foreach (var x in subFn.Instructions)
             {
                 if (x.Mnemonic is not (Mnemonic.Call or Mnemonic.Jmp) || x.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) continue;
@@ -147,9 +153,11 @@ public static class CrtMathDiscovery
                 hasPiOver4Cmp = true;
             if (x.Mnemonic is Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd)
                 hasFloatToDouble = true;
-            if (x.IsIPRelativeMemoryOperand && reader.IsMapped(x.IPRelativeMemoryAddress))
+            var memAddr = x.IsIPRelativeMemoryOperand ? x.IPRelativeMemoryAddress
+                : (reader.PointerSize == 4 && x.Op1Kind == OpKind.Memory && x.MemoryBase == Register.None && x.MemoryIndex == Register.None ? x.MemoryDisplacement32 : 0UL);
+            if (memAddr != 0 && reader.IsMapped(memAddr))
             {
-                var c64 = reader.ReadU64(x.IPRelativeMemoryAddress);
+                var c64 = reader.ReadU64(memAddr);
                 if (c64 is 0xBFC5555555555555UL or 0x3FC5555555555555UL) hasSinS3 = true;        // ±1/6 in sin(x)
                 else if (c64 is 0x3F81111111111111UL or 0xBF81111111111111UL) hasSinS5 = true;   // ±1/120 in sin(x)
                 else if (c64 is 0x3FA5555555555555UL or 0xBFA5555555555555UL) hasCosC2 = true;   // ±1/24 in cos(x)
@@ -182,5 +190,19 @@ public static class CrtMathDiscovery
             }
         }
         return cvts >= 2 && hasAbsMask && hasExpMask && hasExpRange && hasSignOrScale;
+    }
+
+    private static bool TryMatchWin32Modf(IReadOnlyList<Instruction> insns)
+    {
+        var hasStmxcsr = false;
+        var hasFnstcw = false;
+        var hasPsrlq = false;
+        foreach (var x in insns)
+        {
+            if (x.Mnemonic == Mnemonic.Stmxcsr) hasStmxcsr = true;
+            else if (x.Mnemonic == Mnemonic.Fnstcw) hasFnstcw = true;
+            else if (x.Mnemonic == Mnemonic.Psrlq) hasPsrlq = true;
+        }
+        return hasStmxcsr && hasFnstcw && hasPsrlq;
     }
 }

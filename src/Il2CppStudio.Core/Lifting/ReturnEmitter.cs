@@ -29,7 +29,16 @@ public sealed class ReturnEmitter(MethodShape shape, RegisterTracker regs, Entry
                 return;
             }
         }
-        var value = regs.Get(MethodShape.IsFloat(type) ? Register.XMM0 : Register.RAX);
+        Expr value;
+        if (ArgumentLocations.Abi == NativeAbi.Win32 && MethodShape.IsFloat(type))
+            value = regs.TryGet(Register.ST0, out var st) ? st : regs.Get(Register.XMM0);
+        else
+            value = regs.Get(MethodShape.IsFloat(type) ? Register.XMM0 : Register.RAX);
+        if (ArgumentLocations.Abi == NativeAbi.Win32 && kind == ValueKind.Struct && mem is not null
+            && mem.ValueSize(type) == 8 && regs.TryGet(Register.RDX, out var hi32))
+        {
+            value = new PackedIntsExpr(regs.Get(Register.RAX), hi32);
+        }
         if (ArgumentLocations.Abi != NativeAbi.SysV && kind == ValueKind.Struct && mem is not null
             && (value is PackedFloatsExpr or PackedIntsExpr or PackedBytesExpr or ConstExpr) && mem.ValueSize(type) <= 8
             && (value.Type is null || !SignatureComparer.Default.Equals(value.Type, type)))

@@ -13,6 +13,8 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
     public int Fallbacks { get; private set; }
     public Action<Expr, Expr>? OnExprMaterialized { get; set; }
 
+    internal void ForgetSlot(long key) => slots.Forget(key);
+
     public void Write(EmitContext ctx, in Instruction ins, Expr value)
     {
         if (ins.Op0Kind == OpKind.Register) { regs.Set(ins.Op0Register, value); return; }

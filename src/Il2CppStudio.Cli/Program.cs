@@ -1,16 +1,26 @@
 using System.CommandLine;
 using Il2CppStudio.Cli;
 using Il2CppStudio.Cli.Commands;
+using Il2CppStudio.Cli.Mcp;
 
 // Il2CppStudio CLI. Every GUI operation maps to a verb here and runs through the same Core services
 // (Il2CppWorkspace + WorkspaceSetup), so CLI and GUI produce identical results.
 
+if (args.Length > 0 && args.Contains("--mcp", StringComparer.Ordinal))
+    return McpServer.RunStdio();
+
 var verbose = new Option<bool>("--verbose", "-v") { Description = "Show debug/verbose diagnostics on the console.", Recursive = true };
 var json = new Option<bool>("--json") { Description = "Write machine-readable JSON to stdout.", Recursive = true };
+var mcpOption = new Option<bool>("--mcp") { Description = "Run the built-in stdio MCP server (JSON-RPC 2.0)." };
 
 var root = new RootCommand("Il2CppStudio — Unity IL2CPP build inspection, verification and decompilation suite");
 root.Options.Add(verbose);
 root.Options.Add(json);
+root.Options.Add(mcpOption);
+
+var mcpCmd = new Command("mcp", "Run the built-in stdio MCP server (JSON-RPC 2.0).");
+mcpCmd.SetAction(_ => McpServer.RunStdio());
+root.Subcommands.Add(mcpCmd);
 
 root.Subcommands.Add(CodeCommands.Load(verbose, json));
 root.Subcommands.Add(CodeCommands.Inspect(verbose, json));

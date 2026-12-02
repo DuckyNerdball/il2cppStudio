@@ -7,7 +7,8 @@ public sealed class BlockLifter(
     BlockGraph graph, RegisterTracker regs, InstructionTranslators arith, BranchTranslator branch,
     CallDispatcher calls, ReturnEmitter returns, Func<NativeBlock, bool> isInitPath,
     LoadMaterializer? loads = null, Func<ulong, Runtime.RuntimeHelperKind>? helperKind = null,
-    IReadOnlySet<NativeBlock>? inlineJoinBlocks = null)
+    IReadOnlySet<NativeBlock>? inlineJoinBlocks = null,
+    Dictionary<NativeBlock, Register>? knownZeroOnEntry = null)
 {
     public int Unsupported { get; private set; }
 
@@ -57,13 +58,21 @@ public sealed class BlockLifter(
                             branch.AfterSpill();
                         }
                         branch.EmitConditional(ctx, ins, t, next, isInitPath);
+                        if (knownZeroOnEntry is not null && branch.ZeroTestRegister != Register.None && !t.IsTrap)
+                        {
+                            if (ins.Mnemonic == Mnemonic.Jne && next is { Predecessors.Count: 1 })
+                                knownZeroOnEntry[next] = branch.ZeroTestRegister;
+                            else if (ins.Mnemonic == Mnemonic.Je && t.Predecessors.Count == 1)
+                                knownZeroOnEntry[t] = branch.ZeroTestRegister;
+                        }
                     }
                     continue;
                 case FlowControl.UnconditionalBranch:
                     if (graph.BlockAt(ins.NearBranchTarget) is null && !graph.TryIndexOf(ins.NearBranchTarget, out _))
                     {
                         // Tail call (jmp to another function): call it, then return its result.
-                        if (calls.Handle(ctx, ins, (r, _) => regs.Get(r))) return true;
+                        // On Win32, the caller's return address still occupies [esp], so stack args sit 4 bytes higher.
+                        if (EmitTailCall(ctx, ins)) return true;
                         returns.Emit(ctx);
                         return true;
                     }
@@ -95,7 +104,7 @@ public sealed class BlockLifter(
                 }
                 case FlowControl.IndirectBranch when ins.Op0Kind == OpKind.Memory && ins.MemoryIndex == Register.None:
                     // Tail call through a vtable / function pointer (jmp [rax+398h]); jump tables use jmp reg / [base+index*8].
-                    if (calls.Handle(ctx, ins, (r, _) => regs.Get(r))) return true;
+                    if (EmitTailCall(ctx, ins)) return true;
                     returns.Emit(ctx);
                     return true;
                 case FlowControl.Interrupt:
@@ -104,11 +113,12 @@ public sealed class BlockLifter(
 
             var conditional = ins.ConditionCode != ConditionCode.None;
             if (conditional && ins.Mnemonic.ToString().StartsWith("Set", StringComparison.Ordinal)) { branch.EmitSet(ins); continue; }
-            if (conditional && ins.Mnemonic.ToString().StartsWith("Cmov", StringComparison.Ordinal)) { branch.EmitCmov(ctx, ins); continue; }
+            if (conditional && ins.Mnemonic.ToString().StartsWith("Cmov", StringComparison.Ordinal)) { branch.EmitCmov(ctx, ins); branch.OnRegisterWritten(ins.Op0Register); continue; }
             if (ins.Mnemonic == Mnemonic.Sbb && branch.EmitSbb(ctx, ins)) continue;
             if (arith.Translate(ctx, ins))
             {
                 if (ins.RflagsModified != 0) branch.NoteResult(ins.OpCount > 0 && ins.Op0Kind == OpKind.Register ? ins.Op0Register : Register.None);
+                else if (ins.OpCount > 0 && ins.Op0Kind == OpKind.Register) branch.OnRegisterWritten(ins.Op0Register);
                 continue;
             }
             if (ins.Mnemonic is Mnemonic.Nop or Mnemonic.Int3 or Mnemonic.Prefetchw or Mnemonic.Prefetcht0) continue;
@@ -125,5 +135,14 @@ public sealed class BlockLifter(
         }
         regs.SpillLiveOut(ctx, block);
         return false;
+    }
+
+    private bool EmitTailCall(EmitContext ctx, in Instruction ins)
+    {
+        if (ArgumentLocations.Abi != NativeAbi.Win32)
+            return calls.Handle(ctx, ins, (r, _) => regs.Get(r));
+        regs.RspDelta -= 4;
+        try { return calls.Handle(ctx, ins, (r, _) => regs.Get(r)); }
+        finally { regs.RspDelta += 4; }
     }
 }

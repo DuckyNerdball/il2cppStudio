@@ -21,7 +21,7 @@ public sealed class CallEmitter(
         Register.R10, Register.R11, Register.XMM0, Register.XMM1, Register.XMM2, Register.XMM3, Register.XMM4, Register.XMM5, Register.XMM6,
         Register.XMM7, Register.XMM8, Register.XMM9, Register.XMM10, Register.XMM11, Register.XMM12, Register.XMM13, Register.XMM14, Register.XMM15];
 
-    private static readonly Register[] Win32Volatile = [Register.RAX, Register.RCX, Register.RDX,
+    private static readonly Register[] Win32Volatile = [Register.RAX, Register.RCX, Register.RDX, Register.ST0, Register.ST1,
         Register.XMM0, Register.XMM1, Register.XMM2, Register.XMM3, Register.XMM4, Register.XMM5, Register.XMM6, Register.XMM7];
 
     /// <summary>Declaring typedef of the method currently being lifted (used to distinguish <c>base.M()</c> from <c>this.M()</c>).</summary>
@@ -121,7 +121,7 @@ public sealed class CallEmitter(
             : declRef.ToTypeSignature(shape.DeclaringIsValueType);
         if (!shape.DeclaringIsValueType && declSig.FullName == "System.Enum" && value is StackAddrPlaceholder sp
             && regs.GetSlot(sp.Key) is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } eu }
-            && regs.GetSlot(sp.Key + 16) is { } enumVal && stubs.ToSig(module, eu.Index) is { } enumSig)
+            && regs.GetSlot(sp.Key + mem.ObjectHeaderSize) is { } enumVal && stubs.ToSig(module, eu.Index) is { } enumSig)
         {
             Expr.EmitAs(ctx, enumVal, enumSig);
             ctx.IL.Add(CilOpCodes.Box, enumSig.ToTypeDefOrRef());
@@ -395,6 +395,21 @@ public sealed class CallEmitter(
             return;
         }
         var winRet = new LocalExpr(result);
+        if (ArgumentLocations.Abi == NativeAbi.Win32 && Expr.KindOf(ret) == ValueKind.Struct && mem.ValueSize(ret) == 8)
+        {
+            if (mem.TryLoadFloatPair(new AddressExpr(winRet), 0) is PackedFloatsExpr rp)
+            {
+                regs.Set(Register.RAX, rp.Lane0);
+                regs.Set(Register.RDX, rp.Lane1);
+                return;
+            }
+            if (mem.TryLoadIntPair(new AddressExpr(winRet), 0) is PackedIntsExpr ip)
+            {
+                regs.Set(Register.RAX, ip.Lo);
+                regs.Set(Register.RDX, ip.Hi);
+                return;
+            }
+        }
         if (ArgumentLocations.Abi != NativeAbi.SysV && Expr.KindOf(ret) == ValueKind.Struct && mem.ValueSize(ret) == 8)
         {
             if (mem.TryLoadFloatPair(new AddressExpr(winRet), 0) is PackedFloatsExpr retPair)
@@ -408,7 +423,10 @@ public sealed class CallEmitter(
                 return;
             }
         }
-        regs.Set(MethodShape.IsFloat(ret) ? Register.XMM0 : Register.RAX, winRet);
+        var retReg = MethodShape.IsFloat(ret)
+            ? (ArgumentLocations.Abi == NativeAbi.Win32 ? Register.ST0 : Register.XMM0)
+            : Register.RAX;
+        regs.Set(retReg, winRet);
     }
 
     internal static void EmitStructFromChunks(EmitContext ctx, TypeSignature type, IReadOnlyList<Expr> chunks, MemoryResolver mem, RegisterTracker regs)

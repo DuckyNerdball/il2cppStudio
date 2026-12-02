@@ -105,6 +105,31 @@ To run the desktop GUI directly:
 dotnet run --project src/Il2CppStudio.Gui -c Release
 ```
 
+## MCP Server (AI / Agent Integration)
+
+`il2cppstudio` includes a built-in stdio MCP server (JSON-RPC 2.0 over stdin/stdout, diagnostics strictly on stderr) that holds an in-memory workspace session across calls:
+
+```bash
+il2cppstudio --mcp
+# or
+il2cppstudio mcp
+```
+
+Example MCP client configuration (`claude_desktop_config.json` / `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "il2cppstudio": {
+      "command": "il2cppstudio",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+Exposed tools: `load_workspace`, `list_assemblies`, `search_types`, `search_methods`, `search_strings`, `inspect_type`, `decompile_type`, `decompile_method`, `disassemble_method`, and `export_assembly`.
+
 ## Testing & Validation
 
 Il2CppStudio includes an automated 171-test unit and cross-platform integration suite (`tests/Il2CppStudio.Tests`) guarding against regressions across Windows (`x64`/`x86`/`arm64`), Linux, Android (`arm64-v8a`/`armeabi-v7a`/Split APKs), WebGL (`.wasm`/`asm.js`), PS4, Switch, iOS/Mach-O, and Unity `5.3` through `6000.6`.

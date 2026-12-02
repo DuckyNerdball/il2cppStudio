@@ -34,6 +34,14 @@ public enum RuntimeHelperKind
     ArrayElementAddress,
     /// <summary>Bounds-checked struct array element copy helper (arr, dst, index) → <c>dst = arr[index]</c>, returns <c>dst</c>.</summary>
     ArrayElementCopy,
+    /// <summary><c>memset(dst, 0, size)</c> zeroing a stack struct before passing by <c>out</c> or field writes.</summary>
+    MemZero,
+    /// <summary>Bounds-checked __thiscall reference array store helper <c>arr[index] = value</c> (<c>ret 8</c>).</summary>
+    ArrayElementStore,
+    /// <summary>Out-of-line Win32 <c>VirtFuncInvoker/VirtActionInvoker(slot, obj, …)</c> virtual dispatch thunk.</summary>
+    VirtSlotCall,
+    /// <summary>Out-of-line Win32 <c>InterfaceFuncInvoker/InterfaceActionInvoker(slot, iface, obj, …)</c> interface dispatch thunk.</summary>
+    IfaceSlotCall,
 }
 
 /// <summary>Classification of one helper address with the evidence used (logged for verification).</summary>

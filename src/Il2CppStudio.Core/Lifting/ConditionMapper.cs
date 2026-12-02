@@ -4,9 +4,9 @@ using Iced.Intel;
 namespace Il2CppStudio.Core.Lifting;
 
 /// <summary>Flag state produced by cmp / test / comiss / flag-setting arithmetic.</summary>
-public enum FlagSource { None, Compare, Test, FloatCompare, Result }
+public enum FlagSource { None, Compare, Test, FloatCompare, FloatAhMask, Result }
 
-public readonly record struct FlagState(FlagSource Source, Expr? Left, Expr? Right);
+public readonly record struct FlagState(FlagSource Source, Expr? Left, Expr? Right, byte AhMask = 0);
 
 /// <summary>
 /// Maps x86 condition codes to <see cref="CompareExpr"/> conditions given the current flag state.
@@ -23,6 +23,8 @@ public static class ConditionMapper
                 return Cmp(cc, a, b, floating: false);
             case FlagSource.FloatCompare when flags.Left is { } a && flags.Right is { } b:
                 return Cmp(cc, a, b, floating: true);
+            case FlagSource.FloatAhMask when flags.Left is { } a && flags.Right is { } b:
+                return FloatMask(flags.AhMask, cc, a, b);
             case FlagSource.Test when flags.Left is { } a && flags.Right is { } b:
             {
                 var value = ReferenceEquals(a, b) || SameRegisterValue(a, b) ? a : new BinaryExpr(AsmResolver.PE.DotNet.Cil.CilOpCodes.And, a, b, a.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4);
@@ -71,6 +73,24 @@ public static class ConditionMapper
         ConditionCode.ae => new CompareExpr(floating ? Condition.Ge : Condition.GeUn, a, b),
         ConditionCode.be => new CompareExpr(floating ? Condition.Le : Condition.LeUn, a, b),
         ConditionCode.a => new CompareExpr(floating ? Condition.Gt : Condition.GtUn, a, b),
+        _ => null,
+    };
+
+    private static CompareExpr? FloatMask(byte mask, ConditionCode cc, Expr a, Expr b) => (mask, cc) switch
+    {
+        // AH after lahf / fnstsw ax: ZF/C3 = 0x40 (eq), PF/C2 = 0x04 (unordered), CF/C0 = 0x01 (lt).
+        (0x44, ConditionCode.np) => new CompareExpr(Condition.Eq, a, b),
+        (0x44, ConditionCode.p) => new CompareExpr(Condition.Ne, a, b),
+        (0x41, ConditionCode.e or ConditionCode.p) => new CompareExpr(Condition.Gt, a, b),
+        (0x41, ConditionCode.ne or ConditionCode.np) => new CompareExpr(Condition.Le, a, b),
+        (0x05, ConditionCode.e or ConditionCode.p) => new CompareExpr(Condition.Ge, a, b),
+        (0x05, ConditionCode.ne or ConditionCode.np) => new CompareExpr(Condition.Lt, a, b),
+        (0x45, ConditionCode.e) => new CompareExpr(Condition.Gt, a, b),
+        (0x45, ConditionCode.ne) => new CompareExpr(Condition.Le, a, b),
+        (0x40, ConditionCode.ne or ConditionCode.np) => new CompareExpr(Condition.Eq, a, b),
+        (0x40, ConditionCode.e or ConditionCode.p) => new CompareExpr(Condition.Ne, a, b),
+        (0x01, ConditionCode.ne or ConditionCode.np) => new CompareExpr(Condition.Lt, a, b),
+        (0x01, ConditionCode.e or ConditionCode.p) => new CompareExpr(Condition.Ge, a, b),
         _ => null,
     };
 

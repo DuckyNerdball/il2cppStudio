@@ -57,7 +57,7 @@ public sealed class BlockGraph
         for (var i = 0; i < instructions.Count; i++) _indexOfVa[instructions[i].IP] = i;
         FindMetadataInitGuards(reg);
         ElideInlineClassInitGuards();
-        FindInterfaceOffsetLoops();
+        FindInterfaceOffsetLoops(reg.Ptr);
         FindJumpTables(reg);
         BuildBlocks();
         MarkTraps();
@@ -112,6 +112,9 @@ public sealed class BlockGraph
                 {
                     var x = Instructions[k];
                     var ga = DirectGlobalAddr(x);
+                    if (ga == 0 && ArgumentLocations.PointerSize == 4 && x.Mnemonic == Mnemonic.Push
+                        && x.Op0Kind is OpKind.Immediate32 or OpKind.Immediate8to32)
+                        ga = unchecked((uint)x.GetImmediate(0));
                     var isUsageLea = ga != 0 && reg.MetadataUsages.ContainsKey(ga)
                         && (x.Mnemonic == Mnemonic.Lea || ArgumentLocations.PointerSize == 4 && x.Mnemonic is Mnemonic.Push or Mnemonic.Mov);
                     if (k == i || k == j || isUsageLea || x.FlowControl is FlowControl.ConditionalBranch or FlowControl.Call
@@ -137,27 +140,36 @@ public sealed class BlockGraph
             var c = Instructions[i];
             var isRgctxTest = c.Mnemonic == Mnemonic.Test && c.MemorySize == MemorySize.UInt8
                 && c.Op0Kind == OpKind.Memory && !c.IsIPRelativeMemoryOperand && c.MemoryIndex == Register.None
-                && (long)c.MemoryDisplacement64 == 0x135 && c.Op1Kind is OpKind.Immediate8 && c.Immediate8 == 1;
+                && (long)c.MemoryDisplacement64 is 0x135 or 0xBD && c.Op1Kind is OpKind.Immediate8 && c.Immediate8 == 1;
             var isCctorCmp = c.Mnemonic == Mnemonic.Cmp && c.MemorySize == MemorySize.UInt32
                 && c.Op0Kind == OpKind.Memory && !c.IsIPRelativeMemoryOperand && c.MemoryIndex == Register.None
-                && (long)c.MemoryDisplacement64 is 0x70 or 0xE0 or 0xE4 or 0xE8 or 0xEC
+                && (long)c.MemoryDisplacement64 is 0x70 or 0x74 or 0xE0 or 0xE4 or 0xE8 or 0xEC
                 && c.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32 && c.GetImmediate(1) == 0;
             if (!isRgctxTest && !isCctorCmp) continue;
 
             var br = Instructions[i + 1];
             if (br.Mnemonic != Mnemonic.Jne || !_indexOfVa.TryGetValue(br.NearBranchTarget, out var target)) continue;
             var gap = target - (i + 2);
-            if (gap is < 1 or > 2) continue;
+            if (gap is < 1 or > 3) continue;
 
-            var callIdx = i + 2;
-            if (gap == 2)
+            var callIdx = -1;
+            var baseReg = Normalize(c.MemoryBase);
+            if (gap == 1)
             {
-                var mv = Instructions[i + 2];
-                if (mv.Mnemonic != Mnemonic.Mov || mv.Op0Kind != OpKind.Register || mv.Op1Kind != OpKind.Register
-                    || Normalize(mv.Op0Register) != Register.RCX || Normalize(mv.Op1Register) != Normalize(c.MemoryBase))
-                    continue;
+                callIdx = i + 2;
+            }
+            else if (Instructions[i + 2].Mnemonic == Mnemonic.Mov && Instructions[i + 2].Op0Kind == OpKind.Register && Instructions[i + 2].Op1Kind == OpKind.Register
+                && Normalize(Instructions[i + 2].Op0Register) == Register.RCX && Normalize(Instructions[i + 2].Op1Register) == baseReg && gap == 2)
+            {
                 callIdx = i + 3;
             }
+            else if (Instructions[i + 2].Mnemonic == Mnemonic.Push && Instructions[i + 2].Op0Kind == OpKind.Register
+                && Normalize(Instructions[i + 2].Op0Register) == baseReg
+                && (gap == 2 || (gap == 3 && Instructions[i + 4].Mnemonic == Mnemonic.Add && Instructions[i + 4].Op0Register == Register.ESP)))
+            {
+                callIdx = i + 3;
+            }
+            if (callIdx < 0) continue;
             var callIns = Instructions[callIdx];
             if (callIns.FlowControl != FlowControl.Call || callIns.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) continue;
             var kind = CallKind(callIns);
@@ -179,12 +191,13 @@ public sealed class BlockGraph
     /// Elides inlined <c>InterfaceFuncInvoker</c> interface-offset table loops (<c>movzx reg, word ptr [klass+12Eh] … jb</c>)
     /// that precede <c>GetInterfaceInvokeDataFromVTableSlowPath</c>, plus their out-of-line fast-path index stubs.
     /// </summary>
-    private void FindInterfaceOffsetLoops()
+    private void FindInterfaceOffsetLoops(int ptrSize)
     {
+        var ifaceCountOff = ptrSize == 4 ? 0xB6 : 0x12E;
         for (var i = 0; i < Instructions.Count; i++)
         {
             var ins = Instructions[i];
-            if (ins.Mnemonic != Mnemonic.Movzx || ins.Op1Kind != OpKind.Memory || (long)ins.MemoryDisplacement64 != 0x12E) continue;
+            if (ins.Mnemonic != Mnemonic.Movzx || ins.Op1Kind != OpKind.Memory || (long)ins.MemoryDisplacement64 != ifaceCountOff) continue;
             for (var j = i + 1; j < Math.Min(Instructions.Count, i + 20); j++)
             {
                 if (Instructions[j].Mnemonic != Mnemonic.Jb) continue;
@@ -210,7 +223,14 @@ public sealed class BlockGraph
         {
             if (Elided.Contains(i)) continue;
             var ins = Instructions[i];
-            if (ins.FlowControl != FlowControl.IndirectBranch || ins.Op0Kind != OpKind.Register) continue;
+            if (ins.FlowControl != FlowControl.IndirectBranch) continue;
+            if (reg.Ptr == 4 && ins.Op0Kind == OpKind.Memory && ins.MemoryBase == Register.None
+                && ins.MemoryIndex != Register.None && ins.MemoryIndexScale == 4 && ins.MemoryDisplacement32 != 0)
+            {
+                TryFindWin32JumpTable(reg, i, ins);
+                continue;
+            }
+            if (ins.Op0Kind != OpKind.Register) continue;
             var targetReg = Normalize(ins.Op0Register);
             if (!targetReg.IsGPR64()) continue;
 
@@ -349,6 +369,76 @@ public sealed class BlockGraph
             }
             if (!baseUsedElsewhere) Elided.Add(leaIdx);
         }
+    }
+
+    private void TryFindWin32JumpTable(Il2CppRegistration reg, int jmpIdx, in Instruction ins)
+    {
+        var tableReg = Normalize(ins.MemoryIndex);
+        if (!tableReg.IsGPR64()) return;
+        var tableVa = (ulong)ins.MemoryDisplacement32;
+
+        // Optional byte-index lookup table: movzx tableReg, byte ptr [boundReg + byteTableVa]
+        var boundReg = tableReg;
+        var movzxIdx = -1;
+        var byteTableVa = 0UL;
+        for (var j = jmpIdx - 1; j >= 0 && jmpIdx - j <= 4; j--)
+        {
+            var x = Instructions[j];
+            if (x.FlowControl != FlowControl.Next) break;
+            if (x.Mnemonic == Mnemonic.Movzx && x.Op0Kind == OpKind.Register && Normalize(x.Op0Register) == tableReg
+                && x.Op1Kind == OpKind.Memory && x.MemoryIndex == Register.None && x.MemorySize.GetSize() == 1
+                && x.MemoryBase != Register.None && x.MemoryDisplacement32 != 0)
+            {
+                boundReg = Normalize(x.MemoryBase);
+                byteTableVa = x.MemoryDisplacement32;
+                movzxIdx = j;
+                break;
+            }
+        }
+
+        var defaultVa = 0UL;
+        var count = 0;
+        for (var j = jmpIdx - 1; j >= 0 && jmpIdx - j <= 16; j--)
+        {
+            if (Elided.Contains(j) || j == movzxIdx) continue;
+            var x = Instructions[j];
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall or FlowControl.Return
+                or FlowControl.UnconditionalBranch or FlowControl.IndirectBranch) break;
+            if (x.Mnemonic is Mnemonic.Ja or Mnemonic.Jae && j > 0 && Instructions[j - 1].Mnemonic == Mnemonic.Cmp
+                && Instructions[j - 1].Op0Kind == OpKind.Register && Normalize(Instructions[j - 1].Op0Register) == boundReg
+                && Instructions[j - 1].Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32)
+            {
+                var bound = unchecked((long)Instructions[j - 1].GetImmediate(1));
+                var c = x.Mnemonic == Mnemonic.Ja ? bound + 1 : bound;
+                if (c is >= 2 and <= 512)
+                {
+                    count = (int)c;
+                    defaultVa = x.NearBranchTarget;
+                }
+                break;
+            }
+        }
+        if (count == 0) return;
+
+        var targets = new ulong[count];
+        for (var k = 0; k < count; k++)
+        {
+            uint entryIdx = (uint)k;
+            if (movzxIdx >= 0)
+            {
+                var idxAddr = byteTableVa + (ulong)k;
+                var idxSlice = reg.Reader.Slice(idxAddr, 1);
+                if (idxSlice.Length == 0) return;
+                entryIdx = idxSlice[0];
+            }
+            var entryAddr = tableVa + entryIdx * 4;
+            if (!reg.Reader.IsMapped(entryAddr)) return;
+            var targetVa = (ulong)reg.Reader.ReadU32(entryAddr);
+            if (!_indexOfVa.ContainsKey(targetVa)) return;
+            targets[k] = targetVa;
+        }
+        JumpTables[jmpIdx] = new X64JumpTable(boundReg, targets, defaultVa);
+        if (movzxIdx >= 0) Elided.Add(movzxIdx);
     }
 
     private void BuildBlocks()
@@ -517,9 +607,17 @@ public sealed class BlockGraph
         if (ins.FlowControl == FlowControl.Return) reads.AddRange(_returnRegs);
         if (ins.FlowControl == FlowControl.IndirectBranch && JumpTables.TryGetValue(i, out var jt))
         {
-            var jmpTargetReg = Normalize(ins.Op0Register);
-            reads.RemoveAll(r => r == jmpTargetReg);
-            reads.Add(jt.IndexRegister);
+            if (ins.Op0Kind == OpKind.Register)
+            {
+                var jmpTargetReg = Normalize(ins.Op0Register);
+                reads.RemoveAll(r => r == jmpTargetReg);
+            }
+            else if (ins.Op0Kind == OpKind.Memory && ins.MemoryIndex != Register.None)
+            {
+                var jmpIdxReg = Normalize(ins.MemoryIndex);
+                reads.RemoveAll(r => r == jmpIdxReg);
+            }
+            if (!reads.Contains(jt.IndexRegister)) reads.Add(jt.IndexRegister);
         }
         _reads[i] = [.. reads];
         _writes[i] = [.. writes];
@@ -544,13 +642,14 @@ public sealed class BlockGraph
     public static Register Normalize(Register r)
     {
         if (r == Register.None) return r;
+        if (r is >= Register.ST0 and <= Register.ST7) return r;
         if (r.IsXMM() || r.IsYMM() || r.IsZMM()) return Register.XMM0 + (r.GetNumber() & 15);
         if (r.IsGPR()) return r.GetFullRegister();
         return Register.None;
     }
 
     public static bool IsTracked(Register r) =>
-        r != Register.None && r != Register.RSP && r != Register.RIP && (r.IsGPR64() || r.IsXMM());
+        r != Register.None && r != Register.RSP && r != Register.RIP && (r.IsGPR64() || r.IsXMM() || r is >= Register.ST0 and <= Register.ST7);
 
     private void ComputeLiveness()
     {

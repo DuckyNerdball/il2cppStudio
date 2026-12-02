@@ -1,0 +1,165 @@
+using System.Text.Json.Nodes;
+using Il2CppStudio.Cli.Mcp;
+
+namespace Il2CppStudio.Tests;
+
+/// <summary>Protocol and tool tests for the built-in stdio JSON-RPC 2.0 MCP server.</summary>
+public sealed class McpServerTests
+{
+    private static JsonNode ParseLine(string line) =>
+        JsonNode.Parse(line) ?? throw new InvalidOperationException("Expected non-null JSON node.");
+
+    [Fact]
+    public void Protocol_Lifecycle_And_ToolsList_WorkOverStdioStreams()
+    {
+        using var server = new McpServer();
+        var input = new StringReader(string.Join('\n',
+            """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"test","version":"1.0"}}}""",
+            """{"jsonrpc":"2.0","method":"notifications/initialized"}""",
+            """{"jsonrpc":"2.0","id":2,"method":"ping"}""",
+            """{"jsonrpc":"2.0","id":3,"method":"tools/list"}""",
+            """{"jsonrpc":"2.0","id":4,"method":"unknown/method"}""",
+            "{not-valid-json") + "\n");
+        var output = new StringWriter();
+
+        server.Run(input, output);
+
+        var lines = output.ToString()
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(5, lines.Length);
+
+        var init = ParseLine(lines[0]);
+        Assert.Equal(1, init["id"]!.GetValue<int>());
+        Assert.Equal("2024-11-05", init["result"]!["protocolVersion"]!.GetValue<string>());
+        Assert.Equal("il2cppstudio", init["result"]!["serverInfo"]!["name"]!.GetValue<string>());
+        Assert.NotNull(init["result"]!["capabilities"]!["tools"]);
+
+        var ping = ParseLine(lines[1]);
+        Assert.Equal(2, ping["id"]!.GetValue<int>());
+        Assert.NotNull(ping["result"]);
+
+        var toolsList = ParseLine(lines[2]);
+        Assert.Equal(3, toolsList["id"]!.GetValue<int>());
+        var toolNames = toolsList["result"]!["tools"]!.AsArray()
+            .Select(t => t!["name"]!.GetValue<string>())
+            .ToHashSet(StringComparer.Ordinal);
+        string[] expected =
+        [
+            "load_workspace", "list_assemblies", "search_types", "search_methods",
+            "search_strings", "inspect_type", "decompile_type", "decompile_method",
+            "disassemble_method", "export_assembly",
+        ];
+        foreach (var name in expected)
+            Assert.Contains(name, toolNames);
+
+        var unknown = ParseLine(lines[3]);
+        Assert.Equal(-32601, unknown["error"]!["code"]!.GetValue<int>());
+
+        var parseErr = ParseLine(lines[4]);
+        Assert.Equal(-32700, parseErr["error"]!["code"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public void ToolCall_BeforeWorkspaceLoaded_ReturnsIsErrorTrue()
+    {
+        using var server = new McpServer();
+        var raw = server.HandleMessage("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_assemblies","arguments":{}}}""");
+        Assert.NotNull(raw);
+        var resp = ParseLine(raw);
+        Assert.True(resp["result"]!["isError"]!.GetValue<bool>());
+        Assert.Contains("No workspace loaded", resp["result"]!["content"]![0]!["text"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void BomPrefixedJsonLine_IsHandledCleanly()
+    {
+        using var server = new McpServer();
+        var raw = server.HandleMessage("\uFEFF{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}");
+        Assert.NotNull(raw);
+        var resp = ParseLine(raw);
+        Assert.Equal(7, resp["id"]!.GetValue<int>());
+        Assert.NotNull(resp["result"]);
+    }
+
+    [Fact]
+    public void EndToEnd_AllTenTools_WorkAgainstWorkspace()
+    {
+        var gamePath = TemplateBuildFixture.TestBuild;
+        if (gamePath is null || !Directory.Exists(gamePath))
+            Assert.Skip("Test build not available for end-to-end MCP tool test.");
+
+        var exportDir = Path.Combine(Path.GetTempPath(), $"il2cpp_mcp_test_{Guid.NewGuid():N}");
+        using var server = new McpServer();
+        try
+        {
+            string CallTool(int id, string name, JsonObject args)
+            {
+                var req = new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = id,
+                    ["method"] = "tools/call",
+                    ["params"] = new JsonObject
+                    {
+                        ["name"] = name,
+                        ["arguments"] = args,
+                    },
+                };
+                var raw = server.HandleMessage(req.ToJsonString());
+                Assert.NotNull(raw);
+                var resp = ParseLine(raw);
+                var result = resp["result"]!;
+                Assert.False(result["isError"]!.GetValue<bool>(), $"Tool '{name}' failed: {result["content"]![0]!["text"]!.GetValue<string>()}");
+                return result["content"]![0]!["text"]!.GetValue<string>();
+            }
+
+            var loaded = CallTool(1, "load_workspace", new JsonObject
+            {
+                ["path"] = gamePath,
+                ["substitute_bcl"] = true,
+                ["no_backup"] = true,
+            });
+            Assert.Contains("assemblies", loaded);
+
+            var assemblies = CallTool(2, "list_assemblies", new JsonObject());
+            Assert.Contains("Assembly-CSharp", assemblies);
+
+            var types = CallTool(3, "search_types", new JsonObject { ["query"] = "YouWonScript", ["assembly"] = "Assembly-CSharp" });
+            Assert.Contains("YouWonScript", types);
+
+            var methods = CallTool(4, "search_methods", new JsonObject { ["query"] = "Update", ["type"] = "YouWonScript" });
+            Assert.Contains("YouWonScript", methods);
+            Assert.Contains("\"method\": \"Update\"", methods);
+
+            var strings = CallTool(5, "search_strings", new JsonObject { ["query"] = "Player" });
+            Assert.Contains("Player", strings);
+
+            var inspected = CallTool(6, "inspect_type", new JsonObject { ["type"] = "YouWonScript" });
+            Assert.Contains("\"name\": \"delay\"", inspected);
+
+            var decompiledType = CallTool(7, "decompile_type", new JsonObject { ["type"] = "YouWonScript", ["view"] = "csharp" });
+            Assert.Contains("class YouWonScript", decompiledType);
+
+            var decompiledMethod = CallTool(8, "decompile_method", new JsonObject { ["type"] = "YouWonScript", ["method"] = "Update", ["view"] = "csharp" });
+            Assert.Contains("Application.Quit", decompiledMethod);
+
+            var disasm = CallTool(9, "disassemble_method", new JsonObject { ["type"] = "YouWonScript", ["method"] = "Update" });
+            Assert.Contains("push", disasm);
+            Assert.Contains("UnityEngine.Application::Quit", disasm);
+
+            var exported = CallTool(10, "export_assembly", new JsonObject
+            {
+                ["assembly"] = "Assembly-CSharp",
+                ["output_dir"] = exportDir,
+                ["include_il"] = false,
+            });
+            Assert.Contains("Assembly-CSharp", exported);
+            Assert.True(File.Exists(Path.Combine(exportDir, "export-summary.json")));
+        }
+        finally
+        {
+            if (Directory.Exists(exportDir))
+                Directory.Delete(exportDir, recursive: true);
+        }
+    }
+}

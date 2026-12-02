@@ -10,6 +10,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Il2CppStudio.Cli\Il2CppStudio.Cli.csproj" />
     <ProjectReference Include="..\..\src\Il2CppStudio.Core\Il2CppStudio.Core.csproj" />
     <ProjectReference Include="..\..\src\Il2CppStudio.Ui\Il2CppStudio.Ui.csproj" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />

@@ -53,10 +53,11 @@ public static class RuntimeHelperAnchors
 
     private static ulong? ThunkTarget(VirtualReader reader, ulong va)
     {
-        var mem = reader.SliceMemory(va, 32);
+        var mem = reader.SliceMemory(va, 40);
         if (mem.IsEmpty) return null;
-        var decoder = Decoder.Create(reader.PointerSize == 8 ? 64 : 32, new MemoryCodeReader(mem), va);
-        for (var i = 0; i < 4; i++)
+        var is32 = reader.PointerSize == 4;
+        var decoder = Decoder.Create(is32 ? 32 : 64, new MemoryCodeReader(mem), va);
+        for (var i = 0; i < (is32 ? 6 : 4); i++)
         {
             decoder.Decode(out var ins);
             if (ins.IsInvalid) return null;
@@ -68,6 +69,8 @@ public static class RuntimeHelperAnchors
                 case Mnemonic.Sub when ins.Op0Register is Register.RSP or Register.ESP:
                 case Mnemonic.Push or Mnemonic.Pop:
                 case Mnemonic.Mov or Mnemonic.Xor when ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register:
+                case Mnemonic.Mov when is32 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
+                                       && ins.MemoryBase is Register.EBP or Register.ESP && ins.MemoryIndex == Register.None:
                     continue;
                 default:
                     return null;

@@ -28,15 +28,16 @@ public static class CrtMath
 
     public static int ArgCount(string name) => Functions.TryGetValue(name, out var fn) ? fn.Args : name is "modf" or "modff" or "fmodf" ? 2 : 0;
 
-    /// <summary>Emits <c>modf(x, double* intpart)</c> → stores <c>Math.Truncate(x)</c> into intpart and leaves fractional part in XMM0.</summary>
+    /// <summary>Emits <c>modf(x, double* intpart)</c> → stores <c>Math.Truncate(x)</c> into intpart and leaves fractional part in XMM0/ST0.</summary>
     public static bool TryEmitModF(string name, EmitContext ctx, RegisterTracker regs, MemoryResolver mem, StructSlotTable slots, CorLibTypeFactory f)
     {
         if (name is not ("modf" or "modff")) return false;
         var single = name == "modff";
         var targetType = single ? f.Single : f.Double;
-        var x = regs.Get(Register.XMM0);
+        var isWin32 = ArgumentLocations.Abi == NativeAbi.Win32;
+        var x = isWin32 ? (regs.GetSlot(regs.SlotKey(0)) ?? regs.Get(Register.ST0)) : regs.Get(Register.XMM0);
         var xDbl = single || x.Kind != ValueKind.R8 ? new ConvExpr(x, f.Double) : x;
-        var outPtr = ArgumentLocations.ReadHelperArg(regs, 1);
+        var outPtr = isWin32 ? ArgumentLocations.ReadHelperArg(regs, single ? 1 : 2) : ArgumentLocations.ReadHelperArg(regs, 1);
 
         Expr truncExpr = new MathCallExpr("Truncate", f.Double, xDbl);
         if (single) truncExpr = new ConvExpr(truncExpr, f.Single);
@@ -66,21 +67,29 @@ public static class CrtMath
         ctx.IL.Add(CilOpCodes.Stloc, fracLocal);
 
         regs.ClobberVolatiles(CallEmitter.Volatile);
-        regs.Set(Register.XMM0, new LocalExpr(fracLocal));
+        regs.Set(isWin32 ? Register.ST0 : Register.XMM0, new LocalExpr(fracLocal));
         return true;
     }
 
     /// <summary>Builds the System.Math call for a CRT function, or null when the name is not a known math function.</summary>
     public static Expr? Build(string name, RegisterTracker regs, CorLibTypeFactory f)
     {
+        var isWin32 = ArgumentLocations.Abi == NativeAbi.Win32;
         if (name == "fmodf")
-            return new BinaryExpr(CilOpCodes.Rem, regs.Get(Register.XMM0), regs.Get(Register.XMM1), ValueKind.R4);
+        {
+            var a0 = isWin32 ? (regs.GetSlot(regs.SlotKey(0)) ?? regs.Get(Register.ST0)) : regs.Get(Register.XMM0);
+            var a1 = isWin32 ? (regs.GetSlot(regs.SlotKey(4)) ?? regs.Get(Register.XMM1)) : regs.Get(Register.XMM1);
+            return new BinaryExpr(CilOpCodes.Rem, a0, a1, ValueKind.R4);
+        }
         if (!Functions.TryGetValue(name, out var fn)) return null;
         // System.Math works on double; float CRT variants are wrapped in conversions.
         var args = new Expr[fn.Args];
+        var width = fn.Single ? 4L : 8L;
         for (var i = 0; i < fn.Args; i++)
         {
-            var x = regs.Get(i == 0 ? Register.XMM0 : Register.XMM1);
+            var x = isWin32
+                ? (regs.GetSlot(regs.SlotKey(width * i)) ?? regs.Get(i == 0 ? Register.ST0 : Register.XMM1))
+                : regs.Get(i == 0 ? Register.XMM0 : Register.XMM1);
             args[i] = fn.Single ? new ConvExpr(x, f.Double) : x;
         }
         Expr call = new MathCallExpr(fn.Math, f.Double, args);

@@ -33,6 +33,11 @@ public sealed class RuntimeHelperMap
         var map = new RuntimeHelperMap { Stats = stats };
         var arrayLenOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayLengthOffset64 : 0x0C;
         var arrayDataOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayDataOffset64 : 0x10;
+        var ifaceCountOff = sym.Registration.Ptr == 8 ? 0x12E : 0xB6;
+        var vtableOff = sym.Registration.Ptr == 8
+            ? (sym.Metadata.Version.Major >= 108 ? MemoryResolver.VTableOffset64V108 : MemoryResolver.VTableOffset64)
+            : (sym.Metadata.Version.Major >= 29 ? 0xC0 : 0xB8);
+        var ifaceSlowLookups = new List<ulong>();
 
         foreach (var (va, s) in stats)
         {
@@ -41,29 +46,46 @@ public sealed class RuntimeHelperMap
                 map.Add(va, a.Kind, $"thunk chain reaches {a.Api} (impl 0x{impl - reader.ImageBase:X})", s.Sites);
             else if (Agrees(s.WriteBarrierShape, s, 0.5) && s.FollowedByInt3 == 0)
                 map.Add(va, RuntimeHelperKind.WriteBarrier, $"{s.WriteBarrierShape}/{s.Sites} sites: store [B+D] then lea rcx,[B+D]", s.Sites);
-            else if (s.Sites >= 2 && (Ratio(s.RcxLeaUsage, s) >= 0.8 || (s.FollowedByInitFlagWrite >= 2 && Ratio(s.FollowedByInitFlagWrite, s) >= 0.8 && s.RaxUsedAfter == 0)))
+            else if (s.Sites >= 2 && ((Ratio(s.RcxLeaUsage, s) >= 0.8 && (s.Sites >= 10 || s.FollowedByInitFlagWrite > 0 || s.RaxUsedAfter == 0))
+                || (s.FollowedByInitFlagWrite >= 2 && Ratio(s.FollowedByInitFlagWrite, s) >= 0.8 && s.RaxUsedAfter == 0)))
                 map.Add(va, RuntimeHelperKind.MetadataInit, $"{s.RcxLeaUsage}/{s.Sites} sites: lea rcx,[metadata usage] (init-flag writes {s.FollowedByInitFlagWrite})", s.Sites);
             else if (s.Sites >= 2 && Ratio(s.FollowedByTrap, s) >= 0.8 && Ratio(s.RaxUsedAfter, s) < 0.1)
                 map.Add(va, Ratio(s.RcxSetJustBefore, s) >= 0.5 ? RuntimeHelperKind.Raise : RuntimeHelperKind.ThrowHelper,
                     $"{s.FollowedByTrap}/{s.Sites} sites end in int3/another trap call (no return), rcx set before {s.RcxSetJustBefore}/{s.Sites}", s.Sites);
             else if (s.Sites >= 2 && Ratio(s.FollowedByIndirectCallAtRax, s) >= 0.5)
                 map.Add(va, RuntimeHelperKind.InterfaceLookup, $"{s.FollowedByIndirectCallAtRax}/{s.Sites} sites followed by call [rax]", s.Sites);
-            else if (s.Sites >= 2 && Ratio(s.RcxLeaStack, s) >= 0.8 && Ratio(s.RaxUsedAfter, s) < 0.3 && s.FollowedByInt3 == 0 && IsScopeGuardDestructor(disasm, va))
+            else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsArrayElementStore(disasm, va, arrayLenOff, arrayDataOff))
+                map.Add(va, RuntimeHelperKind.ArrayElementStore, $"bounds-checked [ecx+0x{arrayLenOff:X}] array element store (ret 8)", s.Sites);
+            else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsVirtSlotCall(disasm, va, vtableOff))
+                map.Add(va, RuntimeHelperKind.VirtSlotCall, $"Win32 virtual slot invoker (+0x{vtableOff:X})", s.Sites);
+            else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsIfaceSlotCall(disasm, va, ifaceCountOff, out var slowLookup))
+            {
+                map.Add(va, RuntimeHelperKind.IfaceSlotCall, $"Win32 interface slot invoker (0x{ifaceCountOff:X})", s.Sites);
+                if (slowLookup != 0) ifaceSlowLookups.Add(slowLookup);
+            }
+            else if (s.Sites >= 2 && (Ratio(s.RcxLeaStack, s) >= 0.8 || abi == Lifting.NativeAbi.Win32) && Ratio(s.RaxUsedAfter, s) < 0.3 && s.FollowedByInt3 == 0 && IsScopeGuardDestructor(disasm, va, ifaceCountOff))
                 map.Add(va, RuntimeHelperKind.ScopeCleanup, $"{s.RcxLeaStack}/{s.Sites} sites pass lea rcx,[rsp+d] to scope-guard destructor", s.Sites);
-            else if (Agrees(s.RdxFromTypeInfo, s, 0.4) && Ratio(s.RaxUsedAfter, s) >= 0.8 && s.FollowedByInt3 == 0)
+            else if (Agrees(s.RdxFromTypeInfo, s, abi == Lifting.NativeAbi.Win32 ? 0.3 : 0.4) && Ratio(s.RaxUsedAfter, s) >= 0.8 && s.FollowedByInt3 == 0)
                 map.Add(va, RuntimeHelperKind.Cast, $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx, result used {s.RaxUsedAfter}/{s.Sites}", s.Sites);
-            else if (abi == Lifting.NativeAbi.SysV && Agrees(s.RcxFromTypeInfo, s, 0.5) && Ratio(s.RaxUsedAfter, s) >= 0.8 && Ratio(s.RdxFromTypeInfo, s) < 0.1)
-                // Clang/ELF: the codegen allocator is not reached through the exported il2cpp_object_new thunk chain.
+            else if (abi is Lifting.NativeAbi.SysV or Lifting.NativeAbi.Win32 && Agrees(s.RcxFromTypeInfo, s, 0.4) && Ratio(s.RaxUsedAfter, s) >= 0.8 && Ratio(s.RdxFromTypeInfo, s) < 0.1)
+                // Clang/ELF and Win32: the codegen allocator is not reached through the exported il2cpp_object_new thunk chain.
                 map.Add(va, RuntimeHelperKind.ObjectNew, $"{s.RcxFromTypeInfo}/{s.Sites} sites pass a TypeInfo as the only argument, result used {s.RaxUsedAfter}/{s.Sites}", s.Sites);
-            else if (s.Sites >= 10 && Ratio(s.RaxUsedAfter, s) < 0.1 && NeverReturns(disasm, va))
+            else if ((s.Sites >= 10 || (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && EndsInInt3Trap(disasm, va)))
+                && Ratio(s.RaxUsedAfter, s) < 0.1 && NeverReturns(disasm, va))
                 map.Add(va, Ratio(s.RcxSetJustBefore, s) >= 0.5 ? RuntimeHelperKind.Raise : RuntimeHelperKind.ThrowHelper,
                     $"body has no return path (no ret / indirect tail jump); result unused at {s.Sites - s.RaxUsedAfter}/{s.Sites} sites", s.Sites);
+            else if (Agrees(s.MemZeroShape, s, 0.5) && s.FollowedByInt3 == 0)
+                map.Add(va, RuntimeHelperKind.MemZero, $"{s.MemZeroShape}/{s.Sites} sites: memset(stack_dst, 0, size)", s.Sites);
             else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && Ratio(s.RaxUsedAfter, s) >= 0.5 && IsArrayElementAddress(disasm, va, arrayLenOff))
                 map.Add(va, RuntimeHelperKind.ArrayElementAddress, $"bounds-checked [reg+0x{arrayLenOff:X}] array element address", s.Sites);
             else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && IsArrayElementCopy(disasm, va, arrayLenOff, arrayDataOff))
                 map.Add(va, RuntimeHelperKind.ArrayElementCopy, $"bounds-checked [reg+0x{arrayLenOff:X}] array element copy", s.Sites);
             if (exportNames.TryGetValue(va, out var api)) map.ExportNames[va] = api;
         }
+
+        foreach (var slowVa in ifaceSlowLookups.Distinct())
+            if (!map._byVa.ContainsKey(slowVa))
+                map.Add(slowVa, RuntimeHelperKind.InterfaceLookup, "slow-path lookup called by InterfaceSlotCall invoker", stats.GetValueOrDefault(slowVa)?.Sites ?? 0);
 
         // Exception factories: result feeds a Raise call at most sites.
         foreach (var (va, s) in stats)
@@ -127,10 +149,88 @@ public sealed class RuntimeHelperMap
         return false;
     }
 
-    private static bool IsScopeGuardDestructor(X64Disassembler disasm, ulong va)
+    private static bool EndsInInt3Trap(X64Disassembler disasm, ulong va)
+    {
+        var fn = disasm.Disassemble(va, 0x40).Instructions;
+        if (fn.Count is < 2 or > 12) return false;
+        return fn[^1].Mnemonic is Iced.Intel.Mnemonic.Int3 or Iced.Intel.Mnemonic.Ud2
+            && fn.Any(i => i.Mnemonic == Iced.Intel.Mnemonic.Call)
+            && !fn.Any(i => i.Mnemonic is Iced.Intel.Mnemonic.Ret or Iced.Intel.Mnemonic.Retf);
+    }
+
+    private static bool IsScopeGuardDestructor(X64Disassembler disasm, ulong va, int ifaceCountOff)
     {
         var ins = disasm.Disassemble(va, 0x200).Instructions;
-        return ins.Any(i => i.Mnemonic == Iced.Intel.Mnemonic.Movzx && i.Op1Kind == Iced.Intel.OpKind.Memory && (long)i.MemoryDisplacement64 == 0x12E);
+        return ins.Count <= 60 && ins.Any(i => i.Mnemonic == Iced.Intel.Mnemonic.Movzx && i.Op1Kind == Iced.Intel.OpKind.Memory && (long)i.MemoryDisplacement64 == ifaceCountOff);
+    }
+
+    private static bool IsArrayElementStore(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset)
+    {
+        var fn = disasm.Disassemble(va, 0x100).Instructions;
+        if (fn.Count is < 5 or > 25) return false;
+        var hasBounds = false;
+        var hasStore = false;
+        var hasRet8 = false;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) break;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Cmp && ins.MemoryBase == Iced.Intel.Register.ECX
+                && ins.MemoryIndex == Iced.Intel.Register.None && (long)ins.MemoryDisplacement64 == arrayLenOffset)
+                hasBounds = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Mov && ins.Op0Kind == Iced.Intel.OpKind.Memory
+                && ins.MemoryBase == Iced.Intel.Register.ECX && ins.MemoryIndexScale == 4
+                && (long)ins.MemoryDisplacement64 == arrayDataOffset)
+                hasStore = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Ret && ins.OpCount == 1 && ins.GetImmediate(0) == 8)
+                hasRet8 = true;
+        }
+        return hasBounds && hasStore && hasRet8;
+    }
+
+    private static bool IsVirtSlotCall(X64Disassembler disasm, ulong va, int vtableOffset)
+    {
+        var fn = disasm.Disassemble(va, 0x100).Instructions;
+        if (fn.Count is < 6 or > 24) return false;
+        var hasSlotLoad = false;
+        var hasVtableRead = false;
+        var hasIndirectCall = false;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) break;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Movzx && ins.Op1Kind == Iced.Intel.OpKind.Memory
+                && ins.MemoryBase == Iced.Intel.Register.EBP && ins.MemoryIndex == Iced.Intel.Register.None && (long)ins.MemoryDisplacement32 == 8)
+                hasSlotLoad = true;
+            if (ins.Op1Kind == Iced.Intel.OpKind.Memory && ins.MemoryIndexScale == 8 && (long)ins.MemoryDisplacement32 == vtableOffset)
+                hasVtableRead = true;
+            if (ins.FlowControl == Iced.Intel.FlowControl.IndirectCall)
+                hasIndirectCall = true;
+        }
+        return hasSlotLoad && hasVtableRead && hasIndirectCall;
+    }
+
+    private static bool IsIfaceSlotCall(X64Disassembler disasm, ulong va, int ifaceCountOff, out ulong slowLookupVa)
+    {
+        slowLookupVa = 0;
+        var fn = disasm.Disassemble(va, 0x180).Instructions;
+        if (fn.Count is < 10 or > 45) return false;
+        var hasIfaceCount = false;
+        var hasSlotArg = false;
+        var hasIndirectCall = false;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) break;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Movzx && ins.Op1Kind == Iced.Intel.OpKind.Memory
+                && ins.MemoryIndex == Iced.Intel.Register.None && (long)ins.MemoryDisplacement64 == ifaceCountOff)
+                hasIfaceCount = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Push && ins.Op0Kind == Iced.Intel.OpKind.Memory
+                && ins.MemoryBase == Iced.Intel.Register.EBP && ins.MemoryIndex == Iced.Intel.Register.None && (long)ins.MemoryDisplacement32 == 8)
+                hasSlotArg = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Call && ins.Op0Kind is Iced.Intel.OpKind.NearBranch32 or Iced.Intel.OpKind.NearBranch64 && slowLookupVa == 0)
+                slowLookupVa = ins.NearBranchTarget;
+            if (ins.FlowControl == Iced.Intel.FlowControl.IndirectCall)
+                hasIndirectCall = true;
+        }
+        return hasIfaceCount && hasSlotArg && hasIndirectCall;
     }
 
     private static bool IsArrayElementAddress(X64Disassembler disasm, ulong va, int arrayLenOffset)

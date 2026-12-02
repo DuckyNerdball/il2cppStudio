@@ -73,10 +73,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 var disp = ArgumentLocations.PointerSize == 4 && ins.MemoryDisplacement64 > int.MaxValue
                     ? unchecked((int)ins.MemoryDisplacement32)
                     : (long)ins.MemoryDisplacement64;
-                var vtOff = sym.Registration.Ptr == 8
-                    ? (sym.Metadata.Version.Major >= 108 ? MemoryResolver.VTableOffset64V108 : MemoryResolver.VTableOffset64)
-                    : 0xB8;
-                var vtSize = sym.Registration.Ptr * 2;
+                var vtOff = emitter.Mem.VTableOffset;
+                var vtSize = emitter.Mem.VTableEntrySize;
                 if (disp >= vtOff && (disp - vtOff) % vtSize == 0)
                 {
                     var slot = (int)((disp - vtOff) / vtSize);
@@ -85,7 +83,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                     Report(DiagnosticCodes.UnresolvedVTableCall, $"vtable slot {slot} of {sym.Names.TypeDefName(td, true)} could not be resolved.", ins.IP);
                 }
             }
-            else if (baseExpr is MarkerExpr { Marker: MarkerKind.VTableEntry, Base: { } ifaceObj, Usage: { } u } ifaceEntry && (long)ins.MemoryDisplacement64 == 0)
+            else if (baseExpr is MarkerExpr { Marker: MarkerKind.VTableEntry, Base: { } ifaceObj, Usage: { Kind: Registration.MetadataUsageKind.MethodDef } u } ifaceEntry && (long)ins.MemoryDisplacement64 == 0)
             {
                 var td = ifaceEntry.Index;
                 var slot = u.Index;
@@ -96,6 +94,26 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 }
             }
             else Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through [{ins.MemoryBase}+0x{ins.MemoryDisplacement64:X}] (interface/delegate dispatch).", ins.IP);
+        }
+        else if (ins.Op0Kind == OpKind.Register && regs.Get(ins.Op0Register) is MarkerExpr { Marker: MarkerKind.VTableEntry, Base: { } regObj } vt)
+        {
+            if (vt.Usage is { Kind: Registration.MetadataUsageKind.MethodDef } iu)
+            {
+                var td = vt.Index;
+                var slot = iu.Index;
+                if ((uint)td < (uint)sym.Metadata.TypeDefinitions.Length)
+                {
+                    var def = sym.Metadata.TypeDefinitions[td];
+                    if ((uint)slot < def.MethodCount && emitter.Emit(ctx, def.MethodStart + slot, -1, regObj)) return false;
+                }
+            }
+            else
+            {
+                var td = vt.Usage is { Kind: Registration.MetadataUsageKind.TypeInfo } tu ? tu.Index : emitter.Mem.TypeDefOf(regObj.Type);
+                if (td >= 0 && VTableResolver.Resolve(sym.Metadata, td, vt.Index, sym.Registration, sym.Names) is { } t && emitter.Emit(ctx, t.MethodIndex, t.SpecIndex, regObj))
+                    return false;
+                Report(DiagnosticCodes.UnresolvedVTableCall, $"vtable slot {vt.Index} of {(td >= 0 ? sym.Names.TypeDefName(td, true) : regObj.Type?.FullName ?? "?")} could not be resolved.", ins.IP);
+            }
         }
         else if (ins.Op0Kind == OpKind.Memory && ins.IsIPRelativeMemoryOperand)
         {
@@ -109,6 +127,41 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
 
     private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested)
     {
+        if (ArgumentLocations.Abi == NativeAbi.Win32 && helperMap is not null
+            && helperMap.KindOf(target) is Runtime.RuntimeHelperKind.VirtSlotCall or Runtime.RuntimeHelperKind.IfaceSlotCall)
+        {
+            var hk = helperMap.KindOf(target);
+            if (ArgumentLocations.ReadHelperArg(regs, 0) is ConstExpr { Value: >= 0 and var slotLong })
+            {
+                var slot = (int)slotLong;
+                if (hk == Runtime.RuntimeHelperKind.VirtSlotCall)
+                {
+                    var obj = ArgumentLocations.ReadHelperArg(regs, 1);
+                    var td = emitter.Mem.TypeDefOf(obj.Type);
+                    if (td >= 0 && VTableResolver.Resolve(sym.Metadata, td, slot, sym.Registration, sym.Names) is { } vt)
+                    {
+                        regs.RspDelta -= 4;
+                        try { if (emitter.Emit(ctx, vt.MethodIndex, vt.SpecIndex, obj)) return false; }
+                        finally { regs.RspDelta += 4; }
+                    }
+                }
+                else
+                {
+                    var iface = ArgumentLocations.ReadHelperArg(regs, 1);
+                    var obj = ArgumentLocations.ReadHelperArg(regs, 2);
+                    if (iface is MarkerExpr { Marker: MarkerKind.TypeInfo } im && (uint)im.Index < (uint)sym.Metadata.TypeDefinitions.Length)
+                    {
+                        var def = sym.Metadata.TypeDefinitions[im.Index];
+                        if ((uint)slot < def.MethodCount)
+                        {
+                            regs.RspDelta -= 8;
+                            try { if (emitter.Emit(ctx, def.MethodStart + slot, -1, obj)) return false; }
+                            finally { regs.RspDelta += 8; }
+                        }
+                    }
+                }
+            }
+        }
         switch (helpers?.Emit(ctx, target, resultNullTested))
         {
             case Runtime.HelperOutcome.Handled: Elided++; return false;
@@ -128,7 +181,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 math.Emit(ctx);
                 ctx.IL.Add(CilOpCodes.Stloc, result);
                 regs.ClobberVolatiles(CallEmitter.Volatile);
-                regs.Set(Register.XMM0, new LocalExpr(result));
+                regs.Set(ArgumentLocations.Abi == NativeAbi.Win32 ? Register.ST0 : Register.XMM0, new LocalExpr(result));
                 return false;
             }
         }
@@ -150,7 +203,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         if (ArgumentLocations.TryReadHelperArg(regs, 1, out var a1) && a1 is MarkerExpr { Marker: MarkerKind.ElementClass })
         {
             Elided++;
-            var a0Keep = regs.Get(ArgumentLocations.IntArg(0));
+            var a0Keep = ArgumentLocations.ReadHelperArg(regs, 0);
             regs.ClobberVolatiles(CallEmitter.Volatile);
             regs.Set(Register.RAX, a0Keep);
             return false;

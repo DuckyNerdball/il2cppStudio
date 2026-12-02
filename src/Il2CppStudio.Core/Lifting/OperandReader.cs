@@ -162,6 +162,19 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
 
     public Expr? TryFieldAddress(Expr baseExpr, long disp) => mem.ResolveFieldAddress(baseExpr, disp);
 
+    public Expr? TryOffsetArrayElement(AddressExpr addr, long disp) => mem.TryOffsetArrayElement(addr, disp);
+
+    public Expr? TryArrayElementAddress(Expr arrExpr, Expr indexExpr, long disp)
+    {
+        if (arrExpr.Type is SzArrayTypeSignature arr
+            && mem.Load(arrExpr, indexExpr, 1, disp, mem.ValueSize(arr.BaseType)) is ArrayElementExpr elem)
+            return new AddressExpr(elem);
+        if (indexExpr.Type is SzArrayTypeSignature arrIdx
+            && mem.Load(indexExpr, arrExpr, 1, disp, mem.ValueSize(arrIdx.BaseType)) is ArrayElementExpr elemSwapped)
+            return new AddressExpr(elemSwapped);
+        return null;
+    }
+
     /// <summary>Runtime metadata global (string literal, TypeInfo, MethodInfo…) or a constant from read-only data.</summary>
     public Expr ReadGlobal(ulong va, MemorySize size)
     {

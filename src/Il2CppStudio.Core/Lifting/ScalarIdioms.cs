@@ -127,7 +127,7 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 var t = ins.Mnemonic is Mnemonic.Maxss or Mnemonic.Minss ? f.Single : f.Double;
                 var name = ins.Mnemonic is Mnemonic.Maxss or Mnemonic.Maxsd ? "Max" : "Min";
                 writer.Write(ctx, ins, new MathCallExpr(name, t, ops.Read(ins, 0), ops.Read(ins, 1))); return true;
-            case Mnemonic.Andps when ins.Op1Kind == OpKind.Memory && ins.IsIPRelativeMemoryOperand && reader.ReadU32(ins.IPRelativeMemoryAddress) == 0x7FFFFFFF:
+            case Mnemonic.Andps when TryStaticMemAddr(ins, out var absAddr) && reader.ReadU32(absAddr) == 0x7FFFFFFF:
             {
                 var src = ops.Read(ins, 0);
                 if (src is PackedFloatsExpr pf)
@@ -212,10 +212,27 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
         new FloatExpr(BitConverter.UInt32BitsToSingle(unchecked((uint)bits)), single: true),
         new FloatExpr(BitConverter.UInt32BitsToSingle(unchecked((uint)(bits >> 32))), single: true));
 
-    private bool IsFloatSignMask(in Instruction ins)
+    private bool TryStaticMemAddr(in Instruction ins, out ulong addr)
     {
         if (ins.Op1Kind == OpKind.Memory && ins.IsIPRelativeMemoryOperand && reader.IsMapped(ins.IPRelativeMemoryAddress))
-            return reader.ReadU32(ins.IPRelativeMemoryAddress) == 0x80000000u || reader.ReadU64(ins.IPRelativeMemoryAddress) == 0x80000000_00000000UL;
+        {
+            addr = ins.IPRelativeMemoryAddress;
+            return true;
+        }
+        if (ins.Op1Kind == OpKind.Memory && reader.PointerSize == 4 && ins.MemoryBase == Register.None
+            && ins.MemoryIndex == Register.None && ins.MemoryDisplacement32 != 0 && reader.IsMapped(ins.MemoryDisplacement32))
+        {
+            addr = ins.MemoryDisplacement32;
+            return true;
+        }
+        addr = 0;
+        return false;
+    }
+
+    private bool IsFloatSignMask(in Instruction ins)
+    {
+        if (TryStaticMemAddr(ins, out var addr))
+            return reader.ReadU32(addr) == 0x80000000u || reader.ReadU64(addr) == 0x80000000_00000000UL;
         if (ins.Op1Kind == OpKind.Register)
         {
             var e = regs.Get(ins.Op1Register);

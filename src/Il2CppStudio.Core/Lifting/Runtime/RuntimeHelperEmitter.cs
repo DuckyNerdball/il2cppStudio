@@ -39,6 +39,51 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.Set(Register.RAX, Expr.KindOf(elemArr.BaseType) == ValueKind.Struct ? new AddressExpr(elemExpr) : elemExpr);
                 return HelperOutcome.Handled;
             }
+            case RuntimeHelperKind.ArrayElementStore when ArgumentLocations.Abi == NativeAbi.Win32:
+            {
+                var arrExpr = regs.Get(Register.RCX);
+                var idxExpr = regs.GetSlot(regs.SlotKey(0));
+                var valExpr = regs.GetSlot(regs.SlotKey(4));
+                if (arrExpr.Type is SzArrayTypeSignature storeArr && idxExpr is not null && valExpr is not null)
+                {
+                    arrExpr.Emit(ctx);
+                    Expr.EmitAs(ctx, idxExpr, module.CorLibTypeFactory.Int32);
+                    Expr.EmitAs(ctx, valExpr, storeArr.BaseType);
+                    ctx.IL.Add(CilOpCodes.Stelem, storeArr.BaseType.ToTypeDefOrRef());
+                    regs.RspDelta -= 8;
+                    regs.ClobberVolatiles(CallEmitter.Volatile);
+                    return HelperOutcome.Handled;
+                }
+                Handled--;
+                return HelperOutcome.NotHandled;
+            }
+            case RuntimeHelperKind.MemZero:
+            {
+                var sz = ArgumentLocations.ReadHelperArg(regs, 2) is ConstExpr { Value: > 0 and var n } ? (int)n : 0;
+                if (rcx is StackAddrPlaceholder sp)
+                {
+                    if (sz > 0)
+                        for (var k = sp.Key; k < sp.Key + sz; k++) { regs.ClearSlot(k); slots?.Forget(k); }
+                    else
+                    {
+                        regs.ClearSlot(sp.Key);
+                        slots?.Forget(sp.Key);
+                    }
+                    if (slots is not null && slots.TryFind(sp.Key, out var existing, out var off) && off == 0 && Expr.KindOf(existing.VariableType) == ValueKind.Struct)
+                    {
+                        ctx.IL.Add(CilOpCodes.Ldloca, existing);
+                        ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(existing.VariableType));
+                    }
+                }
+                else if (rcx is AddressExpr { Target: LocalExpr le } && Expr.KindOf(le.Local.VariableType) == ValueKind.Struct)
+                {
+                    ctx.IL.Add(CilOpCodes.Ldloca, le.Local);
+                    ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(le.Local.VariableType));
+                }
+                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.Set(Register.RAX, rcx);
+                return HelperOutcome.Handled;
+            }
             case RuntimeHelperKind.ArrayElementCopy when rcx.Type is SzArrayTypeSignature copyArr && mem is not null && slots is not null:
             {
                 var idx = ArgumentLocations.ReadHelperArg(regs, 2);

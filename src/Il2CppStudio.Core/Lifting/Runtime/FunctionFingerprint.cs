@@ -31,6 +31,9 @@ public static class FunctionFingerprint
                     case OpKind.Memory when i.IsIPRelativeMemoryOperand:
                         sb.Append(i.MemorySize == MemorySize.UInt8 ? "Mflag" : $"M{i.IPRelativeMemoryAddress:X}");
                         break;
+                    case OpKind.Memory when i.MemoryBase == Register.None && i.MemoryIndex == Register.None && i.MemoryDisplacement32 != 0:
+                        sb.Append(i.MemorySize == MemorySize.UInt8 ? "Mflag" : $"M{i.MemoryDisplacement32:X}");
+                        break;
                     case OpKind.Memory:
                         sb.Append($"m{(int)i.MemoryBase},{(int)i.MemoryIndex},{i.MemoryIndexScale},{i.MemoryDisplacement64:X},{(int)i.MemorySize}");
                         break;

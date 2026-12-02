@@ -26,7 +26,8 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
         switch (m)
         {
             case Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movapd
-                or Mnemonic.Movupd or Mnemonic.Movdqa or Mnemonic.Movdqu or Mnemonic.Movq or Mnemonic.Movd:
+                or Mnemonic.Movupd or Mnemonic.Movdqa or Mnemonic.Movdqu or Mnemonic.Movq or Mnemonic.Movd
+                or Mnemonic.Movlpd or Mnemonic.Movhpd:
                 Write(ctx, ins, MoveTyping.Retype(ins, ops.Read(ins, 1))); return true;
             case Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd:
             {
@@ -76,27 +77,72 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             case Mnemonic.Cvtsi2sd or Mnemonic.Cvtss2sd: Write(ctx, ins, new ConvExpr(ops.Read(ins, 1), f.Double)); return true;
             case Mnemonic.Cvttss2si or Mnemonic.Cvttsd2si or Mnemonic.Cvtss2si or Mnemonic.Cvtsd2si:
                 Write(ctx, ins, new ConvExpr(ops.Read(ins, 1), ins.Op0Register.IsGPR64() ? f.Int64 : f.Int32)); return true;
-            case Mnemonic.Fld: regs.Set(Register.XMM0, ops.Read(ins, 0)); return true;
-            case Mnemonic.Fldz: regs.Set(Register.XMM0, new FloatExpr(0, true)); return true;
-            case Mnemonic.Fld1: regs.Set(Register.XMM0, new FloatExpr(1, true)); return true;
+            case Mnemonic.Fld: PushX87(ops.Read(ins, 0)); return true;
+            case Mnemonic.Fldz: PushX87(new FloatExpr(0, true)); return true;
+            case Mnemonic.Fld1: PushX87(new FloatExpr(1, true)); return true;
+            case Mnemonic.Fstp when ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.ST0:
+                PopX87(); return true;
             case Mnemonic.Fstp or Mnemonic.Fst when ins.Op0Kind == OpKind.Memory:
-                writer.Write(ctx, ins, regs.Get(Register.XMM0)); return true;
+                writer.Write(ctx, ins, regs.Get(Register.ST0));
+                if (m == Mnemonic.Fstp) PopX87();
+                return true;
             case Mnemonic.Fchs:
-                regs.Set(Register.XMM0, new UnaryExpr(CilOpCodes.Neg, regs.Get(Register.XMM0))); return true;
-            case Mnemonic.Fadd or Mnemonic.Faddp or Mnemonic.Fiadd when X87Op(ins) is var fi and >= 0:
-                regs.Set(Register.XMM0, new BinaryExpr(CilOpCodes.Add, regs.Get(Register.XMM0), ops.Read(ins, fi), ValueKind.R4)); return true;
-            case Mnemonic.Fsub or Mnemonic.Fsubp or Mnemonic.Fisub when X87Op(ins) is var fi and >= 0:
-                regs.Set(Register.XMM0, new BinaryExpr(CilOpCodes.Sub, regs.Get(Register.XMM0), ops.Read(ins, fi), ValueKind.R4)); return true;
-            case Mnemonic.Fsubr or Mnemonic.Fsubrp or Mnemonic.Fisubr when X87Op(ins) is var fi and >= 0:
-                regs.Set(Register.XMM0, new BinaryExpr(CilOpCodes.Sub, ops.Read(ins, fi), regs.Get(Register.XMM0), ValueKind.R4)); return true;
-            case Mnemonic.Fmul or Mnemonic.Fmulp or Mnemonic.Fimul when X87Op(ins) is var fi and >= 0:
-                regs.Set(Register.XMM0, new BinaryExpr(CilOpCodes.Mul, regs.Get(Register.XMM0), ops.Read(ins, fi), ValueKind.R4)); return true;
-            case Mnemonic.Fdiv or Mnemonic.Fdivp or Mnemonic.Fidiv when X87Op(ins) is var fi and >= 0:
-                regs.Set(Register.XMM0, new BinaryExpr(CilOpCodes.Div, regs.Get(Register.XMM0), ops.Read(ins, fi), ValueKind.R4)); return true;
-            case Mnemonic.Fdivr or Mnemonic.Fdivrp or Mnemonic.Fidivr when X87Op(ins) is var fi and >= 0:
-                regs.Set(Register.XMM0, new BinaryExpr(CilOpCodes.Div, ops.Read(ins, fi), regs.Get(Register.XMM0), ValueKind.R4)); return true;
+                regs.Set(Register.ST0, new UnaryExpr(CilOpCodes.Neg, regs.Get(Register.ST0))); return true;
+            case Mnemonic.Fadd or Mnemonic.Faddp or Mnemonic.Fiadd:
+                return X87BinOp(ins, CilOpCodes.Add, reverse: false, pop: m == Mnemonic.Faddp);
+            case Mnemonic.Fsub or Mnemonic.Fsubp or Mnemonic.Fisub:
+                return X87BinOp(ins, CilOpCodes.Sub, reverse: false, pop: m == Mnemonic.Fsubp);
+            case Mnemonic.Fsubr or Mnemonic.Fsubrp or Mnemonic.Fisubr:
+                return X87BinOp(ins, CilOpCodes.Sub, reverse: true, pop: m == Mnemonic.Fsubrp);
+            case Mnemonic.Fmul or Mnemonic.Fmulp or Mnemonic.Fimul:
+                return X87BinOp(ins, CilOpCodes.Mul, reverse: false, pop: m == Mnemonic.Fmulp);
+            case Mnemonic.Fdiv or Mnemonic.Fdivp or Mnemonic.Fidiv:
+                return X87BinOp(ins, CilOpCodes.Div, reverse: false, pop: m == Mnemonic.Fdivp);
+            case Mnemonic.Fdivr or Mnemonic.Fdivrp or Mnemonic.Fidivr:
+                return X87BinOp(ins, CilOpCodes.Div, reverse: true, pop: m == Mnemonic.Fdivrp);
             default: return false;
         }
+    }
+
+    internal void PushX87(Expr value)
+    {
+        if (regs.TryGet(Register.ST0, out var cur)) regs.Set(Register.ST1, cur);
+        regs.Set(Register.ST0, value);
+    }
+
+    internal void PopX87()
+    {
+        if (regs.TryGet(Register.ST1, out var st1))
+        {
+            regs.Set(Register.ST0, st1);
+            regs.Clobber(Register.ST1);
+        }
+        else
+        {
+            regs.Clobber(Register.ST0);
+        }
+    }
+
+    private bool X87BinOp(in Instruction ins, CilOpCode op, bool reverse, bool pop)
+    {
+        if (ins.OpCount == 2 && ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.ST1 && ins.Op1Register == Register.ST0)
+        {
+            var st1 = regs.Get(Register.ST1);
+            var st0 = regs.Get(Register.ST0);
+            var kind = st1.Kind == ValueKind.R8 || st0.Kind == ValueKind.R8 ? ValueKind.R8 : ValueKind.R4;
+            var res = new BinaryExpr(op, reverse ? st0 : st1, reverse ? st1 : st0, kind);
+            PopX87();
+            regs.Set(Register.ST0, res);
+            return true;
+        }
+        var fi = X87Op(ins);
+        if (fi < 0) return false;
+        var rhs = ops.Read(ins, fi);
+        var cur = regs.Get(Register.ST0);
+        var vk = cur.Kind == ValueKind.R8 || rhs.Kind == ValueKind.R8 || ins.MemorySize == MemorySize.Float64 ? ValueKind.R8 : ValueKind.R4;
+        regs.Set(Register.ST0, new BinaryExpr(op, reverse ? rhs : cur, reverse ? cur : rhs, vk));
+        if (pop) PopX87();
+        return true;
     }
 
     private static int X87Op(in Instruction ins) =>
@@ -114,7 +160,12 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             {
                 var pushed = ArgumentLocations.Abi == NativeAbi.Win32 ? ops.Read(ins, 0) : null;
                 regs.RspDelta += ArgumentLocations.PointerSize;
-                if (pushed is not null) regs.SetSlot(regs.SlotKey(0), pushed);
+                if (pushed is not null)
+                {
+                    var key = regs.SlotKey(0);
+                    writer.ForgetSlot(key);
+                    regs.SetSlot(key, pushed);
+                }
                 return true;
             }
             case Mnemonic.Pop:
@@ -153,10 +204,24 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             Write(ctx, ins, LastResult = pi.Hi);
             return true;
         }
-        if (op == CilOpCodes.Add && right is ConstExpr { Value: > 0 and var disp } && ops.TryFieldAddress(left, disp) is { } addr)
+        if (op == CilOpCodes.Add && right is ConstExpr { Value: > 0 and var disp })
         {
-            Write(ctx, ins, LastResult = addr);
-            return true;
+            if (ops.TryFieldAddress(left, disp) is { } addr)
+            {
+                Write(ctx, ins, LastResult = addr);
+                return true;
+            }
+            if (left is AddressExpr ae && ops.TryOffsetArrayElement(ae, disp) is { } rebased)
+            {
+                Write(ctx, ins, LastResult = rebased);
+                return true;
+            }
+            if (left is BinaryExpr { Op.Code: CilCode.Add, Left: var arrL, Right: var idxR }
+                && ops.TryArrayElementAddress(arrL, idxR, disp) is { } arrAddr)
+            {
+                Write(ctx, ins, LastResult = arrAddr);
+                return true;
+            }
         }
         Write(ctx, ins, LastResult = new BinaryExpr(op, left, right, IntKind(ins)));
         return true;
