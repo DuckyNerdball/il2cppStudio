@@ -14,7 +14,7 @@ The tool itself is vibe-coded (and I admit it!), so it won't always output textb
 - **On-Device Android Game Decompilation:** On Android, use **File → Open Installed App…** to scan installed Unity IL2CPP games and load both `global-metadata.dat` and `libil2cpp.so` directly from Split APKs (App Bundles) and `NativeLibraryDir`—no root and no external APK extractor required.
 - **Bring Your Own Keys (Nintendo Switch):** Il2CppStudio **never** bundles copyrighted console keys or bypasses DRM. When loading a Nintendo Switch `.nsp`, you must provide your own `prod.keys` file (dumped from your own console) via the GUI prompt or the CLI `--keyset` flag.
 - **Runs Natively Everywhere:** Built on .NET 11 and Avalonia UI, Il2CppStudio runs natively on **Windows (`x64`/`arm64`)**, **Linux (`x64`/`arm64`)**, **macOS (`x64`/`arm64`)**, and **Android (`arm64-v8a`, Android 7.0 / API 24+)**.
-- **First-Class CLI for AI Agents & Automation:** Alongside the GUI, Il2CppStudio ships with a dedicated CLI (`Il2CppStudio.Cli`). This makes it easy for **AI coding agents**, CI pipelines, and reverse-engineering scripts to load builds, inspect metadata/types, dump specific methods, and export full C# projects headlessly.
+- **First-Class CLI & MCP Server for AI Agents:** Alongside the GUI, Il2CppStudio ships with a dedicated CLI and built-in stdio MCP server (`Il2CppStudio.Cli`). AI coding agents, CI pipelines, and reverse-engineering scripts can load builds, inspect metadata/types, decompile or disassemble specific methods, and export full C# projects headlessly.
 
 ```bash
 # Example: Headless CLI usage (great for AI agents & scripting)
@@ -25,6 +25,7 @@ il2cppstudio load "path/to/game.pkg" --passcode "0000000000000000000000000000000
 
 ## What's New in v2.4.0
 
+- **Win32 (`x86`) Decompilation Parity:** Full MSVC `__dtol3` & x87/SSE CRT math ABI lifting (`sin`, `sqrt`, `atan2`, `floor`, `ceil`), per-block stack-slot snapshots with typed join-block phi reconciliation (preserving tail-merged branch constants, coroutine state machines, and mutable `out` structs), x87 status-flag masking, and 4-float stack/XMM struct packing (`Quaternion` / `Vector3`)—achieving **0 error-log entries** across Unity 6000.3 Win32, Win64, and Unity 2022 targets.
 - **Decompilation Fidelity:** Generic-definition body recovery via donor instantiation borrowing & per-module RGCTX lifting (e.g. `Singleton<T>`), x64 packed-single SSE (`addps`/`subps`/`mulps`/`shufps`), `sbb`, x64/ARM64 jump tables, `il2cpp_value_box` CIL `box` lifting, ICF property-setter recovery, CRT math (`sinf`/`modf`), generic struct enumerators, coroutine tail-return reconstruction, Unity 6000.5 (`v104`–`v107`) & 6000.6 (`v108`) metadata support, iOS `.ipa` `Data/` & metadata-only enum fixes, and default `private` visibility preservation.
 - **UI & Android 17:** Upgraded to **Avalonia `12.2.0`** and **AvaloniaEdit `12.0.0`** (`0` vulnerable NuGet packages via Central Package Management), added the built-in **Debug & Performance Monitor** (`F12` / `View → Debug & Perf Monitor`), and hardened Android 17 support (16 KB ELF alignment, full-screen tablet viewport, cold-launch rendering, trim-safe JSON).
 - **Performance:** Zero-copy `PEReader`, cached `DecompilerTypeSystem`, per-assembly pre-lifting, and 128-entry LRU render cache (~2.46× faster navigation, ~50% lower GC churn).
@@ -33,7 +34,7 @@ il2cppstudio load "path/to/game.pkg" --passcode "0000000000000000000000000000000
 
 | Area | Status | Details |
 | :--- | :--- | :--- |
-| **Windows (`x64` / `x86` / `arm64`) & Linux (`x64`)** | Working | Fast metadata loading, native-to-C# lifting (including Windows ARM64 PE), and 0-error `Assembly-CSharp` compilation across Unity 5.3 through Unity 6000.6. |
+| **Windows (`x64` / `x86` / `arm64`) & Linux (`x64`)** | Working | Fast metadata loading, native-to-C# lifting (including Win32 `x86` cdecl/x87/SSE and Windows ARM64 PE), and 0-error `Assembly-CSharp` compilation across Unity 5.3 through Unity 6000.6. |
 | **Android (`.apk` / `.xapk` / Installed Apps)** | Working | Zero-copy archive streaming, Split-APK bundle support, on-device installed-app picker, pure-C# ARMv7/Thumb-2 & ARM64 lifting on all 7 host platforms, and 0-error `Assembly-CSharp` compilation. |
 | **WebGL (`.wasm` & Legacy `asm.js`)** | Working | Supports modern `.wasm` + `unitywebdata` (`Brotli`/`Gzip`) **and** legacy Unity 5.3–5.5 `asm.js` (`*.jsgz`, `*.js.memgz`, `*.datagz`) with full type recovery and `AsmJsLifter` method-body decompilation. |
 | **PlayStation 4 (`.pkg` & `.prx`)** | Working | Native C# `.pkg`/PFS extraction, FSELF-to-ELF64 unpacking (`Il2CppUserAssemblies.prx`), Orbis relocations, SysV AMD64 lifting, and 0-error `Assembly-CSharp` compilation. |
@@ -71,7 +72,7 @@ Everything in Il2CppStudio is kept **100% MIT-licensed** (zero GPL/AGPL dependen
 
 - **Runtime:** `.NET 11 SDK` (`net11.0`, C# 15).
 - **Android Builds (Optional):** `.NET Android` workload (`dotnet workload install android`), Android SDK, and JDK 21+ (auto-detected from `ANDROID_HOME` / Android Studio).
-- **IDE / Editor:** Visual Studio 2026, VS Code, or JetBrains Rider.
+- **IDE / Editor:** Visual Studio 2026, VS Code, Antigravity IDE, or JetBrains Rider.
 - **Local Reference Assets (Optional):** Il2CppStudio can leverage local Unity Hub editor installations (`C:\Program Files\Unity\Hub\Editor`) to reference runtime headers (`libil2cpp`) for specialized builds.
 
 ## Building from Source
@@ -115,7 +116,7 @@ il2cppstudio --mcp
 il2cppstudio mcp
 ```
 
-Example MCP client configuration (`claude_desktop_config.json` / `.mcp.json`):
+Example MCP client configuration (Claude Desktop `claude_desktop_config.json`, `.mcp.json`, or Antigravity IDE `~/.gemini/config/mcp_config.json`—use the full path to `Il2CppStudio.Cli.exe` if `il2cppstudio` is not on your `PATH`):
 
 ```json
 {
@@ -132,7 +133,7 @@ Exposed tools: `load_workspace`, `list_assemblies`, `search_types`, `search_meth
 
 ## Testing & Validation
 
-Il2CppStudio includes an automated 171-test unit and cross-platform integration suite (`tests/Il2CppStudio.Tests`) guarding against regressions across Windows (`x64`/`x86`/`arm64`), Linux, Android (`arm64-v8a`/`armeabi-v7a`/Split APKs), WebGL (`.wasm`/`asm.js`), PS4, Switch, iOS/Mach-O, and Unity `5.3` through `6000.6`.
+Il2CppStudio includes an automated 190+ test unit and cross-platform integration suite (`tests/Il2CppStudio.Tests`) guarding against regressions across Windows (`x64`/`x86`/`arm64`), Linux, Android (`arm64-v8a`/`armeabi-v7a`/Split APKs), WebGL (`.wasm`/`asm.js`), PS4, Switch, iOS/Mach-O, and Unity `5.3` through `6000.6`.
 
 ```bash
 dotnet test -c Release
