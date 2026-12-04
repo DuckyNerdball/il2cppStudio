@@ -1,114 +1,95 @@
 # Il2CppStudio
 
-Il2CppStudio is a high-performance, 100% MIT-licensed, pure-C# decompiler and binary analysis tool built specifically for Unity IL2CPP games. Designed to eliminate the need for 4,000 different programs and Python scripts just to decompile something, its goal is to take you from a game binary or console archive straight to readable, compilable C# code. I'd be happy if you'd tell me any bugs or errors you come across so I can fix them.
+**Il2CppStudio** is a fast, 100% MIT-licensed, pure-C# decompiler and binary analysis suite built specifically for **Unity IL2CPP** games.
 
-The tool itself is vibe-coded (and I admit it!), so it won't always output textbook-perfect C# on every edge case yet, but it already compiles massive commercial `Assembly-CSharp` projects with zero errors and operates at blazing speeds.
+When a Unity game is built with the IL2CPP backend, its C# scripts are compiled into native machine code (`GameAssembly.dll`, `libil2cpp.so`, `.wasm`, or console binaries) and the original managed DLLs are stripped away—meaning standard .NET decompilers like ILSpy or dnSpy can no longer read the game logic. **Il2CppStudio reverses that pipeline in one tool:** drop in a game folder or console archive, and it unpacks the binary, parses `global-metadata.dat`, lifts native instructions back into CIL, and decompiles them straight into readable, compilable C#.
+
+Designed to replace juggling 4,000 different unpackers, dumpers, and Python scripts, Il2CppStudio is vibe-coded (and I admit it!), so it won't output textbook-perfect C# on every single edge case yet—but it already compiles massive commercial `Assembly-CSharp` projects with zero errors at high speed. If you run into bugs or broken output, please open an issue so I can fix them.
 
 > [!TIP]
 > **Looking to build IL2CPP mods?** Check out my companion tool, **[EasyModMaker](https://github.com/ningengit/EasyModMaker)**, to go from decompiled C# in Il2CppStudio straight to working Unity IL2CPP mods.
 
+---
+
+## What Is It For?
+
+- **Game Modding & Compatibility Research:** Inspect classes, field offsets, method RVAs, string literals, and reconstructed C# logic to build hooks, patches, and mods.
+- **Recovering Lost Source Code:** Reconstruct C# projects from your own compiled Unity IL2CPP builds when original source files are lost.
+- **Debugging, Porting & Preservation:** Analyze how Unity builds behave across PC, mobile, WebGL, and console targets without switching tools per platform.
+- **AI-Assisted Reverse Engineering:** Run Il2CppStudio headlessly via CLI or its built-in **MCP server** so AI coding agents can search types, inspect metadata, and decompile or disassemble methods directly.
+
+---
+
+## Quick Start
+
+- **Desktop & Android GUI:** Launch Il2CppStudio, then drag and drop a game folder or archive (`.apk`, `.xapk`, `.ipa`, `.nsp`, `.pkg`, WebGL, etc.) onto the window—or use **File → Load File** (on Android, use **File → Open Installed App…**).
+- **Headless CLI:**
+  ```bash
+  # Export decompiled C# from a game folder or archive
+  il2cppstudio load "path/to/game" --export "path/to/output"
+  il2cppstudio load "path/to/game.nsp" --keyset "path/to/prod.keys" --export "path/to/output"
+  il2cppstudio load "path/to/game.pkg" --passcode "00000000000000000000000000000000"
+  ```
+- **MCP Server (AI Agents):**
+  ```bash
+  il2cppstudio --mcp
+  ```
+
+---
+
 ## Why Il2CppStudio?
 
 - **100% Pure C# Core (Zero Native Dependencies):** All 6 lifters (`x86`, `x64`, `ARMv7/Thumb-2`, `ARM64`, `Wasm32`, and `asm.js`), archive extractors, and the mobile syntax highlighter are written in pure managed C#. No `capstone.dll`, no `libonigwrap.so`, and no platform-specific native headaches—compile once, run anywhere.
-- **All-in-One Archive & Console Loading:** You do **not** need external tools like `nstool`, `pkgextract`, `WDU`, or `Il2CppDumper` separately. Just drag and drop a game file/folder onto the window, use **File → Load File**, or use the CLI to open `.apk`, `.xapk`, `.ipa`, PS4 `.pkg`/`.prx`, Nintendo Switch `.nsp`/`main`, or WebGL (`.wasm` / `asm.js`) builds directly.
-- **On-Device Android Game Decompilation:** On Android, use **File → Open Installed App…** to scan installed Unity IL2CPP games and load both `global-metadata.dat` and `libil2cpp.so` directly from Split APKs (App Bundles) and `NativeLibraryDir`—no root and no external APK extractor required.
-- **Bring Your Own Keys (Nintendo Switch):** Il2CppStudio **never** bundles copyrighted console keys or bypasses DRM. When loading a Nintendo Switch `.nsp`, you must provide your own `prod.keys` file (dumped from your own console) via the GUI prompt or the CLI `--keyset` flag.
-- **Runs Natively Everywhere:** Built on .NET 11 and Avalonia UI, Il2CppStudio runs natively on **Windows (`x64`/`arm64`)**, **Linux (`x64`/`arm64`)**, **macOS (`x64`/`arm64`)**, and **Android (`arm64-v8a`, Android 7.0 / API 24+)**.
-- **First-Class CLI & MCP Server for AI Agents:** Alongside the GUI, Il2CppStudio ships with a dedicated CLI and built-in stdio MCP server (`Il2CppStudio.Cli`). AI coding agents, CI pipelines, and reverse-engineering scripts can load builds, inspect metadata/types, decompile or disassemble specific methods, and export full C# projects headlessly.
+- **All-in-One Archive & Console Loading:** No need for separate tools like `nstool`, `pkgextract`, `WDU`, or `Il2CppDumper`. Open Windows/Linux folders, `.apk`, `.xapk`, `.ipa`, PS4 `.pkg`/`.prx`, Nintendo Switch `.nsp`/`main`, or WebGL (`.wasm` / `asm.js`) builds directly.
+- **On-Device Android Decompilation:** On Android, **File → Open Installed App…** scans installed Unity IL2CPP games and loads `global-metadata.dat` and `libil2cpp.so` straight from Split APKs (App Bundles) and `NativeLibraryDir`—no root and no external APK extractor required.
+- **Bring Your Own Keys (Nintendo Switch):** Il2CppStudio **never** bundles copyrighted console keys or bypasses DRM. Loading a Switch `.nsp` requires your own `prod.keys` file (dumped from your own console) via the GUI prompt or the CLI `--keyset` flag.
+- **Runs Natively Everywhere:** Built on .NET 11 and Avalonia UI, running natively on **Windows (`x64`/`arm64`)**, **Linux (`x64`/`arm64`)**, **macOS (`x64`/`arm64`)**, and **Android (`arm64-v8a`, Android 7.0 / API 24+)**.
 
-```bash
-# Example: Headless CLI usage (great for AI agents & scripting)
-il2cppstudio load "path/to/game" --export "path/to/output"
-il2cppstudio load "path/to/game.nsp" --keyset "path/to/prod.keys" --export "path/to/output"
-il2cppstudio load "path/to/game.pkg" --passcode "00000000000000000000000000000000"
-```
+---
+
+## Supported Targets & Current Status
+
+| Target / Area | Status | Details |
+| :--- | :--- | :--- |
+| **Windows (`x64` / `x86` / `arm64`) & Linux (`x64`)** | Supported | Fast metadata loading, native-to-C# lifting (including Win32 `x86` cdecl/x87/SSE and Windows ARM64 PE), and 0-error `Assembly-CSharp` compilation across Unity 5.3–6000.6. |
+| **Android (`.apk` / `.xapk` / Split APKs / Installed Apps)** | Supported | Zero-copy archive streaming, Split-APK bundle support, on-device installed-app picker, pure-C# ARMv7/Thumb-2 & ARM64 lifting on all 7 host platforms, and 0-error `Assembly-CSharp` compilation. |
+| **WebGL (`.wasm` & Legacy `asm.js`)** | Supported | Modern `.wasm` + `unitywebdata` (`Brotli`/`Gzip`) **and** legacy Unity 5.3–5.5 `asm.js` (`*.jsgz`, `*.js.memgz`, `*.datagz`) with full type recovery and `AsmJsLifter` method-body decompilation. |
+| **PlayStation 4 (`.pkg` & `.prx`)** | Supported | Native C# `.pkg`/PFS extraction, FSELF-to-ELF64 unpacking (`Il2CppUserAssemblies.prx`), Orbis relocations, SysV AMD64 lifting, and 0-error `Assembly-CSharp` compilation. |
+| **Nintendo Switch (`main` NSO & `.nsp`)** | Supported | Commercial Switch `Assembly-CSharp` builds (67,000+ methods) compile with **0 errors**, with direct `.nsp` loading via user-supplied `prod.keys` (`title.keys` + embedded `.tik` fallback). |
+| **iOS (`.ipa`) & macOS (`.app` / Mach-O)** | Experimental | Mach-O64 (`arm64`/`x86_64`, Universal/Fat, chained fixups) and zero-copy `.ipa` loading work on test samples; needs more testing against custom-compiled Apple builds before full release. |
+| **Metadata Versions** | v16 – v108 | Full support from **Unity 5.3 (`v16`)** through **Unity 6000.3 (`v39`)** and **Unity 6000.6 (`v108`)** (including `Il2CppSectionMetadata`, compact serialized indices, and metadata-embedded generic/RGCTX tables). |
+| **Performance & UI** | Active / Polishing | Zero-copy memory-mapped archive slicing for `Stored` `.apk`/`.xapk`/`.ipa`/`.data` entries (with `*-resources.dat` parity). Cold `--export-all --substitute-bcl` runs finish in ~38s (~10.5s warm via Brotli `.dcache`). Includes GUI drag-and-drop, debounced/virtualized search, and a pure-C# VS Code Dark+ syntax highlighter for Android & IL views. |
+
+---
 
 ## What's New in v2.4.0
 
 - **Win32 (`x86`) Decompilation Parity:** Full MSVC `__dtol3` & x87/SSE CRT math ABI lifting (`sin`, `sqrt`, `atan2`, `floor`, `ceil`), per-block stack-slot snapshots with typed join-block phi reconciliation (preserving tail-merged branch constants, coroutine state machines, and mutable `out` structs), x87 status-flag masking, and 4-float stack/XMM struct packing (`Quaternion` / `Vector3`)—achieving **0 error-log entries** across Unity 6000.3 Win32, Win64, and Unity 2022 targets.
 - **Decompilation Fidelity:** Generic-definition body recovery via donor instantiation borrowing & per-module RGCTX lifting (e.g. `Singleton<T>`), x64 packed-single SSE (`addps`/`subps`/`mulps`/`shufps`), `sbb`, x64/ARM64 jump tables, `il2cpp_value_box` CIL `box` lifting, ICF property-setter recovery, CRT math (`sinf`/`modf`), generic struct enumerators, coroutine tail-return reconstruction, Unity 6000.5 (`v104`–`v107`) & 6000.6 (`v108`) metadata support, iOS `.ipa` `Data/` & metadata-only enum fixes, and default `private` visibility preservation.
 - **UI & Android 17:** Upgraded to **Avalonia `12.2.0`** and **AvaloniaEdit `12.0.0`** (`0` vulnerable NuGet packages via Central Package Management), added the built-in **Debug & Performance Monitor** (`F12` / `View → Debug & Perf Monitor`), and hardened Android 17 support (16 KB ELF alignment, full-screen tablet viewport, cold-launch rendering, trim-safe JSON).
-- **Performance:** Zero-copy `PEReader`, cached `DecompilerTypeSystem`, per-assembly pre-lifting, and 128-entry LRU render cache (~2.46× faster navigation, ~50% lower GC churn).
+- **Performance:** Zero-copy `PEReader`, cached `DecompilerTypeSystem`, per-assembly pre-lifting, and a 128-entry LRU render cache (~2.46× faster navigation, ~50% lower GC churn).
 
-## Current State of the Project
+---
 
-| Area | Status | Details |
-| :--- | :--- | :--- |
-| **Windows (`x64` / `x86` / `arm64`) & Linux (`x64`)** | Working | Fast metadata loading, native-to-C# lifting (including Win32 `x86` cdecl/x87/SSE and Windows ARM64 PE), and 0-error `Assembly-CSharp` compilation across Unity 5.3 through Unity 6000.6. |
-| **Android (`.apk` / `.xapk` / Installed Apps)** | Working | Zero-copy archive streaming, Split-APK bundle support, on-device installed-app picker, pure-C# ARMv7/Thumb-2 & ARM64 lifting on all 7 host platforms, and 0-error `Assembly-CSharp` compilation. |
-| **WebGL (`.wasm` & Legacy `asm.js`)** | Working | Supports modern `.wasm` + `unitywebdata` (`Brotli`/`Gzip`) **and** legacy Unity 5.3–5.5 `asm.js` (`*.jsgz`, `*.js.memgz`, `*.datagz`) with full type recovery and `AsmJsLifter` method-body decompilation. |
-| **PlayStation 4 (`.pkg` & `.prx`)** | Working | Native C# `.pkg`/PFS extraction, FSELF-to-ELF64 unpacking (`Il2CppUserAssemblies.prx`), Orbis relocations, SysV AMD64 lifting, and 0-error `Assembly-CSharp` compilation. |
-| **Nintendo Switch (`main` NSO & `.nsp`)** | Working | Commercial Switch `Assembly-CSharp` builds (67,000+ methods) compile with **0 errors**, with direct `.nsp` loading via user-supplied `prod.keys` (`title.keys` + embedded `.tik` fallback). |
-| **iOS (`.ipa`) & macOS (`.app` / Mach-O)** | Experimental | Mach-O64 (`arm64`/`x86_64`, Universal/Fat, chained fixups) and zero-copy `.ipa` loading work on test samples; needs further testing against custom-compiled Apple builds before full release. |
-| **Performance & UI** | Working / Polishing | Zero-copy memory-mapped archive slicing for `Stored` `.apk`/`.xapk`/`.ipa`/`.data` entries (with `*-resources.dat` parity). Cold `--export-all --substitute-bcl` runs finish in ~38s (~10.5s warm via Brotli `.dcache`). Includes GUI drag-and-drop, fast debounced/virtualized search, and a pure-C# VS Code Dark+ syntax highlighter for Android & IL views. |
-| **Metadata Versions** | v16 – v108 | Full support from **Unity 5.3 (`v16`)** through **Unity 6000.3 (`v39`)** and **Unity 6000.6 (`v108`)** (including `Il2CppSectionMetadata`, compact serialized indices, and metadata-embedded generic/RGCTX tables). |
+## Scope, Limitations & Responsible Use
 
-## Supported Game Targets
+### Scope & Limitations
+Reconstructed C# output is **not the original source code**. IL2CPP compilation and native optimization discard or transform local variable names, comments, formatting, file layout, and some high-level C# constructs. Because of this:
 
-- **Supported:** Windows (`x64`/`x86`/`arm64`), Linux (`x64`), Android (`arm64-v8a`/`armeabi-v7a`, `.apk`/`.xapk`/Split APKs), WebGL (`.wasm` & `asm.js`), PlayStation 4 (`.pkg`/`.prx`), and Nintendo Switch (`main` NSO / `.nsp`).
-- **Experimental (needs further testing):** iOS (`.ipa`) and macOS (`.app`).
+- Decompiled C# can differ in structure from the original code, and complex methods or edge cases may still require manual inspection.
+- Clean compilation proves syntactic and type validity, not byte-for-byte equivalence or identical runtime behavior in every edge case.
+- Platform and format coverage varies by target (see **Supported Targets & Current Status** above); experimental targets may not work on every build. Reproducible bug reports from builds you are authorized to share are always welcome.
 
-## Companion Tools
+### Responsible Use
+Il2CppStudio is a general-purpose Unity IL2CPP analysis and C# reconstruction tool intended for legitimate workflows such as recovering your own lost source code, modding and compatibility research, debugging, software preservation, porting, and education.
 
-- **[EasyModMaker](https://github.com/ningengit/EasyModMaker)** — A companion modding tool for Unity IL2CPP games. Use Il2CppStudio to inspect types, fields, and decompiled C# code, then use EasyModMaker to build and apply your IL2CPP mods without the usual boilerplate.
+Using Il2CppStudio does not grant ownership of analyzed software or permission to redistribute, commercially exploit, or reproduce someone else's intellectual property. You are solely responsible for complying with applicable laws, licenses, copyrights, and terms of use—do not use this tool for unauthorized redistribution, plagiarism, impersonation, or infringement.
 
-## Repositories & Reference Material
-
-Everything in Il2CppStudio is kept **100% MIT-licensed** (zero GPL/AGPL dependencies). The following permissive open-source projects are used via NuGet or were studied as structural references:
-
-- **ICSharpCode.Decompiler (ILSpy)** — Powers the C# AST reconstruction and custom decompilation transform pipeline.
-- **AsmResolver** — PE/metadata token resolution and stub assembly generation.
-- **Iced** — High-performance x86/x64 disassembly and instruction decoding engine.
-- **AsmArm64** — Pure-C# ARM64 disassembly engine (consumed via NuGet).
-- **WasmDisassembler (Cpp2IL)** — Pure-C# WebAssembly disassembler and structural reference for Mach-O chained fixups, IR design, calling-convention profiles, and IL2CPP metadata inspection.
-- **Il2CppDumper** — Foundational structural reference for binary formats (ELF, PE, Mach-O, NSO, WebAssembly), metadata pointers, and version-specific struct layouts across metadata `v16–v31+`.
-- **orbis (`orbis-pkg` / `orbis-pfs`) & ps4-pkg-extractor** — MIT/Apache-2.0 and Unlicense references for native C# PlayStation 4 `.pkg` and PFS extraction.
-- **PS5-SELF-TO-ELF** — MIT reference for stripping PlayStation FSELF wrappers back into standard ELF64 binaries.
-- **nstool & Ghidra-Switch-Loader** — MIT/ISC references for Nintendo Switch `.nsp`/NCA/NSO container parsing.
-- **uwdtool, WDU & Web Global Metadata Parser** — Reference logic for unpacking Unity WebGL `unitywebdata` containers and `global-metadata.dat`.
-- **Avalonia UI (`Avalonia` / `Avalonia.Android`)** — Cross-platform XAML-based .NET UI framework powering the desktop and Android interfaces.
-
-## Getting Started & Prerequisites
-
-- **Runtime:** `.NET 11 SDK` (`net11.0`, C# 15).
-- **Android Builds (Optional):** `.NET Android` workload (`dotnet workload install android`), Android SDK, and JDK 21+ (auto-detected from `ANDROID_HOME` / Android Studio).
-- **IDE / Editor:** Visual Studio 2026, VS Code, Antigravity IDE, or JetBrains Rider.
-- **Local Reference Assets (Optional):** Il2CppStudio can leverage local Unity Hub editor installations (`C:\Program Files\Unity\Hub\Editor`) to reference runtime headers (`libil2cpp`) for specialized builds.
-
-## Building from Source
-
-```bash
-git clone https://github.com/ningengit/il2cppStudio.git
-cd il2cppStudio
-dotnet build -c Release
-```
-
-To build self-contained release packages for all 7 targets (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`, and `android-arm64`) into `dist/` on Windows `cmd`:
-
-```cmd
-release.cmd
-```
-
-Or publish an individual desktop target manually:
-
-```bash
-dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r win-x64 --self-contained -o dist/win-x64
-dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r win-arm64 --self-contained -o dist/win-arm64
-dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r linux-x64 --self-contained -o dist/linux-x64
-dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r linux-arm64 --self-contained -o dist/linux-arm64
-dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r osx-arm64 --self-contained -o dist/osx-arm64
-dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r osx-x64 --self-contained -o dist/osx-x64
-```
-
-To run the desktop GUI directly:
-
-```bash
-dotnet run --project src/Il2CppStudio.Gui -c Release
-```
+---
 
 ## MCP Server (AI / Agent Integration)
 
-`il2cppstudio` includes a built-in stdio MCP server (JSON-RPC 2.0 over stdin/stdout, diagnostics strictly on stderr) that holds an in-memory workspace session across calls:
+`Il2CppStudio.Cli` includes a built-in stdio MCP server (JSON-RPC 2.0 over `stdin`/`stdout`, with diagnostics strictly on `stderr`) that keeps a loaded workspace session in memory across tool calls:
 
 ```bash
 il2cppstudio --mcp
@@ -129,22 +110,84 @@ Example MCP client configuration (Claude Desktop `claude_desktop_config.json`, `
 }
 ```
 
-Exposed tools: `load_workspace`, `list_assemblies`, `search_types`, `search_methods`, `search_strings`, `inspect_type`, `decompile_type`, `decompile_method`, `disassemble_method`, and `export_assembly`.
+**Exposed tools:** `load_workspace`, `list_assemblies`, `search_types`, `search_methods`, `search_strings`, `inspect_type`, `decompile_type`, `decompile_method`, `disassemble_method`, and `export_assembly`.
+
+---
+
+## Building from Source
+
+### Prerequisites
+- **Runtime:** `.NET 11 SDK` (`net11.0`, C# 15).
+- **Android Builds (Optional):** `.NET Android` workload (`dotnet workload install android`), Android SDK, and JDK 21+ (auto-detected from `ANDROID_HOME` / Android Studio).
+- **IDE / Editor:** Visual Studio 2026, VS Code, Antigravity IDE, or JetBrains Rider.
+- **Local Reference Assets (Optional):** Il2CppStudio can use local Unity Hub editor installations (`C:\Program Files\Unity\Hub\Editor`) to reference runtime headers (`libil2cpp`) for specialized builds.
+
+### Build & Run
+```bash
+git clone https://github.com/ningengit/il2cppStudio.git
+cd il2cppStudio
+dotnet build -c Release
+```
+
+Run the desktop GUI directly:
+```bash
+dotnet run --project src/Il2CppStudio.Gui -c Release
+```
+
+Build self-contained release packages for all 7 targets (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`, and `android-arm64`) into `dist/` on Windows `cmd`:
+```cmd
+release.cmd
+```
+
+Or publish an individual desktop target manually:
+```bash
+dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r win-x64 --self-contained -o dist/win-x64
+dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r win-arm64 --self-contained -o dist/win-arm64
+dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r linux-x64 --self-contained -o dist/linux-x64
+dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r linux-arm64 --self-contained -o dist/linux-arm64
+dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r osx-arm64 --self-contained -o dist/osx-arm64
+dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r osx-x64 --self-contained -o dist/osx-x64
+```
+
+---
 
 ## Testing & Validation
 
-Il2CppStudio includes an automated 190+ test unit and cross-platform integration suite (`tests/Il2CppStudio.Tests`) guarding against regressions across Windows (`x64`/`x86`/`arm64`), Linux, Android (`arm64-v8a`/`armeabi-v7a`/Split APKs), WebGL (`.wasm`/`asm.js`), PS4, Switch, iOS/Mach-O, and Unity `5.3` through `6000.6`.
+Il2CppStudio includes an automated **190+ test** unit and cross-platform integration suite (`tests/Il2CppStudio.Tests`) guarding against regressions across Windows (`x64`/`x86`/`arm64`), Linux, Android (`arm64-v8a`/`armeabi-v7a`/Split APKs), WebGL (`.wasm`/`asm.js`), PS4, Switch, iOS/Mach-O, and Unity `5.3` through `6000.6`.
 
 ```bash
 dotnet test -c Release
 ```
 
 Or via PowerShell:
-
 ```powershell
 .\test.ps1
 ```
 
-## 📜 License
+---
+
+## Companion Tools & Reference Material
+
+### Companion Tools
+- **[EasyModMaker](https://github.com/ningengit/EasyModMaker)** — A companion modding tool for Unity IL2CPP games. Use Il2CppStudio to inspect types, fields, and decompiled C# code, then use EasyModMaker to build and apply IL2CPP mods without the usual boilerplate.
+
+### Open-Source Libraries & Structural References
+Everything in Il2CppStudio is **100% MIT-licensed** (zero GPL/AGPL dependencies). The following permissive open-source projects are consumed via NuGet or were studied as structural references:
+
+- **ICSharpCode.Decompiler (ILSpy)** — Powers the C# AST reconstruction and custom decompilation transform pipeline.
+- **AsmResolver** — PE/metadata token resolution and stub assembly generation.
+- **Iced** — High-performance x86/x64 disassembly and instruction decoding engine.
+- **AsmArm64** — Pure-C# ARM64 disassembly engine (consumed via NuGet).
+- **WasmDisassembler (Cpp2IL)** — Pure-C# WebAssembly disassembler and structural reference for Mach-O chained fixups, IR design, calling-convention profiles, and IL2CPP metadata inspection.
+- **Il2CppDumper** — Foundational structural reference for binary formats (ELF, PE, Mach-O, NSO, WebAssembly), metadata pointers, and version-specific struct layouts across metadata `v16–v31+`.
+- **orbis (`orbis-pkg` / `orbis-pfs`) & ps4-pkg-extractor** — MIT/Apache-2.0 and Unlicense references for native C# PlayStation 4 `.pkg` and PFS extraction.
+- **PS5-SELF-TO-ELF** — MIT reference for stripping PlayStation FSELF wrappers back into standard ELF64 binaries.
+- **nstool & Ghidra-Switch-Loader** — MIT/ISC references for Nintendo Switch `.nsp`/NCA/NSO container parsing.
+- **uwdtool, WDU & Web Global Metadata Parser** — Reference logic for unpacking Unity WebGL `unitywebdata` containers and `global-metadata.dat`.
+- **Avalonia UI (`Avalonia` / `Avalonia.Android`)** — Cross-platform XAML-based .NET UI framework powering the desktop and Android interfaces.
+
+---
+
+## License
 
 This project is open-source under the **MIT License**.
