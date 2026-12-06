@@ -111,6 +111,7 @@ public sealed class DecompilerService : IDisposable
             Transforms.InlinedGetterRestorer.Apply(tree, in flags);
             if (!skipAstTransforms && templateProvider is not null)
             {
+                Transforms.LocalDeclarationCleaner.PruneUnreachable(tree);
                 if (Transforms.InlinedCallReconstructor.Apply(tree, templateProvider, declaringTypeFullName))
                 {
                     Transforms.AstWalk.Visit<ICSharpCode.Decompiler.CSharp.Syntax.MethodDeclaration>(tree, static m =>
@@ -118,6 +119,7 @@ public sealed class DecompilerService : IDisposable
                         if (!m.Body.IsNull)
                             Coroutines.TempInliner.Run(m.Body);
                     });
+                    Transforms.LocalDeclarationCleaner.PruneDeadWriteOnlyLocals(tree);
                     flags = Transforms.AstWalk.ScanFlags(tree);
                 }
             }
@@ -193,6 +195,7 @@ public sealed class DecompilerService : IDisposable
         Transforms.UnityInlineRecognizer.Apply(tree, in flags);
         Transforms.VectorOperatorRecognizer.Apply(tree, in flags);
         Transforms.CompoundFieldFold.Apply(tree);
+        Transforms.PreIncrementSnapshotNormalizer.Apply(tree);
         Transforms.NamedConstants.Apply(tree, in flags);
         ExportProfiler.RecordFinishCoreTransform(tCore);
 
@@ -228,6 +231,7 @@ public sealed class DecompilerService : IDisposable
         Transforms.LoopShapeRestorer.NameLoopCounters(tree);
         Transforms.ElseIfFlattener.Apply(tree);
         Transforms.SelfAliasAndTailSink.Apply(tree);
+        Transforms.PreIncrementSnapshotNormalizer.Apply(tree);
         ExportProfiler.RecordFinishLoopTransform(tLoop);
     }
 
@@ -814,12 +818,18 @@ public sealed class DecompilerService : IDisposable
                         var decompiler = new CSharpDecompiler(ts, CreateSettings()) { CancellationToken = ct };
                         var syntax = decompiler.DecompileType(new FullTypeName(TopLevelOf(tm).FullName));
                         var flags = Transforms.AstWalk.ScanFlags(syntax);
+                        IReadOnlyList<Transforms.CalleeTemplate> preTemplates = [];
                         if (flags.HasBodies)
                         {
                             owner.ApplyCoreAndLoopTransforms(syntax, imageIndex, in flags, recordErrorLog: false);
+                            Transforms.LocalDeclarationCleaner.PruneUnreachable(syntax);
+                            preTemplates = Transforms.TemplateExtractor.ExtractFromType(syntax, tm.FullName);
                             Transforms.InlinedCallReconstructor.Apply(syntax, provider: null, declaringTypeFullName: tm.FullName);
                         }
-                        var extracted = Transforms.TemplateExtractor.ExtractFromType(syntax, tm.FullName);
+                        var postTemplates = Transforms.TemplateExtractor.ExtractFromType(syntax, tm.FullName);
+                        var extracted = preTemplates.Count > 0
+                            ? Transforms.TemplateExtractor.MergeTemplates(postTemplates, preTemplates)
+                            : postTemplates;
                         owner._inlinedTemplateCache[key] = extracted;
                         return extracted;
                     }

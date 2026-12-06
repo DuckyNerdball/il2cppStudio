@@ -370,9 +370,9 @@ public sealed class Unity6000Tests
 
         // Part 1: Win64 semantic fixes
         var exitReached = Render("GameControllerScript", "ExitReached");
-        Assert.Contains("int num = exitsReached;", exitReached, StringComparison.Ordinal);
         Assert.Contains("exitsReached++;", exitReached, StringComparison.Ordinal);
-        Assert.Contains("if (num == 0)", exitReached, StringComparison.Ordinal);
+        Assert.Contains("if (exitsReached == 1)", exitReached, StringComparison.Ordinal);
+        Assert.DoesNotContain("if (num == 0)", exitReached, StringComparison.Ordinal);
 
         var baldiAngry = Render("BaldiScript", "GetAngry");
         Assert.Contains("if ((baldiAnger = value + baldiAnger) < 0.5f)", baldiAngry, StringComparison.Ordinal);
@@ -384,10 +384,10 @@ public sealed class Unity6000Tests
         Assert.DoesNotContain("angerRate + baldiAnger < 0.5f", baldiUpdate, StringComparison.Ordinal);
 
         var gcAngry = Render("GameControllerScript", "GetAngry");
-        Assert.Contains("if (num < 0.5f)", gcAngry, StringComparison.Ordinal);
+        Assert.Contains("baldiScrpt.GetAngry(value);", gcAngry, StringComparison.Ordinal);
 
         var mathExit = Render("MathGameScript", "ExitGame");
-        Assert.Contains("if (num2 < 0.5f)", mathExit, StringComparison.Ordinal);
+        Assert.Contains("baldiScript.GetAngry(-1f);", mathExit, StringComparison.Ordinal);
         Assert.DoesNotContain("baldiAnger - 1f < 0.5f", mathExit, StringComparison.Ordinal);
 
         var bootAnim = Render("GameControllerScript", "BootAnimation");
@@ -400,8 +400,16 @@ public sealed class Unity6000Tests
         // Part 2: Win64 de-inlining & anti-recursion
         var principal = Render("PrincipalScript");
         Assert.Contains("TargetPlayer();", principal, StringComparison.Ordinal);
+        Assert.Contains("TargetBully();", principal, StringComparison.Ordinal);
         Assert.Contains("Wander();", principal, StringComparison.Ordinal);
         Assert.Contains("officeDoor.LockDoor(lockTime[detentions]);", principal, StringComparison.Ordinal);
+
+        var principalCorrect = Render("PrincipalScript", "CorrectPlayer");
+        Assert.DoesNotContain("audioQueue.audioQueue", principalCorrect, StringComparison.Ordinal);
+        Assert.DoesNotContain("audioQueue.audioInQueue", principalCorrect, StringComparison.Ordinal);
+
+        var nearExit = Render("NearExitTriggerScript", "OnTriggerEnter");
+        Assert.Contains("gc.ExitReached();", nearExit, StringComparison.Ordinal);
 
         var craftersTrigger = Render("CraftersTriggerScript");
         Assert.Contains("crafters.GiveLocation(goTarget.position, false);", craftersTrigger, StringComparison.Ordinal);
@@ -410,11 +418,19 @@ public sealed class Unity6000Tests
         var door = Render("DoorScript");
         Assert.Contains("OpenDoor();", door, StringComparison.Ordinal);
 
+        var doorUpdate = Render("DoorScript", "Update");
+        Assert.Contains("GetActionKeyDown(InputAction.Interact)", doorUpdate, StringComparison.Ordinal);
+        Assert.DoesNotContain("previousKeyStates", doorUpdate, StringComparison.Ordinal);
+        Assert.DoesNotContain("currentKeyStates", doorUpdate, StringComparison.Ordinal);
+
         var alarmClock = Render("AlarmClockScript", "Update");
         Assert.Contains("Alarm();", alarmClock, StringComparison.Ordinal);
 
         var facultyTrigger = Render("FacultyTriggerScript", "OnTriggerStay");
         Assert.Contains("ps.ResetGuilt(\"faculty\", 1f);", facultyTrigger, StringComparison.Ordinal);
+
+        var bullyEnter = Render("BullyScript", "OnTriggerEnter");
+        Assert.Contains("gc.LoseItem(", bullyEnter, StringComparison.Ordinal);
 
         var bullyStay = Render("BullyScript", "OnTriggerStay");
         Assert.Contains("Reset();", bullyStay, StringComparison.Ordinal);
@@ -431,6 +447,31 @@ public sealed class Unity6000Tests
         Assert.Contains("playtimeScript.Disappoint();", gc, StringComparison.Ordinal);
         Assert.Contains("firstPrizeScript.GoCrazy();", gc, StringComparison.Ordinal);
         Assert.Contains("player.ActivateBoots();", gc, StringComparison.Ordinal);
+
+        var gcUpdate = Render("GameControllerScript", "Update");
+        Assert.Contains("GetActionKeyDown(InputAction.PauseOrCancel)", gcUpdate, StringComparison.Ordinal);
+        Assert.Contains("GetActionKeyDown(InputAction.UseItem)", gcUpdate, StringComparison.Ordinal);
+        Assert.DoesNotContain("previousKeyStates", gcUpdate, StringComparison.Ordinal);
+        Assert.DoesNotContain("currentKeyStates", gcUpdate, StringComparison.Ordinal);
+
+        var gcUseItem = Render("GameControllerScript", "UseItem").Replace("\r\n", "\n");
+        Assert.DoesNotContain("return;\n\t\t\tResetItem();", gcUseItem, StringComparison.Ordinal);
+        Assert.DoesNotContain("return;\n\t\tResetItem();", gcUseItem, StringComparison.Ordinal);
+
+        var showResetConf = Render("ControlsMenu", "ShowResetConfirmation");
+        Assert.Contains("SetButtonsInteractable(false);", showResetConf, StringComparison.Ordinal);
+
+        var resetKey = Render("ControlsMenu", "ResetKey");
+        Assert.Contains("inputMan.ClearSecondaryKey(", resetKey, StringComparison.Ordinal);
+        Assert.Contains("inputMan.ClearPrimaryKey(", resetKey, StringComparison.Ordinal);
+        Assert.Contains("CancelRebind();", resetKey, StringComparison.Ordinal);
+
+        var resetDefaults = Render("ControlsMenu", "ResetToDefaults");
+        Assert.Contains("SetButtonsInteractable(true);", resetDefaults, StringComparison.Ordinal);
+        Assert.Contains("inputMan.SetDefaults();", resetDefaults, StringComparison.Ordinal);
+
+        var confirmReset = Render("ControlsMenu", "ConfirmReset");
+        Assert.Contains("ResetToDefaults();", confirmReset, StringComparison.Ordinal);
 
         var mathNewProblem = Render("MathGameScript", "NewProblem");
         Assert.Contains("num7 = Mathf.RoundToInt(num1);", mathNewProblem, StringComparison.Ordinal);

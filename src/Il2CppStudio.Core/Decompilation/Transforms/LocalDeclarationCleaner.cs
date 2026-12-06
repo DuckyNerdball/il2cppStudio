@@ -1,27 +1,29 @@
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Semantics;
+using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
 /// <summary>
-/// Eliminates completely unused local variable declarations (including dead <c>= default(T)</c> locals) and
-/// sinks hoisted <c>T v = default(T);</c> declarations down to their first dominating assignment
-/// (<c>T v = expr;</c> or inline <c>out T v</c>) when safe with respect to labels and definite assignment.
+/// Eliminates unreachable statements after terminators, dead write-only locals (including dead pure
+/// field-read stores left behind after AST outlining), completely unused local variable declarations,
+/// and sinks hoisted <c>T v = default(T);</c> declarations down to their first dominating assignment.
 /// </summary>
 public static class LocalDeclarationCleaner
 {
     public static void Apply(SyntaxTree tree)
     {
+        PruneUnreachable(tree);
+        CleanAllBlocks(tree);
+        if (PruneDeadWriteOnlyLocals(tree))
+            CleanAllBlocks(tree);
+    }
+
+    private static void CleanAllBlocks(SyntaxTree tree)
+    {
         foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
         {
-            var body = entity switch
-            {
-                MethodDeclaration m => m.Body,
-                ConstructorDeclaration c => c.Body,
-                Accessor a => a.Body,
-                OperatorDeclaration o => o.Body,
-                DestructorDeclaration d => d.Body,
-                _ => BlockStatement.Null,
-            };
+            var body = GetEntityBody(entity);
             if (body.IsNull) continue;
 
             var changed = true;
@@ -37,6 +39,210 @@ public static class LocalDeclarationCleaner
                         changed = true;
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Removes unreachable statements immediately following an unconditional terminator
+    /// (<c>return</c>, <c>throw</c>, <c>break</c>, <c>continue</c>, <c>goto</c>, <c>yield break</c>)
+    /// within the same <see cref="BlockStatement"/>, stopping at the first <see cref="LabelStatement"/>.
+    /// </summary>
+    public static bool PruneUnreachable(SyntaxTree tree)
+    {
+        var any = false;
+        foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
+        {
+            var body = GetEntityBody(entity);
+            if (body.IsNull) continue;
+
+            var blocks = new List<BlockStatement> { body };
+            AstWalk.CollectInto(body, blocks);
+            foreach (var block in blocks)
+            {
+                if (!ReferenceEquals(block, body) && !AstWalk.IsAttachedTo(block, body)) continue;
+                var stmts = block.Statements.ToList();
+                var unreachable = false;
+                for (var i = 0; i < stmts.Count; i++)
+                {
+                    var stmt = stmts[i];
+                    if (stmt is LabelStatement)
+                    {
+                        unreachable = false;
+                        continue;
+                    }
+                    if (unreachable)
+                    {
+                        if (stmt is VariableDeclarationStatement { Variables.Count: 1 } vds)
+                        {
+                            var name = vds.Variables.Single().Name;
+                            var referencedAfter = false;
+                            for (var j = i + 1; j < stmts.Count; j++)
+                            {
+                                if (ContainsIdentifier(stmts[j], name))
+                                {
+                                    referencedAfter = true;
+                                    break;
+                                }
+                            }
+                            if (referencedAfter)
+                            {
+                                var v = vds.Variables.Single();
+                                if (!v.Initializer.IsNull && v.Initializer is not DefaultValueExpression)
+                                {
+                                    v.Initializer = new DefaultValueExpression(vds.Type.Clone());
+                                    any = true;
+                                }
+                                continue;
+                            }
+                        }
+                        stmt.Remove();
+                        any = true;
+                        continue;
+                    }
+                    if (stmt is ReturnStatement or ThrowStatement or BreakStatement or ContinueStatement or GotoStatement or YieldBreakStatement)
+                    {
+                        unreachable = true;
+                    }
+                }
+            }
+        }
+        return any;
+    }
+
+    /// <summary>
+    /// Removes local variable declarations and all pure-RHS assignments to locals that are never read
+    /// anywhere in their enclosing method/accessor/constructor body.
+    /// </summary>
+    public static bool PruneDeadWriteOnlyLocals(SyntaxTree tree)
+    {
+        var any = false;
+        foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
+        {
+            var body = GetEntityBody(entity);
+            if (body.IsNull) continue;
+            var paramNames = CollectParamNames(entity);
+
+            var progress = true;
+            while (progress)
+            {
+                progress = false;
+                var decls = AstWalk.Collect<VariableDeclarationStatement>(body);
+                var declCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var vi in AstWalk.Collect<VariableInitializer>(body))
+                    declCounts[vi.Name] = declCounts.GetValueOrDefault(vi.Name) + 1;
+
+                foreach (var decl in decls)
+                {
+                    if (decl.Parent is null || !AstWalk.IsAttachedTo(decl, body)) continue;
+                    if (decl.Variables.Count != 1 || decl.Modifiers.HasFlag(Modifiers.Const)
+                        || decl.Type is ComposedType { HasRefSpecifier: true })
+                        continue;
+
+                    var v = decl.Variables.Single();
+                    var name = v.Name;
+                    if (paramNames.Contains(name)) continue;
+                    if (declCounts.GetValueOrDefault(name) != 1) continue;
+                    if (!IsPureDeadStoreExpr(v.Initializer)) continue;
+
+                    var deadAssignStmts = new List<ExpressionStatement>();
+                    var canDelete = true;
+                    foreach (var id in AstWalk.Collect<IdentifierExpression>(body))
+                    {
+                        if (id.Identifier != name) continue;
+                        if (id.Parent is MemberReferenceExpression mr && mr.MemberName == name && mr.Target != id)
+                            continue;
+
+                        if (id.Parent is AssignmentExpression { Operator: AssignmentOperatorType.Assign } assign
+                            && ReferenceEquals(assign.Left, id)
+                            && assign.Parent is ExpressionStatement es
+                            && IsPureDeadStoreExpr(assign.Right))
+                        {
+                            deadAssignStmts.Add(es);
+                            continue;
+                        }
+
+                        canDelete = false;
+                        break;
+                    }
+
+                    if (!canDelete) continue;
+
+                    foreach (var es in deadAssignStmts)
+                    {
+                        if (es.Parent is BlockStatement)
+                            es.Remove();
+                        else
+                            es.ReplaceWith(new BlockStatement());
+                    }
+                    decl.Remove();
+                    progress = true;
+                    any = true;
+                    break;
+                }
+            }
+        }
+        return any;
+    }
+
+    private static BlockStatement GetEntityBody(EntityDeclaration entity) => entity switch
+    {
+        MethodDeclaration m => m.Body,
+        ConstructorDeclaration c => c.Body,
+        Accessor a => a.Body,
+        OperatorDeclaration o => o.Body,
+        DestructorDeclaration d => d.Body,
+        _ => BlockStatement.Null,
+    };
+
+    private static HashSet<string> CollectParamNames(EntityDeclaration entity)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        if (entity is MethodDeclaration m)
+            foreach (var p in m.Parameters) set.Add(p.Name);
+        else if (entity is ConstructorDeclaration c)
+            foreach (var p in c.Parameters) set.Add(p.Name);
+        else if (entity is OperatorDeclaration o)
+            foreach (var p in o.Parameters) set.Add(p.Name);
+        else if (entity is Accessor a && a.Parent is PropertyDeclaration pd && pd.Setter == a)
+            set.Add("value");
+        return set;
+    }
+
+    private static bool IsPureDeadStoreExpr(Expression expr)
+    {
+        if (expr.IsNull) return true;
+        switch (expr)
+        {
+            case DefaultValueExpression:
+            case NullReferenceExpression:
+            case PrimitiveExpression:
+            case ThisReferenceExpression:
+            case BaseReferenceExpression:
+            case IdentifierExpression:
+            case TypeOfExpression:
+            case SizeOfExpression:
+            case TypeReferenceExpression:
+                return true;
+            case ParenthesizedExpression p:
+                return IsPureDeadStoreExpr(p.Expression);
+            case CastExpression c:
+                return IsPureDeadStoreExpr(c.Expression);
+            case AsExpression a:
+                return IsPureDeadStoreExpr(a.Expression);
+            case IsExpression isE:
+                return IsPureDeadStoreExpr(isE.Expression);
+            case UnaryOperatorExpression { Operator: UnaryOperatorType.Plus or UnaryOperatorType.Minus or UnaryOperatorType.Not or UnaryOperatorType.BitNot } u:
+                return IsPureDeadStoreExpr(u.Expression);
+            case BinaryOperatorExpression { Operator: not (BinaryOperatorType.Divide or BinaryOperatorType.Modulus) } b:
+                return IsPureDeadStoreExpr(b.Left) && IsPureDeadStoreExpr(b.Right);
+            case ConditionalExpression cond:
+                return IsPureDeadStoreExpr(cond.Condition) && IsPureDeadStoreExpr(cond.TrueExpression) && IsPureDeadStoreExpr(cond.FalseExpression);
+            case MemberReferenceExpression mr:
+                if (mr.Annotation<MemberResolveResult>()?.Member is IProperty or IMethod)
+                    return false;
+                return IsPureDeadStoreExpr(mr.Target);
+            default:
+                return false;
         }
     }
 
@@ -205,5 +411,6 @@ public static class LocalDeclarationCleaner
     }
 
     private static bool ContainsIdentifier(AstNode root, string name) =>
-        AstWalk.HasAny(root, n => n is IdentifierExpression id && id.Identifier == name);
+        AstWalk.HasAny(root, n => n is IdentifierExpression id && id.Identifier == name
+            && !(id.Parent is MemberReferenceExpression mr && mr.MemberName == name && mr.Target != id));
 }

@@ -29,7 +29,7 @@ public static class InlinedCallReconstructor
         if (callerTypes.Count == 0 && declaringTypeFullName is null)
             return false;
 
-        var localTemplatesByType = new Dictionary<string, IReadOnlyList<CalleeTemplate>>(StringComparer.Ordinal);
+        var initialLocalTemplatesByType = new Dictionary<string, IReadOnlyList<CalleeTemplate>>(StringComparer.Ordinal);
         var referencedTypes = new HashSet<string>(StringComparer.Ordinal);
         foreach (var td in callerTypes)
         {
@@ -38,7 +38,7 @@ public static class InlinedCallReconstructor
             referencedTypes.Add(fullName);
             var list = TemplateExtractor.ExtractFromType(tree, fullName);
             if (list.Count > 0)
-                localTemplatesByType[fullName] = list;
+                initialLocalTemplatesByType[fullName] = list;
         }
 
         // Collect all referenced same-assembly type names from member accesses inside bodies.
@@ -72,122 +72,158 @@ public static class InlinedCallReconstructor
                 AddSameAssemblyType(t, curModule, referencedTypes);
         });
 
-        var allTemplates = new List<CalleeTemplate>();
-        foreach (var typeName in referencedTypes)
+        var externalTemplatesByType = new Dictionary<string, IReadOnlyList<CalleeTemplate>>(StringComparer.Ordinal);
+        if (provider is not null)
         {
-            if (localTemplatesByType.TryGetValue(typeName, out var localList) && localList.Count > 0)
+            foreach (var typeName in referencedTypes)
             {
-                // If single-method partial type was passed (declaringTypeFullName has provider templates), prefer fuller set if available.
-                if (provider is not null && declaringTypeFullName == typeName && callerTypes.Sum(static t => t.Members.Count) <= 1)
-                    allTemplates.AddRange(provider.GetTemplatesForType(typeName));
-                else
-                    allTemplates.AddRange(localList);
-            }
-            else if (provider is not null)
-            {
-                allTemplates.AddRange(provider.GetTemplatesForType(typeName));
+                if (!initialLocalTemplatesByType.ContainsKey(typeName)
+                    || (declaringTypeFullName == typeName && callerTypes.Sum(static t => t.Members.Count) <= 1))
+                {
+                    var ext = provider.GetTemplatesForType(typeName);
+                    if (ext.Count > 0)
+                        externalTemplatesByType[typeName] = ext;
+                }
             }
         }
 
-        if (allTemplates.Count == 0)
-            return false;
-
-        // Sort longest / most specific templates first; cross-class private-access templates break ties up.
-        allTemplates.Sort(static (a, b) =>
-        {
-            var cmp = b.Weight.CompareTo(a.Weight);
-            if (cmp != 0) return cmp;
-            return b.AccessesPrivateMembers.CompareTo(a.AccessesPrivateMembers);
-        });
-
-        var stmtTemplates = allTemplates.Where(static t => t.Statements.Count > 0).ToList();
-        var exprTemplates = allTemplates.Where(static t => t.PureReturnExpression is not null).ToList();
-        if (stmtTemplates.Count == 0 && exprTemplates.Count == 0)
+        if (initialLocalTemplatesByType.Count == 0 && externalTemplatesByType.Count == 0)
             return false;
 
         var anyChanged = false;
         foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
         {
-            if (entity is ConstructorDeclaration) continue;
-            BlockStatement body;
-            string callerMethodName;
-            string callerSigKey;
-            bool isPropertyGetter;
-            IReadOnlyList<string> callerParamNames;
-            IReadOnlyList<string> callerParamShortTypes;
-            if (entity is MethodDeclaration md && !md.Body.IsNull)
+            if (entity is MethodDeclaration m && !m.Body.IsNull)
+                anyChanged |= DuplicateSingleStatementGotoTails(m.Body);
+        }
+
+        const int maxTypeRounds = 3;
+        for (var typeRound = 0; typeRound < maxTypeRounds; typeRound++)
+        {
+            var roundTemplates = new List<CalleeTemplate>();
+            foreach (var typeName in referencedTypes)
             {
-                if (md.Name.Contains('<') || md.Name.Contains('>')) continue;
-                body = md.Body;
-                callerMethodName = md.Name;
-                isPropertyGetter = false;
-                var mdSym = md.GetSymbol() as IMethod;
-                var paramList = md.Parameters.ToList();
-                callerParamNames = paramList.Select(p => p.Name).ToList();
-                var pTypes = new List<string>(paramList.Count);
-                var pShort = new List<string>(paramList.Count);
-                for (var pi = 0; pi < paramList.Count; pi++)
+                if (externalTemplatesByType.TryGetValue(typeName, out var extList))
                 {
-                    var p = paramList[pi];
-                    var iParam = mdSym is not null && pi < mdSym.Parameters.Count ? mdSym.Parameters[pi] : null;
-                    pTypes.Add(iParam?.Type.FullName ?? p.Type.ToString());
-                    pShort.Add(iParam?.Type.Name ?? ExtractShortName(p.Type));
+                    roundTemplates.AddRange(extList);
+                    continue;
                 }
-                callerParamShortTypes = pShort;
-                callerSigKey = paramList.Count == 0 ? md.Name : $"{md.Name}({string.Join(',', pTypes)})";
+
+                var curList = typeRound == 0 && initialLocalTemplatesByType.TryGetValue(typeName, out var initFirst)
+                    ? initFirst
+                    : TemplateExtractor.ExtractFromType(tree, typeName);
+                if (initialLocalTemplatesByType.TryGetValue(typeName, out var initList))
+                    roundTemplates.AddRange(TemplateExtractor.MergeTemplates(curList, initList));
+                else
+                    roundTemplates.AddRange(curList);
             }
-            else if (entity is Accessor acc && !acc.Body.IsNull && acc.Parent is PropertyDeclaration prop)
+
+            if (roundTemplates.Count == 0) break;
+
+            // Sort longest / most specific templates first; compound expressions & cross-class private-access break ties up.
+            roundTemplates.Sort(static (a, b) =>
             {
-                if (prop.Name.Contains('<') || prop.Setter == acc) continue;
-                body = acc.Body;
-                callerMethodName = prop.Name;
-                callerSigKey = $"{prop.Name}#get";
-                isPropertyGetter = true;
-                callerParamNames = [];
-                callerParamShortTypes = [];
-            }
-            else
+                var aCompound = a.PureReturnExpression is BinaryOperatorExpression;
+                var bCompound = b.PureReturnExpression is BinaryOperatorExpression;
+                var compoundCmp = bCompound.CompareTo(aCompound);
+                if (compoundCmp != 0) return compoundCmp;
+                var cmp = b.Weight.CompareTo(a.Weight);
+                if (cmp != 0) return cmp;
+                return b.AccessesPrivateMembers.CompareTo(a.AccessesPrivateMembers);
+            });
+
+            var stmtTemplates = roundTemplates.Where(static t => t.Statements.Count > 0).ToList();
+            var exprTemplates = roundTemplates.Where(static t => t.PureReturnExpression is not null).ToList();
+            if (stmtTemplates.Count == 0 && exprTemplates.Count == 0)
+                break;
+
+            var roundChanged = false;
+            foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
             {
-                continue;
+                if (entity is ConstructorDeclaration) continue;
+                BlockStatement body;
+                string callerMethodName;
+                string callerSigKey;
+                bool isPropertyGetter;
+                IReadOnlyList<string> callerParamNames;
+                IReadOnlyList<string> callerParamShortTypes;
+                if (entity is MethodDeclaration md && !md.Body.IsNull)
+                {
+                    if (md.Name.Contains('<') || md.Name.Contains('>')) continue;
+                    body = md.Body;
+                    callerMethodName = md.Name;
+                    isPropertyGetter = false;
+                    var mdSym = md.GetSymbol() as IMethod;
+                    var paramList = md.Parameters.ToList();
+                    callerParamNames = paramList.Select(p => p.Name).ToList();
+                    var pTypes = new List<string>(paramList.Count);
+                    var pShort = new List<string>(paramList.Count);
+                    for (var pi = 0; pi < paramList.Count; pi++)
+                    {
+                        var p = paramList[pi];
+                        var iParam = mdSym is not null && pi < mdSym.Parameters.Count ? mdSym.Parameters[pi] : null;
+                        pTypes.Add(iParam?.Type.FullName ?? p.Type.ToString());
+                        pShort.Add(iParam?.Type.Name ?? ExtractShortName(p.Type));
+                    }
+                    callerParamShortTypes = pShort;
+                    callerSigKey = paramList.Count == 0 ? md.Name : $"{md.Name}({string.Join(',', pTypes)})";
+                }
+                else if (entity is Accessor acc && !acc.Body.IsNull && acc.Parent is PropertyDeclaration prop)
+                {
+                    if (prop.Name.Contains('<') || prop.Setter == acc) continue;
+                    body = acc.Body;
+                    callerMethodName = prop.Name;
+                    callerSigKey = $"{prop.Name}#get";
+                    isPropertyGetter = true;
+                    callerParamNames = [];
+                    callerParamShortTypes = [];
+                }
+                else
+                {
+                    continue;
+                }
+
+                var ownerTd = entity.Ancestors.OfType<TypeDeclaration>().FirstOrDefault();
+                var ownerDef = ownerTd?.GetSymbol() as ITypeDefinition
+                    ?? (entity.GetSymbol() as IMember)?.DeclaringTypeDefinition
+                    ?? ((entity.Parent as PropertyDeclaration)?.GetSymbol() as IMember)?.DeclaringTypeDefinition;
+                var ownerFullName = declaringTypeFullName ?? ownerDef?.FullName ?? (ownerTd is not null ? GetTypeFullName(ownerTd) : "");
+                var ownerShortName = ownerDef?.Name ?? ownerTd?.Name ?? ownerFullName.Split('.').Last();
+                var callerInfo = new CallerContext(
+                    ownerFullName,
+                    ownerShortName,
+                    ownerTd,
+                    ownerDef,
+                    callerMethodName,
+                    callerSigKey,
+                    isPropertyGetter,
+                    callerParamShortTypes,
+                    body.Statements.Count,
+                    TemplateExtractor.CountAllStatements(body.Statements),
+                    body.Statements.Count * 20 + CountBodyNodes(body),
+                    CollectDeclaredMemberNames(ownerTd, ownerDef),
+                    CollectLocalNames(body, callerParamNames));
+
+                for (var pass = 0; pass < MaxOutliningPasses; pass++)
+                {
+                    var passChanged = false;
+                    if (exprTemplates.Count > 0)
+                        passChanged |= OutlineExpressions(body, exprTemplates, callerInfo);
+                    if (stmtTemplates.Count > 0)
+                        passChanged |= OutlineStatements(body, stmtTemplates, callerInfo);
+
+                    if (!passChanged) break;
+                    roundChanged = true;
+                    anyChanged = true;
+
+                    // Refresh caller counts if the caller itself shrank after outlining.
+                    callerInfo.CallerStmtCount = body.Statements.Count;
+                    callerInfo.CallerTotalStmtCount = TemplateExtractor.CountAllStatements(body.Statements);
+                    callerInfo.CallerWeight = body.Statements.Count * 20 + CountBodyNodes(body);
+                }
             }
 
-            var ownerTd = entity.Ancestors.OfType<TypeDeclaration>().FirstOrDefault();
-            var ownerDef = ownerTd?.GetSymbol() as ITypeDefinition
-                ?? (entity.GetSymbol() as IMember)?.DeclaringTypeDefinition
-                ?? ((entity.Parent as PropertyDeclaration)?.GetSymbol() as IMember)?.DeclaringTypeDefinition;
-            var ownerFullName = declaringTypeFullName ?? ownerDef?.FullName ?? (ownerTd is not null ? GetTypeFullName(ownerTd) : "");
-            var ownerShortName = ownerDef?.Name ?? ownerTd?.Name ?? ownerFullName.Split('.').Last();
-            var callerInfo = new CallerContext(
-                ownerFullName,
-                ownerShortName,
-                ownerTd,
-                ownerDef,
-                callerMethodName,
-                callerSigKey,
-                isPropertyGetter,
-                callerParamShortTypes,
-                body.Statements.Count,
-                TemplateExtractor.CountAllStatements(body.Statements),
-                body.Statements.Count * 20 + CountBodyNodes(body),
-                CollectDeclaredMemberNames(ownerTd, ownerDef),
-                CollectLocalNames(body, callerParamNames));
-
-            for (var pass = 0; pass < MaxOutliningPasses; pass++)
-            {
-                var passChanged = false;
-                if (exprTemplates.Count > 0)
-                    passChanged |= OutlineExpressions(body, exprTemplates, callerInfo);
-                if (stmtTemplates.Count > 0)
-                    passChanged |= OutlineStatements(body, stmtTemplates, callerInfo);
-
-                if (!passChanged) break;
-                anyChanged = true;
-
-                // Refresh caller counts if the caller itself shrank after outlining.
-                callerInfo.CallerStmtCount = body.Statements.Count;
-                callerInfo.CallerTotalStmtCount = TemplateExtractor.CountAllStatements(body.Statements);
-                callerInfo.CallerWeight = body.Statements.Count * 20 + CountBodyNodes(body);
-            }
+            if (!roundChanged) break;
         }
 
         return anyChanged;
@@ -227,88 +263,299 @@ public static class InlinedCallReconstructor
 
     private static bool OutlineExpressions(BlockStatement body, List<CalleeTemplate> templates, CallerContext caller)
     {
+        var baseAliases = BuildBlockAliasMap(body, caller);
+        return OutlineExpressionsInBlock(body, templates, caller, baseAliases);
+    }
+
+    private static bool OutlineExpressionsInBlock(
+        BlockStatement block,
+        List<CalleeTemplate> templates,
+        CallerContext caller,
+        Dictionary<string, Expression> baseAliases)
+    {
         var changed = false;
-        var aliases = BuildBlockAliasMap(body, caller);
+        var liveAliases = new Dictionary<string, Expression>(baseAliases, StringComparer.Ordinal);
 
-        // 1. Direct expression replacement (bottom-up).
-        foreach (var node in AstWalk.Collect<Expression>(body).AsEnumerable().Reverse())
+        foreach (var stmt in block.Statements.ToList())
         {
-            if (node.Parent is null || !AstWalk.IsAttachedTo(node, body)) continue;
-            if (node is PrimitiveExpression or IdentifierExpression or ThisReferenceExpression or NullReferenceExpression)
-                continue;
-            if (node.Parent is AssignmentExpression a && a.Left == node) continue;
-            if (node.Parent is DirectionExpression) continue;
+            if (stmt.Parent is null) continue;
 
-            foreach (var tmpl in templates)
+            // Outlining step A: run De Morgan / logic chain matching FIRST on expressions directly owned by `stmt`.
+            changed |= OutlineChainsInStatement(stmt, templates, caller, liveAliases);
+
+            // Outlining step B: direct expression replacement on `stmt`'s expressions.
+            var directChanged = OutlineDirectExprsInStatement(stmt, templates, caller, liveAliases);
+            if (directChanged)
             {
-                if (IsSameCallee(tmpl, caller) || tmpl.PureReturnExpression is null) continue;
-                var bindings = new MatchBindings();
-                Expression? receiver = null;
-                bool receiverIsExplicitThis = false;
-                if (!MatchExpr(tmpl.PureReturnExpression, node, tmpl, caller, aliases, bindings, ref receiver, ref receiverIsExplicitThis))
-                    continue;
-                if (!CheckAccessibilityAndThreshold(tmpl, caller, receiver, receiverIsExplicitThis, isExpr: true))
-                    continue;
-                if (!ValidateArgumentBindings(tmpl, tmpl.PureReturnExpression, bindings))
-                    continue;
-
-                var rep = BuildCallOrPropertyExpr(tmpl, caller, receiver, receiverIsExplicitThis, bindings);
-                if (rep is null) continue;
-                node.ReplaceWith(rep);
                 changed = true;
-                break;
+                // Re-run chain matching in case an inner expression simplified into `GetActionKey(...)` for `GetActionKeyDown`.
+                changed |= OutlineChainsInStatement(stmt, templates, caller, liveAliases);
             }
-        }
 
-        // 2. Boolean conjunction/De Morgan outlining inside `&&` and `||` chains (`!a || !b` -> `!GetActionKeyDown(...)`).
-        foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(body, static b =>
-            b.Operator is BinaryOperatorType.ConditionalAnd or BinaryOperatorType.ConditionalOr).AsEnumerable().Reverse())
-        {
-            if (bin.Parent is null || !AstWalk.IsAttachedTo(bin, body)) continue;
-            if (bin.Parent is BinaryOperatorExpression parentBin && parentBin.Operator == bin.Operator)
-                continue; // process maximal chain root
-
-            var op = bin.Operator;
-            var chain = new List<Expression>();
-            FlattenLogicChain(bin, op, chain);
-            if (chain.Count < 2) continue;
-
-            var chainChanged = false;
-            for (var idx = 0; idx + 1 < chain.Count; idx++)
+            // Recurse into nested blocks/branches with scoped alias copies.
+            foreach (var childBlock in CollectDirectChildBlocks(stmt))
             {
-                foreach (var tmpl in templates)
-                {
-                    if (IsSameCallee(tmpl, caller) || tmpl.PureReturnExpression is not BinaryOperatorExpression tBin)
-                        continue;
-
-                    if (op == BinaryOperatorType.ConditionalAnd && tBin.Operator == BinaryOperatorType.ConditionalAnd)
-                    {
-                        if (TryMatchAdjacentPair(tBin.Left, tBin.Right, chain[idx], chain[idx + 1], negated: false, tmpl, caller, aliases, out var rep))
-                        {
-                            ReplaceChainPair(bin, ref chain, idx, rep);
-                            chainChanged = true;
-                            changed = true;
-                            break;
-                        }
-                    }
-                    else if (op == BinaryOperatorType.ConditionalOr && tBin.Operator == BinaryOperatorType.ConditionalAnd)
-                    {
-                        // De Morgan: `!(A && B)` == `!A || !B`
-                        if (TryMatchAdjacentPair(tBin.Left, tBin.Right, chain[idx], chain[idx + 1], negated: true, tmpl, caller, aliases, out var innerCall))
-                        {
-                            var negRep = new UnaryOperatorExpression(UnaryOperatorType.Not, innerCall);
-                            ReplaceChainPair(bin, ref chain, idx, negRep);
-                            chainChanged = true;
-                            changed = true;
-                            break;
-                        }
-                    }
-                }
-                if (chainChanged) break;
+                var childBase = new Dictionary<string, Expression>(liveAliases, StringComparer.Ordinal);
+                foreach (var kv in BuildBlockAliasMap(childBlock, caller))
+                    childBase[kv.Key] = kv.Value;
+                changed |= OutlineExpressionsInBlock(childBlock, templates, caller, childBase);
             }
+
+            // Maintain live per-statement alias map (handles reassigned temporaries like `inputManager = Singleton<InputManager>.Instance;`).
+            UpdateLiveAliasesAfterStatement(stmt, liveAliases, baseAliases);
         }
 
         return changed;
+    }
+
+    private static bool OutlineDirectExprsInStatement(
+        Statement stmt,
+        List<CalleeTemplate> templates,
+        CallerContext caller,
+        Dictionary<string, Expression> aliases)
+    {
+        var changed = false;
+        foreach (var root in GetDirectOwnedExprRoots(stmt))
+        {
+            var nodes = AstWalk.Collect<Expression>(root).AsEnumerable().Reverse().ToList();
+            nodes.Add(root);
+            foreach (var node in nodes)
+            {
+                if (node.Parent is null || !AstWalk.IsAttachedTo(node, stmt)) continue;
+                if (node is PrimitiveExpression or IdentifierExpression or ThisReferenceExpression or NullReferenceExpression)
+                    continue;
+                if (node.Parent is AssignmentExpression a && a.Left == node) continue;
+                if (node.Parent is DirectionExpression) continue;
+
+                foreach (var tmpl in templates)
+                {
+                    if (IsSameCallee(tmpl, caller) || tmpl.PureReturnExpression is null) continue;
+                    var bindings = new MatchBindings();
+                    Expression? receiver = null;
+                    bool receiverIsExplicitThis = false;
+                    if (!MatchExpr(tmpl.PureReturnExpression, node, tmpl, caller, aliases, bindings, ref receiver, ref receiverIsExplicitThis))
+                        continue;
+                    if (!CheckAccessibilityAndThreshold(tmpl, caller, receiver, receiverIsExplicitThis, isExpr: true))
+                        continue;
+                    if (!ValidateArgumentBindings(tmpl, tmpl.PureReturnExpression, bindings))
+                        continue;
+
+                    var rep = BuildCallOrPropertyExpr(tmpl, caller, receiver, receiverIsExplicitThis, bindings);
+                    if (rep is null) continue;
+                    node.ReplaceWith(rep);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        return changed;
+    }
+
+    private static bool OutlineChainsInStatement(
+        Statement stmt,
+        List<CalleeTemplate> templates,
+        CallerContext caller,
+        Dictionary<string, Expression> aliases)
+    {
+        var changed = false;
+        foreach (var root in GetDirectOwnedExprRoots(stmt))
+        {
+            var bins = AstWalk.Collect<BinaryOperatorExpression>(root, static b =>
+                b.Operator is BinaryOperatorType.ConditionalAnd or BinaryOperatorType.ConditionalOr).AsEnumerable().Reverse().ToList();
+            if (root is BinaryOperatorExpression rb && rb.Operator is BinaryOperatorType.ConditionalAnd or BinaryOperatorType.ConditionalOr)
+                bins.Add(rb);
+
+            foreach (var bin in bins)
+            {
+                var curBin = bin;
+                if (curBin.Parent is null || !AstWalk.IsAttachedTo(curBin, stmt)) continue;
+                if (curBin.Parent is BinaryOperatorExpression parentBin && parentBin.Operator == curBin.Operator)
+                    continue;
+
+                var op = curBin.Operator;
+                var chain = new List<Expression>();
+                FlattenLogicChain(curBin, op, chain);
+                if (chain.Count < 2) continue;
+
+                var madeProgress = true;
+                while (madeProgress && chain.Count >= 2)
+                {
+                    madeProgress = false;
+                    for (var idx = 0; idx + 1 < chain.Count; idx++)
+                    {
+                        foreach (var tmpl in templates)
+                        {
+                            if (IsSameCallee(tmpl, caller) || tmpl.PureReturnExpression is not BinaryOperatorExpression tBin)
+                                continue;
+
+                            if (op == BinaryOperatorType.ConditionalAnd && tBin.Operator == BinaryOperatorType.ConditionalAnd)
+                            {
+                                if (TryMatchAdjacentPair(tBin.Left, tBin.Right, chain[idx], chain[idx + 1], negated: false, tmpl, caller, aliases, out var rep))
+                                {
+                                    ReplaceChainPair(curBin, ref chain, idx, rep);
+                                    madeProgress = true;
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                            else if (op == BinaryOperatorType.ConditionalOr && tBin.Operator == BinaryOperatorType.ConditionalAnd)
+                            {
+                                // De Morgan: `!(A && B)` == `!A || !B`
+                                if (TryMatchAdjacentPair(tBin.Left, tBin.Right, chain[idx], chain[idx + 1], negated: true, tmpl, caller, aliases, out var innerCall))
+                                {
+                                    var negRep = new UnaryOperatorExpression(UnaryOperatorType.Not, innerCall);
+                                    ReplaceChainPair(curBin, ref chain, idx, negRep);
+                                    madeProgress = true;
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (madeProgress) break;
+                    }
+                    if (chain.Count < 2) break;
+                    // Refresh chain root in case ReplaceChainPair swapped `curBin` inside its parent.
+                    var attached = chain[0].Ancestors.OfType<BinaryOperatorExpression>().LastOrDefault(b => b.Operator == op && AstWalk.IsAttachedTo(b, stmt));
+                    if (attached is null) break;
+                    curBin = attached;
+                }
+            }
+        }
+        return changed;
+    }
+
+    private static IEnumerable<Expression> GetDirectOwnedExprRoots(Statement stmt)
+    {
+        switch (stmt)
+        {
+            case ExpressionStatement es:
+                if (!es.Expression.IsNull) yield return es.Expression;
+                yield break;
+            case VariableDeclarationStatement vds:
+                foreach (var v in vds.Variables)
+                    if (!v.Initializer.IsNull) yield return v.Initializer;
+                yield break;
+            case ReturnStatement rs:
+                if (!rs.Expression.IsNull) yield return rs.Expression;
+                yield break;
+            case ThrowStatement ts:
+                if (!ts.Expression.IsNull) yield return ts.Expression;
+                yield break;
+            case IfElseStatement ifs:
+                for (IfElseStatement? cur = ifs; cur is not null; cur = cur.FalseStatement as IfElseStatement)
+                {
+                    if (!cur.Condition.IsNull) yield return cur.Condition;
+                }
+                yield break;
+            case WhileStatement ws:
+                if (!ws.Condition.IsNull) yield return ws.Condition;
+                yield break;
+            case DoWhileStatement dws:
+                if (!dws.Condition.IsNull) yield return dws.Condition;
+                yield break;
+            case ForStatement fs:
+                if (!fs.Condition.IsNull) yield return fs.Condition;
+                yield break;
+            case SwitchStatement ss:
+                if (!ss.Expression.IsNull) yield return ss.Expression;
+                yield break;
+        }
+    }
+
+    private static IEnumerable<BlockStatement> CollectDirectChildBlocks(Statement stmt)
+    {
+        switch (stmt)
+        {
+            case BlockStatement b:
+                yield return b;
+                yield break;
+            case IfElseStatement ifs:
+                foreach (var cb in CollectBranchBlocks(ifs.TrueStatement)) yield return cb;
+                foreach (var cb in CollectBranchBlocks(ifs.FalseStatement)) yield return cb;
+                yield break;
+            case WhileStatement ws:
+                foreach (var cb in CollectBranchBlocks(ws.EmbeddedStatement)) yield return cb;
+                yield break;
+            case DoWhileStatement dws:
+                foreach (var cb in CollectBranchBlocks(dws.EmbeddedStatement)) yield return cb;
+                yield break;
+            case ForStatement fs:
+                foreach (var cb in CollectBranchBlocks(fs.EmbeddedStatement)) yield return cb;
+                yield break;
+            case ForeachStatement fes:
+                foreach (var cb in CollectBranchBlocks(fes.EmbeddedStatement)) yield return cb;
+                yield break;
+            case SwitchStatement ss:
+                foreach (var sec in ss.SwitchSections)
+                    foreach (var s in sec.Statements)
+                        foreach (var cb in CollectBranchBlocks(s)) yield return cb;
+                yield break;
+        }
+    }
+
+    private static IEnumerable<BlockStatement> CollectBranchBlocks(Statement s)
+    {
+        if (s.IsNull) yield break;
+        if (s is BlockStatement b) { yield return b; yield break; }
+        if (s is IfElseStatement nestedIf)
+        {
+            foreach (var cb in CollectDirectChildBlocks(nestedIf)) yield return cb;
+        }
+    }
+
+    private static void UpdateLiveAliasesAfterStatement(
+        Statement stmt,
+        Dictionary<string, Expression> liveAliases,
+        Dictionary<string, Expression> baseAliases)
+    {
+        switch (stmt)
+        {
+            case VariableDeclarationStatement { Variables.Count: 1 } vds
+                when vds.Variables.Single() is var v:
+                InvalidateAliasesReferencing(liveAliases, v.Name);
+                if (!v.Initializer.IsNull && v.Initializer is not DefaultValueExpression
+                    && !(vds.Type is ComposedType { HasRefSpecifier: true })
+                    && !HasSideEffects(v.Initializer))
+                {
+                    liveAliases[v.Name] = ResolveThroughAliases(v.Initializer, liveAliases);
+                }
+                return;
+
+            case ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression lid, Right: var r } }:
+                InvalidateAliasesReferencing(liveAliases, lid.Identifier);
+                if (!HasSideEffects(r))
+                    liveAliases[lid.Identifier] = ResolveThroughAliases(r, liveAliases);
+                return;
+
+            case LabelStatement:
+                liveAliases.Clear();
+                foreach (var kv in baseAliases) liveAliases[kv.Key] = kv.Value;
+                return;
+
+            default:
+                // Invalidate aliases for any local modified anywhere inside nested statements / conditions.
+                AstWalk.ForEachNode(stmt, n =>
+                {
+                    if (n is AssignmentExpression a && a.Left is IdentifierExpression aid)
+                        InvalidateAliasesReferencing(liveAliases, aid.Identifier);
+                    else if (n is DirectionExpression d && d.Expression is IdentifierExpression did)
+                        InvalidateAliasesReferencing(liveAliases, did.Identifier);
+                    else if (n is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement } u
+                        && u.Expression is IdentifierExpression uid)
+                        InvalidateAliasesReferencing(liveAliases, uid.Identifier);
+                });
+                return;
+        }
+    }
+
+    private static void InvalidateAliasesReferencing(Dictionary<string, Expression> liveAliases, string varName)
+    {
+        liveAliases.Remove(varName);
+        var toRemove = liveAliases
+            .Where(kv => ReferencesIdentifier(kv.Value, varName))
+            .Select(kv => kv.Key)
+            .ToList();
+        foreach (var k in toRemove) liveAliases.Remove(k);
     }
 
     private static bool TryMatchAdjacentPair(
@@ -436,7 +683,7 @@ public static class InlinedCallReconstructor
             {
                 blockProgress = false;
                 var stmts = block.Statements.ToList();
-                var aliases = BuildBlockAliasMap(block, caller);
+                var aliases = BuildEffectiveAliasesForBlock(block, body, caller);
 
                 // First: try matching single-if trailing conjunct split (`if (A && !bullySeen) { body }` -> `if (A) { TargetBully(); }`)
                 for (var i = 0; i < stmts.Count; i++)
@@ -452,15 +699,18 @@ public static class InlinedCallReconstructor
                 }
                 if (blockProgress) continue;
 
-                // Second: match contiguous runs of normalized statements starting at each index `i`.
-                for (var i = 0; i < stmts.Count; i++)
+                // Second: match contiguous runs of normalized statements, trying higher-Weight templates before earlier offsets
+                // so a smaller prefix helper at `i` cannot split a larger callee starting at `i + 1` (e.g., `ConfirmReset` -> `ResetToDefaults`).
+                foreach (var tmpl in templates)
                 {
-                    foreach (var tmpl in templates)
-                    {
-                        if (IsSameCallee(tmpl, caller) || tmpl.Statements.Count == 0) continue;
+                    if (IsSameCallee(tmpl, caller) || tmpl.Statements.Count == 0) continue;
 
-                        if (TryMatchStatementRun(block, stmts, i, tmpl, caller, aliases, out var endIdx, out var callStmt))
+                    for (var i = 0; i < stmts.Count; i++)
+                    {
+                        if (TryMatchStatementRun(block, stmts, i, tmpl, caller, aliases, out var endIdx, out var callStmt, out var preservedDecls))
                         {
+                            foreach (var decl in preservedDecls)
+                                block.Statements.InsertBefore(stmts[i], decl);
                             block.Statements.InsertBefore(stmts[i], callStmt);
                             for (var r = i; r <= endIdx; r++)
                                 stmts[r].Remove();
@@ -486,13 +736,30 @@ public static class InlinedCallReconstructor
         out Statement rewrittenIf)
     {
         rewrittenIf = null!;
-        if (Unparen(callerIf.Condition) is not BinaryOperatorExpression { Operator: BinaryOperatorType.ConditionalAnd or BinaryOperatorType.BitwiseAnd } andCond)
+        var condRoot = Unparen(callerIf.Condition);
+        if (condRoot is not BinaryOperatorExpression { Operator: BinaryOperatorType.ConditionalAnd or BinaryOperatorType.BitwiseAnd } topBin)
             return false;
 
-        var prefixCond = Unparen(andCond.Left);
-        var tailCond = Unparen(andCond.Right);
-        if (andCond.Operator == BinaryOperatorType.BitwiseAnd && HasSideEffects(tailCond))
-            return false;
+        Expression prefixCond;
+        Expression tailCond;
+        if (topBin.Operator == BinaryOperatorType.ConditionalAnd)
+        {
+            var conjuncts = new List<Expression>();
+            FlattenLogicChain(topBin, BinaryOperatorType.ConditionalAnd, conjuncts);
+            if (conjuncts.Count < 2) return false;
+            tailCond = Unparen(conjuncts[^1]);
+            if (HasSideEffects(tailCond)) return false;
+            prefixCond = Unparen(conjuncts[0]).Clone();
+            for (var c = 1; c < conjuncts.Count - 1; c++)
+                prefixCond = new BinaryOperatorExpression(prefixCond, BinaryOperatorType.ConditionalAnd, Unparen(conjuncts[c]).Clone());
+        }
+        else
+        {
+            prefixCond = Unparen(topBin.Left).Clone();
+            tailCond = Unparen(topBin.Right);
+            if (HasSideEffects(tailCond))
+                return false;
+        }
         var synthIf = new IfElseStatement(tailCond.Clone(), (Statement)callerIf.TrueStatement.Clone());
 
         foreach (var tmpl in templates)
@@ -515,7 +782,7 @@ public static class InlinedCallReconstructor
             var callStmt = BuildCallStatement(tmpl, caller, receiver, recvThis, bindings);
             if (callStmt is null) continue;
 
-            rewrittenIf = new IfElseStatement(prefixCond.Clone(), new BlockStatement { Statements = { callStmt } });
+            rewrittenIf = new IfElseStatement(prefixCond, new BlockStatement { Statements = { callStmt } });
             return true;
         }
         return false;
@@ -529,10 +796,12 @@ public static class InlinedCallReconstructor
         CallerContext caller,
         Dictionary<string, Expression> baseAliases,
         out int endIdx,
-        out Statement callStmt)
+        out Statement callStmt,
+        out List<VariableDeclarationStatement> preservedDecls)
     {
         endIdx = -1;
         callStmt = null!;
+        preservedDecls = [];
 
         var tStmts = tmpl.Statements;
         if (startIdx + tStmts.Count > stmts.Count) return false;
@@ -545,10 +814,22 @@ public static class InlinedCallReconstructor
         var cIdx = startIdx;
         var tIdx = 0;
         var skippedAliases = new List<(string LocalName, int StmtIdx)>();
+        var candidatePreservedDecls = new List<VariableDeclarationStatement>();
+        var hoistedMatchedLocals = new HashSet<string>(StringComparer.Ordinal);
 
         while (tIdx < tStmts.Count)
         {
             if (cIdx >= stmts.Count) return false;
+
+            // Skip hoisted `T v = default(T);` or uninitialized `T v;` declarations encountered inside the run cleanly (preserve if used after the run).
+            if (stmts[cIdx] is VariableDeclarationStatement { Variables.Count: 1 } defaultDecl
+                && defaultDecl.Variables.Single() is { Initializer: DefaultValueExpression } or { Initializer.IsNull: true }
+                && tStmts[tIdx] is not VariableDeclarationStatement)
+            {
+                candidatePreservedDecls.Add(defaultDecl);
+                cIdx++;
+                continue;
+            }
 
             // Allow skipping harmless single-use alias declarations or single-use dead spill assignments inside a run,
             // as long as the assigned variable isn't read after the run.
@@ -558,7 +839,7 @@ public static class InlinedCallReconstructor
                 var probeBindings = bindings.Clone();
                 var probeReceiver = receiver;
                 var probeRecvThis = recvThis;
-                var probeCtx = new MatchContext(tmpl, caller, new Dictionary<string, Expression>(tempAliases, StringComparer.Ordinal), probeBindings, stmts, startIdx, cIdx);
+                var probeCtx = new MatchContext(tmpl, caller, new Dictionary<string, Expression>(tempAliases, StringComparer.Ordinal), probeBindings, stmts, startIdx, cIdx, hoistedMatchedLocals);
                 if (!MatchStatement(tStmts[tIdx], stmts[cIdx], probeCtx, ref probeReceiver, ref probeRecvThis))
                 {
                     tempAliases[aliasLocal] = aliasRhs;
@@ -576,7 +857,7 @@ public static class InlinedCallReconstructor
                 var swapBindings = bindings.Clone();
                 var swapReceiver = receiver;
                 var swapRecvThis = recvThis;
-                var swapCtx = new MatchContext(tmpl, caller, new Dictionary<string, Expression>(tempAliases, StringComparer.Ordinal), swapBindings, stmts, startIdx, cIdx + 1);
+                var swapCtx = new MatchContext(tmpl, caller, new Dictionary<string, Expression>(tempAliases, StringComparer.Ordinal), swapBindings, stmts, startIdx, cIdx + 1, hoistedMatchedLocals);
                 if (MatchStatement(tStmts[tIdx], stmts[cIdx + 1], swapCtx, ref swapReceiver, ref swapRecvThis)
                     && MatchStatement(tStmts[tIdx + 1], stmts[cIdx], swapCtx, ref swapReceiver, ref swapRecvThis))
                 {
@@ -599,7 +880,7 @@ public static class InlinedCallReconstructor
                     var normBindings = bindings.Clone();
                     var normReceiver = receiver;
                     var normRecvThis = recvThis;
-                    var normCtx = new MatchContext(tmpl, caller, new Dictionary<string, Expression>(tempAliases, StringComparer.Ordinal), normBindings, stmts, startIdx, cIdx);
+                    var normCtx = new MatchContext(tmpl, caller, new Dictionary<string, Expression>(tempAliases, StringComparer.Ordinal), normBindings, stmts, startIdx, cIdx, hoistedMatchedLocals);
                     if (MatchStatement(tStmts[tIdx], norm[0], normCtx, ref normReceiver, ref normRecvThis)
                         && MatchStatement(tStmts[tIdx + 1], norm[1], normCtx, ref normReceiver, ref normRecvThis))
                     {
@@ -613,8 +894,30 @@ public static class InlinedCallReconstructor
                 }
             }
 
+            // Handle `T v = (lhs = rhs);` where caller aliases an embedded assignment (`float num = (baldiScript.baldiAnger = value + ...)`).
+            if (stmts[cIdx] is VariableDeclarationStatement { Variables.Count: 1 } embeddedVd
+                && embeddedVd.Variables.Single() is { Initializer: { IsNull: false } rawInit } embeddedVar
+                && Unparen(rawInit) is AssignmentExpression { Operator: AssignmentOperatorType.Assign } embeddedAssign)
+            {
+                var embBindings = bindings.Clone();
+                var embReceiver = receiver;
+                var embRecvThis = recvThis;
+                var embCtx = new MatchContext(tmpl, caller, new Dictionary<string, Expression>(tempAliases, StringComparer.Ordinal), embBindings, stmts, startIdx, cIdx, hoistedMatchedLocals);
+                if (MatchStatement(tStmts[tIdx], new ExpressionStatement((Expression)embeddedAssign.Clone()), embCtx, ref embReceiver, ref embRecvThis))
+                {
+                    bindings = embBindings;
+                    receiver = embReceiver;
+                    recvThis = embRecvThis;
+                    tempAliases[embeddedVar.Name] = ResolveThroughAliases(embeddedAssign.Left, tempAliases);
+                    skippedAliases.Add((embeddedVar.Name, cIdx));
+                    tIdx++;
+                    cIdx++;
+                    continue;
+                }
+            }
+
             // Normal 1:1 statement match (including single-stmt normalized `T x = (a = b);`).
-            var matchCtx = new MatchContext(tmpl, caller, tempAliases, bindings, stmts, startIdx, cIdx);
+            var matchCtx = new MatchContext(tmpl, caller, tempAliases, bindings, stmts, startIdx, cIdx, hoistedMatchedLocals);
             if (!MatchStatement(tStmts[tIdx], stmts[cIdx], matchCtx, ref receiver, ref recvThis))
             {
                 if (stmts[cIdx] is VariableDeclarationStatement)
@@ -626,7 +929,7 @@ public static class InlinedCallReconstructor
                         var normBindings = bindings.Clone();
                         var normReceiver = receiver;
                         var normRecvThis = recvThis;
-                        var normCtx = new MatchContext(tmpl, caller, new Dictionary<string, Expression>(tempAliases, StringComparer.Ordinal), normBindings, stmts, startIdx, cIdx);
+                        var normCtx = new MatchContext(tmpl, caller, new Dictionary<string, Expression>(tempAliases, StringComparer.Ordinal), normBindings, stmts, startIdx, cIdx, hoistedMatchedLocals);
                         if (MatchStatement(tStmts[tIdx], norm[0], normCtx, ref normReceiver, ref normRecvThis)
                             && MatchStatement(tStmts[tIdx + 1], norm[1], normCtx, ref normReceiver, ref normRecvThis))
                         {
@@ -661,6 +964,11 @@ public static class InlinedCallReconstructor
                     return false;
             }
         }
+        foreach (var hoistedName in hoistedMatchedLocals)
+        {
+            if (HasReadAfter(stmts, lastIdx + 1, hoistedName))
+                return false;
+        }
 
         if (!CheckAccessibilityAndThreshold(tmpl, caller, receiver, recvThis, isExpr: false))
             return false;
@@ -669,6 +977,23 @@ public static class InlinedCallReconstructor
 
         var built = BuildCallStatement(tmpl, caller, receiver, recvThis, bindings);
         if (built is null) return false;
+
+        foreach (var pd in candidatePreservedDecls)
+        {
+            var pName = pd.Variables.Single().Name;
+            var usedAfter = false;
+            for (var k = lastIdx + 1; k < stmts.Count; k++)
+            {
+                if (AstWalk.HasAny(stmts[k], n => n is IdentifierExpression id && id.Identifier == pName
+                    && !(id.Parent is MemberReferenceExpression mr && mr.MemberName == pName && mr.Target != id)))
+                {
+                    usedAfter = true;
+                    break;
+                }
+            }
+            if (usedAfter)
+                preservedDecls.Add((VariableDeclarationStatement)pd.Clone());
+        }
 
         endIdx = lastIdx;
         callStmt = built;
@@ -761,7 +1086,8 @@ public static class InlinedCallReconstructor
         MatchBindings Bindings,
         List<Statement> CallerStmts,
         int StartIdx,
-        int CurIdx);
+        int CurIdx,
+        HashSet<string>? HoistedMatchedLocals = null);
 
     private static bool MatchStatement(
         Statement tStmt,
@@ -781,6 +1107,14 @@ public static class InlinedCallReconstructor
             case (ForStatement tfor, ForStatement cfor):
                 return MatchFor(tfor, cfor, ctx, ref receiver, ref recvThis);
 
+            case (DoWhileStatement td, DoWhileStatement cd):
+                return MatchStatementBranch(td.EmbeddedStatement, cd.EmbeddedStatement, ctx, ref receiver, ref recvThis)
+                    && MatchExpr(td.Condition, cd.Condition, ctx.Template, ctx.Caller, ctx.Aliases, ctx.Bindings, ref receiver, ref recvThis);
+
+            case (WhileStatement tw, WhileStatement cw):
+                return MatchExpr(tw.Condition, cw.Condition, ctx.Template, ctx.Caller, ctx.Aliases, ctx.Bindings, ref receiver, ref recvThis)
+                    && MatchStatementBranch(tw.EmbeddedStatement, cw.EmbeddedStatement, ctx, ref receiver, ref recvThis);
+
             case (VariableDeclarationStatement tvd, VariableDeclarationStatement cvd)
                 when tvd.Variables.Count == 1 && cvd.Variables.Count == 1:
                 var tv = tvd.Variables.Single();
@@ -788,6 +1122,17 @@ public static class InlinedCallReconstructor
                 ctx.Bindings.LocalRenames[tv.Name] = cv.Name;
                 if (tv.Initializer.IsNull != cv.Initializer.IsNull) return false;
                 return tv.Initializer.IsNull || MatchExpr(tv.Initializer, cv.Initializer, ctx.Template, ctx.Caller, ctx.Aliases, ctx.Bindings, ref receiver, ref recvThis);
+
+            case (VariableDeclarationStatement tvd, ExpressionStatement
+            {
+                Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression cvId, Right: var cInit }
+            })
+                when tvd.Variables.Count == 1 && ctx.Caller.CallerLocalAndParamNames.Contains(cvId.Identifier):
+                var tv2 = tvd.Variables.Single();
+                if (tv2.Initializer.IsNull) return false;
+                ctx.Bindings.LocalRenames[tv2.Name] = cvId.Identifier;
+                ctx.HoistedMatchedLocals?.Add(cvId.Identifier);
+                return MatchExpr(tv2.Initializer, cInit, ctx.Template, ctx.Caller, ctx.Aliases, ctx.Bindings, ref receiver, ref recvThis);
 
             case (BlockStatement tb, BlockStatement cb):
                 return MatchBlock(tb, cb, ctx, ref receiver, ref recvThis);
@@ -1019,6 +1364,9 @@ public static class InlinedCallReconstructor
             case (PrimitiveExpression tp, PrimitiveExpression cp):
                 return PrimitivesEqual(tp.Value, cp.Value);
 
+            case (NullReferenceExpression, NullReferenceExpression):
+                return true;
+
             case (ThisReferenceExpression, ThisReferenceExpression):
                 return BindReceiver(new ThisReferenceExpression(), isThis: true, tmpl, caller, ref receiver, ref recvThis);
 
@@ -1088,6 +1436,42 @@ public static class InlinedCallReconstructor
             case (CastExpression tcast, CastExpression ccast):
                 return tcast.Type.ToString() == ccast.Type.ToString()
                     && MatchExpr(tcast.Expression, ccast.Expression, tmpl, caller, aliases, bindings, ref receiver, ref recvThis);
+
+            case (OutVarDeclarationExpression tov, OutVarDeclarationExpression cov):
+                bindings.LocalRenames[tov.Variable.Name] = cov.Variable.Name;
+                return true;
+
+            case (OutVarDeclarationExpression tov, DirectionExpression { FieldDirection: FieldDirection.Out, Expression: IdentifierExpression cid }):
+                bindings.LocalRenames[tov.Variable.Name] = cid.Identifier;
+                return true;
+
+            case (DeclarationExpression { Designation: SingleVariableDesignation tSvd }, DeclarationExpression { Designation: SingleVariableDesignation cSvd }):
+                bindings.LocalRenames[tSvd.Identifier] = cSvd.Identifier;
+                return true;
+
+            case (DeclarationExpression { Designation: SingleVariableDesignation tSvd }, IdentifierExpression cid):
+                bindings.LocalRenames[tSvd.Identifier] = cid.Identifier;
+                return true;
+
+            case (DirectionExpression { FieldDirection: FieldDirection.Out, Expression: IdentifierExpression tOutId },
+                  DirectionExpression { FieldDirection: FieldDirection.Out, Expression: IdentifierExpression cOutId })
+                when FindParamIndex(tmpl, tOutId.Identifier) < 0:
+                if (bindings.LocalRenames.TryGetValue(tOutId.Identifier, out var existingOut))
+                    return existingOut == cOutId.Identifier;
+                bindings.LocalRenames[tOutId.Identifier] = cOutId.Identifier;
+                return true;
+
+            case (DirectionExpression td, DirectionExpression cd):
+                return td.FieldDirection == cd.FieldDirection
+                    && MatchExpr(td.Expression, cd.Expression, tmpl, caller, aliases, bindings, ref receiver, ref recvThis);
+
+            case (ConditionalExpression tcond, ConditionalExpression ccond):
+                return MatchExpr(tcond.Condition, ccond.Condition, tmpl, caller, aliases, bindings, ref receiver, ref recvThis)
+                    && MatchExpr(tcond.TrueExpression, ccond.TrueExpression, tmpl, caller, aliases, bindings, ref receiver, ref recvThis)
+                    && MatchExpr(tcond.FalseExpression, ccond.FalseExpression, tmpl, caller, aliases, bindings, ref receiver, ref recvThis);
+
+            case (DefaultValueExpression tdv, DefaultValueExpression cdv):
+                return TypesMatch(tdv.Type.ToString(), cdv.Type.ToString(), cdv.Type.ToString());
 
             default:
                 return false;
@@ -1266,7 +1650,9 @@ public static class InlinedCallReconstructor
     {
         if (param.IsEnum)
         {
-            if (TryGetIntConstant(argExpr, out _)) return true;
+            if (TryGetIntConstant(argExpr, out _) || TryGetEnumConstantName(param, argExpr, out _)) return true;
+            if (Unparen(argExpr) is CastExpression ce && TypesMatch(ce.Type.ToString(), param.TypeFullName, param.ShortTypeName))
+                return true;
             var resolved = argExpr.Annotation<ResolveResult>()?.Type;
             return resolved is not null && string.Equals(resolved.FullName, param.TypeFullName, StringComparison.Ordinal);
         }
@@ -1360,7 +1746,7 @@ public static class InlinedCallReconstructor
         if (tmpl.Parameters.Count == 0) return true;
         foreach (var p in tmpl.Parameters)
         {
-            if (tmpl.FixedBoolArgs is not null && tmpl.FixedBoolArgs.ContainsKey(p.Index))
+            if (tmpl.FixedArgs is not null && tmpl.FixedArgs.ContainsKey(p.Index))
                 continue;
             if (!bindings.Args.TryGetValue(p.Index, out var boundExpr))
                 return false;
@@ -1475,9 +1861,9 @@ public static class InlinedCallReconstructor
         for (var i = 0; i < tmpl.Parameters.Count; i++)
         {
             var p = tmpl.Parameters[i];
-            if (tmpl.FixedBoolArgs is not null && tmpl.FixedBoolArgs.TryGetValue(p.Index, out var fixedVal))
+            if (tmpl.FixedArgs is not null && tmpl.FixedArgs.TryGetValue(p.Index, out var fixedVal))
             {
-                args[i] = new PrimitiveExpression(fixedVal);
+                args[i] = (Expression)fixedVal.Clone();
                 continue;
             }
             if (!bindings.Args.TryGetValue(p.Index, out var arg))
@@ -1503,6 +1889,47 @@ public static class InlinedCallReconstructor
     }
 
     // ------------------------------------------------------------------ alias & utility helpers
+
+    private static Dictionary<string, Expression> BuildEffectiveAliasesForBlock(
+        BlockStatement block,
+        BlockStatement methodBody,
+        CallerContext caller)
+    {
+        if (ReferenceEquals(block, methodBody))
+            return BuildBlockAliasMap(methodBody, caller);
+
+        var ancestors = new List<BlockStatement>();
+        for (AstNode? cur = block; cur is not null; cur = cur.Parent)
+        {
+            if (cur is BlockStatement b)
+                ancestors.Add(b);
+            if (ReferenceEquals(cur, methodBody))
+                break;
+        }
+        ancestors.Reverse();
+
+        var combined = new Dictionary<string, Expression>(StringComparer.Ordinal);
+        foreach (var anc in ancestors)
+        {
+            var ancAliases = BuildBlockAliasMap(anc, caller);
+            var ancMutated = new HashSet<string>(StringComparer.Ordinal);
+            AstWalk.ForEachNode(anc, n =>
+            {
+                if (n is AssignmentExpression a && a.Left is IdentifierExpression lid)
+                    ancMutated.Add(lid.Identifier);
+                else if (n is DirectionExpression d && d.Expression is IdentifierExpression did)
+                    ancMutated.Add(did.Identifier);
+                else if (n is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement } u
+                    && u.Expression is IdentifierExpression uid)
+                    ancMutated.Add(uid.Identifier);
+            });
+            foreach (var mut in ancMutated)
+                combined.Remove(mut);
+            foreach (var kv in ancAliases)
+                combined[kv.Key] = kv.Value;
+        }
+        return combined;
+    }
 
     private static Dictionary<string, Expression> BuildBlockAliasMap(BlockStatement block, CallerContext caller)
     {
@@ -1803,6 +2230,143 @@ public static class InlinedCallReconstructor
         PrimitiveType pt => pt.Keyword,
         _ => t.ToString(),
     };
+
+    private static bool DuplicateSingleStatementGotoTails(BlockStatement body)
+    {
+        if (!AstWalk.HasAny<LabelStatement>(body) || !AstWalk.HasAny<GotoStatement>(body))
+            return false;
+
+        var any = false;
+        var progress = true;
+        while (progress)
+        {
+            progress = false;
+            var blocks = new List<BlockStatement> { body };
+            AstWalk.CollectInto(body, blocks);
+
+            foreach (var blk in blocks)
+            {
+                if (!ReferenceEquals(blk, body) && !AstWalk.IsAttachedTo(blk, body)) continue;
+                var stmts = blk.Statements.ToList();
+                for (var i = 1; i + 2 < stmts.Count; i++)
+                {
+                    if (stmts[i] is not LabelStatement lbl) continue;
+                    if (stmts[i - 1] is not (ReturnStatement or ThrowStatement or BreakStatement or ContinueStatement or GotoStatement or YieldBreakStatement))
+                        continue;
+
+                    var tailExprs = new List<ExpressionStatement>();
+                    var termIdx = -1;
+                    for (var k = 1; k <= 3 && i + k + 1 < stmts.Count; k++)
+                    {
+                        if (stmts[i + k] is ExpressionStatement es)
+                        {
+                            tailExprs.Add(es);
+                            if (stmts[i + k + 1] is GotoStatement or ReturnStatement)
+                            {
+                                termIdx = i + k + 1;
+                                break;
+                            }
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
+                    if (tailExprs.Count == 0 || termIdx < 0)
+                        continue;
+
+                    if (stmts[termIdx] is GotoStatement nextG && nextG.Label == lbl.Label) continue;
+
+                    var targetingGotos = AstWalk.Collect<GotoStatement>(body, g => g.Label == lbl.Label);
+                    if (targetingGotos.Count == 0 || targetingGotos.Count > 6) continue;
+                    if (targetingGotos.Any(g => g.Parent is not BlockStatement)) continue;
+
+                    foreach (var g in targetingGotos)
+                    {
+                        var gBlk = (BlockStatement)g.Parent!;
+                        foreach (var tailExpr in tailExprs)
+                            gBlk.Statements.InsertBefore(g, (Statement)tailExpr.Clone());
+                        gBlk.Statements.InsertBefore(g, (Statement)stmts[termIdx].Clone());
+                        g.Remove();
+                    }
+                    stmts[i].Remove();
+                    foreach (var tailExpr in tailExprs)
+                        tailExpr.Remove();
+                    stmts[termIdx].Remove();
+                    progress = true;
+                    any = true;
+                    break;
+                }
+                if (progress) break;
+            }
+
+            if (!progress)
+            {
+                // Prune fall-through `goto L;` immediately preceding `L:` or trailing inside `if`/`else` right before `L:`.
+                foreach (var blk in blocks)
+                {
+                    if (!ReferenceEquals(blk, body) && !AstWalk.IsAttachedTo(blk, body)) continue;
+                    var stmts = blk.Statements.ToList();
+                    for (var i = 0; i + 1 < stmts.Count; i++)
+                    {
+                        if (stmts[i + 1] is not LabelStatement nextLbl) continue;
+                        if (stmts[i] is GotoStatement gDirect && gDirect.Label == nextLbl.Label)
+                        {
+                            gDirect.Remove();
+                            progress = true;
+                            any = true;
+                            break;
+                        }
+                        if (stmts[i] is IfElseStatement ifs)
+                        {
+                            if (RemoveTrailingGoto(ifs.TrueStatement, nextLbl.Label)
+                                | RemoveTrailingGoto(ifs.FalseStatement, nextLbl.Label))
+                            {
+                                progress = true;
+                                any = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (progress) break;
+                }
+            }
+
+            if (!progress)
+            {
+                var usedLabels = new HashSet<string>(
+                    AstWalk.Collect<GotoStatement>(body).Select(static g => g.Label),
+                    StringComparer.Ordinal);
+                foreach (var lbl in AstWalk.Collect<LabelStatement>(body))
+                {
+                    if (!usedLabels.Contains(lbl.Label))
+                    {
+                        lbl.Remove();
+                        progress = true;
+                        any = true;
+                    }
+                }
+            }
+        }
+        return any;
+
+        static bool RemoveTrailingGoto(Statement branch, string label)
+        {
+            if (branch is BlockStatement b)
+            {
+                if (b.Statements.LastOrDefault() is GotoStatement g && g.Label == label)
+                {
+                    g.Remove();
+                    return true;
+                }
+                if (b.Statements.LastOrDefault() is IfElseStatement tailIf)
+                    return RemoveTrailingGoto(tailIf.TrueStatement, label) | RemoveTrailingGoto(tailIf.FalseStatement, label);
+            }
+            if (branch is IfElseStatement nestedIf)
+                return RemoveTrailingGoto(nestedIf.TrueStatement, label) | RemoveTrailingGoto(nestedIf.FalseStatement, label);
+            return false;
+        }
+    }
 
     private static int CountBodyNodes(BlockStatement body)
     {

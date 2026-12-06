@@ -266,6 +266,7 @@ public sealed class Win32LiftingTests(Win32BuildFixture fx)
         var cam = Render("CameraScript", "LateUpdate");
         Assert.Contains("rotation = rotation2 * quaternion;", cam);
         Assert.Contains("transform6.rotation = rotation;", cam);
+        Assert.DoesNotMatch(@"return;\s*transform6\.rotation\s*=\s*rotation;", cam);
 
         var camSimple = Render("CameraScript_Simple", "LateUpdate");
         Assert.Contains("rotation * Quaternion.Euler(", camSimple);
@@ -314,6 +315,7 @@ public sealed class Win32LiftingTests(Win32BuildFixture fx)
     {
         var principal = Render("PrincipalScript");
         Assert.Contains("TargetPlayer();", principal);
+        Assert.Contains("TargetBully();", principal);
         Assert.Contains("Wander();", principal);
         Assert.Contains("officeDoor.LockDoor(lockTime[detentions]);", principal);
 

@@ -33,7 +33,8 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         var cam = Render("CameraScript");
         Assert.Contains("offset = transform.position - player.transform.position;", cam);
         Assert.DoesNotContain("unpcklps", cam);
-        Assert.Contains("RenderSettings.ambientLight = Color.red;", Render("NearExitTriggerScript"));
+        Assert.Contains("gc.ExitReached();", Render("NearExitTriggerScript"));
+        Assert.Contains("RenderSettings.ambientLight = Color.red;", Render("GameControllerScript"));
         Assert.Contains("itemSelect.anchoredPosition = new Vector2(", Render("GameControllerScript"));
         var click = Render("ClickableTest", "Update");
         Assert.Contains("Vector3.Distance(player.position,", click);
@@ -511,8 +512,8 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         Assert.DoesNotContain("return KeyCodeToDisplayString(inputBinding.primaryKey);", inputMgrCs);
 
         var controlsCs = ws.Render(Assert.Single(ws.FindTypes("ControlsMenu")), null, CodeView.CSharp);
-        Assert.Contains("value.secondaryKey = KeyCode.None;", controlsCs);
-        Assert.Contains("value.primaryKey = KeyCode.None;", controlsCs);
+        Assert.Contains("inputMan.ClearSecondaryKey(", controlsCs);
+        Assert.Contains("inputMan.ClearPrimaryKey(", controlsCs);
         Assert.DoesNotContain("0L >>> 32", controlsCs);
         Assert.Contains("+ 323", controlsCs);
         Assert.Contains("value.secondaryKey = ((keyCode2 == KeyCode.None) ? value.secondaryKey : keyCode2);", controlsCs);
@@ -804,5 +805,138 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         sideEffectTree.Members.Add(seType);
 
         Assert.False(InlinedCallReconstructor.Apply(sideEffectTree));
+    }
+
+    [Fact]
+    public void SyntheticAstCleanup_PreIncrementSnapshot_DeadWriteOnlyLocals_And_Unreachable()
+    {
+        static string RenderTree(SyntaxTree t)
+        {
+            var w = new StringWriter();
+            t.AcceptVisitor(new CSharpOutputVisitor(w, FormattingOptionsFactory.CreateAllman()));
+            return w.ToString();
+        }
+
+        // 1. PreIncrementSnapshotNormalizer: normalizes tmp==0 -> x==1, skips int.MaxValue overflow and multi-use tmp.
+        static MethodDeclaration MakeSnapMethod(string name, int cmpConst, bool useTmpInBody) => new()
+        {
+            Name = name,
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    new VariableDeclarationStatement(new PrimitiveType("int"), "tmp", new IdentifierExpression("x")),
+                    new ExpressionStatement(new UnaryOperatorExpression(UnaryOperatorType.PostIncrement, new IdentifierExpression("x"))),
+                    new IfElseStatement(
+                        new BinaryOperatorExpression(new IdentifierExpression("tmp"), BinaryOperatorType.Equality, new PrimitiveExpression(cmpConst)),
+                        new BlockStatement
+                        {
+                            Statements =
+                            {
+                                new ExpressionStatement(new InvocationExpression(
+                                    new IdentifierExpression(useTmpInBody ? "Use" : "DoOne"),
+                                    useTmpInBody ? new Expression[] { new IdentifierExpression("tmp") } : Array.Empty<Expression>())),
+                            },
+                        }),
+                },
+            },
+        };
+
+        var snapTree = new SyntaxTree();
+        snapTree.Members.Add(new TypeDeclaration
+        {
+            Name = "S",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                MakeSnapMethod("Norm", 0, useTmpInBody: false),
+                MakeSnapMethod("SkipOverflow", int.MaxValue, useTmpInBody: false),
+                MakeSnapMethod("SkipMultiUse", 0, useTmpInBody: true),
+            },
+        });
+        PreIncrementSnapshotNormalizer.Apply(snapTree);
+        var snapOut = RenderTree(snapTree).Replace("\r\n", "\n");
+        Assert.Contains("if (x == 1)", snapOut, StringComparison.Ordinal);
+        Assert.Contains("if (tmp == 2147483647)", snapOut, StringComparison.Ordinal);
+        Assert.Contains("Use(tmp);", snapOut, StringComparison.Ordinal);
+
+        // 2. PruneDeadWriteOnlyLocals: removes pure write-only local + declaration, preserves side-effecting calls and read locals.
+        var deadTree = new SyntaxTree();
+        deadTree.Members.Add(new TypeDeclaration
+        {
+            Name = "D",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new MethodDeclaration
+                {
+                    Name = "Test",
+                    ReturnType = new PrimitiveType("void"),
+                    Body = new BlockStatement
+                    {
+                        Statements =
+                        {
+                            new VariableDeclarationStatement(new PrimitiveType("int"), "dead",
+                                new BinaryOperatorExpression(new IdentifierExpression("field"), BinaryOperatorType.Add, new PrimitiveExpression(1))),
+                            new VariableDeclarationStatement(new PrimitiveType("int"), "keptSideEffect",
+                                new InvocationExpression(new IdentifierExpression("SideEffectCall"))),
+                            new VariableDeclarationStatement(new PrimitiveType("int"), "used",
+                                new BinaryOperatorExpression(new IdentifierExpression("field"), BinaryOperatorType.Add, new PrimitiveExpression(2))),
+                            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("dead"),
+                                new BinaryOperatorExpression(new IdentifierExpression("field"), BinaryOperatorType.Add, new PrimitiveExpression(3)))),
+                            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Use"), new IdentifierExpression("used"))),
+                        },
+                    },
+                },
+            },
+        });
+        Assert.True(LocalDeclarationCleaner.PruneDeadWriteOnlyLocals(deadTree));
+        var deadOut = RenderTree(deadTree);
+        Assert.DoesNotContain("dead", deadOut, StringComparison.Ordinal);
+        Assert.Contains("SideEffectCall()", deadOut, StringComparison.Ordinal);
+        Assert.Contains("Use(used);", deadOut, StringComparison.Ordinal);
+
+        // 3. PruneUnreachable: drops unreachable statement after return, stops at LabelStatement.
+        var reachTree = new SyntaxTree();
+        reachTree.Members.Add(new TypeDeclaration
+        {
+            Name = "U",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new MethodDeclaration
+                {
+                    Name = "Test",
+                    ReturnType = new PrimitiveType("void"),
+                    Parameters = { new ParameterDeclaration { Type = new PrimitiveType("bool"), Name = "b" } },
+                    Body = new BlockStatement
+                    {
+                        Statements =
+                        {
+                            new IfElseStatement(
+                                new IdentifierExpression("b"),
+                                new BlockStatement
+                                {
+                                    Statements =
+                                    {
+                                        new ReturnStatement(),
+                                        new ExpressionStatement(new InvocationExpression(new IdentifierExpression("UnreachableCall"))),
+                                    },
+                                }),
+                            new ReturnStatement(),
+                            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("DroppedTail"))),
+                            new LabelStatement { Label = "L_target" },
+                            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("KeptAfterLabel"))),
+                        },
+                    },
+                },
+            },
+        });
+        Assert.True(LocalDeclarationCleaner.PruneUnreachable(reachTree));
+        var reachOut = RenderTree(reachTree);
+        Assert.DoesNotContain("UnreachableCall()", reachOut, StringComparison.Ordinal);
+        Assert.DoesNotContain("DroppedTail()", reachOut, StringComparison.Ordinal);
+        Assert.Contains("KeptAfterLabel()", reachOut, StringComparison.Ordinal);
     }
 }
