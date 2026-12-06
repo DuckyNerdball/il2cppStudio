@@ -46,7 +46,7 @@ public static class ExportService
     }
 
     public static ExportSummary ExportAll(Il2CppWorkspace ws, string outDir, bool includeIl = true, Func<AssemblyModel, bool>? filter = null,
-        IProgress<string>? progress = null, CancellationToken ct = default)
+        IProgress<string>? progress = null, CancellationToken ct = default, bool includeScripts = false)
     {
         ExportProfiler.Reset();
         var sw = Stopwatch.StartNew();
@@ -260,6 +260,11 @@ public static class ExportService
         var tArt = ExportProfiler.Start();
         var artifacts = ws.ExportArtifacts(Path.Combine(outDir, "_artifacts"), includeRawSections: true);
         ExportProfiler.RecordArtifacts(tArt);
+        if (includeScripts)
+        {
+            progress?.Report("Exporting IDA Pro & Ghidra annotation scripts…");
+            AnnotationScriptExporter.Export(ws, outDir);
+        }
         foreach (var log in ws.Decompiler.ErrorLog.WriteAll(outDir))
             ws.Sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExportCompleted, $"Error log written: {log}", new() { File = log });
         var collector = ws.Sink as DiagnosticCollector;

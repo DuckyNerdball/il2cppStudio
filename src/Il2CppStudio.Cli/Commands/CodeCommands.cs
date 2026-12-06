@@ -16,13 +16,14 @@ internal static class CodeCommands
         var bcl = new Option<bool>("--substitute-bcl") { Description = "Substitute BCL (Clean/Fast): use pristine reference assemblies for System.*/Microsoft.*/mscorlib." };
         var bclDir = new Option<string?>("--bcl-dir") { Description = "Folder with BCL reference assemblies (overrides auto-detection)." };
         var noIl = new Option<bool>("--no-il") { Description = "Skip per-type IL listings in the export." };
+        var exportScripts = new Option<bool>("--export-scripts") { Description = "Also generate ida_il2cpp.py and ghidra_il2cpp.py annotation scripts." };
         var only = new Option<string[]>("--assembly") { Description = "Restrict export to these assemblies (repeatable).", AllowMultipleArgumentsPerToken = true };
         var withRefs = new Option<bool>("--with-references") { Description = "With --assembly: also export every assembly they reference (transitively), like the GUI's 'Export Assembly + References'." };
         var keyset = new Option<string?>("--keyset") { Description = "Path to Switch prod.keys / dev.keys for encrypted .nsp packages." };
         var passcode = new Option<string?>("--passcode") { Description = "64-hex EKPFS key or 32-char passcode for encrypted PS4 .pkg files." };
         var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder (force pure native lifting)." };
 
-        var cmd = new Command("load", "Load a game folder, report the workspace and optionally export everything.") { path, exportAll, bcl, bclDir, noIl, only, withRefs, keyset, passcode, noBackup };
+        var cmd = new Command("load", "Load a game folder, report the workspace and optionally export everything.") { path, exportAll, bcl, bclDir, noIl, exportScripts, only, withRefs, keyset, passcode, noBackup };
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), pr.GetValue(bclDir), pr.GetValue(keyset), pr.GetValue(passcode), !pr.GetValue(noBackup));
@@ -44,7 +45,8 @@ internal static class CodeCommands
                     : null;
                 if (filter is not null && pr.GetValue(withRefs))
                     filter = AssemblyClosure.Filter(ws.Model.Assemblies.Where(filter).SelectMany(a => AssemblyClosure.Of(ws.Model, a)).ToList());
-                var summary = ExportService.ExportAll(ws, outDir, !pr.GetValue(noIl), filter, new Progress<string>(m => Console.Error.WriteLine(m)));
+                var summary = ExportService.ExportAll(ws, outDir, !pr.GetValue(noIl), filter,
+                    new Progress<string>(m => Console.Error.WriteLine(m)), includeScripts: pr.GetValue(exportScripts));
                 if (pr.GetValue(json)) CliHost.WriteJson(summary);
                 else Console.WriteLine($"Exported {summary.Assemblies.Count} assemblies to {outDir} in {summary.Elapsed.TotalSeconds:F1}s.");
             }

@@ -1,0 +1,207 @@
+using System.CommandLine;
+using System.Globalization;
+using Il2CppStudio.Core.Analysis;
+using Il2CppStudio.Core.Workspace;
+
+namespace Il2CppStudio.Cli.Commands;
+
+/// <summary>
+/// <c>xrefs &lt;folder&gt; [--callers [Type::Method]] [--field Type::Field] [--string text] [--rva 0x...]</c> and
+/// <c>export-scripts &lt;folder&gt; --out &lt;dir&gt; [--ida-only | --ghidra-only]</c>.
+/// </summary>
+internal static class XrefCommands
+{
+    public static Command Xrefs(Option<bool> verbose, Option<bool> json)
+    {
+        var path = new Argument<string>("folder-path") { Description = "Game folder or archive." };
+        var callers = new Option<string?>("--callers") { Description = "Find callers of a method (Method or Type::Method)." };
+        var field = new Option<string?>("--field") { Description = "Find reads/writes/addresses of a field (Field or Type::Field)." };
+        var str = new Option<string?>("--string") { Description = "Find methods referencing string literals matching this substring." };
+        var type = new Option<string?>("--type") { Description = "Declaring type filter for callers or fields." };
+        var method = new Option<string?>("--method") { Description = "Target method name (paired with --type for callers)." };
+        var rva = new Option<string?>("--rva") { Description = "Target method RVA in hex (e.g. 0x1FF080) or decimal." };
+        var asm = new Option<string?>("--assembly") { Description = "Optional assembly name filter." };
+        var limit = new Option<int>("--limit") { Description = "Maximum matches to print.", DefaultValueFactory = _ => 100 };
+        var keyset = new Option<string?>("--keyset") { Description = "Path to Switch prod.keys / dev.keys for encrypted .nsp packages." };
+        var passcode = new Option<string?>("--passcode") { Description = "64-hex EKPFS key or 32-char passcode for encrypted PS4 .pkg files." };
+        var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder." };
+
+        var cmd = new Command("xrefs", "Query lazy cross-references (callers, field accesses, and string literal references).")
+        {
+            path, callers, field, str, type, method, rva, asm, limit, keyset, passcode, noBackup,
+        };
+
+        cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
+        {
+            var callersQuery = pr.GetValue(callers);
+            var fieldQuery = pr.GetValue(field);
+            var stringQuery = pr.GetValue(str);
+            var typeFilter = pr.GetValue(type);
+            var methodFilter = pr.GetValue(method);
+            var rvaRaw = pr.GetValue(rva);
+            var asmFilter = pr.GetValue(asm);
+            var max = Math.Clamp(pr.GetValue(limit), 1, 2000);
+            var asJson = pr.GetValue(json);
+
+            ulong? parsedRva = null;
+            if (!string.IsNullOrWhiteSpace(rvaRaw) && !TryParseRva(rvaRaw, out parsedRva))
+            {
+                Console.Error.WriteLine($"Invalid RVA '{rvaRaw}'.");
+                return 2;
+            }
+
+            if (string.IsNullOrWhiteSpace(callersQuery)
+                && string.IsNullOrWhiteSpace(fieldQuery)
+                && string.IsNullOrWhiteSpace(stringQuery)
+                && string.IsNullOrWhiteSpace(methodFilter)
+                && parsedRva is null)
+            {
+                Console.Error.WriteLine("Specify one of --callers, --field, --string, --method, or --rva.");
+                return 2;
+            }
+
+            using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true,
+                switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup));
+            WorkspaceSetup.Attach(ws);
+            var xrefs = ws.CrossReferences;
+
+            if (!string.IsNullOrWhiteSpace(fieldQuery))
+            {
+                var refs = xrefs.FindFieldRefs(typeFilter ?? "", fieldQuery, asmFilter, max);
+                if (asJson) CliHost.WriteJson(refs.Select(r => new
+                {
+                    type = r.DeclaringType,
+                    method = r.MethodName,
+                    signature = r.MethodSignature,
+                    assembly = r.Assembly,
+                    methodRva = r.MethodRva != 0 ? $"0x{r.MethodRva:X}" : null,
+                    siteRva = $"0x{r.SiteRva:X}",
+                    fieldOwner = r.FieldOwnerType,
+                    fieldName = r.FieldName,
+                    isStatic = r.IsStatic,
+                    kind = r.Kind.ToString(),
+                }));
+                else
+                {
+                    Console.WriteLine($"Field refs for '{(typeFilter is null ? "" : typeFilter + "::")}{fieldQuery}' ({refs.Count}):");
+                    foreach (var r in refs)
+                        Console.WriteLine($"  [{r.Kind,-12}] {r.DeclaringType}::{r.MethodSignature}  @0x{r.SiteRva:X}  ({r.FieldOwnerType}.{r.FieldName})");
+                }
+                return 0;
+            }
+
+            if (!string.IsNullOrWhiteSpace(stringQuery))
+            {
+                var refs = xrefs.FindStringRefs(stringQuery, max);
+                if (asJson) CliHost.WriteJson(refs.Select(r => new
+                {
+                    stringIndex = r.StringIndex,
+                    value = r.Value,
+                    type = r.DeclaringType,
+                    method = r.MethodName,
+                    signature = r.MethodSignature,
+                    assembly = r.Assembly,
+                    methodRva = r.MethodRva != 0 ? $"0x{r.MethodRva:X}" : null,
+                    siteRva = $"0x{r.SiteRva:X}",
+                }));
+                else
+                {
+                    Console.WriteLine($"String literal refs matching \"{stringQuery}\" ({refs.Count}):");
+                    foreach (var r in refs)
+                        Console.WriteLine($"  [{r.StringIndex}] {r.DeclaringType}::{r.MethodSignature}  @0x{r.SiteRva:X}  \"{NativeSymbolizer.Escape(r.Value)}\"");
+                }
+                return 0;
+            }
+
+            var targetMethod = !string.IsNullOrWhiteSpace(callersQuery) ? callersQuery : methodFilter;
+            var callerRefs = xrefs.FindCallers(typeFilter, targetMethod, asmFilter, parsedRva, max);
+            if (asJson)
+            {
+                CliHost.WriteJson(callerRefs.Select(c => new
+                {
+                    callerType = c.CallerType,
+                    callerMethod = c.CallerMethod,
+                    callerSignature = c.CallerSignature,
+                    callerAssembly = c.CallerAssembly,
+                    callerRva = c.CallerRva != 0 ? $"0x{c.CallerRva:X}" : null,
+                    callSiteRva = $"0x{c.CallSiteRva:X}",
+                    kind = c.Kind.ToString(),
+                    targetName = c.TargetName,
+                }));
+            }
+            else
+            {
+                Console.WriteLine($"Callers ({callerRefs.Count}):");
+                foreach (var c in callerRefs)
+                    Console.WriteLine($"  [{c.Kind,-11}] {c.CallerType}::{c.CallerSignature}  @0x{c.CallSiteRva:X}  [{c.CallerAssembly}]");
+            }
+            return 0;
+        }));
+
+        return cmd;
+    }
+
+    public static Command ExportScripts(Option<bool> verbose, Option<bool> json)
+    {
+        var path = new Argument<string>("folder-path") { Description = "Game folder or archive." };
+        var outDir = new Option<string>("--out", "-o") { Description = "Destination directory for Python scripts.", Required = true };
+        var idaOnly = new Option<bool>("--ida-only") { Description = "Write only ida_il2cpp.py." };
+        var ghidraOnly = new Option<bool>("--ghidra-only") { Description = "Write only ghidra_il2cpp.py." };
+        var keyset = new Option<string?>("--keyset") { Description = "Path to Switch prod.keys / dev.keys for encrypted .nsp packages." };
+        var passcode = new Option<string?>("--passcode") { Description = "64-hex EKPFS key or 32-char passcode for encrypted PS4 .pkg files." };
+        var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder." };
+
+        var cmd = new Command("export-scripts", "Export IDA Pro (ida_il2cpp.py) and Ghidra (ghidra_il2cpp.py) annotation scripts.")
+        {
+            path, outDir, idaOnly, ghidraOnly, keyset, passcode, noBackup,
+        };
+
+        cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
+        {
+            using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true,
+                switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup));
+            WorkspaceSetup.Attach(ws);
+            var onlyIda = pr.GetValue(idaOnly);
+            var onlyGhidra = pr.GetValue(ghidraOnly);
+            var exportIda = !onlyGhidra || onlyIda;
+            var exportGhidra = !onlyIda || onlyGhidra;
+
+            var summary = AnnotationScriptExporter.Export(ws, pr.GetValue(outDir)!, exportIda, exportGhidra);
+            if (pr.GetValue(json))
+            {
+                CliHost.WriteJson(summary);
+            }
+            else
+            {
+                Console.WriteLine($"Exported annotation scripts to {summary.OutputDirectory}:");
+                if (summary.IdaScriptPath is not null) Console.WriteLine($"  IDA Pro : {summary.IdaScriptPath}");
+                if (summary.GhidraScriptPath is not null) Console.WriteLine($"  Ghidra  : {summary.GhidraScriptPath}");
+                Console.WriteLine($"  {summary.MethodCount:N0} methods, {summary.StringLiteralCount:N0} string literals, {summary.MetadataSymbolCount:N0} metadata symbols ({summary.TypeCommentCount:N0} type comments).");
+            }
+            return 0;
+        }));
+
+        return cmd;
+    }
+
+    internal static bool TryParseRva(string raw, out ulong? rva)
+    {
+        rva = null;
+        var s = raw.Trim();
+        if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            if (ulong.TryParse(s[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var hex))
+            {
+                rva = hex;
+                return true;
+            }
+            return false;
+        }
+        if (ulong.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var dec))
+        {
+            rva = dec;
+            return true;
+        }
+        return false;
+    }
+}

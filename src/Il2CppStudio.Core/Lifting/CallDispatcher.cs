@@ -19,8 +19,12 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     /// <summary>True while lifting an instance constructor (calls on `this` then prefer base constructors under ICF).</summary>
     public bool InConstructor { get; init; }
 
+    /// <summary>Metadata index of the calling method currently being lifted, or -1.</summary>
+    public int CurrentMethodIndex { get; init; } = -1;
+
     /// <summary>Emits the call. Returns true when the call never returns (throw), terminating the block.</summary>
-    public bool Handle(EmitContext ctx, in Instruction ins, Func<Register, long, Expr?> memoryBase, bool resultNullTested = false)
+    public bool Handle(EmitContext ctx, in Instruction ins, Func<Register, long, Expr?> memoryBase, bool resultNullTested = false,
+        bool? returnValueUsed = null, ValueKind? expectedReturnKind = null)
     {
         if (ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16)
         {
@@ -54,10 +58,17 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 }
                 if (exact is not null && emitter.Emit(ctx, exact.MethodIndex, exactSpec, null)) return false;
                 var recv = ArgumentLocations.Abi == NativeAbi.Win32 ? emitter.Win32ThisCandidate() : regs.Get(ArgumentLocations.IntArg(0));
+                var icfCtx = new IcfCallContext(
+                    CallerTypeDef: emitter.CurrentTypeDef,
+                    CallerMethodIndex: CurrentMethodIndex,
+                    ReturnValueUsed: returnValueUsed,
+                    ExpectedReturnKind: expectedReturnKind,
+                    CrossCallerProfile: helperMap?.IcfProfile);
                 var s = IcfResolver.Choose(candidates, emitter.ReceiverTypeDef(), sym.Metadata, sym.Registration, sym.Names, ctx.InfoLog,
                     receiverIsNewObject: recv is NewObjExpr { IsMaterialized: false }
                                          || InConstructor && recv is ArgExpr { Parameter.Index: -1 },
-                    receiverType: emitter.ReceiverType(), stubs: emitter.Stubs, module: emitter.Module);
+                    receiverType: emitter.ReceiverType(), stubs: emitter.Stubs, module: emitter.Module,
+                    context: icfCtx);
                 if (emitter.Emit(ctx, s.MethodIndex, s.MethodSpecIndex, null)) return false;
             }
             return HandleUnknown(ctx, target, ins.IP, resultNullTested);

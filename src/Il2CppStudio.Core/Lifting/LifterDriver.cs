@@ -72,7 +72,11 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var binder = new StructBinder(regs, slots, mem);
             var emitter = new CallEmitter(md, sym.Registration, stubs, stub.Module, mem, regs, slots, binder) { CurrentTypeDef = md.Methods[methodIndex].DeclaringType };
             var helperEmitter = helpers is null ? null : new Runtime.RuntimeHelperEmitter(helpers, stubs, stub.Module, regs, binder, slots, mem);
-            var calls = new CallDispatcher(sym, emitter, regs, sink, loc, helperEmitter, helpers) { InConstructor = method.IsConstructor && !method.IsStatic };
+            var calls = new CallDispatcher(sym, emitter, regs, sink, loc, helperEmitter, helpers)
+            {
+                InConstructor = method.IsConstructor && !method.IsStatic,
+                CurrentMethodIndex = methodIndex,
+            };
             var shape = MethodShape.Create(md, sym.Registration, stubs, mem, stub.Module, methodIndex, -1);
             var returnReg = Expr.KindOf(shape.ReturnType) == ValueKind.Void || shape.HasReturnBuffer
                 ? Register.None

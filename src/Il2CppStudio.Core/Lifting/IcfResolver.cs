@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
 using Il2CppStudio.Core.Analysis;
@@ -6,42 +7,109 @@ using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Core.Lifting;
 
+/// <summary>Aggregated call-site observations across all callers of an ICF-folded native address.</summary>
+public sealed class IcfFoldedStats
+{
+    public int SiteCount;
+    public int ReturnIntUsedCount;
+    public int ReturnFloatUsedCount;
+    public int ReturnUnusedCount;
+
+    public readonly ConcurrentDictionary<int, int> CallerAssemblyCounts = new();
+    public readonly ConcurrentDictionary<string, int> CallerNamespaceCounts = new(StringComparer.Ordinal);
+    public readonly ConcurrentDictionary<int, int> CallerTypeDefCounts = new();
+    public readonly ConcurrentDictionary<int, int> ObservedArgCountCounts = new();
+    public readonly ConcurrentDictionary<int, int> ObservedFloatArgMaskCounts = new();
+    public readonly ConcurrentDictionary<int, int> CandidateReceiverVotes = new();
+
+    public void Inc(ref int field) => Interlocked.Increment(ref field);
+}
+
+/// <summary>Thread-safe table of cross-caller statistics per folded VA collected before lifting begins.</summary>
+public sealed class IcfCrossCallerProfile
+{
+    private readonly ConcurrentDictionary<ulong, IcfFoldedStats> _byVa = new();
+
+    public int FoldedAddressCount => _byVa.Count;
+
+    public IcfFoldedStats GetOrAdd(ulong va) => _byVa.GetOrAdd(va, _ => new IcfFoldedStats());
+
+    public IcfFoldedStats? GetStats(ulong va) => _byVa.GetValueOrDefault(va);
+}
+
+/// <summary>Optional single-site and cross-caller context passed into <see cref="IcfResolver.Choose"/>.</summary>
+public readonly record struct IcfCallContext(
+    int CallerTypeDef = -1,
+    int CallerMethodIndex = -1,
+    IReadOnlyList<TypeSignature?>? ArgumentTypes = null,
+    IReadOnlyList<ValueKind>? ArgumentKinds = null,
+    int? ObservedArgCount = null,
+    bool? ReturnValueUsed = null,
+    ValueKind? ExpectedReturnKind = null,
+    IcfCrossCallerProfile? CrossCallerProfile = null);
+
 /// <summary>
-/// Chooses among methods folded to one address by identical-code folding. The receiver's static type decides:
-/// a candidate declared on the receiver's type or a base type (closest first) wins; otherwise System.Object
-/// members (the canonical empty .ctor), then non-generic, then the first. The choice is logged.
+/// Chooses among methods folded to one address by identical-code folding (/OPT:ICF).
+/// Combines receiver inheritance depth with cross-caller disambiguation signals:
+/// (1) receiver &amp; argument type compatibility across call sites,
+/// (2) caller assembly &amp; namespace affinity, and
+/// (3) consistent method-signature / return-value usage across callers.
 /// </summary>
 public static class IcfResolver
 {
-    public static NativeSymbol Choose(IReadOnlyList<NativeSymbol> candidates, int receiverTypeDef, GlobalMetadata md, Il2CppRegistration reg,
-        TypeNameService names, Action<string>? log = null, bool receiverIsNewObject = false,
-        TypeSignature? receiverType = null, StubAssemblyBuilder? stubs = null, ModuleDefinition? module = null)
+    private enum RetCategory { Unknown, Void, Float, IntOrRef, Struct }
+
+    public static NativeSymbol Choose(
+        IReadOnlyList<NativeSymbol> candidates,
+        int receiverTypeDef,
+        GlobalMetadata md,
+        Il2CppRegistration reg,
+        TypeNameService names,
+        Action<string>? log = null,
+        bool receiverIsNewObject = false,
+        TypeSignature? receiverType = null,
+        StubAssemblyBuilder? stubs = null,
+        ModuleDefinition? module = null,
+        IcfCallContext context = default)
     {
         if (candidates.Count == 1) return candidates[0];
-        var chain = new List<int>();
-        for (var t = receiverTypeDef; (uint)t < (uint)md.TypeDefinitions.Length && chain.Count < 32 && !chain.Contains(t);)
-        {
-            chain.Add(t);
-            var parent = md.TypeDefinitions[t].ParentIndex;
-            t = parent >= 0 && reg.TryGetType(parent, out var p) ? names.ResolveTypeDefIndex(p) : -1;
-        }
+
+        var chain = BuildInheritanceChain(receiverTypeDef, md, reg, names);
+        var callerChain = context.CallerTypeDef >= 0
+            ? BuildInheritanceChain(context.CallerTypeDef, md, reg, names)
+            : [];
+        var callerImg = ResolveImageIndex(md, context.CallerTypeDef);
+        var callerNs = (uint)context.CallerTypeDef < (uint)md.TypeDefinitions.Length
+            ? md.GetString(md.TypeDefinitions[context.CallerTypeDef].NamespaceIndex)
+            : "";
+
+        var foldedStats = candidates.Count > 0 ? context.CrossCallerProfile?.GetStats(candidates[0].Va) : null;
+        var dominantAsm = DominantKey(foldedStats?.CallerAssemblyCounts, foldedStats?.SiteCount ?? 0, -1);
+        var dominantNs = DominantStringKey(foldedStats?.CallerNamespaceCounts, foldedStats?.SiteCount ?? 0);
+        var dominantFloatMask = DominantKey(foldedStats?.ObservedFloatArgMaskCounts, foldedStats?.SiteCount ?? 0, -1);
+        var dominantArgCount = DominantKey(foldedStats?.ObservedArgCountCounts, foldedStats?.SiteCount ?? 0, -1);
 
         NativeSymbol? best = null;
         var bestRank = int.MaxValue;
+
         foreach (var c in candidates)
         {
+            if ((uint)c.MethodIndex >= (uint)md.Methods.Length) continue;
             var mdef = md.Methods[c.MethodIndex];
             var decl = mdef.DeclaringType;
             var mname = md.GetString(mdef.NameIndex);
             var depth = chain.IndexOf(decl);
+
             var rank = depth >= 0 ? depth
                 : names.TypeDefName(decl, true) == "System.Object" ? 1000
                 : c.MethodSpecIndex < 0 ? 2000 : 3000;
+
             if (depth >= 0)
             {
                 if ((mdef.Flags & 0x0007) != 0x0006) rank += 50;   // prefer public API (e.g. set_pitch over private SetPitch)
                 if ((mdef.Flags & 0x0010) != 0) rank += 10;         // prefer instance accessor over static P/Invoke helper
             }
+
             if (depth == 0 && receiverType is GenericInstanceTypeSignature recvGen && stubs is not null && module is not null
                 && c.MethodSpecIndex >= 0 && (uint)c.MethodSpecIndex < (uint)reg.MethodSpecs.Count)
             {
@@ -64,6 +132,7 @@ public static class IcfResolver
                     }
                 }
             }
+
             if (depth < 0)
             {
                 if (!mname.StartsWith('.') && mname.Contains('.')) continue;
@@ -74,12 +143,310 @@ public static class IcfResolver
                 if (declDef.IsValueType) rank += 5000;
                 if (mdef.ParameterCount == 0) rank -= 200;
             }
+
+            // Signal 1: Receiver & Argument Type Compatibility (single-site + cross-caller)
+            var argAdjust = ScoreArguments(md, reg, names, mdef, context, dominantArgCount, dominantFloatMask);
+
+            // Signal 2: Caller Assembly & Namespace Affinity (single-site + cross-caller)
+            var affinityAdjust = depth < 0
+                ? ScoreCallerAffinity(md, c, decl, callerImg, callerNs, callerChain, context.CallerTypeDef, foldedStats, dominantAsm, dominantNs)
+                : 0;
+
+            // Signal 3: Method Signature / Return-Value Usage (single-site + cross-caller)
+            var retAdjust = ScoreReturnUsage(reg, mdef, context, foldedStats);
+
+            // Keep direct receiver match (depth >= 0) cleanly dominant over unrelated depth < 0 candidates.
+            var combinedSignal = argAdjust + affinityAdjust + retAdjust;
+            if (depth >= 0)
+                rank = Math.Clamp(rank + combinedSignal / 4, -800, 850);
+            else
+                rank += combinedSignal;
+
             // The first call on a freshly allocated object is its constructor chain.
             if (receiverIsNewObject) rank += mname == ".ctor" ? -10_000 : 0;
-            if (rank < bestRank) { best = c; bestRank = rank; }
+
+            if (rank < bestRank)
+            {
+                best = c;
+                bestRank = rank;
+            }
         }
+
         if (log is not null && best is not null && bestRank >= 1000 && !receiverIsNewObject)
             log($"identical-code folding: {candidates.Count} methods share 0x{best.Va:X}; chose {best.DisplayName} (receiver type unrelated to candidates)");
+
         return best ?? candidates[0];
+    }
+
+    private static List<int> BuildInheritanceChain(int typeDef, GlobalMetadata md, Il2CppRegistration reg, TypeNameService names)
+    {
+        var chain = new List<int>();
+        for (var t = typeDef; (uint)t < (uint)md.TypeDefinitions.Length && chain.Count < 32 && !chain.Contains(t);)
+        {
+            chain.Add(t);
+            var parent = md.TypeDefinitions[t].ParentIndex;
+            t = parent >= 0 && reg.TryGetType(parent, out var p) ? names.ResolveTypeDefIndex(p) : -1;
+        }
+        return chain;
+    }
+
+    private static int ScoreArguments(
+        GlobalMetadata md,
+        Il2CppRegistration reg,
+        TypeNameService names,
+        Il2CppMethodDefinition mdef,
+        in IcfCallContext ctx,
+        int dominantArgCount,
+        int dominantFloatMask)
+    {
+        var score = 0;
+
+        var targetArgCount = ctx.ObservedArgCount ?? (dominantArgCount >= 0 ? (int?)dominantArgCount : null);
+        if (targetArgCount is { } obsCount)
+            score += mdef.ParameterCount == obsCount ? -250 : 350;
+
+        if (ctx.ArgumentTypes is { Count: > 0 } || ctx.ArgumentKinds is { Count: > 0 })
+        {
+            var observedLen = Math.Max(ctx.ArgumentTypes?.Count ?? 0, ctx.ArgumentKinds?.Count ?? 0);
+            var checkCount = Math.Min(observedLen, mdef.ParameterCount);
+            for (var p = 0; p < checkCount; p++)
+            {
+                var pi = mdef.ParameterStart + p;
+                if ((uint)pi >= (uint)md.Parameters.Length) break;
+                if (!reg.TryGetType(md.Parameters[pi].TypeIndex, out var paramRec)) continue;
+
+                var argSig = ctx.ArgumentTypes is not null && p < ctx.ArgumentTypes.Count ? ctx.ArgumentTypes[p] : null;
+                var argKind = ctx.ArgumentKinds is not null && p < ctx.ArgumentKinds.Count ? ctx.ArgumentKinds[p] : (argSig is not null ? Expr.KindOf(argSig) : (ValueKind?)null);
+
+                if (argSig is not null && MatchesParameterSignature(reg, names, md, paramRec, argSig))
+                {
+                    score -= 350;
+                    continue;
+                }
+
+                if (argKind is { } k)
+                {
+                    var expectedIsFloat = paramRec.Type is Il2CppTypeEnum.R4 or Il2CppTypeEnum.R8;
+                    var argIsFloat = k is ValueKind.R4 or ValueKind.R8;
+                    if (expectedIsFloat && argIsFloat)
+                        score -= 120;
+                    else if (!expectedIsFloat && !argIsFloat && IsCompatibleNonFloat(paramRec, k))
+                        score -= 100;
+                    else if (expectedIsFloat != argIsFloat)
+                        score += 350;
+                }
+            }
+        }
+        else if (dominantFloatMask >= 0 && mdef.ParameterCount is > 0 and <= 8)
+        {
+            var candFloatMask = 0;
+            for (var p = 0; p < mdef.ParameterCount; p++)
+            {
+                var pi = mdef.ParameterStart + p;
+                if ((uint)pi >= (uint)md.Parameters.Length) break;
+                if (reg.TryGetType(md.Parameters[pi].TypeIndex, out var pt) && pt.Type is Il2CppTypeEnum.R4 or Il2CppTypeEnum.R8)
+                    candFloatMask |= 1 << p;
+            }
+            if (candFloatMask == dominantFloatMask)
+                score -= 150;
+            else if ((candFloatMask ^ dominantFloatMask) != 0)
+                score += 200;
+        }
+
+        return score;
+    }
+
+    private static bool MatchesParameterSignature(
+        Il2CppRegistration reg, TypeNameService names, GlobalMetadata md, Il2CppTypeRecord paramRec, TypeSignature argSig)
+    {
+        if (paramRec.ByRef != (argSig is ByReferenceTypeSignature))
+            return false;
+
+        var full = argSig.FullName;
+        return paramRec.Type switch
+        {
+            Il2CppTypeEnum.Boolean => full == "System.Boolean",
+            Il2CppTypeEnum.Char => full == "System.Char",
+            Il2CppTypeEnum.I1 => full == "System.SByte",
+            Il2CppTypeEnum.U1 => full == "System.Byte",
+            Il2CppTypeEnum.I2 => full == "System.Int16",
+            Il2CppTypeEnum.U2 => full == "System.UInt16",
+            Il2CppTypeEnum.I4 => full == "System.Int32",
+            Il2CppTypeEnum.U4 => full == "System.UInt32",
+            Il2CppTypeEnum.I8 => full == "System.Int64",
+            Il2CppTypeEnum.U8 => full == "System.UInt64",
+            Il2CppTypeEnum.R4 => full == "System.Single",
+            Il2CppTypeEnum.R8 => full == "System.Double",
+            Il2CppTypeEnum.String => full == "System.String",
+            Il2CppTypeEnum.Object => full == "System.Object",
+            Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType or Il2CppTypeEnum.GenericInst
+                when names.ResolveTypeDefIndex(paramRec) is var ptd && (uint)ptd < (uint)md.TypeDefinitions.Length =>
+                    string.Equals(names.TypeDefName(ptd, true), full.Replace('/', '+'), StringComparison.Ordinal),
+            _ => false,
+        };
+    }
+
+    private static bool IsCompatibleNonFloat(Il2CppTypeRecord paramRec, ValueKind kind) => paramRec.Type switch
+    {
+        Il2CppTypeEnum.String or Il2CppTypeEnum.Object or Il2CppTypeEnum.Class or Il2CppTypeEnum.SzArray or Il2CppTypeEnum.Array
+            => kind == ValueKind.Ref,
+        Il2CppTypeEnum.Boolean or Il2CppTypeEnum.Char or Il2CppTypeEnum.I1 or Il2CppTypeEnum.U1
+            or Il2CppTypeEnum.I2 or Il2CppTypeEnum.U2 or Il2CppTypeEnum.I4 or Il2CppTypeEnum.U4
+            => kind is ValueKind.I4 or ValueKind.I8,
+        Il2CppTypeEnum.I8 or Il2CppTypeEnum.U8 => kind is ValueKind.I8 or ValueKind.I4,
+        Il2CppTypeEnum.ValueType => kind is ValueKind.Struct or ValueKind.I4 or ValueKind.I8 or ValueKind.Native,
+        _ => true,
+    };
+
+    private static int ScoreCallerAffinity(
+        GlobalMetadata md,
+        NativeSymbol candidate,
+        int candDeclTd,
+        int callerImg,
+        string callerNs,
+        List<int> callerChain,
+        int callerTd,
+        IcfFoldedStats? foldedStats,
+        int dominantAsm,
+        string? dominantNs)
+    {
+        var score = 0;
+        var candImg = ResolveImageIndex(md, candDeclTd);
+        var candNs = (uint)candDeclTd < (uint)md.TypeDefinitions.Length
+            ? md.GetString(md.TypeDefinitions[candDeclTd].NamespaceIndex)
+            : "";
+
+        if (callerTd >= 0)
+        {
+            if (candDeclTd == callerTd)
+                score -= 600;
+            else if (callerChain.Contains(candDeclTd))
+                score -= 450;
+
+            if (!string.IsNullOrEmpty(callerNs) && string.Equals(candNs, callerNs, StringComparison.Ordinal))
+                score -= 300;
+
+            if (callerImg >= 0 && candImg == callerImg)
+                score -= 250;
+        }
+
+        if (foldedStats is { SiteCount: >= 1 })
+        {
+            if (dominantAsm >= 0 && candImg == dominantAsm)
+                score -= 200;
+
+            if (!string.IsNullOrEmpty(dominantNs) && string.Equals(candNs, dominantNs, StringComparison.Ordinal))
+                score -= 200;
+
+            if (foldedStats.CandidateReceiverVotes.TryGetValue(candidate.MethodIndex, out var votes) && votes > 0)
+                score -= Math.Min(250, votes * 50);
+        }
+
+        return score;
+    }
+
+    private static int ScoreReturnUsage(
+        Il2CppRegistration reg,
+        Il2CppMethodDefinition mdef,
+        in IcfCallContext ctx,
+        IcfFoldedStats? foldedStats)
+    {
+        var retCat = ClassifyReturn(reg, mdef.ReturnType);
+        if (retCat == RetCategory.Unknown) return 0;
+
+        var score = 0;
+
+        if (ctx.ReturnValueUsed is { } used)
+        {
+            if (used)
+                score += retCat == RetCategory.Void ? 800 : -150;
+            else if (retCat == RetCategory.Void)
+                score -= 120;
+        }
+
+        if (ctx.ExpectedReturnKind is { } exp)
+        {
+            if (exp is ValueKind.R4 or ValueKind.R8)
+                score += retCat == RetCategory.Float ? -350 : 350;
+            else if (exp is ValueKind.I4 or ValueKind.I8 or ValueKind.Ref)
+                score += retCat == RetCategory.Float ? 250 : retCat == RetCategory.Void ? 300 : -150;
+        }
+
+        if (foldedStats is { SiteCount: >= 2 })
+        {
+            var sites = foldedStats.SiteCount;
+            if (foldedStats.ReturnFloatUsedCount * 2 >= sites && foldedStats.ReturnFloatUsedCount > foldedStats.ReturnIntUsedCount)
+            {
+                score += retCat == RetCategory.Float ? -250 : retCat == RetCategory.Void ? 500 : 150;
+            }
+            else if (foldedStats.ReturnIntUsedCount * 2 >= sites)
+            {
+                score += retCat == RetCategory.Void ? 450 : -150;
+            }
+            else if (foldedStats.ReturnUnusedCount == sites)
+            {
+                if (retCat == RetCategory.Void) score -= 120;
+            }
+        }
+
+        return score;
+    }
+
+    private static RetCategory ClassifyReturn(Il2CppRegistration reg, int returnTypeIndex)
+    {
+        if (!reg.TryGetType(returnTypeIndex, out var rt)) return RetCategory.Unknown;
+        if (rt.ByRef) return RetCategory.IntOrRef;
+        return rt.Type switch
+        {
+            Il2CppTypeEnum.Void => RetCategory.Void,
+            Il2CppTypeEnum.R4 or Il2CppTypeEnum.R8 => RetCategory.Float,
+            Il2CppTypeEnum.ValueType => RetCategory.Struct,
+            _ => RetCategory.IntOrRef,
+        };
+    }
+
+    internal static int ResolveImageIndex(GlobalMetadata md, int typeDefIndex)
+    {
+        if ((uint)typeDefIndex >= (uint)md.TypeDefinitions.Length) return -1;
+        for (var i = 0; i < md.Images.Length; i++)
+        {
+            var img = md.Images[i];
+            if (typeDefIndex >= img.TypeStart && typeDefIndex < img.TypeStart + img.TypeCount)
+                return i;
+        }
+        return -1;
+    }
+
+    private static int DominantKey(ConcurrentDictionary<int, int>? counts, int totalSites, int fallback)
+    {
+        if (counts is null || totalSites <= 0 || counts.IsEmpty) return fallback;
+        var bestKey = fallback;
+        var bestCount = 0;
+        foreach (var kv in counts)
+        {
+            if (kv.Value > bestCount)
+            {
+                bestCount = kv.Value;
+                bestKey = kv.Key;
+            }
+        }
+        return bestCount * 2 >= totalSites ? bestKey : fallback;
+    }
+
+    private static string? DominantStringKey(ConcurrentDictionary<string, int>? counts, int totalSites)
+    {
+        if (counts is null || totalSites <= 0 || counts.IsEmpty) return null;
+        string? bestKey = null;
+        var bestCount = 0;
+        foreach (var kv in counts)
+        {
+            if (string.IsNullOrEmpty(kv.Key)) continue;
+            if (kv.Value > bestCount)
+            {
+                bestCount = kv.Value;
+                bestKey = kv.Key;
+            }
+        }
+        return bestCount * 2 >= totalSites ? bestKey : null;
     }
 }

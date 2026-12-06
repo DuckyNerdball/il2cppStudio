@@ -4,7 +4,7 @@ using Il2CppStudio.Core.Metadata;
 
 namespace Il2CppStudio.Gui.ViewModels;
 
-public enum NodeKind { Assembly, Namespace, Type, Method, Property, Field, Event, Placeholder }
+public enum NodeKind { Assembly, Namespace, Type, Method, Property, Field, Event, StringLiteral, Placeholder }
 
 /// <summary>
 /// One node of the ILSpy-style assembly tree or virtualized search list. Leaf nodes share a single static
@@ -28,16 +28,22 @@ public sealed partial class TreeNodeViewModel : ObservableObject
     public string Icon => Kind switch
     {
         NodeKind.Assembly => "▣", NodeKind.Namespace => "{}", NodeKind.Type => "◆", NodeKind.Method => "ƒ",
-        NodeKind.Property => "▸", NodeKind.Field => "▪", NodeKind.Event => "⚡", _ => "",
+        NodeKind.Property => "▸", NodeKind.Field => "▪", NodeKind.Event => "⚡", NodeKind.StringLiteral => "❝", _ => "",
     };
 
     public AssemblyModel? Assembly { get; init; }
     public TypeModel? Type { get; init; }
     public MethodModel? Method { get; init; }
+    public FieldModel? Field { get; init; }
+    public int? StringLiteralIndex { get; init; }
+    public string? StringLiteralValue { get; init; }
     public bool IsMethod => Kind == NodeKind.Method;
+    public bool IsField => Kind == NodeKind.Field && Field is not null && Type is not null;
+    public bool IsStringLiteral => Kind == NodeKind.StringLiteral && StringLiteralIndex is not null;
     public bool HasCode => Kind is NodeKind.Type or NodeKind.Method;
     public bool IsAssembly => Kind == NodeKind.Assembly && Assembly is not null;
-    public bool HasMenu => HasCode || IsAssembly;
+    public bool CanFindUsages => Kind is NodeKind.Type or NodeKind.Method or NodeKind.Field or NodeKind.StringLiteral;
+    public bool HasMenu => HasCode || IsAssembly || IsField || IsStringLiteral;
     public IReadOnlyList<TreeNodeViewModel> Children => _children ?? EmptyChildren;
 
     [ObservableProperty] private bool _isExpanded;

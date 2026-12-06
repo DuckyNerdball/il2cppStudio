@@ -20,6 +20,9 @@ public sealed class RuntimeHelperMap
     /// <summary>Raw call-site statistics of every non-metadata call target (for diagnostics).</summary>
     public IReadOnlyDictionary<ulong, CallSiteStats> Stats { get; private set; } = new Dictionary<ulong, CallSiteStats>();
 
+    /// <summary>Cross-caller observations for ICF-folded metadata method addresses.</summary>
+    public IcfCrossCallerProfile IcfProfile { get; private set; } = new();
+
     public RuntimeHelperKind KindOf(ulong va) => _byVa.TryGetValue(va, out var h) ? h.Kind : RuntimeHelperKind.Unknown;
 
     /// <summary>Call targets that are exported il2cpp_* API functions, by name (used to label native calls).</summary>
@@ -35,8 +38,9 @@ public sealed class RuntimeHelperMap
         var exportNames = new Dictionary<ulong, string>();
         foreach (var (name, eva) in exports) exportNames.TryAdd(eva, name);
         var anchors = RuntimeHelperAnchors.Build(reader, exportNames.Select(e => (e.Value, e.Key)));
-        var stats = CallSiteScanner.Scan(sym, disasm, abi);
-        var map = new RuntimeHelperMap { Stats = stats };
+        var icfProfile = new IcfCrossCallerProfile();
+        var stats = CallSiteScanner.Scan(sym, disasm, abi, icfProfile);
+        var map = new RuntimeHelperMap { Stats = stats, IcfProfile = icfProfile };
         var arrayLenOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayLengthOffset64 : 0x0C;
         var arrayDataOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayDataOffset64 : 0x10;
         var ifaceCountOff = sym.Registration.Ptr == 8 ? 0x12E : 0xB6;

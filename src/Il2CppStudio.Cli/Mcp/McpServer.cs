@@ -185,7 +185,32 @@ public sealed class McpServer : IDisposable
                     ("assembly", "string", "Assembly name or image filename (e.g. Assembly-CSharp)."),
                     ("output_dir", "string", "Destination output directory."),
                     ("include_il", "boolean", "Include IL listings (default: false).")),
-                "assembly", "output_dir")
+                "assembly", "output_dir"),
+            ToolSchema("find_callers", "Find callers of a managed method by type/method name or RVA using the lazy cross-reference index.",
+                Props(
+                    ("type_name", "string", "Declaring type name or full name (optional when method_name uses Type::Method or rva is specified)."),
+                    ("method_name", "string", "Method name, signature, or Type::Method (optional when rva is specified)."),
+                    ("assembly", "string", "Optional assembly name filter."),
+                    ("rva", "string", "Optional target method RVA in hex (e.g. 0x1FF080) or decimal."),
+                    ("limit", "integer", "Maximum results to return (default: 50)."))),
+            ToolSchema("find_field_refs", "Find methods that read, write, or take the address of a managed field.",
+                Props(
+                    ("type_name", "string", "Declaring type name or full name."),
+                    ("field_name", "string", "Field name."),
+                    ("assembly", "string", "Optional assembly name filter."),
+                    ("limit", "integer", "Maximum results to return (default: 50).")),
+                "type_name", "field_name"),
+            ToolSchema("find_string_refs", "Find methods that reference string literals matching a query.",
+                Props(
+                    ("query", "string", "Case-insensitive string literal substring."),
+                    ("limit", "integer", "Maximum results to return (default: 50).")),
+                "query"),
+            ToolSchema("export_scripts", "Generate IDA Pro (ida_il2cpp.py) and Ghidra (ghidra_il2cpp.py) annotation scripts.",
+                Props(
+                    ("output_dir", "string", "Destination output directory for generated .py scripts."),
+                    ("ida", "boolean", "Generate ida_il2cpp.py (default: true)."),
+                    ("ghidra", "boolean", "Generate ghidra_il2cpp.py (default: true).")),
+                "output_dir")
         ),
     };
 
@@ -213,6 +238,10 @@ public sealed class McpServer : IDisposable
                 "decompile_method" => ToolDecompileMethod(args),
                 "disassemble_method" => ToolDisassembleMethod(args),
                 "export_assembly" => ToolExportAssembly(args),
+                "find_callers" => ToolFindCallers(args),
+                "find_field_refs" => ToolFindFieldRefs(args),
+                "find_string_refs" => ToolFindStringRefs(args),
+                "export_scripts" => ToolExportScripts(args),
                 _ => throw new McpToolException($"Unknown tool '{name}'."),
             };
             return ToolResponse(text, isError: false);
@@ -480,6 +509,97 @@ public sealed class McpServer : IDisposable
             outDir,
             includeIl: includeIl,
             filter: a => a.Index == target.Index);
+        return JsonSerializer.Serialize(summary, PrettyJson);
+    }
+
+    private string ToolFindCallers(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var typeName = OptionalString(args, "type_name");
+        var methodName = OptionalString(args, "method_name");
+        var assembly = OptionalString(args, "assembly");
+        var rvaRaw = OptionalString(args, "rva");
+        var limit = ClampLimit(OptionalInt(args, "limit", 50));
+
+        ulong? parsedRva = null;
+        if (!string.IsNullOrWhiteSpace(rvaRaw)
+            && !Commands.XrefCommands.TryParseRva(rvaRaw, out parsedRva))
+        {
+            throw new McpToolException($"Invalid RVA '{rvaRaw}'. Expected hex (e.g. 0x1FF080) or decimal.");
+        }
+
+        if (parsedRva is null && string.IsNullOrWhiteSpace(methodName))
+            throw new McpToolException("Provide either 'method_name' (optionally with 'type_name') or 'rva'.");
+
+        var callers = ws.CrossReferences.FindCallers(typeName, methodName, assembly, parsedRva, limit)
+            .Select(c => new
+            {
+                callerType = c.CallerType,
+                callerMethod = c.CallerMethod,
+                callerSignature = c.CallerSignature,
+                callerAssembly = c.CallerAssembly,
+                callerRva = c.CallerRva != 0 ? $"0x{c.CallerRva:X8}" : null,
+                callSiteRva = $"0x{c.CallSiteRva:X8}",
+                kind = c.Kind.ToString(),
+                targetName = c.TargetName,
+            });
+        return JsonSerializer.Serialize(callers, PrettyJson);
+    }
+
+    private string ToolFindFieldRefs(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var typeName = RequireString(args, "type_name");
+        var fieldName = RequireString(args, "field_name");
+        var assembly = OptionalString(args, "assembly");
+        var limit = ClampLimit(OptionalInt(args, "limit", 50));
+
+        var refs = ws.CrossReferences.FindFieldRefs(typeName, fieldName, assembly, limit)
+            .Select(r => new
+            {
+                type = r.DeclaringType,
+                method = r.MethodName,
+                signature = r.MethodSignature,
+                assembly = r.Assembly,
+                methodRva = r.MethodRva != 0 ? $"0x{r.MethodRva:X8}" : null,
+                siteRva = $"0x{r.SiteRva:X8}",
+                fieldOwner = r.FieldOwnerType,
+                fieldName = r.FieldName,
+                isStatic = r.IsStatic,
+                kind = r.Kind.ToString(),
+            });
+        return JsonSerializer.Serialize(refs, PrettyJson);
+    }
+
+    private string ToolFindStringRefs(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var query = RequireString(args, "query");
+        var limit = ClampLimit(OptionalInt(args, "limit", 50));
+
+        var refs = ws.CrossReferences.FindStringRefs(query, limit)
+            .Select(r => new
+            {
+                stringIndex = r.StringIndex,
+                value = r.Value,
+                type = r.DeclaringType,
+                method = r.MethodName,
+                signature = r.MethodSignature,
+                assembly = r.Assembly,
+                methodRva = r.MethodRva != 0 ? $"0x{r.MethodRva:X8}" : null,
+                siteRva = $"0x{r.SiteRva:X8}",
+            });
+        return JsonSerializer.Serialize(refs, PrettyJson);
+    }
+
+    private string ToolExportScripts(JsonObject args)
+    {
+        var ws = RequireWorkspace();
+        var outDir = RequireString(args, "output_dir");
+        var exportIda = OptionalBool(args, "ida", defaultValue: true);
+        var exportGhidra = OptionalBool(args, "ghidra", defaultValue: true);
+
+        var summary = AnnotationScriptExporter.Export(ws, outDir, exportIda, exportGhidra);
         return JsonSerializer.Serialize(summary, PrettyJson);
     }
 

@@ -22,12 +22,14 @@
             <MenuItem Header="_Load Folder…" Command="{Binding LoadFolderCommand}" InputGesture="Ctrl+O" />
             <MenuItem Header="Load _File…" Command="{Binding LoadFileCommand}" InputGesture="Ctrl+Shift+O" />
             <MenuItem Header="_Export All…" Command="{Binding ExportAllCommand}" InputGesture="Ctrl+E" />
+            <MenuItem Header="Export IDA / Ghidra _Scripts…" Command="{Binding ExportScriptsCommand}" />
             <Separator />
             <MenuItem Header="E_xit" Click="OnExit" />
           </MenuItem>
           <MenuItem Header="_View">
             <MenuItem Header="Substitute BCL (Clean/Fast)" ToggleType="CheckBox" IsChecked="{Binding SubstituteBcl}" />
             <MenuItem Header="Skip Build Backup (Pure Native)" ToggleType="CheckBox" IsChecked="{Binding SkipBuildBackup}" />
+            <MenuItem Header="Include IDA/Ghidra Scripts in Export" ToggleType="CheckBox" IsChecked="{Binding IncludeAnnotationScripts}" />
             <Separator />
             <MenuItem Header="_Debug &amp; Perf Monitor" ToggleType="CheckBox" IsChecked="{Binding IsDebugPanelOpen}" InputGesture="F12" />
           </MenuItem>
@@ -53,6 +55,7 @@
                   <MenuItem Header="Load File…" Command="{Binding LoadFileCommand}" />
                   <MenuItem Header="Load Folder…" Command="{Binding LoadFolderCommand}" />
                   <MenuItem Header="Export All…" Command="{Binding ExportAllCommand}" />
+                  <MenuItem Header="Export IDA / Ghidra Scripts…" Command="{Binding ExportScriptsCommand}" />
                 </MenuFlyout>
               </Button.Flyout>
             </Button>
@@ -61,6 +64,7 @@
                 <MenuFlyout Placement="BottomEdgeAlignedLeft">
                   <MenuItem Header="Substitute BCL (Clean/Fast)" ToggleType="CheckBox" IsChecked="{Binding SubstituteBcl}" />
                   <MenuItem Header="Skip Build Backup (Pure Native)" ToggleType="CheckBox" IsChecked="{Binding SkipBuildBackup}" />
+                  <MenuItem Header="Include IDA/Ghidra Scripts in Export" ToggleType="CheckBox" IsChecked="{Binding IncludeAnnotationScripts}" />
                   <Separator />
                   <MenuItem Header="Debug &amp; Perf Monitor" ToggleType="CheckBox" IsChecked="{Binding IsDebugPanelOpen}" />
                 </MenuFlyout>
@@ -166,7 +170,7 @@
         <Grid x:Name="WorkspaceGrid" ColumnDefinitions="380,4,*">
         <!-- Left sidebar: assembly tree + virtualized flat search -->
         <DockPanel Grid.Column="0">
-          <TextBox DockPanel.Dock="Top" Margin="4" PlaceholderText="Search types and methods…" Text="{Binding SearchText, Mode=TwoWay}" />
+          <TextBox DockPanel.Dock="Top" Margin="4" PlaceholderText="Search types, methods, and strings…" Text="{Binding SearchText, Mode=TwoWay}" />
           <TextBlock DockPanel.Dock="Top"
                      Margin="6,0,6,4"
                      FontSize="11"
@@ -181,6 +185,8 @@
                       IsVisible="{Binding IsSearching}">
               <TreeView.ContextMenu>
                 <ContextMenu x:DataType="vm:MainViewModel" IsVisible="{Binding ContextHasMenu}">
+                  <MenuItem Header="Find Usages" Command="{Binding FindUsagesCommand}" IsVisible="{Binding ContextCanFindUsages}" />
+                  <Separator IsVisible="{Binding ContextCanFindUsages}" />
                   <MenuItem Header="Copy RVA" Command="{Binding CopyRvaCommand}" IsEnabled="{Binding ContextIsMethod}" IsVisible="{Binding ContextHasCode}" />
                   <MenuItem Header="View in HxD" Command="{Binding ViewInHxdCommand}" IsEnabled="{Binding ContextIsMethod}" IsVisible="{Binding ContextHasCode}" />
                   <Separator IsVisible="{Binding ContextHasCode}" />
@@ -211,6 +217,8 @@
                       IsVisible="{Binding !IsSearching}">
               <TreeView.ContextMenu>
                 <ContextMenu x:DataType="vm:MainViewModel" IsVisible="{Binding ContextHasMenu}">
+                  <MenuItem Header="Find Usages" Command="{Binding FindUsagesCommand}" IsVisible="{Binding ContextCanFindUsages}" />
+                  <Separator IsVisible="{Binding ContextCanFindUsages}" />
                   <MenuItem Header="Copy RVA" Command="{Binding CopyRvaCommand}" IsEnabled="{Binding ContextIsMethod}" IsVisible="{Binding ContextHasCode}" />
                   <MenuItem Header="View in HxD" Command="{Binding ViewInHxdCommand}" IsEnabled="{Binding ContextIsMethod}" IsVisible="{Binding ContextHasCode}" />
                   <Separator IsVisible="{Binding ContextHasCode}" />
@@ -256,7 +264,7 @@
           <GridSplitter Grid.Row="1" ResizeDirection="Rows" />
 
           <!-- Bottom panels -->
-          <TabControl x:Name="BottomTabs" Grid.Row="2">
+          <TabControl x:Name="BottomTabs" Grid.Row="2" SelectedIndex="{Binding SelectedBottomTabIndex, Mode=TwoWay}">
             <TabControl.Styles>
               <Style Selector="TabItem">
                 <Setter Property="FontSize" Value="13" />
@@ -305,6 +313,34 @@
             </TabItem>
             <TabItem Header="Resources" ToolTip.Tip="Exported Resources">
               <ListBox ItemsSource="{Binding ExportedResources}" FontFamily="Cascadia Code,Consolas,monospace" FontSize="12" />
+            </TabItem>
+            <TabItem Header="Usages" ToolTip.Tip="Cross-Reference Usages">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Top"
+                           Margin="6,4"
+                           FontSize="12"
+                           Foreground="#9CDCFE"
+                           Text="{Binding UsagesSummary}" />
+                <ListBox ItemsSource="{Binding Usages}"
+                         SelectedItem="{Binding SelectedUsage, Mode=TwoWay}"
+                         FontFamily="Cascadia Code,Consolas,monospace"
+                         FontSize="12">
+                  <ListBox.ItemsPanel>
+                    <ItemsPanelTemplate>
+                      <VirtualizingStackPanel />
+                    </ItemsPanelTemplate>
+                  </ListBox.ItemsPanel>
+                  <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="vm:UsageItemViewModel">
+                      <Grid ColumnDefinitions="110,*,Auto" Margin="2,2">
+                        <TextBlock Grid.Column="0" Text="{Binding KindLabel}" Foreground="#C586C0" FontWeight="SemiBold" />
+                        <TextBlock Grid.Column="1" Text="{Binding DisplayTitle}" Foreground="#DCDCAA" Margin="8,0" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Grid.Column="2" Text="{Binding Subtitle}" Foreground="#9CDCFE" FontSize="11" />
+                      </Grid>
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+              </DockPanel>
             </TabItem>
           </TabControl>
         </Grid>

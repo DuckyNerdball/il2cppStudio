@@ -13,7 +13,7 @@ Designed to replace juggling 4,000 different unpackers, dumpers, and Python scri
 
 ## What Is It For?
 
-- **Game Modding & Compatibility Research:** Inspect classes, field offsets, method RVAs, string literals, and reconstructed C# logic to build hooks, patches, and mods.
+- **Game Modding & Compatibility Research:** Inspect classes, field offsets, method RVAs, string literals, lazy cross-references (**Find Usages** / `xrefs`), and reconstructed C# logic—or export IDA Pro (`ida_il2cpp.py`) & Ghidra (`ghidra_il2cpp.py`) annotation scripts—to build hooks, patches, and mods.
 - **Recovering Lost Source Code:** Reconstruct C# projects from your own compiled Unity IL2CPP builds when original source files are lost.
 - **Debugging, Porting & Preservation:** Analyze how Unity builds behave across PC, mobile, WebGL, and console targets without switching tools per platform.
 - **AI-Assisted Reverse Engineering:** Run Il2CppStudio headlessly via CLI or its built-in **MCP server** so AI coding agents can search types, inspect metadata, and decompile or disassemble methods directly.
@@ -110,7 +110,7 @@ Example MCP client configuration (Claude Desktop `claude_desktop_config.json`, `
 }
 ```
 
-**Exposed tools:** `load_workspace`, `list_assemblies`, `search_types`, `search_methods`, `search_strings`, `inspect_type`, `decompile_type`, `decompile_method`, `disassemble_method`, and `export_assembly`.
+**Exposed tools (14):** `load_workspace`, `list_assemblies`, `search_types`, `search_methods`, `search_strings`, `inspect_type`, `decompile_type`, `decompile_method`, `disassemble_method`, `export_assembly`, `find_callers`, `find_field_refs`, `find_string_refs`, and `export_scripts`.
 
 ---
 

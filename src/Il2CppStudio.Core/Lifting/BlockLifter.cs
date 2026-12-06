@@ -45,8 +45,11 @@ public sealed class BlockLifter(
             switch (ins.FlowControl)
             {
                 case FlowControl.Call or FlowControl.IndirectCall:
-                    if (calls.Handle(ctx, ins, (r, _) => regs.Get(r), NextTestsRax(block, i))) return true;   // no-return helper emitted a throw
+                {
+                    var (retUsed, expRet) = InspectReturnUsage(block, i);
+                    if (calls.Handle(ctx, ins, (r, _) => regs.Get(r), NextTestsRax(block, i), retUsed, expRet)) return true;   // no-return helper emitted a throw
                     continue;
+                }
                 case FlowControl.Return:
                     returns.Emit(ctx);
                     return true;
@@ -137,6 +140,42 @@ public sealed class BlockLifter(
         }
         regs.SpillLiveOut(ctx, block);
         return false;
+    }
+
+    /// <summary>Inspects the next few instructions after a call to see whether its return register is consumed.</summary>
+    private (bool? ReturnUsed, ValueKind? ExpectedKind) InspectReturnUsage(NativeBlock block, int i)
+    {
+        for (var k = i + 1; k < Math.Min(block.End, i + 8); k++)
+        {
+            var x = graph.Instructions[k];
+            if (x.Op1Kind == OpKind.Register && x.Op1Register.GetFullRegister() == Register.ZMM0)
+                return (true, ValueKind.R4);
+            if (x.Op0Kind == OpKind.Register && x.Op0Register.GetFullRegister() == Register.ZMM0
+                && x.Mnemonic is Mnemonic.Ucomiss or Mnemonic.Ucomisd or Mnemonic.Comiss or Mnemonic.Comisd
+                    or Mnemonic.Addss or Mnemonic.Addsd or Mnemonic.Subss or Mnemonic.Subsd
+                    or Mnemonic.Mulss or Mnemonic.Mulsd or Mnemonic.Divss or Mnemonic.Divsd)
+                return (true, ValueKind.R4);
+
+            var writesRax = x.Op0Kind == OpKind.Register && x.Op0Register.GetFullRegister() == Register.RAX;
+            var overwritesRax = writesRax && (
+                (x.Mnemonic == Mnemonic.Xor && x.Op1Kind == OpKind.Register && x.Op1Register.GetFullRegister() == Register.RAX)
+                || (x.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Lea
+                    && !(x.Op1Kind == OpKind.Register && x.Op1Register.GetFullRegister() == Register.RAX)
+                    && !(x.Op1Kind == OpKind.Memory && (x.MemoryBase.GetFullRegister() == Register.RAX || x.MemoryIndex.GetFullRegister() == Register.RAX))));
+            if (overwritesRax)
+                return (false, null);
+
+            if ((x.Op1Kind == OpKind.Register && x.Op1Register.GetFullRegister() == Register.RAX)
+                || (x.Mnemonic == Mnemonic.Push && x.Op0Kind == OpKind.Register && x.Op0Register.GetFullRegister() == Register.RAX)
+                || (x.Mnemonic is Mnemonic.Test or Mnemonic.Cmp && (
+                    (x.Op0Kind == OpKind.Register && x.Op0Register.GetFullRegister() == Register.RAX)
+                    || (x.Op1Kind == OpKind.Register && x.Op1Register.GetFullRegister() == Register.RAX))))
+                return (true, ValueKind.I8);
+
+            if (x.Mnemonic is Mnemonic.Call or Mnemonic.Jmp or Mnemonic.Ret or Mnemonic.Retf)
+                break;
+        }
+        return (null, null);
     }
 
     private bool EmitTailCall(EmitContext ctx, in Instruction ins)

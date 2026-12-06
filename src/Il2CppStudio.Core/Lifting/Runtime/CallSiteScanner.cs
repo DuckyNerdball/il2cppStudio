@@ -19,13 +19,13 @@ public sealed class CallSiteStats
 /// </summary>
 public static class CallSiteScanner
 {
-    public static ConcurrentDictionary<ulong, CallSiteStats> Scan(NativeSymbolizer sym, Disassembly.X64Disassembler disasm, NativeAbi abi = NativeAbi.Win64)
+    public static ConcurrentDictionary<ulong, CallSiteStats> Scan(NativeSymbolizer sym, Disassembly.X64Disassembler disasm, NativeAbi abi = NativeAbi.Win64, IcfCrossCallerProfile? icfProfile = null)
     {
         var stats = new ConcurrentDictionary<ulong, CallSiteStats>();
-        var starts = sym.Map.Symbols.Values.Where(s => s.MethodSpecIndex < 0).Select(s => s.Va).Distinct().ToList();
-        Parallel.ForEach(starts, va =>
+        var syms = sym.Map.Symbols.Values.Where(s => s.MethodSpecIndex < 0).GroupBy(s => s.Va).Select(g => g.First()).ToList();
+        Parallel.ForEach(syms, callerSym =>
         {
-            var fn = disasm.Disassemble(va, 0x4000);
+            var fn = disasm.Disassemble(callerSym.Va, 0x4000);
             var ins = fn.Instructions;
             for (var i = 0; i < ins.Count; i++)
             {
@@ -36,11 +36,109 @@ public static class CallSiteScanner
                 if (!isCall && !isTailJmp) continue;
                 if (ins[i].Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) continue;
                 var target = ins[i].NearBranchTarget;
-                if (sym.Map.SymbolAt(target) is not null) continue;
+                if (sym.Map.SymbolAt(target) is not null)
+                {
+                    if (icfProfile is not null && sym.Map.CandidatesAt(target).Count > 1)
+                        RecordFoldedCallSite(icfProfile, target, callerSym.MethodIndex, ins, i, sym, abi);
+                    continue;
+                }
                 Record(stats.GetOrAdd(target, _ => new CallSiteStats()), ins, i, sym, ArgumentLocations.IntArg(0, abi), ArgumentLocations.IntArg(1, abi), isTailJmp);
             }
         });
         return stats;
+    }
+
+    private static void RecordFoldedCallSite(
+        IcfCrossCallerProfile profile, ulong targetVa, int callerMethodIndex, IReadOnlyList<Instruction> ins, int i, NativeSymbolizer sym, NativeAbi abi)
+    {
+        var fs = profile.GetOrAdd(targetVa);
+        fs.Inc(ref fs.SiteCount);
+
+        if ((uint)callerMethodIndex < (uint)sym.Metadata.Methods.Length)
+        {
+            var callerTd = sym.Metadata.Methods[callerMethodIndex].DeclaringType;
+            if ((uint)callerTd < (uint)sym.Metadata.TypeDefinitions.Length)
+            {
+                fs.CallerTypeDefCounts.AddOrUpdate(callerTd, 1, static (_, c) => c + 1);
+                var img = IcfResolver.ResolveImageIndex(sym.Metadata, callerTd);
+                if (img >= 0) fs.CallerAssemblyCounts.AddOrUpdate(img, 1, static (_, c) => c + 1);
+                var ns = sym.Metadata.GetString(sym.Metadata.TypeDefinitions[callerTd].NamespaceIndex);
+                if (!string.IsNullOrEmpty(ns)) fs.CallerNamespaceCounts.AddOrUpdate(ns, 1, static (_, c) => c + 1);
+            }
+        }
+
+        // Track post-receiver float parameter registers set shortly before call (bit i for arg pos i+1)
+        if (abi != NativeAbi.Win32)
+        {
+            var floatMask = 0;
+            for (var k = i - 1; k >= Math.Max(0, i - 6); k--)
+            {
+                var x = ins[k];
+                if (x.FlowControl != FlowControl.Next) break;
+                if (x.Op0Kind != OpKind.Register) continue;
+                var full = x.Op0Register.GetFullRegister();
+                if (full == Register.ZMM1) floatMask |= 1 << 0;
+                else if (full == Register.ZMM2) floatMask |= 1 << 1;
+                else if (full == Register.ZMM3) floatMask |= 1 << 2;
+            }
+            if (floatMask != 0)
+                fs.ObservedFloatArgMaskCounts.AddOrUpdate(floatMask, 1, static (_, c) => c + 1);
+        }
+
+        // Track return register usage immediately following call
+        var intUsed = false;
+        var intOverwritten = false;
+        var floatUsed = false;
+        var floatOverwritten = false;
+        for (var k = i + 1; k < Math.Min(ins.Count, i + 8); k++)
+        {
+            var x = ins[k];
+            if (!floatUsed && !floatOverwritten)
+            {
+                if (ReadsFloatRet(x, abi)) { floatUsed = true; break; }
+                if (WritesXmm0WithoutReading(x)) floatOverwritten = true;
+            }
+            if (!intUsed && !intOverwritten)
+            {
+                if (OverwritesRaxWithoutReading(x)) intOverwritten = true;
+                else if (ReadsRax(x)) { intUsed = true; break; }
+            }
+            if (x.Mnemonic is Mnemonic.Call or Mnemonic.Jmp or Mnemonic.Ret or Mnemonic.Retf) break;
+        }
+        if (floatUsed) fs.Inc(ref fs.ReturnFloatUsedCount);
+        else if (intUsed) fs.Inc(ref fs.ReturnIntUsedCount);
+        else if (intOverwritten || floatOverwritten) fs.Inc(ref fs.ReturnUnusedCount);
+    }
+
+    private static bool ReadsRax(in Instruction x) =>
+        (x.Op1Kind == OpKind.Register && x.Op1Register.GetFullRegister() == Register.RAX)
+        || (x.Mnemonic == Mnemonic.Push && x.Op0Kind == OpKind.Register && x.Op0Register.GetFullRegister() == Register.RAX)
+        || (x.Mnemonic is Mnemonic.Test or Mnemonic.Cmp && (
+            (x.Op0Kind == OpKind.Register && x.Op0Register.GetFullRegister() == Register.RAX)
+            || (x.Op1Kind == OpKind.Register && x.Op1Register.GetFullRegister() == Register.RAX)));
+
+    private static bool ReadsFloatRet(in Instruction x, NativeAbi abi)
+    {
+        if (x.Op1Kind == OpKind.Register && x.Op1Register.GetFullRegister() == Register.ZMM0)
+            return true;
+        if (x.Op0Kind == OpKind.Register && x.Op0Register.GetFullRegister() == Register.ZMM0
+            && x.Mnemonic is Mnemonic.Ucomiss or Mnemonic.Ucomisd or Mnemonic.Comiss or Mnemonic.Comisd
+                or Mnemonic.Addss or Mnemonic.Addsd or Mnemonic.Subss or Mnemonic.Subsd
+                or Mnemonic.Mulss or Mnemonic.Mulsd or Mnemonic.Divss or Mnemonic.Divsd)
+            return true;
+        if (abi == NativeAbi.Win32 && x.Mnemonic is Mnemonic.Fstp or Mnemonic.Fst or Mnemonic.Fadd or Mnemonic.Fmul or Mnemonic.Fsub or Mnemonic.Fdiv or Mnemonic.Fcomip or Mnemonic.Fucomip)
+            return true;
+        return false;
+    }
+
+    private static bool WritesXmm0WithoutReading(in Instruction x)
+    {
+        if (x.Op0Kind != OpKind.Register || x.Op0Register.GetFullRegister() != Register.ZMM0) return false;
+        if (x.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor && x.Op1Kind == OpKind.Register && x.Op1Register.GetFullRegister() == Register.ZMM0)
+            return true;
+        if (x.Mnemonic is not (Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Cvtsi2ss or Mnemonic.Cvtsi2sd))
+            return false;
+        return x.Op1Kind != OpKind.Register || x.Op1Register.GetFullRegister() != Register.ZMM0;
     }
 
     private static void Record(CallSiteStats s, IReadOnlyList<Instruction> ins, int i, NativeSymbolizer sym, Register a0, Register a1, bool isTailJmp = false)

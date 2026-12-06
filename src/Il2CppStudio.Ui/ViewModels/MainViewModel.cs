@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Workspace;
@@ -43,6 +44,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<TreeNodeViewModel> Roots { get; } = [];
     public ObservableCollection<Diagnostic> Diagnostics { get; } = [];
     public ObservableCollection<string> ExportedResources { get; } = [];
+    public ObservableCollection<UsageItemViewModel> Usages { get; } = [];
     public ObservableCollection<RuntimeLogEntry> RuntimeLogs { get; } = [];
     public IReadOnlyList<RuntimeLogFilter> LogFilters { get; } = Enum.GetValues<RuntimeLogFilter>();
     public IReadOnlyList<int> IntervalChoices { get; } = [1, 2, 5, 10, 15, 30, 60];
@@ -67,11 +69,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _isBusy;
     [ObservableProperty] private bool _substituteBcl = true;
     [ObservableProperty] private bool _skipBuildBackup;
+    [ObservableProperty] private bool _includeAnnotationScripts;
     [ObservableProperty] private int _selectedCodeTabIndex;
+    [ObservableProperty] private int _selectedBottomTabIndex;
+    [ObservableProperty] private string _usagesSummary = "Right-click a type, method, field, or string literal and choose Find Usages.";
+    [ObservableProperty] private UsageItemViewModel? _selectedUsage;
     [ObservableProperty] private TreeNodeViewModel? _selectedNode;
     [ObservableProperty] private TreeNodeViewModel? _selectedTreeNode;
     [ObservableProperty] private TreeNodeViewModel? _selectedSearchNode;
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(ContextHasMenu), nameof(ContextHasCode), nameof(ContextIsMethod), nameof(ContextIsAssembly))]
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(ContextHasMenu), nameof(ContextHasCode), nameof(ContextIsMethod), nameof(ContextIsAssembly), nameof(ContextCanFindUsages))]
     private TreeNodeViewModel? _contextNode;
     [ObservableProperty] private string _cppText = "";
     [ObservableProperty] private string _ilText = "";
@@ -99,6 +105,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool ContextHasCode => ContextTarget?.HasCode ?? false;
     public bool ContextIsMethod => ContextTarget?.IsMethod ?? false;
     public bool ContextIsAssembly => ContextTarget?.IsAssembly ?? false;
+    public bool ContextCanFindUsages => ContextTarget?.CanFindUsages ?? false;
 
     public MainViewModel()
     {
@@ -452,6 +459,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         SelectedSearchNode = null;
         SelectedNode = null;
         ContextNode = null;
+        SelectedUsage = null;
+        Usages.Clear();
+        UsagesSummary = "Right-click a type, method, field, or string literal and choose Find Usages.";
         IsSearching = false;
         SearchSummary = "";
         SearchResults = Array.Empty<TreeNodeViewModel>();
@@ -494,12 +504,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (dir is null) return;
         ExportSummary? summary = null;
         await RunBusy("Exporting…", () => summary = ExportService.ExportAll(_ws, dir, includeIl: true,
-            progress: new Progress<string>(m => Ui.Post(() => Status = m))), activity: "Exporting");
+            progress: new Progress<string>(m => Ui.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts), activity: "Exporting");
         if (summary is not null)
         {
             Status = $"Exported {summary.Assemblies.Count} assemblies to {dir} in {summary.Elapsed.TotalSeconds:F1}s.";
             ShowArtifacts(summary.Artifacts);
         }
+    }
+
+    [RelayCommand]
+    private async Task ExportScripts()
+    {
+        if (_ws is null || Ui is null) return;
+        var dir = await Ui.PickFolderAsync("Export IDA Pro & Ghidra scripts to…");
+        if (dir is null) return;
+        ScriptExportSummary? summary = null;
+        await RunBusy("Generating annotation scripts…", () => summary = AnnotationScriptExporter.Export(_ws, dir), activity: "Exporting");
+        if (summary is not null)
+            Status = $"Exported ida_il2cpp.py & ghidra_il2cpp.py ({summary.MethodCount:N0} methods, {summary.StringLiteralCount:N0} strings) to {dir}.";
     }
 
     /// <summary>Sidebar right-click on an assembly: export just that project (optionally with its reference closure).</summary>
@@ -511,7 +533,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         var set = withReferences ? AssemblyClosure.Of(_ws.Model, asm) : [asm];
         ExportSummary? summary = null;
         await RunBusy($"Exporting {asm.Name}…", () => summary = ExportService.ExportAll(_ws, dir, includeIl: true,
-            AssemblyClosure.Filter(set), new Progress<string>(m => Ui.Post(() => Status = m))), activity: "Exporting");
+            AssemblyClosure.Filter(set), new Progress<string>(m => Ui.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts), activity: "Exporting");
         if (summary is not null)
         {
             Status = $"Exported {summary.Assemblies.Count} assemblies ({string.Join(", ", set.Select(a => a.Name).Take(6))}{(set.Count > 6 ? ", …" : "")}) to {dir} in {summary.Elapsed.TotalSeconds:F1}s.";
@@ -655,7 +677,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             if (token.IsCancellationRequested || generation != Volatile.Read(ref _searchGeneration)) return;
 
-            var filteredTree = BuildFilteredTree(ws, result.Matches, token);
+            var filteredTree = BuildFilteredTree(ws, result.Matches, filter, token);
             if (token.IsCancellationRequested || generation != Volatile.Read(ref _searchGeneration)) return;
 
             var summary = result.IsTruncated
@@ -693,9 +715,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private TreeNodeViewModel[] BuildFilteredTree(Il2CppWorkspace ws, IReadOnlyList<SearchMatch> matches, CancellationToken ct)
+    private TreeNodeViewModel[] BuildFilteredTree(Il2CppWorkspace ws, IReadOnlyList<SearchMatch> matches, string filter, CancellationToken ct)
     {
-        if (matches.Count == 0) return [];
+        var strNodes = FindMatchingStringNodes(ws, filter, ct);
+        if (matches.Count == 0 && strNodes.Count == 0) return [];
 
         var asmList = new List<AssemblyModel>();
         var nsByAsm = new Dictionary<AssemblyModel, List<(string NsName, List<TypeModel> RootTypes)>>();
@@ -771,7 +794,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return new TreeNodeViewModel(NodeKind.Type, t.DisplayName, children, isExpanded: true) { Assembly = asm, Type = t };
         }
 
-        var result = new TreeNodeViewModel[asmList.Count];
+        var extra = strNodes.Count > 0 ? 1 : 0;
+        var result = new TreeNodeViewModel[asmList.Count + extra];
         for (var a = 0; a < asmList.Count; a++)
         {
             var asm = asmList[a];
@@ -789,7 +813,30 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             var asmLabel = $"{asm.Name} ({asm.Version}){(bcl ? "  [BCL]" : "")}";
             result[a] = new TreeNodeViewModel(NodeKind.Assembly, asmLabel, nsNodes, isExpanded: true) { Assembly = asm };
         }
+        if (strNodes.Count > 0)
+            result[^1] = new TreeNodeViewModel(NodeKind.Namespace, $"String Literals ({strNodes.Count})", strNodes, isExpanded: true);
         return result;
+    }
+
+    private static List<TreeNodeViewModel> FindMatchingStringNodes(Il2CppWorkspace ws, string filter, CancellationToken ct)
+    {
+        var list = new List<TreeNodeViewModel>();
+        if (filter.Length < 2) return list;
+        const int maxStringNodes = 50;
+        var count = ws.Metadata.StringLiterals.Length;
+        for (var i = 0; i < count && list.Count < maxStringNodes; i++)
+        {
+            if ((i & 511) == 0) ct.ThrowIfCancellationRequested();
+            var val = ws.Metadata.GetStringLiteral(i);
+            if (!val.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
+            var preview = NativeSymbolizer.Escape(val);
+            list.Add(new TreeNodeViewModel(NodeKind.StringLiteral, $"[{i}] \"{preview}\"")
+            {
+                StringLiteralIndex = i,
+                StringLiteralValue = val,
+            });
+        }
+        return list;
     }
 
     private void ReleaseTree()
@@ -831,7 +878,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             yield return new TreeNodeViewModel(NodeKind.Method, $"{m.DisplaySignature}{(rva != 0 ? $"  @0x{rva:X}" : "")}") { Type = t, Method = m };
         }
         foreach (var p in t.Properties) yield return new TreeNodeViewModel(NodeKind.Property, p.Name) { Type = t };
-        foreach (var f in t.Fields) yield return new TreeNodeViewModel(NodeKind.Field, $"{f.Name} : {_ws!.Names.CSharpName(f.TypeIndex)}") { Type = t };
+        foreach (var f in t.Fields) yield return new TreeNodeViewModel(NodeKind.Field, $"{f.Name} : {_ws!.Names.CSharpName(f.TypeIndex)}") { Type = t, Field = f };
         foreach (var e in t.Events) yield return new TreeNodeViewModel(NodeKind.Event, e.Name) { Type = t };
     }
 
@@ -845,7 +892,30 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (value is not null) SelectedNode = value;
     }
 
-    partial void OnSelectedNodeChanged(TreeNodeViewModel? value) => TriggerRender(value, isTabSwitch: false);
+    partial void OnSelectedNodeChanged(TreeNodeViewModel? value)
+    {
+        if (value is { Kind: NodeKind.StringLiteral, StringLiteralIndex: { } sIdx, StringLiteralValue: { } sVal })
+        {
+            Status = $"String [{sIdx}] \"{NativeSymbolizer.Escape(sVal)}\" — right-click → Find Usages";
+            return;
+        }
+        TriggerRender(value, isTabSwitch: false);
+    }
+
+    partial void OnSelectedUsageChanged(UsageItemViewModel? value) => NavigateToUsage(value);
+
+    public void NavigateToUsage(UsageItemViewModel? usage)
+    {
+        if (_ws is null || usage?.TargetType is null) return;
+        var label = usage.TargetMethod is null
+            ? usage.TargetType.DisplayName
+            : $"{usage.TargetMethod.DisplaySignature}{(usage.SiteRva != 0 ? $"  @0x{usage.SiteRva:X}" : "")}";
+        SelectedNode = new TreeNodeViewModel(usage.TargetMethod is null ? NodeKind.Type : NodeKind.Method, label)
+        {
+            Type = usage.TargetType,
+            Method = usage.TargetMethod,
+        };
+    }
 
     partial void OnSelectedCodeTabIndexChanged(int value)
     {
@@ -989,6 +1059,113 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     // ------------------------------------------------------------------ context menu commands
 
     [RelayCommand]
+    private async Task FindUsages()
+    {
+        if (ContextTarget is { } node) await FindUsagesAsync(node);
+    }
+
+    public async Task FindUsagesAsync(TreeNodeViewModel node)
+    {
+        if (_ws is null || !node.CanFindUsages) return;
+        var ws = _ws;
+        List<UsageItemViewModel> collected = [];
+        var header = node.Text;
+
+        await RunBusy($"Finding usages for {node.Text}…", () =>
+        {
+            var xrefs = ws.CrossReferences;
+            MethodModel? FindMethod(int typeIdx, int methodIdx) =>
+                (uint)typeIdx < (uint)ws.Model.Types.Count
+                    ? ws.Model.Types[typeIdx].Methods.FirstOrDefault(m => m.Index == methodIdx)
+                    : null;
+            TypeModel? FindType(int typeIdx) =>
+                (uint)typeIdx < (uint)ws.Model.Types.Count ? ws.Model.Types[typeIdx] : null;
+
+            switch (node.Kind)
+            {
+                case NodeKind.Method when node.Method is { } m:
+                    header = $"{node.Type?.FullName}::{m.Name}";
+                    foreach (var c in xrefs.FindCallers(m.Index, 300))
+                    {
+                        var tt = FindType(c.CallerTypeIndex);
+                        var tm = FindMethod(c.CallerTypeIndex, c.CallerMethodIndex);
+                        collected.Add(new UsageItemViewModel(
+                            c.Kind.ToString(),
+                            $"{c.CallerType}::{c.CallerSignature}",
+                            $"@0x{c.CallSiteRva:X}  [{c.CallerAssembly}]",
+                            c.CallSiteRva,
+                            tt,
+                            tm));
+                    }
+                    break;
+
+                case NodeKind.Field when node.Field is { } f:
+                    header = $"{node.Type?.FullName}.{f.Name}";
+                    foreach (var fr in xrefs.FindFieldRefs(f.Index, 300))
+                    {
+                        var tt = FindType(fr.TypeIndex);
+                        var tm = FindMethod(fr.TypeIndex, fr.MethodIndex);
+                        collected.Add(new UsageItemViewModel(
+                            fr.Kind.ToString(),
+                            $"{fr.DeclaringType}::{fr.MethodSignature}",
+                            $"@0x{fr.SiteRva:X}  [{fr.Assembly}]",
+                            fr.SiteRva,
+                            tt,
+                            tm));
+                    }
+                    break;
+
+                case NodeKind.StringLiteral when node.StringLiteralIndex is { } sIdx:
+                    header = $"String[{sIdx}]";
+                    foreach (var sr in xrefs.FindStringRefs(sIdx, 300))
+                    {
+                        var tt = FindType(sr.TypeIndex);
+                        var tm = FindMethod(sr.TypeIndex, sr.MethodIndex);
+                        collected.Add(new UsageItemViewModel(
+                            "StringRef",
+                            $"{sr.DeclaringType}::{sr.MethodSignature}",
+                            $"@0x{sr.SiteRva:X}  \"{NativeSymbolizer.Escape(sr.Value)}\"  [{sr.Assembly}]",
+                            sr.SiteRva,
+                            tt,
+                            tm));
+                    }
+                    break;
+
+                case NodeKind.Type when node.Type is { } t:
+                    header = t.FullName;
+                    foreach (var u in xrefs.FindTypeUsages(t.Index, 300))
+                    {
+                        var tt = FindType(u.TypeIndex);
+                        var tm = FindMethod(u.TypeIndex, u.MethodIndex);
+                        collected.Add(new UsageItemViewModel(
+                            u.Kind.ToString(),
+                            $"{u.DeclaringType}::{u.MethodSignature}",
+                            $"@0x{u.SiteRva:X}  {u.Detail}  [{u.Assembly}]",
+                            u.SiteRva,
+                            tt,
+                            tm));
+                    }
+                    break;
+            }
+        }, activity: "Finding usages");
+
+        void ApplyUsages()
+        {
+            if (_disposed || !ReferenceEquals(_ws, ws)) return;
+            SelectedUsage = null;
+            Usages.Clear();
+            foreach (var item in collected)
+                Usages.Add(item);
+            UsagesSummary = $"{collected.Count:N0} usage{(collected.Count == 1 ? "" : "s")} for {header}";
+            SelectedBottomTabIndex = 3;
+            Status = UsagesSummary;
+        }
+
+        if (Ui is { } ui) ui.Post(ApplyUsages);
+        else ApplyUsages();
+    }
+
+    [RelayCommand]
     private async Task CopyRva()
     {
         if (ContextTarget is { } node) await CopyRvaAsync(node);
@@ -1129,3 +1306,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _logger.Dispose();
     }
 }
+
+public sealed record UsageItemViewModel(
+    string KindLabel,
+    string DisplayTitle,
+    string Subtitle,
+    ulong SiteRva,
+    TypeModel? TargetType,
+    MethodModel? TargetMethod);

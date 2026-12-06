@@ -48,6 +48,7 @@ public sealed class McpServerTests
             "load_workspace", "list_assemblies", "search_types", "search_methods",
             "search_strings", "inspect_type", "decompile_type", "decompile_method",
             "disassemble_method", "export_assembly",
+            "find_callers", "find_field_refs", "find_string_refs", "export_scripts",
         ];
         foreach (var name in expected)
             Assert.Contains(name, toolNames);
@@ -155,6 +156,35 @@ public sealed class McpServerTests
             });
             Assert.Contains("Assembly-CSharp", exported);
             Assert.True(File.Exists(Path.Combine(exportDir, "export-summary.json")));
+
+            var callers = CallTool(11, "find_callers", new JsonObject
+            {
+                ["type_name"] = "UnityEngine.Application",
+                ["method_name"] = "Quit",
+            });
+            Assert.Contains("YouWonScript", callers);
+
+            var fieldRefs = CallTool(12, "find_field_refs", new JsonObject
+            {
+                ["type_name"] = "YouWonScript",
+                ["field_name"] = "delay",
+            });
+            Assert.Contains("Update", fieldRefs);
+
+            var stringRefs = CallTool(13, "find_string_refs", new JsonObject
+            {
+                ["query"] = "story",
+            });
+            Assert.Contains("story", stringRefs);
+
+            var scriptsDir = Path.Combine(exportDir, "scripts");
+            var scripts = CallTool(14, "export_scripts", new JsonObject
+            {
+                ["output_dir"] = scriptsDir,
+            });
+            Assert.Contains("ida_il2cpp.py", scripts);
+            Assert.True(File.Exists(Path.Combine(scriptsDir, "ida_il2cpp.py")));
+            Assert.True(File.Exists(Path.Combine(scriptsDir, "ghidra_il2cpp.py")));
         }
         finally
         {

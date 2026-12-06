@@ -1585,10 +1585,15 @@ internal sealed class Arm64BlockTranslator
                 AddressExpr a => a.Target.Type,
                 _ => x0.Type,
             };
+            var icfCtx = new IcfCallContext(
+                CallerTypeDef: (uint)_shape.MethodIndex < (uint)_sym.Metadata.Methods.Length ? _sym.Metadata.Methods[_shape.MethodIndex].DeclaringType : -1,
+                CallerMethodIndex: _shape.MethodIndex,
+                CrossCallerProfile: _helpers?.IcfProfile);
             var s = IcfResolver.Choose(candidates, recvTd, _sym.Metadata, _sym.Registration, _sym.Names, ctx.InfoLog,
                 receiverIsNewObject: x0 is NewObjExpr { IsMaterialized: false }
                                      || (_method.Name == ".ctor" && x0 is ArgExpr { Parameter.Index: -1 } or AddressExpr { Target: ThisStructExpr }),
-                receiverType: recvType, stubs: _stubs, module: _module);
+                receiverType: recvType, stubs: _stubs, module: _module,
+                context: icfCtx);
             if (EmitManagedCall(ctx, s.MethodIndex, s.MethodSpecIndex, null)) return;
         }
 
