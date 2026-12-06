@@ -139,7 +139,8 @@ public sealed class McpServer : IDisposable
                 Props(
                     ("path", "string", "Path to the IL2CPP game folder or archive."),
                     ("substitute_bcl", "boolean", "Use pristine BCL reference assemblies (default: true)."),
-                    ("no_backup", "boolean", "Ignore detected build backup folder and force native lifting (default: false).")),
+                    ("no_backup", "boolean", "Ignore detected build backup folder and force native lifting (default: false)."),
+                    ("metadata_xor_key", "string", "Optional hex XOR key (e.g. '5A' or 'DEADBEEF') to decrypt obfuscated global-metadata.dat.")),
                 "path"),
             ToolSchema("list_assemblies", "List all loaded assemblies in the active workspace.", new JsonObject()),
             ToolSchema("search_types", "Search types by name or full name across the active workspace.",
@@ -260,11 +261,13 @@ public sealed class McpServer : IDisposable
         var path = RequireString(args, "path");
         var substituteBcl = OptionalBool(args, "substitute_bcl", defaultValue: true);
         var noBackup = OptionalBool(args, "no_backup", defaultValue: false);
+        var metadataXorKey = OptionalString(args, "metadata_xor_key");
 
         var next = Il2CppWorkspace.Load(path, _sink, new WorkspaceOptions
         {
             SubstituteBcl = substituteBcl,
             UseBuildBackup = !noBackup,
+            MetadataXorKey = metadataXorKey,
         });
         try
         {

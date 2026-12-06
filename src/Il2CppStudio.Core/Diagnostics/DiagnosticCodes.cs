@@ -54,6 +54,8 @@ public static class DiagnosticCodes
     public const string MetadataPossiblyEncrypted = "IS3010";
     public const string MetadataTableRead = "IS3011";
     public const string MetadataModelBuilt = "IS3012";
+    public const string MetadataDecrypted = "IS3013";
+    public const string MetadataCustomMagic = "IS3014";
 
     // Resources / extraction
     public const string ResourceFileParsed = "IS4000";
@@ -96,6 +98,7 @@ public static class DiagnosticCodes
     public const string GenericInstanceUnresolved = "IS7007";
     public const string RuntimeHelperIdentified = "IS7008";
     public const string InlineCopyMatched = "IS7009";
+    public const string RegistrationPermutedFallback = "IS7010";
 
     // Lifting / disassembly (8xxx)
     public const string DisassemblyFailed = "IS8000";

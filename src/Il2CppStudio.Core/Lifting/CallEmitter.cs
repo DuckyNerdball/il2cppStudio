@@ -449,14 +449,15 @@ public sealed class CallEmitter(
             iws.Emit(ctx);
             return;
         }
-        if (chunks.Count == 1 && chunks[0] is PackedFloatsExpr p0 && type.FullName == "UnityEngine.Vector2")
+        if (chunks.Count == 1 && chunks[0] is PackedFloatsExpr p0 && type.FullName == "UnityEngine.Vector2"
+            && PackedFloatHelpers.TryEmitPackedFloatStructCtor(ctx, type, [p0.Lane0, p0.Lane1]))
         {
-            var single = ctx.Module.CorLibTypeFactory.Single;
-            Expr.EmitAs(ctx, p0.Lane0, single);
-            Expr.EmitAs(ctx, p0.Lane1, single);
-            var ctor = new MemberReference(type.ToTypeDefOrRef(), ".ctor",
-                MethodSignature.CreateInstance(ctx.Module.CorLibTypeFactory.Void, [single, single]));
-            ctx.IL.Add(CilOpCodes.Newobj, ctor);
+            return;
+        }
+        if (type.FullName is "UnityEngine.Vector3" or "UnityEngine.Vector4" or "UnityEngine.Quaternion" or "UnityEngine.Color"
+            && chunks.All(c => c is PackedFloatsExpr or PackedFloat4Expr or VectorConstExpr || c.Kind == ValueKind.R4)
+            && PackedFloatHelpers.TryEmitPackedFloatStructCtor(ctx, type, PackedFloatHelpers.ExpandPackedToFloatLanes(chunks)))
+        {
             return;
         }
         if (chunks.Count == 1 && chunks[0].Type is { } ct && SignatureComparer.Default.Equals(ct, type))
@@ -473,34 +474,9 @@ public sealed class CallEmitter(
             if (off >= size) break;
             var cSize = Math.Min(8, size - off);
             var ch = chunks[i];
-            if (ch is PackedFloatsExpr pf)
-            {
-                mem.Store(ctx, addr, null, 0, off, 4, pf.Lane0);
-                if (off + 4 < size) mem.Store(ctx, addr, null, 0, off + 4, 4, pf.Lane1);
-            }
-            else if (ch is PackedFloat4Expr pf4)
-            {
-                mem.Store(ctx, addr, null, 0, off, 4, pf4.Lane0);
-                if (off + 4 < size) mem.Store(ctx, addr, null, 0, off + 4, 4, pf4.Lane1);
-                if (off + 8 < size) mem.Store(ctx, addr, null, 0, off + 8, 4, pf4.Lane2);
-                if (off + 12 < size) mem.Store(ctx, addr, null, 0, off + 12, 4, pf4.Lane3);
-            }
-            else if (ch is PackedIntsExpr pi)
-            {
-                mem.Store(ctx, addr, null, 0, off, 4, pi.Lo);
-                if (off + 4 < size) mem.Store(ctx, addr, null, 0, off + 4, 4, pi.Hi);
-            }
-            else if (ch is PackedBytesExpr pb)
-            {
-                mem.Store(ctx, addr, null, 0, off, 1, pb.Lo);
-                if (off + 1 < size) mem.Store(ctx, addr, null, 0, off + 1, 1, pb.Hi);
-            }
-            else if (ch is VectorConstExpr vc)
-            {
-                var lanes = Math.Min(4, (cSize + 3) / 4);
-                for (var lane = 0; lane < lanes; lane++) mem.Store(ctx, addr, null, 0, off + lane * 4, 4, vc.Lane(lane));
-            }
-            else if (!mem.Store(ctx, addr, null, 0, off, cSize, ch) && ch is ConstExpr ce && cSize >= 8 && off + 4 < size)
+            if (PackedFloatHelpers.StorePackedExprToStructAddr(ctx, addr, off, size, ch, mem))
+                continue;
+            if (!mem.Store(ctx, addr, null, 0, off, cSize, ch) && ch is ConstExpr ce && cSize >= 8 && off + 4 < size)
             {
                 mem.Store(ctx, addr, null, 0, off, 4, new ConstExpr(unchecked((int)ce.Value), ValueKind.I4));
                 mem.Store(ctx, addr, null, 0, off + 4, 4, new ConstExpr(unchecked((int)(ce.Value >> 32)), ValueKind.I4));

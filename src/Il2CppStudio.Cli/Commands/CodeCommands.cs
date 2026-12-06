@@ -22,11 +22,12 @@ internal static class CodeCommands
         var keyset = new Option<string?>("--keyset") { Description = "Path to Switch prod.keys / dev.keys for encrypted .nsp packages." };
         var passcode = new Option<string?>("--passcode") { Description = "64-hex EKPFS key or 32-char passcode for encrypted PS4 .pkg files." };
         var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder (force pure native lifting)." };
+        var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
 
-        var cmd = new Command("load", "Load a game folder, report the workspace and optionally export everything.") { path, exportAll, bcl, bclDir, noIl, exportScripts, only, withRefs, keyset, passcode, noBackup };
+        var cmd = new Command("load", "Load a game folder, report the workspace and optionally export everything.") { path, exportAll, bcl, bclDir, noIl, exportScripts, only, withRefs, keyset, passcode, noBackup, xorKey };
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
-            using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), pr.GetValue(bclDir), pr.GetValue(keyset), pr.GetValue(passcode), !pr.GetValue(noBackup));
+            using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), pr.GetValue(bclDir), pr.GetValue(keyset), pr.GetValue(passcode), !pr.GetValue(noBackup), pr.GetValue(xorKey));
             WorkspaceSetup.Attach(ws);
             var s = ws.Model.Statistics;
             if (!pr.GetValue(json))
@@ -67,11 +68,12 @@ internal static class CodeCommands
         var keyset = new Option<string?>("--keyset") { Description = "Path to Switch prod.keys / dev.keys for encrypted .nsp packages." };
         var passcode = new Option<string?>("--passcode") { Description = "64-hex EKPFS key or 32-char passcode for encrypted PS4 .pkg files." };
         var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder (force pure native lifting)." };
+        var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
 
-        var cmd = new Command("inspect", "Show the C/C++, IL and/or C# view of a class or method.") { path, type, method, view, bcl, keyset, passcode, noBackup };
+        var cmd = new Command("inspect", "Show the C/C++, IL and/or C# view of a class or method.") { path, type, method, view, bcl, keyset, passcode, noBackup, xorKey };
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
-            using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup));
+            using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup), metadataXorKey: pr.GetValue(xorKey));
             WorkspaceSetup.Attach(ws);
             if (!CliHost.TryResolve(ws, pr.GetValue(type)!, pr.GetValue(method), out var t, out var methods)) return 2;
 

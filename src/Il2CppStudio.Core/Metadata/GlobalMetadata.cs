@@ -41,6 +41,14 @@ public sealed class GlobalMetadata : IDisposable
             _owner = null; // Owned by the enclosing VirtualArchiveSession.
         }
 
+        public BackingStore(string path, byte[] ownedBytes)
+        {
+            Path = path;
+            Length = ownedBytes.Length;
+            Memory = ownedBytes;
+            _owner = null;
+        }
+
         public void Dispose() => _owner?.Dispose();
     }
 
@@ -51,6 +59,7 @@ public sealed class GlobalMetadata : IDisposable
 
     public string Path => _file.Path;
     public int FileSize => _file.Length;
+    public MetadataRecoveryResult? Recovery { get; }
     public MetadataHeader Header { get; }
     public MetadataVersion Version => Header.Version;
     public IReadOnlyList<MetadataSectionReport> SectionReports => _sectionReports;
@@ -93,10 +102,11 @@ public sealed class GlobalMetadata : IDisposable
     public Registration.Il2CppGenericMethodFunction[] EmbeddedGenericMethodTable { get; } = [];
     public SerializedIndexSizes IndexSizes { get; }
 
-    private GlobalMetadata(BackingStore file, IDiagnosticSink sink)
+    private GlobalMetadata(BackingStore file, IDiagnosticSink sink, MetadataRecoveryResult? recovery)
     {
         _file = file;
         _sink = sink;
+        Recovery = recovery;
         var data = file.Span;
 
         if (data.Length < 8)
@@ -104,11 +114,11 @@ public sealed class GlobalMetadata : IDisposable
 
         var sanity = BitConverter.ToUInt32(data);
         var rawVersion = BitConverter.ToInt32(data[4..]);
-        if (sanity != MetadataHeader.ExpectedSanity)
+        if (sanity != MetadataHeader.ExpectedSanity && recovery?.CustomMagicAccepted != true)
         {
             _sink.Error(DiagnosticCategory.Metadata, DiagnosticCodes.MetadataPossiblyEncrypted,
                 $"Magic is 0x{sanity:X8}, expected 0x{MetadataHeader.ExpectedSanity:X8}. The file is either not IL2CPP metadata, " +
-                "or it has been encrypted/obfuscated by the game developer. Encrypted metadata is out of scope.", Loc());
+                "or it has been encrypted/obfuscated by the game developer. Pass --metadata-xor-key <hex> if it uses a custom key.", Loc());
             throw new MetadataLoadException("Invalid metadata magic.");
         }
 
@@ -250,7 +260,7 @@ public sealed class GlobalMetadata : IDisposable
     }
 
     /// <summary>Opens and fully parses a metadata file. Throws <see cref="MetadataLoadException"/> on fatal errors.</summary>
-    public static GlobalMetadata Load(string path, IDiagnosticSink sink)
+    public static GlobalMetadata Load(string path, IDiagnosticSink sink, byte[]? xorKey = null)
     {
         MappedFile file;
         try { file = MappedFile.Open(path); }
@@ -260,11 +270,16 @@ public sealed class GlobalMetadata : IDisposable
             throw new MetadataLoadException($"Cannot open '{path}'.", ex);
         }
 
-        try { return new GlobalMetadata(new BackingStore(file), sink); }
-        catch (MetadataLoadException) { file.Dispose(); throw; }
+        var store = new BackingStore(file);
+        try
+        {
+            store = ResolveRecoveredStore(store, xorKey, sink, out var recovery);
+            return new GlobalMetadata(store, sink, recovery);
+        }
+        catch (MetadataLoadException) { store.Dispose(); throw; }
         catch (Exception ex)
         {
-            file.Dispose();
+            store.Dispose();
             sink.Fatal(DiagnosticCategory.Metadata, DiagnosticCodes.MetadataSectionOutOfBounds,
                 $"Unexpected failure while parsing metadata: {ex.Message}", new() { File = path }, ex);
             throw new MetadataLoadException("Metadata parse failed.", ex);
@@ -272,9 +287,14 @@ public sealed class GlobalMetadata : IDisposable
     }
 
     /// <summary>Parses a <see cref="VirtualFileBuffer"/> (zero-copy mapped slice or in-memory stream) without disk extraction.</summary>
-    public static GlobalMetadata Load(VirtualFileBuffer buffer, IDiagnosticSink sink)
+    public static GlobalMetadata Load(VirtualFileBuffer buffer, IDiagnosticSink sink, byte[]? xorKey = null)
     {
-        try { return new GlobalMetadata(new BackingStore(buffer), sink); }
+        var store = new BackingStore(buffer);
+        try
+        {
+            store = ResolveRecoveredStore(store, xorKey, sink, out var recovery);
+            return new GlobalMetadata(store, sink, recovery);
+        }
         catch (MetadataLoadException) { throw; }
         catch (Exception ex)
         {
@@ -282,6 +302,18 @@ public sealed class GlobalMetadata : IDisposable
                 $"Unexpected failure while parsing metadata: {ex.Message}", new() { File = buffer.VirtualPath }, ex);
             throw new MetadataLoadException("Metadata parse failed.", ex);
         }
+    }
+
+    private static BackingStore ResolveRecoveredStore(BackingStore rawStore, byte[]? xorKey, IDiagnosticSink sink, out MetadataRecoveryResult? recovery)
+    {
+        recovery = MetadataDecryptor.TryRecover(rawStore.Span, xorKey, sink, rawStore.Path);
+        if (recovery?.DecryptedBytes is { } decrypted)
+        {
+            var path = rawStore.Path;
+            rawStore.Dispose();
+            return new BackingStore(path, decrypted);
+        }
+        return rawStore;
     }
 
     // ------------------------------------------------------------------ strings

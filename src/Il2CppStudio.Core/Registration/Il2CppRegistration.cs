@@ -81,7 +81,7 @@ public sealed partial class Il2CppRegistration
         reg.LocateMetadataRegistration();
         reg.LocateCodeRegistration();
         reg.ScanMetadataUsages();
-        if (reg.IsComplete)
+        if (reg.IsComplete && !reg.UsedPermutedFallback)
         {
             var usages = reg.MetadataUsages as Dictionary<ulong, MetadataUsage>
                 ?? new Dictionary<ulong, MetadataUsage>(reg.MetadataUsages);
@@ -241,6 +241,8 @@ public sealed partial class Il2CppRegistration
 
         if (candidates.Count == 0)
         {
+            if (TryLocatePermutedMetadataRegistration())
+                return;
             _sink.Error(DiagnosticCategory.Registration, DiagnosticCodes.RegistrationNotFound,
                 "Il2CppMetadataRegistration not found; type signatures and field offsets are unavailable.", new() { File = Reader.Image.Path });
             return;
@@ -409,7 +411,7 @@ public sealed partial class Il2CppRegistration
     {
         if (_md.Version.HasCodegenIndices)
         {
-            if (!LocateCodeRegistrationV24())
+            if (!LocateCodeRegistrationV24() && !TryLocatePermutedCodeRegistration())
                 _sink.Error(DiagnosticCategory.Registration, DiagnosticCodes.RegistrationNotFound,
                     $"Il2CppCodeRegistration (v{_md.Version} layout) not found; method addresses are unavailable.", new() { File = Reader.Image.Path });
             return;
@@ -434,6 +436,8 @@ public sealed partial class Il2CppRegistration
             ParseCodeRegistration(arrayVa, (int)imageCount);
             return;
         }
+        if (TryLocatePermutedCodeRegistration())
+            return;
         _sink.Error(DiagnosticCategory.Registration, DiagnosticCodes.RegistrationNotFound,
             "Il2CppCodeRegistration not found; method addresses are unavailable.", new() { File = Reader.Image.Path });
     }
@@ -457,13 +461,37 @@ public sealed partial class Il2CppRegistration
             var name = Reader.ReadCString(P(firstModule));
             if (name is null || !imageNames.Contains(name)) continue;
 
-            fieldVa = start + (ulong)(i * Ptr);
+            var candFieldVa = start + (ulong)(i * Ptr);
+            var expectedIdx = _md.Version.Major >= 31 ? 15
+                : _md.Version.IsV24 ? PickV24CodeRegFieldIndex(candFieldVa)
+                : 13;
+            if (i < expectedIdx) continue;
+            var candCr = candFieldVa - (ulong)(expectedIdx * Ptr);
+            if (!MatchesStandardCodeRegLayout(candCr)) continue;
+
+            fieldVa = candFieldVa;
             arrayVa = arr;
             return true;
         }
         fieldVa = 0;
         arrayVa = 0;
         return false;
+    }
+
+    private bool MatchesStandardCodeRegLayout(ulong candCr)
+    {
+        if (!Reader.IsMapped(candCr)) return false;
+        var gmpCount = At(candCr, 2);
+        var gmpVa = At(candCr, 3);
+        if (gmpCount >= 5_000_000) return false;
+        if (gmpCount > 0 && !Reader.IsMapped(gmpVa)) return false;
+        if (GenericMethodTable.Count > 0)
+        {
+            var maxIdx = GenericMethodTable.Where(g => g.MethodIndex >= 0).Select(g => g.MethodIndex).DefaultIfEmpty(-1).Max();
+            if (maxIdx >= 0 && ((long)gmpCount <= maxIdx || !Reader.IsMapped(gmpVa)))
+                return false;
+        }
+        return true;
     }
 
     private int PickV24CodeRegFieldIndex(ulong fieldVa)
@@ -488,6 +516,15 @@ public sealed partial class Il2CppRegistration
 
     private void ParseCodeRegistration(ulong modulesArrayVa, int count)
     {
+        var cr = CodeRegistrationVa;
+        var gmpCount = At(cr, 2);
+        var gmpVa = gmpCount < 5_000_000 ? At(cr, 3) : 0UL;
+        ParseCodeGenModulesCore(modulesArrayVa, count, gmpVa, gmpCount < 5_000_000 ? (int)gmpCount : 0);
+    }
+
+    private void ParseCodeGenModulesCore(ulong modulesArrayVa, int count, ulong gmpVa, int gmpCount)
+    {
+        var cr = CodeRegistrationVa;
         var modules = new List<CodeGenModuleRecord>(count);
         for (var i = 0; i < count; i++)
         {
@@ -500,10 +537,8 @@ public sealed partial class Il2CppRegistration
         }
         CodeGenModules = modules;
 
-        var cr = CodeRegistrationVa;
-        var gmpCount = At(cr, 2);
-        if (gmpCount < 5_000_000)
-            GenericMethodPointers = CodePointers(ReadPointerArray(At(cr, 3), (int)gmpCount));
+        if (gmpVa != 0 && gmpCount > 0 && gmpCount < 5_000_000)
+            GenericMethodPointers = CodePointers(ReadPointerArray(gmpVa, gmpCount));
 
         _sink.Info(DiagnosticCategory.Registration, DiagnosticCodes.RegistrationFound,
             $"CodeRegistration at RVA 0x{cr - Reader.ImageBase:X}: {modules.Count} code gen modules, " +

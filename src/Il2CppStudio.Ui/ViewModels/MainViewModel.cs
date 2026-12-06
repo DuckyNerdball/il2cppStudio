@@ -70,6 +70,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _substituteBcl = true;
     [ObservableProperty] private bool _skipBuildBackup;
     [ObservableProperty] private bool _includeAnnotationScripts;
+    [ObservableProperty] private string? _metadataXorKey = UserSettings.Load().MetadataXorKey;
     [ObservableProperty] private int _selectedCodeTabIndex;
     [ObservableProperty] private int _selectedBottomTabIndex;
     [ObservableProperty] private string _usagesSummary = "Right-click a type, method, field, or string literal and choose Find Usages.";
@@ -483,6 +484,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 Ps4PkgPasscode = ps4Passcode,
                 AdditionalApkPaths = additionalApkPaths,
                 NativeLibraryDir = nativeLibraryDir,
+                MetadataXorKey = string.IsNullOrWhiteSpace(MetadataXorKey) ? null : MetadataXorKey,
             });
             WorkspaceSetup.Attach(ws);
             _searchIndex = WorkspaceSearchIndex.Build(ws.Model);
@@ -494,6 +496,37 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         InspectionText = BuildInspectionText(_ws);
         PopulateRoots();
         Status = $"{_ws.ModeLabel}  {_ws.Model.Statistics.Types:N0} types, {_ws.Model.Statistics.Methods:N0} methods.";
+    }
+
+    [RelayCommand]
+    private async Task SetMetadataXorKey()
+    {
+        if (Ui is null) return;
+        var input = await Ui.PromptTextAsync(
+            "Set Metadata XOR Key",
+            "Optional hex XOR key (e.g. 5A or DEADBEEF) for custom encrypted global-metadata.dat. Leave blank to auto-detect:",
+            MetadataXorKey ?? "5A or DEADBEEF (optional)");
+        if (input is null) return;
+        var trimmed = input.Trim();
+        if (trimmed.Length == 0)
+        {
+            MetadataXorKey = null;
+            var s = UserSettings.Load();
+            s.MetadataXorKey = null;
+            s.Save();
+            Status = "Cleared custom metadata XOR key (auto-detection active).";
+            return;
+        }
+        if (!MetadataDecryptor.TryParseHexKey(trimmed, out _, out var err))
+        {
+            Status = err ?? "Invalid hex XOR key.";
+            return;
+        }
+        MetadataXorKey = trimmed;
+        var settings = UserSettings.Load();
+        settings.MetadataXorKey = trimmed;
+        settings.Save();
+        Status = $"Saved metadata XOR key ({trimmed}).";
     }
 
     [RelayCommand]

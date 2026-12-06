@@ -34,6 +34,7 @@
             <MenuItem Header="_Debug &amp; Perf Monitor" ToggleType="CheckBox" IsChecked="{Binding IsDebugPanelOpen}" InputGesture="F12" />
           </MenuItem>
           <MenuItem Header="_Tools">
+            <MenuItem Header="Set Metadata _XOR Key…" Command="{Binding SetMetadataXorKeyCommand}" />
             <MenuItem Header="Configure Diagnostic _Boot Flags…" Command="{Binding ConfigureBootFlagsCommand}" />
             <MenuItem Header="Export _Resources…" Command="{Binding ExportResourcesCommand}" />
           </MenuItem>
@@ -73,6 +74,7 @@
             <Button Content="Tools" Padding="14,8" MinHeight="40">
               <Button.Flyout>
                 <MenuFlyout Placement="BottomEdgeAlignedLeft">
+                  <MenuItem Header="Set Metadata XOR Key…" Command="{Binding SetMetadataXorKeyCommand}" />
                   <MenuItem Header="Configure Diagnostic Boot Flags…" Command="{Binding ConfigureBootFlagsCommand}" />
                   <MenuItem Header="Export Resources…" Command="{Binding ExportResourcesCommand}" />
                 </MenuFlyout>

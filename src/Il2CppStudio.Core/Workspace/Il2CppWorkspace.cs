@@ -32,6 +32,9 @@ public sealed record WorkspaceOptions
 
     /// <summary>Widen private/protected members accessed cross-type by inlined native code to internal for compilability.</summary>
     public bool RelaxInlinedAccess { get; init; } = false;
+
+    /// <summary>Optional hex XOR key (e.g. "5A" or "DEADBEEF") for decrypting obfuscated global-metadata.dat.</summary>
+    public string? MetadataXorKey { get; init; }
 }
 
 /// <summary>
@@ -79,13 +82,24 @@ public sealed partial class Il2CppWorkspace : IDisposable
             throw new MetadataLoadException($"global-metadata.dat not found under '{path}'.");
         }
 
+        byte[]? metadataXorKey = null;
+        if (!string.IsNullOrWhiteSpace(options.MetadataXorKey))
+        {
+            if (!MetadataDecryptor.TryParseHexKey(options.MetadataXorKey, out metadataXorKey, out var keyError))
+            {
+                files.Archive?.Dispose();
+                sink.Error(DiagnosticCategory.Metadata, DiagnosticCodes.MetadataPossiblyEncrypted, keyError!, new() { File = files.MetadataPath });
+                throw new MetadataLoadException(keyError!);
+            }
+        }
+
         GlobalMetadata? md = null;
         IBinaryImage? pe = null;
         try
         {
             md = files.Archive?.Metadata is { } metaBuf
-                ? GlobalMetadata.Load(metaBuf, sink)
-                : GlobalMetadata.Load(files.MetadataPath, sink);
+                ? GlobalMetadata.Load(metaBuf, sink, metadataXorKey)
+                : GlobalMetadata.Load(files.MetadataPath, sink, metadataXorKey);
             var model = MetadataModel.Build(md, sink);
             if (files.Archive?.Binary is { } binBuf)
             {

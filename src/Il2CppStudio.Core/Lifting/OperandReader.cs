@@ -91,21 +91,10 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         }
         if (regs.GetSlot(key) is { } direct)
         {
-            if (size == 16
-                && regs.GetSlot(key + 4) is { } s1
-                && regs.GetSlot(key + 8) is { } s2
-                && regs.GetSlot(key + 12) is { } s3
-                && (direct.Kind == ValueKind.R4 || s1.Kind == ValueKind.R4 || s2.Kind == ValueKind.R4 || s3.Kind == ValueKind.R4)
-                && AsFloat32(direct) is { } f0 && AsFloat32(s1) is { } f1 && AsFloat32(s2) is { } f2 && AsFloat32(s3) is { } f3)
-                return new PackedFloat4Expr(f0, f1, f2, f3, corlib.Single);
-            if (size == 8 && regs.GetSlot(key + 4) is { } hi)
-            {
-                if ((direct.Kind == ValueKind.R4 || hi.Kind == ValueKind.R4)
-                    && AsFloat32(direct) is { } loF && AsFloat32(hi) is { } hiF)
-                    return new PackedFloatsExpr(loF, hiF, corlib.Single);
-                if (direct.Kind == ValueKind.I4 && hi.Kind == ValueKind.I4)
-                    return new PackedIntsExpr(direct, hi);
-            }
+            if (PackedFloatHelpers.TryLoadPackedFloatFromSlots(regs.SlotsRaw, key, size, corlib.Single) is { } packedFloat)
+                return packedFloat;
+            if (size == 8 && regs.GetSlot(key + 4) is { } hi && direct.Kind == ValueKind.I4 && hi.Kind == ValueKind.I4)
+                return new PackedIntsExpr(direct, hi);
             if (size == 2 && direct.Kind == ValueKind.I4 && regs.GetSlot(key + 1) is { Kind: ValueKind.I4 } hiByte)
                 return new PackedBytesExpr(direct, hiByte);
             return direct;
@@ -127,10 +116,6 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         }
         return new NativeExpr($"stack[0x{key:X}]", size == 4 ? ValueKind.I4 : ValueKind.I8);
     }
-
-    private static Expr? AsFloat32(Expr e) => e.Kind == ValueKind.R4 ? e
-        : e is ConstExpr { Kind: ValueKind.I4 } c ? new FloatExpr(BitConverter.Int32BitsToSingle(unchecked((int)c.Value)), single: true)
-        : null;
 
     /// <summary>Address computed by <c>lea</c>.</summary>
     public Expr AddressOf(in Instruction ins)

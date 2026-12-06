@@ -35,10 +35,15 @@ internal sealed class Arm64BlockTranslator
     private readonly Dictionary<long, Expr> _slots = [];
     private readonly Dictionary<long, (CilLocalVariable Local, TypeSignature Type, int Size)> _stackStructs = [];
     private readonly Dictionary<(int Reg, string TypeName), CilLocalVariable> _spillLocals = [];
+    private readonly Dictionary<int, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillFloatPairs = [];
+    private readonly Dictionary<int, (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)> _spillFloat4s = [];
     private readonly Dictionary<Arm64Block, Dictionary<int, Expr>> _exit = [];
     private readonly Dictionary<Arm64Block, long> _exitSpDelta = [];
     private readonly Dictionary<Arm64Block, Dictionary<int, CilLocalVariable>> _entryLocals = [];
+    private readonly Dictionary<Arm64Block, Dictionary<int, (CilLocalVariable Lo, CilLocalVariable Hi)>> _entryFloatPairs = [];
+    private readonly Dictionary<Arm64Block, Dictionary<int, (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)>> _entryFloat4s = [];
     private readonly Dictionary<(Arm64Block Block, int Reg), CilLocalVariable> _joinLocals = [];
+    private readonly Dictionary<(Arm64Block Target, Arm64Block Pred), Dictionary<int, Expr>> _edgeZeroFacts = [];
     private readonly Dictionary<int, Expr> _lastRemat = [];
     private readonly HashSet<Expr> _gotValues = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<CilLocalVariable> _gotLocals = [];
@@ -168,7 +173,47 @@ internal sealed class Arm64BlockTranslator
         var allDone = preds.All(_exit.ContainsKey);
         foreach (var r in block.LiveIn)
         {
+            if (preds.Count > 0 && preds.All(p => _edgeZeroFacts.TryGetValue((block, p), out var zmap) && zmap.ContainsKey(r)))
+            {
+                var zvals = preds.Select(p => _edgeZeroFacts[(block, p)][r]).ToList();
+                if (zvals.All(v => SameValue(v, zvals[0])))
+                {
+                    _regs[r] = zvals[0];
+                    continue;
+                }
+            }
             var values = preds.Where(_exit.ContainsKey).Select(p => _exit[p].GetValueOrDefault(r)).Where(v => v is not null).ToList();
+            if (values.Count > 0 && values.All(v => v is PackedFloatsExpr))
+            {
+                var pairs = values.Cast<PackedFloatsExpr>().ToList();
+                var single = pairs[0].Type ?? _f.Single;
+                (CilLocalVariable Lo, CilLocalVariable Hi) pairLocals;
+                if (allDone && pairs.All(p => p.Lane0 is LocalExpr && p.Lane1 is LocalExpr)
+                    && pairs.Select(p => (((LocalExpr)p.Lane0).Local, ((LocalExpr)p.Lane1).Local)).Distinct().ToList() is [var singlePair])
+                    pairLocals = singlePair;
+                else
+                    pairLocals = SpillFloatPairFor(r, single);
+                _regs[r] = new PackedFloatsExpr(new LocalExpr(pairLocals.Lo), new LocalExpr(pairLocals.Hi), single);
+                (_entryFloatPairs.TryGetValue(block, out var fpm) ? fpm : _entryFloatPairs[block] = [])[r] = pairLocals;
+                continue;
+            }
+            if (values.Count > 0 && values.All(v => v is PackedFloat4Expr))
+            {
+                var quads = values.Cast<PackedFloat4Expr>().ToList();
+                var single = quads[0].Type ?? _f.Single;
+                (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3) qLocals;
+                if (allDone && quads.All(q => q.Lane0 is LocalExpr && q.Lane1 is LocalExpr && q.Lane2 is LocalExpr && q.Lane3 is LocalExpr)
+                    && quads.Select(q => (((LocalExpr)q.Lane0).Local, ((LocalExpr)q.Lane1).Local, ((LocalExpr)q.Lane2).Local, ((LocalExpr)q.Lane3).Local))
+                        .Distinct().ToList() is [var singleQuad])
+                    qLocals = singleQuad;
+                else
+                    qLocals = SpillFloat4For(r, single);
+                _regs[r] = new PackedFloat4Expr(
+                    new LocalExpr(qLocals.L0), new LocalExpr(qLocals.L1),
+                    new LocalExpr(qLocals.L2), new LocalExpr(qLocals.L3), single);
+                (_entryFloat4s.TryGetValue(block, out var f4m) ? f4m : _entryFloat4s[block] = [])[r] = qLocals;
+                continue;
+            }
             if (values.Count > 0 && values[0] is { } first && IsRematerializable(first)
                 && (allDone || !RegisterTracker.IsStorable(first)) && values.All(v => SameValue(v!, first)))
                 _regs[r] = first;
@@ -176,6 +221,8 @@ internal sealed class Arm64BlockTranslator
                 _regs[r] = new LocalExpr(singleLocal);
             else if (_joinLocals.TryGetValue((block, r), out var joinLocal))
                 _regs[r] = new LocalExpr(joinLocal);
+            else if (values.Count > 1 && JoinPhiHelpers.ChooseSlotPhiType(values!, _f, _mem) is { } phiType)
+                _regs[r] = new LocalExpr(SpillLocalFor(r, phiType));
             else if (values.FirstOrDefault(v => RegisterTracker.IsStorable(v!)) is { } storable)
                 _regs[r] = new LocalExpr(SpillLocalFor(r, TypeFor(storable)));
             else if (_spillLocals.Where(kv => kv.Key.Reg == r).Select(kv => kv.Value).LastOrDefault() is { } existing)
@@ -201,6 +248,11 @@ internal sealed class Arm64BlockTranslator
         _byRefOffsetBias.Clear();
         _copiedStructSources.Clear();
         _fallthroughBounds.Clear();
+        _edgeZeroFacts.Clear();
+        _entryFloatPairs.Clear();
+        _entryFloat4s.Clear();
+        _spillFloatPairs.Clear();
+        _spillFloat4s.Clear();
         _needsArrayBiasJoin.Clear();
         var xIdx = 0;
         var vIdx = 0;
@@ -416,6 +468,12 @@ internal sealed class Arm64BlockTranslator
             ? Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0))
             : -1;
         SpillLiveOut(ctx, b, branchReadReg: branchReg);
+        if (branchReg >= 0 && m is Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ)
+        {
+            var zeroDest = m == Arm64Mnemonic.CBZ ? target : fallthrough;
+            if (zeroDest is not null && JoinPhiHelpers.ZeroBranchFact(GetRegRaw(branchReg), isZeroBranch: true) is { } zf)
+                (_edgeZeroFacts.TryGetValue((zeroDest, b), out var zmap) ? zmap : _edgeZeroFacts[(zeroDest, b)] = [])[branchReg] = zf;
+        }
         Expr? cond = m switch
         {
             Arm64Mnemonic.CBZ => SimplifyCompare(Condition.Eq, GetReg((Arm64RegisterOperand)ins.GetOperand(0)), ZeroLike(GetReg((Arm64RegisterOperand)ins.GetOperand(0)))),
@@ -1260,6 +1318,8 @@ internal sealed class Arm64BlockTranslator
                 return new RodataTableLookupExpr(bnd.Index, vals, size, isFloat, isFloat ? (size == 8 ? _f.Double : _f.Single) : (size == 8 ? _f.Int64 : _f.Int32), _body);
             }
         }
+        if (isFloat && size == 16 && indexExpr is null && _mem.TryLoadFloat4(baseExpr, disp) is { } float4)
+            return float4;
         if (isFloat && size == 8 && indexExpr is null && _mem.TryLoadFloatPair(baseExpr, disp) is { } floatPair)
             return floatPair;
         if (indexExpr is CondSelectExpr { TrueVal: ConstExpr ct, FalseVal: ConstExpr cf } cs
@@ -1314,9 +1374,8 @@ internal sealed class Arm64BlockTranslator
                 return fe;
             return new StructChunkExpr(localExpr, fieldOff, size);
         }
-        if (isFloat && size == 8 && _slots.TryGetValue(key, out var s0) && s0.Kind == ValueKind.R4
-            && _slots.TryGetValue(key + 4, out var s1) && s1.Kind == ValueKind.R4)
-            return new PackedFloatsExpr(s0, s1, _f.Single);
+        if (isFloat && size is 8 or 16 && PackedFloatHelpers.TryLoadPackedFloatFromSlots(_slots, key, size, _f.Single) is { } packedFloat)
+            return packedFloat;
         if (_slots.TryGetValue(key, out var slotVal)) return slotVal;
         for (var off = 4; off <= 16; off += 4)
         {
@@ -1343,6 +1402,14 @@ internal sealed class Arm64BlockTranslator
         {
             StoreStackSlot(ctx, key, 4, packed.Lane0);
             StoreStackSlot(ctx, key + 4, 4, packed.Lane1);
+            return;
+        }
+        if (value is PackedFloat4Expr pf4 && size == 16)
+        {
+            StoreStackSlot(ctx, key, 4, pf4.Lane0);
+            StoreStackSlot(ctx, key + 4, 4, pf4.Lane1);
+            StoreStackSlot(ctx, key + 8, 4, pf4.Lane2);
+            StoreStackSlot(ctx, key + 12, 4, pf4.Lane3);
             return;
         }
         if (value is VectorConstExpr vc && size == 16)
@@ -2357,41 +2424,8 @@ internal sealed class Arm64BlockTranslator
             ctx.IL.Add(CilOpCodes.Castclass, pt.ToTypeDefOrRef());
     }
 
-    private void EmitStructFromLanes(EmitContext ctx, TypeSignature type, Expr[] lanes, int elemSize)
-    {
-        // Fast path: all lanes come from consecutive fields of the same struct local/arg
-        Expr? wholeSource = null;
-        var allMatch = true;
-        for (var i = 0; i < lanes.Length; i++)
-        {
-            var src = lanes[i] switch
-            {
-                FieldExpr fe when i == 0 => fe.Instance,
-                FieldExpr fe => fe.Instance,
-                StructChunkExpr sc when sc.Offset == i * elemSize => sc.Source,
-                _ => null,
-            };
-            if (src is null || src.Type is null || !SignatureComparer.Default.Equals(src.Type, type)) { allMatch = false; break; }
-            if (wholeSource is null) wholeSource = src;
-            else if (!SameValue(wholeSource, src)) { allMatch = false; break; }
-        }
-        if (allMatch && wholeSource is not null) { wholeSource.Emit(ctx); return; }
-
-        var local = NewLocal(type);
-        var target = new LocalExpr(local);
-        var td = _mem.TypeDefOf(type);
-        if (td >= 0)
-        {
-            for (var i = 0; i < lanes.Length; i++)
-            {
-                if (_mem.StructField(target, td, i * elemSize) is not FieldExpr fe) continue;
-                new AddressExpr(fe.Instance).Emit(ctx);
-                Expr.EmitAs(ctx, lanes[i], fe.Type!);
-                ctx.IL.Add(CilOpCodes.Stfld, fe.Field);
-            }
-        }
-        ctx.IL.Add(CilOpCodes.Ldloc, local);
-    }
+    private void EmitStructFromLanes(EmitContext ctx, TypeSignature type, Expr[] lanes, int elemSize) =>
+        PackedFloatHelpers.EmitStructFromFloatLanes(ctx, type, lanes, elemSize, _mem, NewLocal, SameValue);
 
     private void EmitReturn(EmitContext ctx)
     {
@@ -2657,6 +2691,48 @@ internal sealed class Arm64BlockTranslator
                 exit[r] = _regs[r] = new LocalExpr(existingBiasLocal);
                 continue;
             }
+            if (e is PackedFloatsExpr pf)
+            {
+                var single = pf.Type ?? _f.Single;
+                var pair = block.Successors
+                    .Select(s => _entryFloatPairs.GetValueOrDefault(s) is { } m && m.TryGetValue(r, out var ep)
+                        ? ep : default((CilLocalVariable Lo, CilLocalVariable Hi)?))
+                    .FirstOrDefault(p => p is not null) ?? SpillFloatPairFor(r, single);
+                if (pf.Lane0 is not LocalExpr l0 || l0.Local != pair.Lo)
+                {
+                    Expr.EmitAs(ctx, pf.Lane0, pair.Lo.VariableType);
+                    ctx.IL.Add(CilOpCodes.Stloc, pair.Lo);
+                }
+                if (pf.Lane1 is not LocalExpr l1 || l1.Local != pair.Hi)
+                {
+                    Expr.EmitAs(ctx, pf.Lane1, pair.Hi.VariableType);
+                    ctx.IL.Add(CilOpCodes.Stloc, pair.Hi);
+                }
+                exit[r] = _regs[r] = new PackedFloatsExpr(new LocalExpr(pair.Lo), new LocalExpr(pair.Hi), single);
+                continue;
+            }
+            if (e is PackedFloat4Expr pf4)
+            {
+                var single = pf4.Type ?? _f.Single;
+                var quad = block.Successors
+                    .Select(s => _entryFloat4s.GetValueOrDefault(s) is { } m && m.TryGetValue(r, out var eq)
+                        ? eq : default((CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)?))
+                    .FirstOrDefault(q => q is not null) ?? SpillFloat4For(r, single);
+                var srcLanes = new[] { pf4.Lane0, pf4.Lane1, pf4.Lane2, pf4.Lane3 };
+                var dstLocals = new[] { quad.L0, quad.L1, quad.L2, quad.L3 };
+                for (var li = 0; li < 4; li++)
+                {
+                    if (srcLanes[li] is not LocalExpr ll || ll.Local != dstLocals[li])
+                    {
+                        Expr.EmitAs(ctx, srcLanes[li], dstLocals[li].VariableType);
+                        ctx.IL.Add(CilOpCodes.Stloc, dstLocals[li]);
+                    }
+                }
+                exit[r] = _regs[r] = new PackedFloat4Expr(
+                    new LocalExpr(quad.L0), new LocalExpr(quad.L1),
+                    new LocalExpr(quad.L2), new LocalExpr(quad.L3), single);
+                continue;
+            }
             if (!RegisterTracker.IsStorable(e))
             {
                 if (e is StackAddrPlaceholder spAddr && hasJoinSucc
@@ -2861,6 +2937,8 @@ internal sealed class Arm64BlockTranslator
             IndirectStructExpr ise => ContainsReadOf(ise.Address, fieldExpr, excludeExact),
             StructChunkExpr sc => ContainsReadOf(sc.Source, fieldExpr, excludeExact),
             PackedFloatsExpr pf => ContainsReadOf(pf.Lane0, fieldExpr, excludeExact) || ContainsReadOf(pf.Lane1, fieldExpr, excludeExact),
+            PackedFloat4Expr pf4 => ContainsReadOf(pf4.Lane0, fieldExpr, excludeExact) || ContainsReadOf(pf4.Lane1, fieldExpr, excludeExact)
+                                     || ContainsReadOf(pf4.Lane2, fieldExpr, excludeExact) || ContainsReadOf(pf4.Lane3, fieldExpr, excludeExact),
             RodataTableLookupExpr rt => ContainsReadOf(rt.Index, fieldExpr, excludeExact),
             _ => false,
         };
@@ -2902,6 +2980,8 @@ internal sealed class Arm64BlockTranslator
         IndirectStructExpr ise => ContainsLocal(ise.Address, local),
         StructChunkExpr sc => ContainsLocal(sc.Source, local),
         PackedFloatsExpr pf => ContainsLocal(pf.Lane0, local) || ContainsLocal(pf.Lane1, local),
+        PackedFloat4Expr pf4 => ContainsLocal(pf4.Lane0, local) || ContainsLocal(pf4.Lane1, local)
+                                 || ContainsLocal(pf4.Lane2, local) || ContainsLocal(pf4.Lane3, local),
         RodataTableLookupExpr rt => ContainsLocal(rt.Index, local),
         _ => false,
     };
@@ -3008,6 +3088,16 @@ internal sealed class Arm64BlockTranslator
                 var n1 = fn(pf.Lane1);
                 return ReferenceEquals(n0, pf.Lane0) && ReferenceEquals(n1, pf.Lane1) ? pf : new PackedFloatsExpr(n0, n1, pf.Type!);
             }
+            case PackedFloat4Expr pf4:
+            {
+                var n0 = fn(pf4.Lane0);
+                var n1 = fn(pf4.Lane1);
+                var n2 = fn(pf4.Lane2);
+                var n3 = fn(pf4.Lane3);
+                return ReferenceEquals(n0, pf4.Lane0) && ReferenceEquals(n1, pf4.Lane1)
+                    && ReferenceEquals(n2, pf4.Lane2) && ReferenceEquals(n3, pf4.Lane3)
+                    ? pf4 : new PackedFloat4Expr(n0, n1, n2, n3, pf4.Type!);
+            }
             case RodataTableLookupExpr rt:
             {
                 var ni = fn(rt.Index);
@@ -3022,14 +3112,30 @@ internal sealed class Arm64BlockTranslator
     {
         if (existing is ByReferenceTypeSignature && candidate is ByReferenceTypeSignature)
             return SignatureComparer.Default.Equals(existing, candidate);
+        if (JoinPhiHelpers.AreCompatiblePhiTypes(existing, candidate, e, _mem))
+            return true;
         var ek = Expr.KindOf(existing);
         var ck = Expr.KindOf(candidate);
-        if (ek == ValueKind.Ref && e is ConstExpr { Value: 0 }) return true;
-        if (ek is ValueKind.I4 or ValueKind.I8 && ck is ValueKind.I4 or ValueKind.I8) return true;
         if (ek is ValueKind.I4 or ValueKind.I8 && ck == ValueKind.Struct && _mem.ValueSize(candidate) <= 8) return true;
         if (ek == ValueKind.Struct && _mem.ValueSize(existing) <= 8 && ck is ValueKind.I4 or ValueKind.I8) return true;
         if (ek is ValueKind.R4 or ValueKind.R8 && ck is ValueKind.R4 or ValueKind.R8) return true;
         return ek == ValueKind.Ref && ck == ValueKind.Ref && (existing.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Object || SignatureComparer.Default.Equals(existing, candidate));
+    }
+
+    private (CilLocalVariable Lo, CilLocalVariable Hi) SpillFloatPairFor(int r, TypeSignature single)
+    {
+        if (_spillFloatPairs.TryGetValue(r, out var existing)) return existing;
+        var created = (NewLocal(single), NewLocal(single));
+        _spillFloatPairs[r] = created;
+        return created;
+    }
+
+    private (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3) SpillFloat4For(int r, TypeSignature single)
+    {
+        if (_spillFloat4s.TryGetValue(r, out var existing)) return existing;
+        var created = (NewLocal(single), NewLocal(single), NewLocal(single), NewLocal(single));
+        _spillFloat4s[r] = created;
+        return created;
     }
 
     private CilLocalVariable SpillLocalFor(int r, TypeSignature t)

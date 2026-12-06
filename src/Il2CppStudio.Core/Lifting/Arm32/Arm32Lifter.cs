@@ -545,6 +545,8 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         private readonly Dictionary<long, Expr> _slots = [];
         private readonly Dictionary<string, CilLocalVariable> _spill = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<Block, Dictionary<string, Expr>> _exit = [];
+        private readonly Dictionary<Block, (EmitContext Ctx, CilInstruction? Anchor)> _exitAnchors = [];
+        private readonly Dictionary<Block, Dictionary<string, CilLocalVariable>> _entryLocals = [];
         private readonly HashSet<Expr> _gotValues = new(ReferenceEqualityComparer.Instance);
         private readonly HashSet<(int TypeDef, long Offset)> _writtenStructSlice = [];
         private CilLocalVariable? _retBuf;
@@ -603,11 +605,43 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 if (rIdx < 4) _regs[$"r{rIdx}"] = new MarkerExpr(MarkerKind.MethodInfo, _shape.MethodIndex, "method");
                 return;
             }
-            var pred = b.Predecessors.FirstOrDefault(_exit.ContainsKey);
-            if (pred is not null)
+            var donePreds = b.Predecessors.Where(_exit.ContainsKey).ToList();
+            if (donePreds.Count == 0) return;
+            _regs.Clear();
+            if (donePreds.Count == 1)
             {
-                _regs.Clear();
-                foreach (var kv in _exit[pred]) _regs[kv.Key] = kv.Value;
+                foreach (var kv in _exit[donePreds[0]]) _regs[kv.Key] = kv.Value;
+                return;
+            }
+            var commonKeys = _exit[donePreds[0]].Keys.Where(k => donePreds.All(p => _exit[p].ContainsKey(k))).ToList();
+            foreach (var r in commonKeys)
+            {
+                var vals = donePreds.Select(p => _exit[p][r]).ToList();
+                var first = vals[0];
+                if (vals.All(v => SameValue(v, first)))
+                {
+                    _regs[r] = first;
+                    continue;
+                }
+                if (vals.All(v => v is LocalExpr) && vals.Cast<LocalExpr>().Select(l => l.Local).Distinct().ToList() is [var sameLocal])
+                {
+                    _regs[r] = new LocalExpr(sameLocal);
+                    (_entryLocals[b] = _entryLocals.TryGetValue(b, out var m0) ? m0 : [])[r] = sameLocal;
+                    continue;
+                }
+                var phiType = JoinPhiHelpers.ChooseSlotPhiType(vals, _f, _mem)
+                    ?? first.Type
+                    ?? (first.Kind == ValueKind.R4 ? _f.Single : first.Kind == ValueKind.Ref ? _f.Object : _f.Int32);
+                var phiLocal = NewLocal(phiType);
+                (_entryLocals[b] = _entryLocals.TryGetValue(b, out var m) ? m : [])[r] = phiLocal;
+                foreach (var p in donePreds)
+                {
+                    var val = _exit[p][r];
+                    if (val is LocalExpr le && le.Local == phiLocal) continue;
+                    if (_exitAnchors.TryGetValue(p, out var exitInfo))
+                        SpliceArm32PhiStore(exitInfo.Ctx, p, val, phiLocal);
+                }
+                _regs[r] = new LocalExpr(phiLocal);
             }
         }
 
@@ -890,6 +924,32 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                         _slots[sp.Key + disp] = srcVal;
                     break;
                 }
+                case "vldmia" or "vldm" or "vstmia" or "vstm" when ops.Length >= 2:
+                {
+                    var baseToken = ops[0].TrimEnd('!');
+                    var baseExpr = ReadReg(baseToken);
+                    var regList = ExpandVfpRegList(string.Join(", ", ops[1..]));
+                    var isLoad = baseMnem.StartsWith("vld", StringComparison.Ordinal);
+                    for (var ri = 0; ri < regList.Count; ri++)
+                    {
+                        var off = ri * 4L;
+                        var isF = regList[ri].StartsWith('s');
+                        var sz = isF ? 4 : 8;
+                        if (isLoad)
+                        {
+                            _regs[regList[ri]] = baseExpr is StackAddrPlaceholder sp
+                                ? (_slots.GetValueOrDefault(sp.Key + off) ?? new NativeExpr($"stack[0x{sp.Key + off:X}]", isF ? ValueKind.R4 : ValueKind.R8))
+                                : (_mem.Load(baseExpr, null, 1, off, sz) ?? new NativeExpr($"*({baseExpr.Describe()}+0x{off:X})", isF ? ValueKind.R4 : ValueKind.R8));
+                        }
+                        else
+                        {
+                            var val = ReadReg(regList[ri]);
+                            if (baseExpr is StackAddrPlaceholder sp) _slots[sp.Key + off] = val;
+                            else _mem.Store(ctx, baseExpr, null, 1, off, sz, val);
+                        }
+                    }
+                    break;
+                }
                 case "ldr" or "ldrb" or "ldrh" or "ldrsh" or "ldrsb" or "vldr" when ops.Length >= 2:
                 {
                     var dst = ops[0];
@@ -1090,9 +1150,31 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 var arg = rIdx < 4 ? ReadReg($"r{rIdx}") : (_slots.GetValueOrDefault(4L * (rIdx - 4) - _spDelta) ?? new ConstExpr(0, ValueKind.I4));
                 if (pt is not ByReferenceTypeSignature && Expr.KindOf(pt) == ValueKind.Struct)
                 {
+                    var wordCount = Math.Max(1, (_mem.ValueSize(pt) + 3) / 4);
                     if (arg is FieldExpr { Instance: var srcStruct } && srcStruct.Type?.FullName == pt.FullName)
+                    {
                         arg = srcStruct;
-                    rIdx += Math.Max(1, (_mem.ValueSize(pt) + 3) / 4);
+                    }
+                    else if (pt.FullName is "UnityEngine.Vector2" or "UnityEngine.Vector3" or "UnityEngine.Vector4" or "UnityEngine.Quaternion" or "UnityEngine.Color"
+                        && wordCount is 2 or 3 or 4)
+                    {
+                        var lanes = new List<Expr>(wordCount);
+                        var allFloat = true;
+                        for (var c = 0; c < wordCount; c++)
+                        {
+                            var wIdx = rIdx + c;
+                            var raw = wIdx < 4 ? ReadReg($"r{wIdx}") : (_slots.GetValueOrDefault(4L * (wIdx - 4) - _spDelta) ?? new ConstExpr(0, ValueKind.I4));
+                            var fl = PackedFloatHelpers.AsFloat32(raw);
+                            if (fl is null) { allFloat = false; break; }
+                            lanes.Add(fl);
+                        }
+                        if (allFloat && PackedFloatHelpers.TryEmitPackedFloatStructCtor(ctx, pt, lanes))
+                        {
+                            rIdx += wordCount;
+                            continue;
+                        }
+                    }
+                    rIdx += wordCount;
                 }
                 else
                 {
@@ -1150,14 +1232,94 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             var ex = _exit[b] = [];
             foreach (var (r, e) in _regs)
             {
+                var preEntry = b.Successors
+                    .Select(s => _entryLocals.TryGetValue(s, out var m) && m.TryGetValue(r, out var el) ? el : null)
+                    .FirstOrDefault(el => el is not null);
+                if (preEntry is not null)
+                {
+                    if (!(e is LocalExpr preLe && preLe.Local == preEntry))
+                    {
+                        JoinPhiHelpers.EmitPhiValue(ctx, e, preEntry.VariableType);
+                        ctx.IL.Add(CilOpCodes.Stloc, preEntry);
+                    }
+                    ex[r] = new LocalExpr(preEntry);
+                    continue;
+                }
                 if (!RegisterTracker.IsStorable(e) || e is ArgExpr or ConstExpr or FloatExpr or StringExpr) { ex[r] = e; continue; }
                 var t = e.Type ?? (e.Kind == ValueKind.R4 ? _f.Single : e.Kind == ValueKind.Ref ? _f.Object : _f.Int32);
                 if (!_spill.TryGetValue(r, out var l)) { l = NewLocal(t); _spill[r] = l; }
                 if (e is LocalExpr le && le.Local == l) { ex[r] = e; continue; }
+                if (!JoinPhiHelpers.AreCompatiblePhiTypes(l.VariableType, t, e, _mem))
+                {
+                    ex[r] = e;
+                    continue;
+                }
                 Expr.EmitAs(ctx, e, l.VariableType);
                 ctx.IL.Add(CilOpCodes.Stloc, l);
                 ex[r] = new LocalExpr(l);
             }
+            _exitAnchors[b] = (ctx, ctx.IL.Count > 0 ? ctx.IL[^1] : null);
+        }
+
+        private void SpliceArm32PhiStore(EmitContext ctx, Block pred, Expr val, CilLocalVariable phiLocal)
+        {
+            var tempBody = new CilMethodBody();
+            var tempCtx = new EmitContext(tempBody.Instructions, ctx.Module, ctx.Intrinsics)
+            {
+                Log = ctx.Log,
+                InfoLog = ctx.InfoLog,
+            };
+            JoinPhiHelpers.EmitPhiValue(tempCtx, val, phiLocal.VariableType);
+            tempBody.Instructions.Add(CilOpCodes.Stloc, phiLocal);
+            var insList = tempBody.Instructions.ToArray();
+            var anchor = _exitAnchors[pred].Anchor;
+            var insertIdx = anchor is null ? 0 : -1;
+            if (anchor is not null)
+            {
+                for (var i = 0; i < ctx.IL.Count; i++)
+                    if (ReferenceEquals(ctx.IL[i], anchor)) { insertIdx = i + 1; break; }
+                if (insertIdx < 0) insertIdx = ctx.IL.Count;
+            }
+            foreach (var ins in insList)
+                ctx.IL.Insert(insertIdx++, ins);
+            if (insList.Length > 0)
+                _exitAnchors[pred] = (ctx, insList[^1]);
+        }
+
+        private static bool SameValue(Expr a, Expr b) => ReferenceEquals(a, b) || (a, b) switch
+        {
+            (LocalExpr x, LocalExpr y) => x.Local == y.Local,
+            (ConstExpr x, ConstExpr y) => x.Value == y.Value && x.Kind == y.Kind,
+            (FloatExpr x, FloatExpr y) => x.Value.Equals(y.Value) && x.Kind == y.Kind,
+            (StringExpr x, StringExpr y) => x.Value == y.Value,
+            (ArgExpr x, ArgExpr y) => x.Parameter == y.Parameter,
+            (MarkerExpr x, MarkerExpr y) => x.Marker == y.Marker && x.Index == y.Index,
+            _ => false,
+        };
+
+        private static List<string> ExpandVfpRegList(string listStr)
+        {
+            var inner = listStr.Trim().Trim('{', '}');
+            var result = new List<string>();
+            foreach (var part in inner.Split(','))
+            {
+                var tok = part.Trim();
+                var dash = tok.IndexOf('-');
+                if (dash > 0)
+                {
+                    var a = tok[..dash].Trim();
+                    var b = tok[(dash + 1)..].Trim();
+                    if (a.Length >= 2 && b.Length >= 2 && a[0] == b[0]
+                        && int.TryParse(a[1..], out var start) && int.TryParse(b[1..], out var end)
+                        && end >= start && end - start <= 32)
+                    {
+                        for (var k = start; k <= end; k++) result.Add($"{a[0]}{k}");
+                        continue;
+                    }
+                }
+                if (tok.Length > 0) result.Add(tok);
+            }
+            return result;
         }
 
         private Expr BuildBranchCondition(in Arm32Insn ins, string cond)

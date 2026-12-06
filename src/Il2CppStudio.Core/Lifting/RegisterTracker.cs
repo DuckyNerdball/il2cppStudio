@@ -106,6 +106,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     /// <summary>Canonical slot key for [rsp+disp] at the current frame depth (independent of later pushes).</summary>
     public long SlotKey(long rspDisplacement) => rspDisplacement - RspDelta;
 
+    internal IReadOnlyDictionary<long, Expr> SlotsRaw => _slots;
+
     public Expr? GetSlot(long key) => _slots.GetValueOrDefault(key)
         ?? (_slotLocals.TryGetValue(key, out var l) ? new LocalExpr(l) : _slotArgs.TryGetValue(key, out var a) ? a : null);
 
@@ -330,7 +332,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 if (block.Successors.Select(s => _entryLocals.GetValueOrDefault(s)?.GetValueOrDefault(r)).FirstOrDefault(l => l is not null) is { } targetStruct
                     && Expr.KindOf(targetStruct.VariableType) == ValueKind.Struct
                     && Mem is not null && Mem.ValueSize(targetStruct.VariableType) == 16
-                    && TryStorePackedFloat4ToStructLocal(ctx, Mem, targetStruct, pf4))
+                    && PackedFloatHelpers.TryStorePackedFloat4ToStructLocal(ctx, Mem, targetStruct, pf4))
                 {
                     exit[r] = _regs[r] = new LocalExpr(targetStruct);
                     continue;
@@ -360,7 +362,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                     ? eq
                     : default((CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)?))
                     .FirstOrDefault(q => q is not null) is { } entryQuad
-                && TryStoreStructToFloat4Locals(ctx, Mem, e, entryQuad))
+                && PackedFloatHelpers.TryStoreStructToFloat4Locals(ctx, Mem, e, entryQuad))
             {
                 exit[r] = _regs[r] = new PackedFloat4Expr(
                     new LocalExpr(entryQuad.L0), new LocalExpr(entryQuad.L1),
@@ -564,59 +566,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         }
     }
 
-    private TypeSignature? ChooseSlotPhiType(IReadOnlyList<Expr> vals)
-    {
-        if (vals.Any(v => v is NativeExpr))
-            return null;
-
-        if (vals.Any(v => v is StringExpr || v.Type?.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.String)
-            && vals.All(v => v is StringExpr or ConstExpr { Value: 0 } || v.Type?.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.String))
-            return corlib.String;
-
-        if (vals.Any(v => v.Kind == ValueKind.Ref)
-            && vals.All(v => v.Kind == ValueKind.Ref || v is ConstExpr { Value: 0 }))
-        {
-            var specificRef = vals.Select(v => v.Type)
-                .FirstOrDefault(t => t is not null && Expr.KindOf(t) == ValueKind.Ref && t.FullName != "System.Object");
-            return specificRef ?? vals.Select(v => v.Type).FirstOrDefault(t => t is not null && Expr.KindOf(t) == ValueKind.Ref) ?? corlib.Object;
-        }
-
-        if (vals.Any(v => v.Kind == ValueKind.R4)
-            && vals.All(v => v.Kind == ValueKind.R4 || v is ConstExpr { Kind: ValueKind.I4 }))
-            return corlib.Single;
-
-        if (vals.Any(v => v.Kind == ValueKind.R8)
-            && vals.All(v => v.Kind == ValueKind.R8 || v is ConstExpr { Kind: ValueKind.I8 }))
-            return corlib.Double;
-
-        if (vals.All(v => v.Kind == ValueKind.I4))
-        {
-            var enumTypes = vals.Select(v => v.Type)
-                .Where(t => t is not null && Mem?.IsEnum(t) == true)
-                .Cast<TypeSignature>()
-                .Distinct(SignatureComparer.Default)
-                .ToList();
-            if (enumTypes.Count == 1 && vals.All(v => v is ConstExpr || (v.Type is not null && SignatureComparer.Default.Equals(v.Type, enumTypes[0]))))
-                return enumTypes[0]!;
-
-            if (vals.Any(v => v.Type?.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Boolean)
-                && vals.All(v => v.Type?.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Boolean
-                                 || v is CompareExpr or ConstExpr { Value: 0 or 1 }))
-                return corlib.Boolean;
-
-            return corlib.Int32;
-        }
-
-        if (vals.Any(v => v.Kind == ValueKind.I8)
-            && vals.All(v => v.Kind == ValueKind.I8 || v is ConstExpr { Kind: ValueKind.I4 or ValueKind.I8 }))
-            return corlib.Int64;
-
-        if (vals.All(v => v.Kind == ValueKind.Struct && v.Type is not null)
-            && vals.Select(v => v.Type!).Distinct(SignatureComparer.Default).Count() == 1)
-            return vals[0].Type!;
-
-        return null;
-    }
+    private TypeSignature? ChooseSlotPhiType(IReadOnlyList<Expr> vals) =>
+        JoinPhiHelpers.ChooseSlotPhiType(vals, corlib, Mem);
 
     private static List<CilInstruction> SpliceSlotPhiStore(SlotExitRecord rec, Expr val, CilLocalVariable phiLocal)
     {
@@ -634,15 +585,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         return [.. instrs];
     }
 
-    private static void EmitSlotPhiValue(EmitContext ctx, Expr val, TypeSignature targetType)
-    {
-        if (targetType.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.R4 && val is ConstExpr c)
-        {
-            new FloatExpr(BitConverter.Int32BitsToSingle(unchecked((int)c.Value)), single: true).Emit(ctx);
-            return;
-        }
-        Expr.EmitAs(ctx, val, targetType);
-    }
+    private static void EmitSlotPhiValue(EmitContext ctx, Expr val, TypeSignature targetType) =>
+        JoinPhiHelpers.EmitPhiValue(ctx, val, targetType);
 
     private bool TryReconcileSpills(
         NativeBlock block,
@@ -775,19 +719,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         return false;
     }
 
-    private CilLocalVariable ChooseUnifiedI4Local(List<CilLocalVariable> distinctLocals, IEnumerable<SpillRecord> records)
-    {
-        var enumLocals = distinctLocals.Where(l => Mem?.IsEnum(l.VariableType) == true).ToList();
-        if (enumLocals.Count == 1)
-            return enumLocals[0];
-
-        var boolLocal = distinctLocals.FirstOrDefault(l => l.VariableType.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Boolean);
-        if (boolLocal is not null
-            && records.All(rec => rec.Local == boolLocal || rec.Value is ConstExpr { Value: 0 or 1 } or CompareExpr))
-            return boolLocal;
-
-        return distinctLocals.FirstOrDefault(l => l.VariableType.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I4) ?? distinctLocals[0];
-    }
+    private CilLocalVariable ChooseUnifiedI4Local(List<CilLocalVariable> distinctLocals, IEnumerable<SpillRecord> records) =>
+        JoinPhiHelpers.ChooseUnifiedI4Local(distinctLocals, records.Select(rec => (rec.Local, rec.Value)), Mem);
 
     private void RetargetI4Records(
         NativeBlock block,
@@ -864,50 +797,6 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         var created = (NewLocal(single), NewLocal(single), NewLocal(single), NewLocal(single));
         _spillFloat4s[r] = created;
         return created;
-    }
-
-    private static bool TryStorePackedFloat4ToStructLocal(EmitContext ctx, MemoryResolver mem, CilLocalVariable targetStruct, PackedFloat4Expr pf4)
-    {
-        if (mem.TypeDefOf(targetStruct.VariableType) is not (var td and >= 0)) return false;
-        var fields = new FieldExpr[4];
-        var targetExpr = new LocalExpr(targetStruct);
-        for (var i = 0; i < 4; i++)
-        {
-            if (mem.StructField(targetExpr, td, i * 4, desiredSize: 4) is not FieldExpr f || f.Type is null || f.Kind != ValueKind.R4)
-                return false;
-            fields[i] = f;
-        }
-        var lanes = new[] { pf4.Lane0, pf4.Lane1, pf4.Lane2, pf4.Lane3 };
-        for (var i = 0; i < 4; i++)
-        {
-            ctx.IL.Add(CilOpCodes.Ldloca, targetStruct);
-            Expr.EmitAs(ctx, lanes[i], fields[i].Type!);
-            ctx.IL.Add(CilOpCodes.Stfld, fields[i].Field);
-        }
-        return true;
-    }
-
-    private static bool TryStoreStructToFloat4Locals(
-        EmitContext ctx,
-        MemoryResolver mem,
-        Expr structExpr,
-        (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3) quad)
-    {
-        if (structExpr.Type is null || mem.TypeDefOf(structExpr.Type) is not (var td and >= 0)) return false;
-        var fields = new FieldExpr[4];
-        for (var i = 0; i < 4; i++)
-        {
-            if (mem.StructField(structExpr, td, i * 4, desiredSize: 4) is not FieldExpr f || f.Kind != ValueKind.R4)
-                return false;
-            fields[i] = f;
-        }
-        var locals = new[] { quad.L0, quad.L1, quad.L2, quad.L3 };
-        for (var i = 0; i < 4; i++)
-        {
-            Expr.EmitAs(ctx, fields[i], locals[i].VariableType);
-            ctx.IL.Add(CilOpCodes.Stloc, locals[i]);
-        }
-        return true;
     }
 
     private (CilLocalVariable Lo, CilLocalVariable Hi) SpillIntPairFor(Register r)

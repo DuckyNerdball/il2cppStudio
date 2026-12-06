@@ -7,6 +7,7 @@ namespace Il2CppStudio.Gui.Services;
 public sealed class UserSettings
 {
     public string? SwitchKeysetPath { get; set; }
+    public string? MetadataXorKey { get; set; }
 
     public static string SettingsFilePath
     {

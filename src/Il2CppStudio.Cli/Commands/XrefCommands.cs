@@ -25,10 +25,11 @@ internal static class XrefCommands
         var keyset = new Option<string?>("--keyset") { Description = "Path to Switch prod.keys / dev.keys for encrypted .nsp packages." };
         var passcode = new Option<string?>("--passcode") { Description = "64-hex EKPFS key or 32-char passcode for encrypted PS4 .pkg files." };
         var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder." };
+        var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
 
         var cmd = new Command("xrefs", "Query lazy cross-references (callers, field accesses, and string literal references).")
         {
-            path, callers, field, str, type, method, rva, asm, limit, keyset, passcode, noBackup,
+            path, callers, field, str, type, method, rva, asm, limit, keyset, passcode, noBackup, xorKey,
         };
 
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
@@ -61,7 +62,7 @@ internal static class XrefCommands
             }
 
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true,
-                switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup));
+                switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup), metadataXorKey: pr.GetValue(xorKey));
             WorkspaceSetup.Attach(ws);
             var xrefs = ws.CrossReferences;
 
@@ -144,16 +145,17 @@ internal static class XrefCommands
         var keyset = new Option<string?>("--keyset") { Description = "Path to Switch prod.keys / dev.keys for encrypted .nsp packages." };
         var passcode = new Option<string?>("--passcode") { Description = "64-hex EKPFS key or 32-char passcode for encrypted PS4 .pkg files." };
         var noBackup = new Option<bool>("--no-backup") { Description = "Ignore any detected build backup folder." };
+        var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
 
         var cmd = new Command("export-scripts", "Export IDA Pro (ida_il2cpp.py) and Ghidra (ghidra_il2cpp.py) annotation scripts.")
         {
-            path, outDir, idaOnly, ghidraOnly, keyset, passcode, noBackup,
+            path, outDir, idaOnly, ghidraOnly, keyset, passcode, noBackup, xorKey,
         };
 
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true,
-                switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup));
+                switchKeysetPath: pr.GetValue(keyset), ps4Passcode: pr.GetValue(passcode), useBuildBackup: !pr.GetValue(noBackup), metadataXorKey: pr.GetValue(xorKey));
             WorkspaceSetup.Attach(ws);
             var onlyIda = pr.GetValue(idaOnly);
             var onlyGhidra = pr.GetValue(ghidraOnly);

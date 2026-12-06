@@ -729,6 +729,16 @@ public sealed class MemoryResolver
         return null;
     }
 
+    public PackedFloat4Expr? TryLoadFloat4(Expr baseExpr, long disp)
+    {
+        if (Load(baseExpr, null, 1, disp, 4) is { Kind: ValueKind.R4 } l0
+            && Load(baseExpr, null, 1, disp + 4, 4) is { Kind: ValueKind.R4 } l1
+            && Load(baseExpr, null, 1, disp + 8, 4) is { Kind: ValueKind.R4 } l2
+            && Load(baseExpr, null, 1, disp + 12, 4) is { Kind: ValueKind.R4 } l3)
+            return new PackedFloat4Expr(l0, l1, l2, l3, _module.CorLibTypeFactory.Single);
+        return null;
+    }
+
     public PackedIntsExpr? TryLoadIntPair(Expr baseExpr, long disp)
     {
         if (Load(baseExpr, null, 1, disp, 4) is { Kind: ValueKind.I4 } lo
@@ -814,6 +824,11 @@ public sealed class MemoryResolver
         if (value is PackedFloatsExpr packed && size == 8)
             return Store(ctx, baseExpr, index, scale, disp, 4, packed.Lane0)
                 && Store(ctx, baseExpr, index, scale, disp + 4, 4, packed.Lane1);
+        if (value is PackedFloat4Expr pf4 && size == 16)
+            return Store(ctx, baseExpr, index, scale, disp, 4, pf4.Lane0)
+                && Store(ctx, baseExpr, index, scale, disp + 4, 4, pf4.Lane1)
+                && Store(ctx, baseExpr, index, scale, disp + 8, 4, pf4.Lane2)
+                && Store(ctx, baseExpr, index, scale, disp + 12, 4, pf4.Lane3);
         if (value is VectorConstExpr vc && size == 16)
         {
             for (var lane = 0; lane < 4; lane++)

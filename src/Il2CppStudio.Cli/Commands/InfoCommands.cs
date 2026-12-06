@@ -14,15 +14,26 @@ internal static class InfoCommands
         var path = new Argument<string>("path") { Description = "Game folder, *_Data folder, or global-metadata.dat." };
         var types = new Option<int>("--types") { Description = "Print the first N types with members.", DefaultValueFactory = _ => 0 };
         var filter = new Option<string?>("--filter") { Description = "Only print types whose full name contains this text." };
-        var cmd = new Command("metadata", "Parse global-metadata.dat (v27-v31) and report its structure.") { path, types, filter };
+        var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
+        var cmd = new Command("metadata", "Parse global-metadata.dat (v16-v108) and report its structure.") { path, types, filter, xorKey };
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
             var files = GameFolderLocator.Locate(pr.GetValue(path)!, sink);
             if (files.MetadataPath is null) { files.Archive?.Dispose(); return 2; }
+            byte[]? parsedXorKey = null;
+            if (pr.GetValue(xorKey) is { Length: > 0 } rawHexKey)
+            {
+                if (!MetadataDecryptor.TryParseHexKey(rawHexKey, out parsedXorKey, out var keyErr))
+                {
+                    files.Archive?.Dispose();
+                    sink.Error(DiagnosticCategory.Metadata, DiagnosticCodes.MetadataPossiblyEncrypted, keyErr!, new() { File = files.MetadataPath });
+                    return 2;
+                }
+            }
             using var archiveOwner = files.Archive;
             using var md = files.Archive?.Metadata is { } metaBuf
-                ? GlobalMetadata.Load(metaBuf, sink)
-                : GlobalMetadata.Load(files.MetadataPath, sink);
+                ? GlobalMetadata.Load(metaBuf, sink, parsedXorKey)
+                : GlobalMetadata.Load(files.MetadataPath, sink, parsedXorKey);
             var model = MetadataModel.Build(md, sink);
             if (pr.GetValue(json))
             {
