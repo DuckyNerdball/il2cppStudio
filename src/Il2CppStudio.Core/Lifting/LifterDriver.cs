@@ -93,9 +93,10 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             regs.Slots = slots;
             regs.Mem = mem;
             mem.OnFieldStored = (val, fieldExpr) => { regs.ReplaceAll(val, fieldExpr); branch.ReplaceExpr(val, fieldExpr); arith.ReplaceLastResult(val, fieldExpr); };
-            var inlineJoinBlocks = ComputeInlineJoinBlocks(graph);
+            Func<ulong, Runtime.RuntimeHelperKind>? helperKind = helpers is null ? null : helpers.KindOf;
+            var inlineJoinBlocks = ComputeInlineJoinBlocks(graph, helperKind);
             var knownZeroOnEntry = new Dictionary<NativeBlock, Register>();
-            var blocks = new BlockLifter(graph, regs, arith, branch, calls, returns, b => IsInitPath(graph, b), loads, helpers is null ? null : helpers.KindOf, inlineJoinBlocks, knownZeroOnEntry);
+            var blocks = new BlockLifter(graph, regs, arith, branch, calls, returns, b => IsInitPath(graph, b), loads, helperKind, inlineJoinBlocks, knownZeroOnEntry);
 
             for (var n = 0; n < graph.Blocks.Count; n++)
             {
@@ -220,7 +221,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     /// Small non-loop join blocks that consume a stack-allocated struct (<c>lea reg, [rsp/rbp+disp]</c>) filled
     /// independently in each predecessor branch: inlining them preserves pending struct stack slots across the join.
     /// </summary>
-    private static HashSet<NativeBlock> ComputeInlineJoinBlocks(BlockGraph graph)
+    private static HashSet<NativeBlock> ComputeInlineJoinBlocks(BlockGraph graph, Func<ulong, Runtime.RuntimeHelperKind>? helperKind)
     {
         var result = new HashSet<NativeBlock>();
         var jumpTableTargets = new HashSet<ulong>();
@@ -231,8 +232,22 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         for (var i = 1; i < graph.Blocks.Count; i++)
         {
             var b = graph.Blocks[i];
-            if (b.IsTrap || b.IsPadding || b.Predecessors.Count < 2 || b.End - b.Start > 25) continue;
+            if (b.IsTrap || b.IsPadding || b.Predecessors.Count < 2) continue;
             if (b.Successors.Contains(b) || jumpTableTargets.Contains(b.Va)) continue;
+
+            var hasEntryObjectNew = false;
+            for (var k = b.Start; k < b.End; k++)
+            {
+                if (graph.Elided.Contains(k)) continue;
+                var firstIns = graph.Instructions[k];
+                if (firstIns.FlowControl == FlowControl.Call
+                    && firstIns.Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64
+                    && helperKind?.Invoke(firstIns.NearBranchTarget) == Runtime.RuntimeHelperKind.ObjectNew)
+                    hasEntryObjectNew = true;
+                break;
+            }
+            var maxLen = hasEntryObjectNew ? 35 : 25;
+            if (b.End - b.Start > maxLen) continue;
 
             var hasStackLea = false;
             var hasZeroOffsetDeref = false;
@@ -255,7 +270,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     hasZeroOffsetDeref = true;
                 }
             }
-            if (!hasStackLea && !hasZeroOffsetDeref) continue;
+            if (!hasStackLea && !hasZeroOffsetDeref && !hasEntryObjectNew) continue;
 
             var safePreds = true;
             foreach (var p in b.Predecessors)

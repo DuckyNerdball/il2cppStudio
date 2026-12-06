@@ -478,6 +478,13 @@ public sealed class CallEmitter(
                 mem.Store(ctx, addr, null, 0, off, 4, pf.Lane0);
                 if (off + 4 < size) mem.Store(ctx, addr, null, 0, off + 4, 4, pf.Lane1);
             }
+            else if (ch is PackedFloat4Expr pf4)
+            {
+                mem.Store(ctx, addr, null, 0, off, 4, pf4.Lane0);
+                if (off + 4 < size) mem.Store(ctx, addr, null, 0, off + 4, 4, pf4.Lane1);
+                if (off + 8 < size) mem.Store(ctx, addr, null, 0, off + 8, 4, pf4.Lane2);
+                if (off + 12 < size) mem.Store(ctx, addr, null, 0, off + 12, 4, pf4.Lane3);
+            }
             else if (ch is PackedIntsExpr pi)
             {
                 mem.Store(ctx, addr, null, 0, off, 4, pi.Lo);

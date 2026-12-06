@@ -18,6 +18,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     private readonly Dictionary<long, ArgExpr> _slotArgs = [];
     private readonly Dictionary<Register, List<CilLocalVariable>> _spillLocals = [];
     private readonly Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillFloatPairs = [];
+    private readonly Dictionary<Register, (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)> _spillFloat4s = [];
     private readonly Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillIntPairs = [];
     private sealed record SpillRecord(CilLocalVariable Local, CilInstruction? Stloc, CilInstruction? Anchor, Expr Value, CilInstructionCollection Instructions);
     private sealed class SlotExitRecord(
@@ -160,6 +161,23 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 (_entryFloatPairs.TryGetValue(block, out var fpm) ? fpm : _entryFloatPairs[block] = [])[r] = pairLocals;
                 continue;
             }
+            if (values.Count > 0 && values.All(v => v is PackedFloat4Expr))
+            {
+                var quads = values.Cast<PackedFloat4Expr>().ToList();
+                var single = quads[0].Type ?? corlib.Single;
+                (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3) qLocals;
+                if (allDone && quads.All(q => q.Lane0 is LocalExpr && q.Lane1 is LocalExpr && q.Lane2 is LocalExpr && q.Lane3 is LocalExpr)
+                    && quads.Select(q => (((LocalExpr)q.Lane0).Local, ((LocalExpr)q.Lane1).Local, ((LocalExpr)q.Lane2).Local, ((LocalExpr)q.Lane3).Local))
+                        .Distinct().ToList() is [var singleQuad])
+                    qLocals = singleQuad;
+                else
+                    qLocals = SpillFloat4For(r, single);
+                _regs[r] = new PackedFloat4Expr(
+                    new LocalExpr(qLocals.L0), new LocalExpr(qLocals.L1),
+                    new LocalExpr(qLocals.L2), new LocalExpr(qLocals.L3), single);
+                (_entryFloat4s.TryGetValue(block, out var f4m) ? f4m : _entryFloat4s[block] = [])[r] = qLocals;
+                continue;
+            }
             if (values.Count > 0 && values.All(v => v is PackedIntsExpr))
             {
                 var pairs = values.Cast<PackedIntsExpr>().ToList();
@@ -198,8 +216,15 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 else if (values.FirstOrDefault() is { } any && IsRematerializable(any))
                     _regs[r] = any;   // no local exists: best available (logged by the caller when values disagree)
             }
-            if (_regs.TryGetValue(r, out var bound) && bound is LocalExpr bl)
-                (_entryLocals.TryGetValue(block, out var m) ? m : _entryLocals[block] = [])[r] = bl.Local;
+            if (_regs.TryGetValue(r, out var bound))
+            {
+                var entryLocal = bound is LocalExpr bl ? bl.Local
+                    : bound is StructChunkExpr { Offset: 0, Source: LocalExpr sl } sc
+                      && Mem is not null && sc.Size >= Mem.ValueSize(sl.Local.VariableType) ? sl.Local
+                    : null;
+                if (entryLocal is not null)
+                    (_entryLocals.TryGetValue(block, out var m) ? m : _entryLocals[block] = [])[r] = entryLocal;
+            }
         }
     }
 
@@ -217,6 +242,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         (ArrayElementExpr x, ArrayElementExpr y) => SameValue(x.Array, y.Array) && SameValue(x.Index, y.Index),
         (StructChunkExpr x, StructChunkExpr y) => x.Offset == y.Offset && x.Size == y.Size && SameValue(x.Source, y.Source),
         (PackedFloatsExpr x, PackedFloatsExpr y) => SameValue(x.Lane0, y.Lane0) && SameValue(x.Lane1, y.Lane1),
+        (PackedFloat4Expr x, PackedFloat4Expr y) => SameValue(x.Lane0, y.Lane0) && SameValue(x.Lane1, y.Lane1)
+            && SameValue(x.Lane2, y.Lane2) && SameValue(x.Lane3, y.Lane3),
         (PackedIntsExpr x, PackedIntsExpr y) => SameValue(x.Lo, y.Lo) && SameValue(x.Hi, y.Hi),
         _ => false,
     };
@@ -295,6 +322,49 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                     ctx.IL.Add(CilOpCodes.Stloc, pair.Hi);
                 }
                 exit[r] = _regs[r] = new PackedFloatsExpr(new LocalExpr(pair.Lo), new LocalExpr(pair.Hi), single);
+                continue;
+            }
+            if (e is PackedFloat4Expr pf4)
+            {
+                var single = pf4.Type ?? corlib.Single;
+                if (block.Successors.Select(s => _entryLocals.GetValueOrDefault(s)?.GetValueOrDefault(r)).FirstOrDefault(l => l is not null) is { } targetStruct
+                    && Expr.KindOf(targetStruct.VariableType) == ValueKind.Struct
+                    && Mem is not null && Mem.ValueSize(targetStruct.VariableType) == 16
+                    && TryStorePackedFloat4ToStructLocal(ctx, Mem, targetStruct, pf4))
+                {
+                    exit[r] = _regs[r] = new LocalExpr(targetStruct);
+                    continue;
+                }
+                var quad = block.Successors
+                    .Select(s => _entryFloat4s.GetValueOrDefault(s) is { } m && m.TryGetValue(r, out var eq)
+                        ? eq
+                        : default((CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)?))
+                    .FirstOrDefault(q => q is not null) ?? SpillFloat4For(r, single);
+                var srcLanes = new[] { pf4.Lane0, pf4.Lane1, pf4.Lane2, pf4.Lane3 };
+                var dstLocals = new[] { quad.L0, quad.L1, quad.L2, quad.L3 };
+                for (var li = 0; li < 4; li++)
+                {
+                    if (srcLanes[li] is not LocalExpr ll || ll.Local != dstLocals[li])
+                    {
+                        Expr.EmitAs(ctx, srcLanes[li], dstLocals[li].VariableType);
+                        ctx.IL.Add(CilOpCodes.Stloc, dstLocals[li]);
+                    }
+                }
+                exit[r] = _regs[r] = new PackedFloat4Expr(
+                    new LocalExpr(quad.L0), new LocalExpr(quad.L1),
+                    new LocalExpr(quad.L2), new LocalExpr(quad.L3), single);
+                continue;
+            }
+            if (e.Kind == ValueKind.Struct && Mem is not null && e.Type is not null && Mem.ValueSize(e.Type) == 16
+                && block.Successors.Select(s => _entryFloat4s.GetValueOrDefault(s) is { } m && m.TryGetValue(r, out var eq)
+                    ? eq
+                    : default((CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)?))
+                    .FirstOrDefault(q => q is not null) is { } entryQuad
+                && TryStoreStructToFloat4Locals(ctx, Mem, e, entryQuad))
+            {
+                exit[r] = _regs[r] = new PackedFloat4Expr(
+                    new LocalExpr(entryQuad.L0), new LocalExpr(entryQuad.L1),
+                    new LocalExpr(entryQuad.L2), new LocalExpr(entryQuad.L3), corlib.Single);
                 continue;
             }
             if (e is PackedIntsExpr pi)
@@ -438,6 +508,26 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                     SpliceSlotPhiStore(rec, pf.Lane1, hi);
                 }
                 _slots[k] = new PackedFloatsExpr(new LocalExpr(lo), new LocalExpr(hi), single);
+                continue;
+            }
+
+            if (vals.All(v => v is PackedFloat4Expr))
+            {
+                var quads = vals.Cast<PackedFloat4Expr>().ToList();
+                var single = quads[0].Type ?? corlib.Single;
+                var l0 = NewLocal(single);
+                var l1 = NewLocal(single);
+                var l2 = NewLocal(single);
+                var l3 = NewLocal(single);
+                foreach (var rec in records)
+                {
+                    var pf4 = (PackedFloat4Expr)rec.Slots[k];
+                    SpliceSlotPhiStore(rec, pf4.Lane0, l0);
+                    SpliceSlotPhiStore(rec, pf4.Lane1, l1);
+                    SpliceSlotPhiStore(rec, pf4.Lane2, l2);
+                    SpliceSlotPhiStore(rec, pf4.Lane3, l3);
+                }
+                _slots[k] = new PackedFloat4Expr(new LocalExpr(l0), new LocalExpr(l1), new LocalExpr(l2), new LocalExpr(l3), single);
                 continue;
             }
 
@@ -757,6 +847,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     /// <summary>Locals each lifted block reads its live-in registers from (decided in <see cref="EnterBlock"/>).</summary>
     private readonly Dictionary<NativeBlock, Dictionary<Register, CilLocalVariable>> _entryLocals = [];
     private readonly Dictionary<NativeBlock, Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)>> _entryFloatPairs = [];
+    private readonly Dictionary<NativeBlock, Dictionary<Register, (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)>> _entryFloat4s = [];
     private readonly Dictionary<NativeBlock, Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)>> _entryIntPairs = [];
 
     private (CilLocalVariable Lo, CilLocalVariable Hi) SpillFloatPairFor(Register r, TypeSignature single)
@@ -765,6 +856,58 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         var created = (NewLocal(single), NewLocal(single));
         _spillFloatPairs[r] = created;
         return created;
+    }
+
+    private (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3) SpillFloat4For(Register r, TypeSignature single)
+    {
+        if (_spillFloat4s.TryGetValue(r, out var existing)) return existing;
+        var created = (NewLocal(single), NewLocal(single), NewLocal(single), NewLocal(single));
+        _spillFloat4s[r] = created;
+        return created;
+    }
+
+    private static bool TryStorePackedFloat4ToStructLocal(EmitContext ctx, MemoryResolver mem, CilLocalVariable targetStruct, PackedFloat4Expr pf4)
+    {
+        if (mem.TypeDefOf(targetStruct.VariableType) is not (var td and >= 0)) return false;
+        var fields = new FieldExpr[4];
+        var targetExpr = new LocalExpr(targetStruct);
+        for (var i = 0; i < 4; i++)
+        {
+            if (mem.StructField(targetExpr, td, i * 4, desiredSize: 4) is not FieldExpr f || f.Type is null || f.Kind != ValueKind.R4)
+                return false;
+            fields[i] = f;
+        }
+        var lanes = new[] { pf4.Lane0, pf4.Lane1, pf4.Lane2, pf4.Lane3 };
+        for (var i = 0; i < 4; i++)
+        {
+            ctx.IL.Add(CilOpCodes.Ldloca, targetStruct);
+            Expr.EmitAs(ctx, lanes[i], fields[i].Type!);
+            ctx.IL.Add(CilOpCodes.Stfld, fields[i].Field);
+        }
+        return true;
+    }
+
+    private static bool TryStoreStructToFloat4Locals(
+        EmitContext ctx,
+        MemoryResolver mem,
+        Expr structExpr,
+        (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3) quad)
+    {
+        if (structExpr.Type is null || mem.TypeDefOf(structExpr.Type) is not (var td and >= 0)) return false;
+        var fields = new FieldExpr[4];
+        for (var i = 0; i < 4; i++)
+        {
+            if (mem.StructField(structExpr, td, i * 4, desiredSize: 4) is not FieldExpr f || f.Kind != ValueKind.R4)
+                return false;
+            fields[i] = f;
+        }
+        var locals = new[] { quad.L0, quad.L1, quad.L2, quad.L3 };
+        for (var i = 0; i < 4; i++)
+        {
+            Expr.EmitAs(ctx, fields[i], locals[i].VariableType);
+            ctx.IL.Add(CilOpCodes.Stloc, locals[i]);
+        }
+        return true;
     }
 
     private (CilLocalVariable Lo, CilLocalVariable Hi) SpillIntPairFor(Register r)

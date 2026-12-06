@@ -28,6 +28,20 @@ public sealed class LoadMaterializer(BlockGraph graph, RegisterTracker regs, Bra
                 branch?.ReplaceExpr(e, matPair);
                 continue;
             }
+            if (e is PackedFloat4Expr pf4)
+            {
+                var single = pf4.Type!;
+                var mat4 = new PackedFloat4Expr(
+                    MaterializeScalar(ctx, pf4.Lane0, single),
+                    MaterializeScalar(ctx, pf4.Lane1, single),
+                    MaterializeScalar(ctx, pf4.Lane2, single),
+                    MaterializeScalar(ctx, pf4.Lane3, single),
+                    single,
+                    pf4.WholeSource);
+                regs.ReplaceAll(e, mat4);
+                branch?.ReplaceExpr(e, mat4);
+                continue;
+            }
             if (e is PackedIntsExpr pi)
             {
                 var i32 = regs.TypeFor(new ConstExpr(0, ValueKind.I4));
@@ -68,6 +82,7 @@ public sealed class LoadMaterializer(BlockGraph graph, RegisterTracker regs, Bra
         FieldExpr or StaticFieldExpr or ArrayElementExpr or ThisStructExpr => true,
         StructChunkExpr c => ReadsMemory(c.Source),
         PackedFloatsExpr pf => ReadsMemory(pf.Lane0) || ReadsMemory(pf.Lane1),
+        PackedFloat4Expr pf4 => ReadsMemory(pf4.Lane0) || ReadsMemory(pf4.Lane1) || ReadsMemory(pf4.Lane2) || ReadsMemory(pf4.Lane3),
         PackedIntsExpr pi => ReadsMemory(pi.Lo) || ReadsMemory(pi.Hi),
         BinaryExpr b => ReadsMemory(b.Left) || ReadsMemory(b.Right),
         UnaryExpr u => ReadsMemory(u.Operand),

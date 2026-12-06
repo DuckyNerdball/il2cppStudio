@@ -38,6 +38,28 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             for (var lane = 0; lane < 4; lane++) WriteAt(ctx, ins, lane * 4, 4, vc.Lane(lane));
             return;
         }
+        if (value is PackedFloat4Expr pf4)
+        {
+            if (size == 16)
+            {
+                WriteAt(ctx, ins, 0, 4, pf4.Lane0);
+                WriteAt(ctx, ins, 4, 4, pf4.Lane1);
+                WriteAt(ctx, ins, 8, 4, pf4.Lane2);
+                WriteAt(ctx, ins, 12, 4, pf4.Lane3);
+                return;
+            }
+            if (size == 8)
+            {
+                WriteAt(ctx, ins, 0, 4, pf4.Lane0);
+                WriteAt(ctx, ins, 4, 4, pf4.Lane1);
+                return;
+            }
+            if (size == 4)
+            {
+                WriteAt(ctx, ins, 0, 4, pf4.Lane0);
+                return;
+            }
+        }
         WriteAt(ctx, ins, 0, size, value is PackedFloatsExpr p && size == 4 ? p.Lane0 : value);
     }
 
@@ -57,7 +79,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 && Expr.KindOf(existingLocal.VariableType) == ValueKind.Struct)
             {
                 var structSize = mem.ValueSize(existingLocal.VariableType);
-                if (fieldOffset == 0 && size >= structSize && value is ConstExpr { Value: 0 })
+                if (fieldOffset == 0 && size >= structSize && IsZeroConst(value))
                 {
                     MaterializeReferencesTo(ctx, existingLocal, 0, structSize, ref value);
                     ctx.IL.Add(CilOpCodes.Ldloca, existingLocal);
@@ -69,7 +91,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                     && mem.TypeDefOf(existingLocal.VariableType) is var std and >= 0
                     && mem.StructField(new LocalExpr(existingLocal), std, fieldOffset, desiredSize: size) is FieldExpr targetField
                     && targetField.Type is not null
-                    && (value is ConstExpr { Value: 0 }
+                    && (IsZeroConst(value)
                         || (mem.ValueSize(targetField.Type) == size && value.Kind == targetField.Kind)))
                 {
                     MaterializeReferencesTo(ctx, existingLocal, (int)fieldOffset, size, ref value);
@@ -166,6 +188,19 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 if (ReferenceEquals(storedValue, e)) storedValue = mat;
                 continue;
             }
+            if (e is PackedFloat4Expr pf4)
+            {
+                var single = pf4.Type!;
+                var l0 = ReferencesLocal(pf4.Lane0, target, mutOffset, mutSize) ? MaterializeScalar(ctx, pf4.Lane0, single) : pf4.Lane0;
+                var l1 = ReferencesLocal(pf4.Lane1, target, mutOffset, mutSize) ? MaterializeScalar(ctx, pf4.Lane1, single) : pf4.Lane1;
+                var l2 = ReferencesLocal(pf4.Lane2, target, mutOffset, mutSize) ? MaterializeScalar(ctx, pf4.Lane2, single) : pf4.Lane2;
+                var l3 = ReferencesLocal(pf4.Lane3, target, mutOffset, mutSize) ? MaterializeScalar(ctx, pf4.Lane3, single) : pf4.Lane3;
+                var mat4 = new PackedFloat4Expr(l0, l1, l2, l3, single, pf4.WholeSource);
+                regs.ReplaceAll(e, mat4);
+                OnExprMaterialized?.Invoke(e, mat4);
+                if (ReferenceEquals(storedValue, e)) storedValue = mat4;
+                continue;
+            }
             if (e is PackedIntsExpr pi)
             {
                 var i32 = regs.TypeFor(new ConstExpr(0, ValueKind.I4));
@@ -222,10 +257,23 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             || ReferencesLocal(cs.TrueVal, target, mutOffset, mutSize)
             || ReferencesLocal(cs.FalseVal, target, mutOffset, mutSize),
         PackedFloatsExpr pf => ReferencesLocal(pf.Lane0, target, mutOffset, mutSize) || ReferencesLocal(pf.Lane1, target, mutOffset, mutSize),
+        PackedFloat4Expr pf4 => ReferencesLocal(pf4.Lane0, target, mutOffset, mutSize)
+            || ReferencesLocal(pf4.Lane1, target, mutOffset, mutSize)
+            || ReferencesLocal(pf4.Lane2, target, mutOffset, mutSize)
+            || ReferencesLocal(pf4.Lane3, target, mutOffset, mutSize),
         PackedIntsExpr pi => ReferencesLocal(pi.Lo, target, mutOffset, mutSize) || ReferencesLocal(pi.Hi, target, mutOffset, mutSize),
         PackedBytesExpr pb => ReferencesLocal(pb.Lo, target, mutOffset, mutSize) || ReferencesLocal(pb.Hi, target, mutOffset, mutSize),
         StructChunkExpr ch => ReferencesLocal(ch.Source, target, mutOffset, mutSize),
         ArrayElementExpr ae => ReferencesLocal(ae.Array, target, mutOffset, mutSize) || ReferencesLocal(ae.Index, target, mutOffset, mutSize),
+        _ => false,
+    };
+
+    private static bool IsZeroConst(Expr value) => value switch
+    {
+        ConstExpr { Value: 0 } => true,
+        FloatExpr { Value: 0 } => true,
+        Const128Expr { Lo: 0, Hi: 0 } => true,
+        VectorConstExpr vc => vc.Lanes.All(l => l == 0f),
         _ => false,
     };
 

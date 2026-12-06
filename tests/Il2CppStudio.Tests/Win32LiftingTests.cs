@@ -259,4 +259,26 @@ public sealed class Win32LiftingTests(Win32BuildFixture fx)
         Assert.Contains("Awake", singleton);
         Assert.Contains("Init", singleton);
     }
+
+    [Fact]
+    public void QuaternionMultiply_BootAnimationCoroutine_And_InputModify_RecoverCleanly()
+    {
+        var cam = Render("CameraScript", "LateUpdate");
+        Assert.Contains("rotation = rotation2 * quaternion;", cam);
+        Assert.Contains("transform6.rotation = rotation;", cam);
+
+        var camSimple = Render("CameraScript_Simple", "LateUpdate");
+        Assert.Contains("rotation * Quaternion.Euler(", camSimple);
+        Assert.DoesNotContain("default(Quaternion)", camSimple);
+
+        var useItem = Render("GameControllerScript", "UseItem");
+        Assert.Contains("ActivateBoots();", useItem);
+        Assert.Contains("StartCoroutine(BootAnimation());", useItem);
+        Assert.Contains("StartCoroutine(Teleporter());", useItem);
+
+        var modify = Render("InputManager", "Modify");
+        Assert.Contains("value.primaryKey", modify);
+        Assert.Contains("value.secondaryKey", modify);
+        Assert.DoesNotContain("NativeIntrinsics", modify);
+    }
 }

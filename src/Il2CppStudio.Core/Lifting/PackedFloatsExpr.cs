@@ -21,6 +21,24 @@ public sealed class PackedFloatsExpr(Expr lane0, Expr lane1, TypeSignature singl
 }
 
 /// <summary>
+/// Four 32-bit floats packed across a 16-byte XMM register or stack slot (e.g. an inlined
+/// <c>Quaternion</c>/<c>Vector4</c> loaded via <c>movups</c>/<c>movaps</c>). Scalar reads see <see cref="Lane0"/>;
+/// 16-byte stores split back into four scalar float stores at offsets +0, +4, +8, +12.
+/// </summary>
+public sealed class PackedFloat4Expr(Expr lane0, Expr lane1, Expr lane2, Expr lane3, TypeSignature single, Expr? wholeSource = null) : Expr
+{
+    public Expr Lane0 => lane0;
+    public Expr Lane1 => lane1;
+    public Expr Lane2 => lane2;
+    public Expr Lane3 => lane3;
+    public Expr? WholeSource => wholeSource;
+    public override ValueKind Kind => ValueKind.R4;
+    public override TypeSignature Type => single;
+    public override string Describe() => $"float4({lane0.Describe()}, {lane1.Describe()}, {lane2.Describe()}, {lane3.Describe()})";
+    public override void Emit(EmitContext ctx) => lane0.Emit(ctx);
+}
+
+/// <summary>
 /// Two 32-bit integers/enums packed into the low/high halves of a 64-bit register or stack slot (e.g., an 8-byte
 /// two-int struct such as <c>InputBinding</c>). Scalar narrowing to 32 bits sees <see cref="Lo"/>; 8-byte stores
 /// and struct parameters unpack both halves cleanly without <c>NativeIntrinsics.Reinterpret&lt;T&gt;</c>.
