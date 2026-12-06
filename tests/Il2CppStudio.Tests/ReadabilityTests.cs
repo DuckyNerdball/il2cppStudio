@@ -1,3 +1,6 @@
+using ICSharpCode.Decompiler.CSharp.OutputVisitor;
+using ICSharpCode.Decompiler.CSharp.Syntax;
+using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Fingerprinting;
 using Il2CppStudio.Core.Workspace;
@@ -183,7 +186,7 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         // Large struct returns/args (Ray) & array indexing / loop bounds / packed stores / base calls
         var notebookCs = ws.Render(Assert.Single(ws.FindTypes("NotebookScript")), null, CodeView.CSharp);
         Assert.Contains("ScreenPointToRay", notebookCs);
-        Assert.Contains("Physics.Raycast(ray, out hitInfo)", notebookCs);
+        Assert.Contains("Physics.Raycast(ray, out RaycastHit hitInfo)", notebookCs);
         Assert.DoesNotContain("default(Ray)", notebookCs);
 
         var uiMgrCs = ws.Render(Assert.Single(ws.FindTypes("UiManager")), null, CodeView.CSharp);
@@ -530,5 +533,124 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         var validatorCs = ws.Render(Assert.Single(ws.FindTypes("TMP_PhoneNumberValidator")), null, CodeView.CSharp);
         Assert.Contains("switch (", validatorCs);
         Assert.DoesNotContain("NativeIntrinsics", validatorCs);
+    }
+
+    [Fact]
+    public void GlobalReadabilityPasses_CleanConcatVectorOperatorsAndDeadDefaultLocals()
+    {
+        var mathNewProblem = Render("MathGameScript", "NewProblem");
+        Assert.Contains("\"SOLVE MATH Q\" + problem", mathNewProblem);
+        Assert.DoesNotContain("new object[", mathNewProblem);
+
+        var endlessStart = Render("EndlessTextScript", "Start");
+        Assert.Contains("\"\\nHigh Score: \" + PlayerPrefs.GetInt(\"HighBooks\") + \" Notebooks\"", endlessStart);
+        Assert.DoesNotContain("new object[", endlessStart);
+        Assert.DoesNotContain("string.Concat", endlessStart);
+
+        var quarterStart = Render("QuarterSpawnScript", "Start");
+        Assert.Contains("transform.position = Vector3.up * 4f + location.position;", quarterStart);
+        Assert.DoesNotContain("new Vector3(", quarterStart);
+
+        var billboardLate = Render("Billboard", "LateUpdate");
+        Assert.Contains("m_Camera.transform.rotation * Vector3.forward", billboardLate);
+        Assert.DoesNotContain("new Vector3(", billboardLate);
+
+        var principalFixed = Render("PrincipalScript", "FixedUpdate");
+        Assert.Contains("aim = player.position - transform.position;", principalFixed);
+        Assert.Contains("aim = bully.position - transform.position;", principalFixed);
+        Assert.DoesNotContain("new Vector3(", principalFixed);
+
+        var inputLoad = Render("InputManager", "Load");
+        Assert.Contains("int num = 0;", inputLoad);
+        Assert.DoesNotContain("int num = default(int);", inputLoad);
+
+        var controlsReset = Render("ControlsMenu", "ResetKey");
+        Assert.Contains("int key = currentActionIndex;", controlsReset);
+        Assert.DoesNotContain("int key = default(int);", controlsReset);
+
+        var playerMove = Render("PlayerScript", "PlayerMove");
+        Assert.DoesNotContain("float num2 = default(float);", playerMove);
+    }
+
+    [Fact]
+    public void StringConcatFolder_NonStringFirstTwoArgs_EmitsStringConcatCall()
+    {
+        var tree = new SyntaxTree();
+        var body = new BlockStatement();
+        body.Statements.Add(new VariableDeclarationStatement(
+            new PrimitiveType("object").MakeArrayType(),
+            "array",
+            new ArrayCreateExpression { Type = new PrimitiveType("object"), Arguments = { new PrimitiveExpression(2) } }));
+        body.Statements.Add(new ExpressionStatement(new AssignmentExpression(
+            new IndexerExpression(new IdentifierExpression("array"), new PrimitiveExpression(0)),
+            new PrimitiveExpression(1))));
+        body.Statements.Add(new ExpressionStatement(new AssignmentExpression(
+            new IndexerExpression(new IdentifierExpression("array"), new PrimitiveExpression(1)),
+            new PrimitiveExpression(2))));
+        body.Statements.Add(new VariableDeclarationStatement(
+            new PrimitiveType("string"),
+            "s",
+            new InvocationExpression(
+                new MemberReferenceExpression(new TypeReferenceExpression(new PrimitiveType("string")), "Concat"),
+                new IdentifierExpression("array"))));
+
+        tree.Members.Add(new MethodDeclaration
+        {
+            Name = "M",
+            ReturnType = new PrimitiveType("void"),
+            Body = body,
+        });
+
+        StringConcatFolder.Apply(tree);
+
+        var sw = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        var output = sw.ToString();
+        Assert.Contains("string.Concat(1, 2)", output);
+        Assert.DoesNotContain("1 + 2", output);
+    }
+
+    [Fact]
+    public void NullGuardCleaner_RewritesObjectCastAndUnwrapsThrowNullGuards()
+    {
+        var tree = new SyntaxTree();
+
+        var unwrapMethod = new MethodDeclaration { Name = "Unwrap", ReturnType = new PrimitiveType("void"), Body = new BlockStatement() };
+        unwrapMethod.Body.Statements.Add(new IfElseStatement(
+            new BinaryOperatorExpression(
+                new CastExpression(new PrimitiveType("object"), new IdentifierExpression("x")),
+                BinaryOperatorType.InEquality,
+                new NullReferenceExpression()),
+            new BlockStatement
+            {
+                Statements =
+                {
+                    new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Foo"))),
+                    new ReturnStatement(),
+                },
+            }));
+        unwrapMethod.Body.Statements.Add(new ThrowStatement(new NullReferenceExpression()));
+        tree.Members.Add(unwrapMethod);
+
+        var conservMethod = new MethodDeclaration { Name = "Conservative", ReturnType = new PrimitiveType("void"), Body = new BlockStatement() };
+        conservMethod.Body.Statements.Add(new IfElseStatement(
+            new BinaryOperatorExpression(
+                new CastExpression(new PrimitiveType("object"), new IdentifierExpression("u")),
+                BinaryOperatorType.InEquality,
+                new NullReferenceExpression()),
+            new BlockStatement
+            {
+                Statements = { new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Foo"))) },
+            }));
+        tree.Members.Add(conservMethod);
+
+        NullGuardCleaner.Apply(tree);
+
+        var sw = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        var output = sw.ToString();
+        Assert.DoesNotContain("throw null", output);
+        Assert.DoesNotContain("(object)", output);
+        Assert.Contains("if (u is not null)", output);
     }
 }

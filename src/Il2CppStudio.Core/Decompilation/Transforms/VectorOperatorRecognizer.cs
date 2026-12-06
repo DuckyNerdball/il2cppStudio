@@ -21,18 +21,24 @@ public static class VectorOperatorRecognizer
     {
         if (flags.HasVectorOps)
         {
-            foreach (var create in AstWalk.Collect<ObjectCreateExpression>(tree, static c => c.Type is SimpleType { Identifier: "Vector3" or "Vector2" }))
+            foreach (var create in AstWalk.Collect<ObjectCreateExpression>(tree, static c => GetVectorTypeName(c.Type) is not null))
             {
-                if (create.Type is not SimpleType { Identifier: "Vector3" or "Vector2" } st) continue;
-                var lanes = st.Identifier == "Vector3" ? Lanes[1] : Lanes[0];
-                var args = create.Arguments.Select(a => NormalizeDoubled(a.Clone(), st.Identifier)).ToList();
+                var vecName = GetVectorTypeName(create.Type);
+                if (vecName is null) continue;
+                var lanes = vecName switch
+                {
+                    "Vector2" => Lanes[0],
+                    "Vector3" => Lanes[1],
+                    _ => ["x", "y", "z", "w"],
+                };
+                var args = create.Arguments.Select(a => NormalizeDoubled(SimplifyZeroTerms(a.Clone()), vecName)).ToList();
                 if (args.Count != lanes.Length) continue;
                 var template = args[0];
                 var ok = true;
                 for (var i = 1; i < lanes.Length && ok; i++)
-                    ok = Swap(template.Clone(), "x", lanes[i]).ToString() == args[i].ToString();
-                if (!ok || Strip(template.Clone(), st.Identifier) is not { } vectorExpr || Kind(vectorExpr, st.Identifier) != OperandKind.Vector) continue;
-                if (!AstWalk.HasAny(template, n => n is MemberReferenceExpression m && m.MemberName == "x" && IsVector(m.Target, st.Identifier))) continue;
+                    ok = MatchesSwapped(template, args[i], lanes[i], vecName);
+                if (!ok || Strip(template.Clone(), vecName) is not { } vectorExpr || Kind(vectorExpr, vecName) != OperandKind.Vector) continue;
+                if (!AstWalk.HasAny(template, n => n is MemberReferenceExpression m && m.MemberName == "x" && IsVector(m.Target, vecName))) continue;
                 foreach (var n in vectorExpr.DescendantsAndSelf)
                     if (n is BinaryOperatorExpression or UnaryOperatorExpression or ParenthesizedExpression)
                         n.RemoveAnnotations<ResolveResult>();
@@ -68,6 +74,77 @@ public static class VectorOperatorRecognizer
     }
 
     private enum OperandKind { Scalar, Vector, Invalid }
+
+    private static string? GetVectorTypeName(AstType type) => type switch
+    {
+        SimpleType { Identifier: "Vector2" or "Vector3" or "Vector4" } st => st.Identifier,
+        MemberType { MemberName: "Vector2" or "Vector3" or "Vector4" } mt => mt.MemberName,
+        _ => null,
+    };
+
+    private static Expression SimplifyZeroTerms(Expression expr)
+    {
+        while (expr is ParenthesizedExpression p)
+            expr = p.Expression.Detach();
+        if (expr is UnaryOperatorExpression u)
+        {
+            var inner = SimplifyZeroTerms(u.Expression.Detach());
+            return new UnaryOperatorExpression(u.Operator, NeedsParen(inner) ? new ParenthesizedExpression(inner) : inner);
+        }
+        if (expr is BinaryOperatorExpression b)
+        {
+            var left = SimplifyZeroTerms(b.Left.Detach());
+            var right = SimplifyZeroTerms(b.Right.Detach());
+            if (b.Operator == BinaryOperatorType.Add)
+            {
+                if (IsZeroLiteral(left)) return right;
+                if (IsZeroLiteral(right)) return left;
+            }
+            else if (b.Operator == BinaryOperatorType.Subtract)
+            {
+                if (IsZeroLiteral(right)) return left;
+                if (IsZeroLiteral(left))
+                    return new UnaryOperatorExpression(UnaryOperatorType.Minus, NeedsParen(right) ? new ParenthesizedExpression(right) : right);
+            }
+            return new BinaryOperatorExpression(left, b.Operator, right);
+        }
+        return expr;
+    }
+
+    private static bool NeedsParen(Expression e) => e is BinaryOperatorExpression or UnaryOperatorExpression or ConditionalExpression or AssignmentExpression;
+
+    private static bool IsZeroLiteral(Expression e)
+    {
+        while (e is ParenthesizedExpression p) e = p.Expression;
+        return e is PrimitiveExpression { Value: 0f or 0d or 0 or 0L };
+    }
+
+    private static bool MatchesSwapped(Expression template, Expression actual, string targetLane, string vectorType)
+    {
+        while (template is ParenthesizedExpression tp) template = tp.Expression;
+        while (actual is ParenthesizedExpression ap) actual = ap.Expression;
+
+        if (template is BinaryOperatorExpression tb && actual is BinaryOperatorExpression ab && tb.Operator == ab.Operator)
+        {
+            if (MatchesSwapped(tb.Left, ab.Left, targetLane, vectorType) && MatchesSwapped(tb.Right, ab.Right, targetLane, vectorType))
+                return true;
+            if (tb.Operator is BinaryOperatorType.Add or BinaryOperatorType.Multiply
+                && MatchesSwapped(tb.Left, ab.Right, targetLane, vectorType)
+                && MatchesSwapped(tb.Right, ab.Left, targetLane, vectorType))
+                return true;
+            return false;
+        }
+        if (template is UnaryOperatorExpression tu && actual is UnaryOperatorExpression au && tu.Operator == au.Operator)
+            return MatchesSwapped(tu.Expression, au.Expression, targetLane, vectorType);
+
+        if (template is MemberReferenceExpression tm && actual is MemberReferenceExpression am)
+        {
+            if (tm.MemberName == "x" && IsVector(tm.Target, vectorType))
+                return am.MemberName == targetLane && MatchesSwapped(tm.Target, am.Target, targetLane, vectorType);
+            return tm.MemberName == am.MemberName && MatchesSwapped(tm.Target, am.Target, targetLane, vectorType);
+        }
+        return Swap(template.Clone(), "x", targetLane).ToString() == actual.ToString();
+    }
 
     private static Expression Swap(Expression e, string from, string to)
     {
@@ -113,7 +190,7 @@ public static class VectorOperatorRecognizer
         var blocks = new HashSet<BlockStatement>();
         AstWalk.Visit<VariableDeclarationStatement>(tree, decl =>
         {
-            if (decl.Variables.Count == 1 && decl.Type is SimpleType { Identifier: "Vector3" or "Vector2" or "float" }
+            if (decl.Variables.Count == 1 && IsInlineableVectorOrScalarTemp(decl.Type)
                 && decl.Parent is BlockStatement bs)
                 blocks.Add(bs);
         });
@@ -126,13 +203,13 @@ public static class VectorOperatorRecognizer
                 Dictionary<string, List<IdentifierExpression>>? byName = null;
                 foreach (var stmt in block.Statements.ToList())
                 {
-                    if (stmt is not VariableDeclarationStatement { Variables.Count: 1, Type: SimpleType { Identifier: "Vector3" or "Vector2" or "float" } } decl) continue;
+                    if (stmt is not VariableDeclarationStatement { Variables.Count: 1 } decl || !IsInlineableVectorOrScalarTemp(decl.Type)) continue;
                     var v = decl.Variables.Single();
                     if (v.Initializer.IsNull) continue;
                     // Uses must all be in the run of declarations + the first non-declaration statement after it.
                     var next = decl.NextSibling as Statement;
                     while (next is VariableDeclarationStatement) next = next.NextSibling as Statement;
-                    if (next is null or not ExpressionStatement) continue;
+                    if (next is not (ExpressionStatement or VariableDeclarationStatement or ReturnStatement)) continue;
                     if (byName is null)
                     {
                         byName = new Dictionary<string, List<IdentifierExpression>>(StringComparer.Ordinal);
@@ -160,6 +237,14 @@ public static class VectorOperatorRecognizer
             }
         }
     }
+
+    private static bool IsInlineableVectorOrScalarTemp(AstType type) => type switch
+    {
+        PrimitiveType { Keyword: "float" } => true,
+        SimpleType { Identifier: "Vector3" or "Vector2" or "Vector4" or "Quaternion" or "Color" or "Color32" } => true,
+        MemberType { MemberName: "Vector3" or "Vector2" or "Vector4" or "Quaternion" or "Color" or "Color32" } => true,
+        _ => false,
+    };
 
     /// <summary>Temps between decl and the use statement are inlined in declaration order; the use must come after earlier temps' uses.</summary>
     private static bool Ordered(BlockStatement block, VariableDeclarationStatement decl, Statement use, string name)

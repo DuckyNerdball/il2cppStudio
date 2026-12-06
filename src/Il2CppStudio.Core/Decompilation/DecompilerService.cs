@@ -93,6 +93,7 @@ public sealed class DecompilerService : IDisposable
             Coroutines.CoroutineTransform.Apply(tree, in flags, (type, reason) =>
                 ErrorLog.Add(_stubs.ImageName(image), "CoroutineNotReconstructed", type, null, reason, "State machine class kept as decompiled."));
             Transforms.EmptyIfRemover.Apply(tree);
+            Transforms.NullGuardCleaner.Apply(tree);
             Transforms.IdenticalBranchFolder.Apply(tree);
             Transforms.RedundantCastRemover.Apply(tree);
             Transforms.ArrayIndexAndBoundsCleaner.Apply(tree);
@@ -101,6 +102,7 @@ public sealed class DecompilerService : IDisposable
             Transforms.BankersRoundRecognizer.Apply(tree, in flags);
             Transforms.StringEqualitySugar.Apply(tree, in flags);
             Transforms.BoolNormalizer.Apply(tree);
+            Transforms.StringConcatFolder.Apply(tree);
             Transforms.UnityInlineRecognizer.Apply(tree, in flags);
             Transforms.VectorComponentCollapse.Apply(tree, in flags);
             Transforms.UnityInlineRecognizer.Apply(tree, in flags);
@@ -121,6 +123,8 @@ public sealed class DecompilerService : IDisposable
             {
                 Transforms.DistanceRecognizer.Apply(tree, in flags);
                 Transforms.WhileConditionRestorer.Apply(tree);
+                Transforms.NullGuardCleaner.Apply(tree);
+                Transforms.StringConcatFolder.Apply(tree);
                 Transforms.UnityInlineRecognizer.Apply(tree, in flags);
                 Transforms.VectorComponentCollapse.Apply(tree, in flags);
                 Transforms.UnityInlineRecognizer.Apply(tree, in flags);
@@ -128,6 +132,11 @@ public sealed class DecompilerService : IDisposable
                 Transforms.BoolNormalizer.Apply(tree);
                 Transforms.ComparisonNormalizer.Apply(tree);
                 Transforms.ArrayIndexAndBoundsCleaner.Apply(tree);
+            }
+            else
+            {
+                Transforms.StringConcatFolder.Apply(tree);
+                Transforms.NullGuardCleaner.Apply(tree);
             }
             Transforms.LoopShapeRestorer.Apply(tree);
             Transforms.ForeachRestorer.Apply(tree, in flags);
@@ -166,10 +175,12 @@ public sealed class DecompilerService : IDisposable
 
             tSub = ExportProfiler.Start();
             Transforms.CompileFixups.Apply(tree, in flags);
+            Transforms.NullGuardCleaner.CleanNullComparisonCasts(tree);
             ExportProfiler.RecordHygFixups(tSub);
 
             tSub = ExportProfiler.Start();
             Transforms.DefiniteAssignment.Apply(tree, in flags);
+            Transforms.LocalDeclarationCleaner.Apply(tree);
             ExportProfiler.RecordHygDefAssign(tSub);
 
             tSub = ExportProfiler.Start();

@@ -281,4 +281,31 @@ public sealed class Win32LiftingTests(Win32BuildFixture fx)
         Assert.Contains("value.secondaryKey", modify);
         Assert.DoesNotContain("NativeIntrinsics", modify);
     }
+
+    [Fact]
+    public void GlobalReadabilityPasses_CleanWin32NullGuardsAndVectorOps()
+    {
+        var platformStart = Render("PlatformSpecificMenu", "Start");
+        Assert.Contains("pC.SetActive(value: true);", platformStart);
+        Assert.DoesNotContain("throw null", platformStart);
+        Assert.DoesNotContain("(object)", platformStart);
+
+        var backClose = Render("BackButtonScript", "CloseScreen");
+        Assert.Contains("screen.SetActive(value: false);", backClose);
+        Assert.DoesNotContain("throw null", backClose);
+        Assert.DoesNotContain("(object)", backClose);
+
+        var underline = Render("TextUnderliner", "Underline");
+        Assert.Contains("text.fontStyle = FontStyles.Underline;", underline);
+        Assert.DoesNotContain("throw null", underline);
+        Assert.DoesNotContain("(object)", underline);
+
+        var bullyStay = Render("BullyScript", "OnTriggerStay");
+        Assert.Contains("other.transform.name == \"Principal of the Thing\"", bullyStay);
+        Assert.DoesNotContain("throw null", bullyStay);
+        Assert.DoesNotContain("(object)", bullyStay);
+
+        var quarterStart = Render("QuarterSpawnScript", "Start");
+        Assert.Contains("transform.position = Vector3.up * 4f + location.position;", quarterStart);
+    }
 }

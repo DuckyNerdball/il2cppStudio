@@ -1,5 +1,6 @@
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.CSharp.Syntax.PatternMatching;
+using ICSharpCode.Decompiler.Semantics;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
@@ -22,7 +23,9 @@ public static class UnityInlineRecognizer
         if (flags.HasVectorOps)
         {
             InlinePureComponentTemps(tree);
+            InlineScalarComponentTemps(tree);
             CollapseIdentityVectorCreate(tree);
+            CollapseLocalCopyChains(tree);
         }
         if (flags.HasTruncate)
             CollapseBankersRound(tree);
@@ -424,19 +427,313 @@ public static class UnityInlineRecognizer
 
     private static void CollapseIdentityVectorCreate(SyntaxTree tree)
     {
-        var creates = AstWalk.Collect<ObjectCreateExpression>(tree, static c => c.Type is SimpleType { Identifier: "Vector3" or "Vector2" });
+        var creates = AstWalk.Collect<ObjectCreateExpression>(tree, static c => TryGetVectorStructInfo(c.Type, out _));
         foreach (var create in creates)
         {
-            if (create.Parent is null || create.Type is not SimpleType { Identifier: "Vector3" or "Vector2" } st) continue;
-            var expected = st.Identifier == "Vector3" ? 3 : 2;
-            if (create.Arguments.Count != expected) continue;
+            if (create.Parent is null || !TryGetVectorStructInfo(create.Type, out var info)) continue;
+            if (create.Arguments.Count != info.Components.Length) continue;
             var args = create.Arguments.ToList();
-            if (args[0] is not MemberReferenceExpression { MemberName: "x" } mx || args[1] is not MemberReferenceExpression { MemberName: "y" } my) continue;
-            if (expected == 3 && args[2] is not MemberReferenceExpression { MemberName: "z" }) continue;
-            var src = mx.Target.ToString();
-            if (my.Target.ToString() != src || (expected == 3 && ((MemberReferenceExpression)args[2]).Target.ToString() != src)) continue;
-            if (!IsPureVectorSource(mx.Target)) continue;
-            create.ReplaceWith(mx.Target.Detach());
+            if (args[0] is not MemberReferenceExpression firstMember || firstMember.MemberName != info.Components[0]) continue;
+            var src = firstMember.Target;
+            if (!IsPureVectorSource(src)) continue;
+            var srcStr = src.ToString();
+            var match = true;
+            for (var k = 1; k < info.Components.Length; k++)
+            {
+                if (args[k] is not MemberReferenceExpression mk || mk.MemberName != info.Components[k] || mk.Target.ToString() != srcStr)
+                {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) continue;
+            var expectedType = create.Annotation<ResolveResult>()?.Type;
+            var srcType = src.Annotation<ResolveResult>()?.Type;
+            if (expectedType is not null && srcType is not null && !expectedType.Equals(srcType))
+                continue;
+            create.ReplaceWith(src.Detach());
+        }
+    }
+
+    private static bool TryGetVectorStructInfo(AstType typeNode, out (string ShortName, string[] Components) info)
+    {
+        var shortName = typeNode switch
+        {
+            SimpleType st => st.Identifier,
+            MemberType mt => mt.MemberName,
+            _ => null,
+        };
+        info = shortName switch
+        {
+            "Vector2" => ("Vector2", ["x", "y"]),
+            "Vector3" => ("Vector3", ["x", "y", "z"]),
+            "Vector4" => ("Vector4", ["x", "y", "z", "w"]),
+            "Quaternion" => ("Quaternion", ["x", "y", "z", "w"]),
+            "Color" => ("Color", ["r", "g", "b", "a"]),
+            "Color32" => ("Color32", ["r", "g", "b", "a"]),
+            _ => default,
+        };
+        return info.Components is not null;
+    }
+
+    private static void InlineScalarComponentTemps(SyntaxTree tree)
+    {
+        foreach (var block in AstWalk.Collect<BlockStatement>(tree))
+        {
+            if (block.Parent is null) continue;
+            var changed = true;
+            while (changed)
+            {
+                changed = false;
+                var stmts = block.Statements.ToList();
+                for (var i = 0; i < stmts.Count; i++)
+                {
+                    if (!TryGetScalarTempDef(stmts[i], out var name, out var rhs, out var isDecl)) continue;
+                    if (!IsPureScalarComponentExpr(rhs)) continue;
+
+                    var rhsDeps = CollectReferencedNames(rhs);
+                    var useStmtIdx = -1;
+                    var unsafeIntervening = false;
+                    for (var j = i + 1; j < stmts.Count; j++)
+                    {
+                        if (stmts[j] is LabelStatement or GotoStatement or IfElseStatement or WhileStatement or DoWhileStatement or ForStatement or ForeachStatement or SwitchStatement or TryCatchStatement or ThrowStatement or ReturnStatement)
+                        {
+                            unsafeIntervening = true;
+                            break;
+                        }
+                        if (AstWalk.HasAny(stmts[j], n => n is IdentifierExpression id && id.Identifier == name))
+                        {
+                            useStmtIdx = j;
+                            break;
+                        }
+                        if (stmts[j] is not (VariableDeclarationStatement or ExpressionStatement) || StatementHasCallOrMutates(stmts[j], rhsDeps))
+                        {
+                            unsafeIntervening = true;
+                            break;
+                        }
+                    }
+                    if (unsafeIntervening || useStmtIdx < 0) continue;
+
+                    var useStmt = stmts[useStmtIdx];
+                    var usesInStmt = AstWalk.Collect<IdentifierExpression>(useStmt, id => id.Identifier == name);
+                    if (usesInStmt.Count != 1) continue;
+                    var soleUse = usesInStmt[0];
+                    if (soleUse.Parent is DirectionExpression
+                        || (soleUse.Parent is AssignmentExpression ae && ae.Left == soleUse)
+                        || soleUse.Parent is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement })
+                        continue;
+
+                    var insideVectorTarget = soleUse.Ancestors.Any(a =>
+                        a is ObjectCreateExpression oce && TryGetVectorStructInfo(oce.Type, out _)
+                        || a is AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: MemberReferenceExpression { MemberName: "x" or "y" or "z" or "w" or "r" or "g" or "b" or "a" } });
+                    if (!insideVectorTarget) continue;
+
+                    // Verify no other statement before any safe overwrite depends on this value.
+                    if (isDecl)
+                    {
+                        var totalCount = 0;
+                        AstWalk.Visit<IdentifierExpression>(block, id => { if (id.Identifier == name) totalCount++; });
+                        if (totalCount != 1) continue;
+                    }
+                    else
+                    {
+                        var safeAfter = true;
+                        for (var k = useStmtIdx + 1; k < stmts.Count; k++)
+                        {
+                            if (stmts[k] is LabelStatement) { safeAfter = false; break; }
+                            if (stmts[k] is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression lid, Right: var rr } }
+                                && lid.Identifier == name && !AstWalk.HasAny(rr, n => n is IdentifierExpression rId && rId.Identifier == name))
+                            {
+                                break; // cleanly overwritten before any read
+                            }
+                            if (AstWalk.HasAny(stmts[k], n => n is IdentifierExpression id && id.Identifier == name))
+                            {
+                                safeAfter = false;
+                                break;
+                            }
+                            if (stmts[k] is IfElseStatement or WhileStatement or DoWhileStatement or ForStatement or ForeachStatement or SwitchStatement or TryCatchStatement or GotoStatement)
+                            {
+                                // Ensure no reference to `name` in the rest of the block (or only clean overwrite first).
+                                for (var m = k; m < stmts.Count; m++)
+                                {
+                                    if (AstWalk.HasAny(stmts[m], n => n is IdentifierExpression id && id.Identifier == name))
+                                    {
+                                        safeAfter = false;
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        if (!safeAfter) continue;
+                    }
+
+                    var replacement = rhs.Detach();
+                    if (replacement is BinaryOperatorExpression && soleUse.Parent is BinaryOperatorExpression or UnaryOperatorExpression or MemberReferenceExpression)
+                        replacement = new ParenthesizedExpression(replacement);
+                    soleUse.ReplaceWith(replacement);
+                    stmts[i].Remove();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    private static bool TryGetScalarTempDef(Statement stmt, out string name, out Expression rhs, out bool isDecl)
+    {
+        name = "";
+        rhs = null!;
+        isDecl = false;
+        if (stmt is VariableDeclarationStatement { Variables.Count: 1, Type: PrimitiveType { Keyword: "float" or "double" or "byte" } } decl
+            && decl.Variables.Single() is { Initializer: { IsNull: false } init } v
+            && init is not DefaultValueExpression)
+        {
+            name = v.Name;
+            rhs = init;
+            isDecl = true;
+            return true;
+        }
+        if (stmt is ExpressionStatement
+            {
+                Expression: AssignmentExpression
+                {
+                    Operator: AssignmentOperatorType.Assign,
+                    Left: IdentifierExpression lhs,
+                    Right: { IsNull: false } r
+                }
+            }
+            && r is not DefaultValueExpression
+            && IsPureScalarComponentExpr(r)
+            && !AstWalk.HasAny(r, n => n is IdentifierExpression id && id.Identifier == lhs.Identifier))
+        {
+            name = lhs.Identifier;
+            rhs = r;
+            isDecl = false;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsPureScalarComponentExpr(Expression e) => Unparen(e) switch
+    {
+        PrimitiveExpression => true,
+        IdentifierExpression or ThisReferenceExpression or TypeReferenceExpression => true,
+        MemberReferenceExpression { MemberName: "x" or "y" or "z" or "w" or "r" or "g" or "b" or "a" or "position" or "localPosition" or "rotation" or "localRotation" or "forward" or "right" or "up" or "down" or "left" or "back" or "zero" or "one" or "identity" or "deltaTime" } m => IsPureVectorSource(m.Target),
+        MemberReferenceExpression m => EmptyIfRemover.IsPure(m) && HasLocalOrThisRootOrType(m),
+        UnaryOperatorExpression { Operator: UnaryOperatorType.Minus or UnaryOperatorType.Plus } u => IsPureScalarComponentExpr(u.Expression),
+        BinaryOperatorExpression { Operator: BinaryOperatorType.Add or BinaryOperatorType.Subtract or BinaryOperatorType.Multiply or BinaryOperatorType.Divide } b =>
+            IsPureScalarComponentExpr(b.Left) && IsPureScalarComponentExpr(b.Right),
+        _ => false,
+    };
+
+    private static bool HasLocalOrThisRootOrType(Expression e) => e switch
+    {
+        IdentifierExpression or ThisReferenceExpression or TypeReferenceExpression => true,
+        MemberReferenceExpression m => HasLocalOrThisRootOrType(m.Target),
+        _ => false,
+    };
+
+    private static HashSet<string> CollectReferencedNames(Expression e)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        AstWalk.Visit<IdentifierExpression>(e, id => names.Add(id.Identifier));
+        AstWalk.Visit<MemberReferenceExpression>(e, mr => names.Add(mr.MemberName));
+        return names;
+    }
+
+    private static bool StatementHasCallOrMutates(Statement s, HashSet<string> deps)
+    {
+        if (AstWalk.HasAny(s, n => n is InvocationExpression or ObjectCreateExpression or DirectionExpression))
+            return true;
+        if (s is ExpressionStatement { Expression: AssignmentExpression ae })
+        {
+            if (AstWalk.HasAny(ae.Left, n => (n is IdentifierExpression id && deps.Contains(id.Identifier))
+                                             || (n is MemberReferenceExpression mr && deps.Contains(mr.MemberName))))
+                return true;
+        }
+        return false;
+    }
+
+    private static void CollapseLocalCopyChains(SyntaxTree tree)
+    {
+        foreach (var block in AstWalk.Collect<BlockStatement>(tree))
+        {
+            if (block.Parent is null) continue;
+            var changed = true;
+            while (changed)
+            {
+                changed = false;
+                var stmts = block.Statements.ToList();
+                for (var i = 0; i < stmts.Count; i++)
+                {
+                    if (stmts[i] is not VariableDeclarationStatement { Variables.Count: 1 } decl) continue;
+                    var v = decl.Variables.Single();
+                    if (decl.Type is ComposedType { HasRefSpecifier: true } || v.Initializer is not IdentifierExpression srcId)
+                        continue;
+
+                    var copyName = v.Name;
+                    var srcName = srcId.Identifier;
+                    if (copyName == srcName) continue;
+
+                    var uses = AstWalk.Collect<IdentifierExpression>(block, id => id.Identifier == copyName);
+                    if (uses.Count != 1) continue;
+                    var soleUse = uses[0];
+                    if (soleUse.Parent is DirectionExpression
+                        || (soleUse.Parent is AssignmentExpression ae && ae.Left == soleUse)
+                        || soleUse.Parent is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement })
+                        continue;
+
+                    // Verify `srcName` is not reassigned, field-mutated, or passed by ref/out between decl and soleUse,
+                    // and no LabelStatement sits in between.
+                    var safe = true;
+                    Statement? useStmt = null;
+                    for (AstNode? a = soleUse.Parent; a is not null; a = a.Parent)
+                        if (a is Statement st && st.Parent == block) { useStmt = st; break; }
+                    if (useStmt is null) continue;
+
+                    for (var j = i + 1; j < stmts.Count; j++)
+                    {
+                        var cur = stmts[j];
+                        if (cur == useStmt)
+                        {
+                            // Ensure srcName is not mutated within useStmt before soleUse.
+                            var stack = new Stack<AstNode>(16);
+                            stack.Push(cur);
+                            while (stack.Count > 0)
+                            {
+                                var n = stack.Pop();
+                                if (n == soleUse) break;
+                                if (n is DirectionExpression { Expression: IdentifierExpression did } && did.Identifier == srcName) { safe = false; break; }
+                                if (n is AssignmentExpression a && AstWalk.HasAny(a.Left, x => x is IdentifierExpression xi && xi.Identifier == srcName)) { safe = false; break; }
+                                if (n is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement } u
+                                    && AstWalk.HasAny(u.Expression, x => x is IdentifierExpression xi && xi.Identifier == srcName)) { safe = false; break; }
+                                var ch = n.LastChild;
+                                while (ch is not null) { stack.Push(ch); ch = ch.PrevSibling; }
+                            }
+                            break;
+                        }
+                        if (cur is LabelStatement or GotoStatement) { safe = false; break; }
+                        if (AstWalk.HasAny(cur, n =>
+                            (n is AssignmentExpression a && AstWalk.HasAny(a.Left, x => x is IdentifierExpression xi && xi.Identifier == srcName))
+                            || (n is DirectionExpression { Expression: IdentifierExpression did } && did.Identifier == srcName)
+                            || (n is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement } u
+                                && AstWalk.HasAny(u.Expression, x => x is IdentifierExpression xi && xi.Identifier == srcName))))
+                        {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if (!safe) continue;
+
+                    // Preserve exact ResolveResult on srcId / copy if available.
+                    var replacement = srcId.Detach();
+                    soleUse.ReplaceWith(replacement);
+                    decl.Remove();
+                    changed = true;
+                    break;
+                }
+            }
         }
     }
 
