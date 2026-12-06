@@ -56,10 +56,46 @@ public sealed class LoadMaterializer(BlockGraph graph, RegisterTracker regs, Bra
             Expr.EmitAs(ctx, e, local.VariableType);
             ctx.IL.Add(CilOpCodes.Stloc, local);
             var materialized = new LocalExpr(local);
-            regs.ReplaceAll(e, materialized);   // same tree held by other registers / slots
-            branch?.ReplaceExpr(e, materialized);
+            regs.ReplaceStructurallyEqual(e, materialized);   // same tree held by other registers / slots
+            branch?.ReplaceStructurallyEqual(e, materialized);
             Materialized++;
         }
+
+        if (branch is not null && FlagsLiveAfter(block, index))
+        {
+            branch.MaterializeMemoryReads(ReadsMemory, expr =>
+            {
+                var local = regs.NewLocal(regs.TypeFor(expr));
+                Expr.EmitAs(ctx, expr, local.VariableType);
+                ctx.IL.Add(CilOpCodes.Stloc, local);
+                var materialized = new LocalExpr(local);
+                regs.ReplaceStructurallyEqual(expr, materialized);
+                Materialized++;
+                return materialized;
+            });
+        }
+    }
+
+    private bool FlagsLiveAfter(NativeBlock block, int index)
+    {
+        for (var k = index + 1; k < block.End; k++)
+        {
+            if (graph.Elided.Contains(k)) continue;
+            var x = graph.Instructions[k];
+            if (x.FlowControl == FlowControl.ConditionalBranch
+                || x.Mnemonic is Mnemonic.Sbb or Mnemonic.Lahf or Mnemonic.Fstsw or Mnemonic.Fnstsw
+                || (x.ConditionCode != ConditionCode.None && (x.Mnemonic.ToString().StartsWith("Set", StringComparison.Ordinal)
+                    || x.Mnemonic.ToString().StartsWith("Cmov", StringComparison.Ordinal))))
+                return true;
+
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall or FlowControl.Return or FlowControl.UnconditionalBranch
+                || x.Mnemonic is Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Comiss or Mnemonic.Ucomiss or Mnemonic.Comisd or Mnemonic.Ucomisd
+                    or Mnemonic.Fcomi or Mnemonic.Fcomip or Mnemonic.Fucomi or Mnemonic.Fucomip
+                    or Mnemonic.Add or Mnemonic.Sub or Mnemonic.Inc or Mnemonic.Dec or Mnemonic.Neg or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor
+                    or Mnemonic.Shl or Mnemonic.Sar or Mnemonic.Shr or Mnemonic.Imul or Mnemonic.Mul)
+                return false;
+        }
+        return false;
     }
 
     private Expr MaterializeScalar(EmitContext ctx, Expr expr, AsmResolver.DotNet.Signatures.TypeSignature targetType)

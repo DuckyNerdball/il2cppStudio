@@ -122,9 +122,45 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
 
     public void ReplaceExpr(Expr old, Expr replacement)
     {
-        _flags = _flags with { Left = ReplaceIn(_flags.Left, old, replacement), Right = ReplaceIn(_flags.Right, old, replacement) };
-        _ahFloatFlags = _ahFloatFlags with { Left = ReplaceIn(_ahFloatFlags.Left, old, replacement), Right = ReplaceIn(_ahFloatFlags.Right, old, replacement) };
-        _fpuFlags = _fpuFlags with { Left = ReplaceIn(_fpuFlags.Left, old, replacement), Right = ReplaceIn(_fpuFlags.Right, old, replacement) };
+        _flags = _flags with { Left = ReplaceIn(_flags.Left, old, replacement, structural: false), Right = ReplaceIn(_flags.Right, old, replacement, structural: false) };
+        _ahFloatFlags = _ahFloatFlags with { Left = ReplaceIn(_ahFloatFlags.Left, old, replacement, structural: false), Right = ReplaceIn(_ahFloatFlags.Right, old, replacement, structural: false) };
+        _fpuFlags = _fpuFlags with { Left = ReplaceIn(_fpuFlags.Left, old, replacement, structural: false), Right = ReplaceIn(_fpuFlags.Right, old, replacement, structural: false) };
+    }
+
+    public void ReplaceStructurallyEqual(Expr old, Expr replacement)
+    {
+        var structural = RegisterTracker.IsCompoundOrMemory(old);
+        _flags = _flags with { Left = ReplaceIn(_flags.Left, old, replacement, structural), Right = ReplaceIn(_flags.Right, old, replacement, structural) };
+        _ahFloatFlags = _ahFloatFlags with { Left = ReplaceIn(_ahFloatFlags.Left, old, replacement, structural), Right = ReplaceIn(_ahFloatFlags.Right, old, replacement, structural) };
+        _fpuFlags = _fpuFlags with { Left = ReplaceIn(_fpuFlags.Left, old, replacement, structural), Right = ReplaceIn(_fpuFlags.Right, old, replacement, structural) };
+    }
+
+    public void MaterializeMemoryReads(Func<Expr, bool> readsMemory, Func<Expr, Expr> materialize)
+    {
+        var memo = new List<(Expr Source, Expr Replacement)>();
+        MaterializeFlagState(ref _flags);
+        MaterializeFlagState(ref _ahFloatFlags);
+        MaterializeFlagState(ref _fpuFlags);
+
+        void MaterializeFlagState(ref FlagState state)
+        {
+            if (state.Left is { } left && readsMemory(left))
+                MaterializeOperand(left);
+            if (state.Right is { } right && readsMemory(right))
+                MaterializeOperand(right);
+        }
+
+        void MaterializeOperand(Expr expr)
+        {
+            foreach (var (src, rep) in memo)
+            {
+                if (ReferenceEquals(src, expr) || (RegisterTracker.IsCompoundOrMemory(expr) && RegisterTracker.AreStructurallyEqual(src, expr)))
+                    return;
+            }
+            var replacement = materialize(expr);
+            memo.Add((expr, replacement));
+            ReplaceStructurallyEqual(expr, replacement);
+        }
     }
 
     /// <summary>True when <paramref name="e"/> reads <paramref name="local"/> (directly or inside arithmetic/conversions).</summary>
@@ -137,20 +173,20 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         _ => false,
     };
 
-    private static Expr? ReplaceIn(Expr? expr, Expr old, Expr replacement)
+    private static Expr? ReplaceIn(Expr? expr, Expr old, Expr replacement, bool structural)
     {
         if (expr is null) return null;
-        if (ReferenceEquals(expr, old)) return replacement;
+        if (ReferenceEquals(expr, old) || (structural && RegisterTracker.AreStructurallyEqual(expr, old))) return replacement;
         // Rebuild only when a child changed, so unchanged operands keep their identity (other checks compare references).
         switch (expr)
         {
-            case BinaryExpr b when ReplaceIn(b.Left, old, replacement) is var l && ReplaceIn(b.Right, old, replacement) is var r:
+            case BinaryExpr b when ReplaceIn(b.Left, old, replacement, structural) is var l && ReplaceIn(b.Right, old, replacement, structural) is var r:
                 return ReferenceEquals(l, b.Left) && ReferenceEquals(r, b.Right) ? b : new BinaryExpr(b.Op, l!, r!, b.Kind);
-            case UnaryExpr u when ReplaceIn(u.Operand, old, replacement) is var o:
+            case UnaryExpr u when ReplaceIn(u.Operand, old, replacement, structural) is var o:
                 return ReferenceEquals(o, u.Operand) ? u : new UnaryExpr(u.Op, o!);
-            case ConvExpr c when ReplaceIn(c.Operand, old, replacement) is var co:
+            case ConvExpr c when ReplaceIn(c.Operand, old, replacement, structural) is var co:
                 return ReferenceEquals(co, c.Operand) ? c : new ConvExpr(co!, c.Type);
-            case CompareExpr c when ReplaceIn(c.Left, old, replacement) is var cl && ReplaceIn(c.Right, old, replacement) is var cr:
+            case CompareExpr c when ReplaceIn(c.Left, old, replacement, structural) is var cl && ReplaceIn(c.Right, old, replacement, structural) is var cr:
                 return ReferenceEquals(cl, c.Left) && ReferenceEquals(cr, c.Right) ? c : new CompareExpr(c.Condition, cl!, cr!);
             default:
                 return expr;

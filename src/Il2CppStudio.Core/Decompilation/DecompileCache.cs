@@ -14,7 +14,7 @@ internal readonly record struct CachedDecompiledType(int TypeIndex, string FileN
 internal static class DecompileCache
 {
     private const uint Magic = 0x43444C49; // "ILDC"
-    private const int FormatVersion = 1;
+    private const int FormatVersion = 2;
 
     public static bool IsDisabled => Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE") == "1";
 

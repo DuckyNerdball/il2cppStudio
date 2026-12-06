@@ -83,6 +83,25 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         foreach (var k in _slots.Where(e => ReferenceEquals(e.Value, old)).Select(e => e.Key).ToList()) _slots[k] = replacement;
     }
 
+    /// <summary>Replaces every register / stack slot holding an expression equivalent to <paramref name="old"/> with <paramref name="replacement"/>.</summary>
+    public void ReplaceStructurallyEqual(Expr old, Expr replacement)
+    {
+        var matchStructure = IsCompoundOrMemory(old);
+        foreach (var r in _regs.Where(e => ReferenceEquals(e.Value, old) || (matchStructure && AreStructurallyEqual(e.Value, old))).Select(e => e.Key).ToList())
+            _regs[r] = replacement;
+        foreach (var k in _slots.Where(e => ReferenceEquals(e.Value, old) || (matchStructure && AreStructurallyEqual(e.Value, old))).Select(e => e.Key).ToList())
+        {
+            _slots[k] = replacement;
+            if (replacement is LocalExpr le) { _slotLocals[k] = le.Local; _slotArgs.Remove(k); }
+        }
+    }
+
+    internal static bool IsCompoundOrMemory(Expr e) =>
+        e is BinaryExpr or UnaryExpr or ConvExpr or CompareExpr
+            or FieldExpr or StaticFieldExpr or ArrayElementExpr or ArrayLengthExpr or StringLengthExpr
+            or ThisStructExpr or StructChunkExpr or PackedFloatsExpr or PackedFloat4Expr or PackedIntsExpr
+            or IndirectExpr or IndirectStructExpr or AddressExpr or CondSelectExpr;
+
     public void ClobberVolatiles(IEnumerable<Register> regs)
     {
         foreach (var r in regs) _regs.Remove(r);
@@ -140,8 +159,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             foreach (var p in block.Predecessors)
                 if (_exitRspDelta.TryGetValue(p, out var predDelta)) { RspDelta = predDelta; break; }
         }
-        if (ArgumentLocations.Abi != NativeAbi.Win32) _slots.Clear();
-        else if (!isEntry) RestoreWin32Slots(block, block.Predecessors.All(_exit.ContainsKey));
+        if (!isEntry) RestoreSlots(block, block.Predecessors.All(_exit.ContainsKey));
         Slots?.EnterBlock(block, isEntry);
         var preds = block.Predecessors;
         var allDone = preds.All(_exit.ContainsKey);
@@ -230,25 +248,42 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         }
     }
 
-    private static bool SameValue(Expr a, Expr b) => ReferenceEquals(a, b) || (a, b) switch
+    private static bool SameValue(Expr a, Expr b) => AreStructurallyEqual(a, b);
+
+    internal static bool AreStructurallyEqual(Expr? a, Expr? b)
     {
-        (LocalExpr x, LocalExpr y) => x.Local == y.Local,
-        (AddressExpr x, AddressExpr y) => SameValue(x.Target, y.Target),
-        (StackAddrPlaceholder x, StackAddrPlaceholder y) => x.Key == y.Key,
-        (ConstExpr x, ConstExpr y) => x.Value == y.Value && x.Kind == y.Kind,
-        (FloatExpr x, FloatExpr y) => BitConverter.DoubleToInt64Bits(x.Value) == BitConverter.DoubleToInt64Bits(y.Value) && x.Kind == y.Kind,
-        (ArgExpr x, ArgExpr y) => x.Parameter == y.Parameter,
-        (MarkerExpr x, MarkerExpr y) => x.Marker == y.Marker && x.Index == y.Index && x.Describe() == y.Describe(),
-        (StringExpr x, StringExpr y) => string.Equals(x.Value, y.Value, StringComparison.Ordinal),
-        (FieldExpr x, FieldExpr y) => x.Field == y.Field && SameValue(x.Instance, y.Instance),
-        (ArrayElementExpr x, ArrayElementExpr y) => SameValue(x.Array, y.Array) && SameValue(x.Index, y.Index),
-        (StructChunkExpr x, StructChunkExpr y) => x.Offset == y.Offset && x.Size == y.Size && SameValue(x.Source, y.Source),
-        (PackedFloatsExpr x, PackedFloatsExpr y) => SameValue(x.Lane0, y.Lane0) && SameValue(x.Lane1, y.Lane1),
-        (PackedFloat4Expr x, PackedFloat4Expr y) => SameValue(x.Lane0, y.Lane0) && SameValue(x.Lane1, y.Lane1)
-            && SameValue(x.Lane2, y.Lane2) && SameValue(x.Lane3, y.Lane3),
-        (PackedIntsExpr x, PackedIntsExpr y) => SameValue(x.Lo, y.Lo) && SameValue(x.Hi, y.Hi),
-        _ => false,
-    };
+        if (ReferenceEquals(a, b)) return true;
+        if (a is null || b is null) return false;
+        return (a, b) switch
+        {
+            (LocalExpr x, LocalExpr y) => x.Local == y.Local,
+            (AddressExpr x, AddressExpr y) => AreStructurallyEqual(x.Target, y.Target),
+            (StackAddrPlaceholder x, StackAddrPlaceholder y) => x.Key == y.Key,
+            (ConstExpr x, ConstExpr y) => x.Value == y.Value && x.Kind == y.Kind,
+            (FloatExpr x, FloatExpr y) => BitConverter.DoubleToInt64Bits(x.Value) == BitConverter.DoubleToInt64Bits(y.Value) && x.Kind == y.Kind,
+            (ArgExpr x, ArgExpr y) => x.Parameter == y.Parameter,
+            (MarkerExpr x, MarkerExpr y) => x.Marker == y.Marker && x.Index == y.Index && x.Describe() == y.Describe(),
+            (StringExpr x, StringExpr y) => string.Equals(x.Value, y.Value, StringComparison.Ordinal),
+            (ThisStructExpr x, ThisStructExpr y) => x.Type?.FullName == y.Type?.FullName,
+            (StaticFieldExpr x, StaticFieldExpr y) => x.Field == y.Field,
+            (FieldExpr x, FieldExpr y) => x.Field == y.Field && AreStructurallyEqual(x.Instance, y.Instance),
+            (ArrayElementExpr x, ArrayElementExpr y) => AreStructurallyEqual(x.Array, y.Array) && AreStructurallyEqual(x.Index, y.Index),
+            (ArrayLengthExpr x, ArrayLengthExpr y) => AreStructurallyEqual(x.Array, y.Array),
+            (StringLengthExpr x, StringLengthExpr y) => AreStructurallyEqual(x.String, y.String),
+            (UnaryExpr x, UnaryExpr y) => x.Op.Code == y.Op.Code && AreStructurallyEqual(x.Operand, y.Operand),
+            (ConvExpr x, ConvExpr y) => SignatureComparer.Default.Equals(x.Type, y.Type) && AreStructurallyEqual(x.Operand, y.Operand),
+            (BinaryExpr x, BinaryExpr y) => x.Op.Code == y.Op.Code && x.Kind == y.Kind
+                && ((AreStructurallyEqual(x.Left, y.Left) && AreStructurallyEqual(x.Right, y.Right))
+                    || (x.Op.Code is CilCode.Add or CilCode.Mul or CilCode.And or CilCode.Or or CilCode.Xor
+                        && AreStructurallyEqual(x.Left, y.Right) && AreStructurallyEqual(x.Right, y.Left))),
+            (StructChunkExpr x, StructChunkExpr y) => x.Offset == y.Offset && x.Size == y.Size && AreStructurallyEqual(x.Source, y.Source),
+            (PackedFloatsExpr x, PackedFloatsExpr y) => AreStructurallyEqual(x.Lane0, y.Lane0) && AreStructurallyEqual(x.Lane1, y.Lane1),
+            (PackedFloat4Expr x, PackedFloat4Expr y) => AreStructurallyEqual(x.Lane0, y.Lane0) && AreStructurallyEqual(x.Lane1, y.Lane1)
+                && AreStructurallyEqual(x.Lane2, y.Lane2) && AreStructurallyEqual(x.Lane3, y.Lane3),
+            (PackedIntsExpr x, PackedIntsExpr y) => AreStructurallyEqual(x.Lo, y.Lo) && AreStructurallyEqual(x.Hi, y.Hi),
+            _ => false,
+        };
+    }
 
     private bool IsInvariantAcrossUnlifted(NativeBlock block, Register r, Expr first)
     {
@@ -412,11 +447,10 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 recList.Add(new SpillRecord(local, stlocInstr, anchor, e, ctx.IL));
             if (!IsRematerializable(e)) exit[r] = _regs[r] = new LocalExpr(local);
         }
-        if (ArgumentLocations.Abi == NativeAbi.Win32)
-            SaveWin32Slots(ctx, block);
+        SaveSlots(ctx, block);
     }
 
-    private void SaveWin32Slots(EmitContext ctx, NativeBlock block)
+    private void SaveSlots(EmitContext ctx, NativeBlock block)
     {
         if (_exitSlotRecords.ContainsKey(block)) return;
 
@@ -443,7 +477,7 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         _exitSlotRecords[block] = new SlotExitRecord(snapSlots, snapLocals, snapArgs, ctx, ctx.IL.Count > 0 ? ctx.IL[^1] : null);
     }
 
-    private void RestoreWin32Slots(NativeBlock block, bool allDone)
+    private void RestoreSlots(NativeBlock block, bool allDone)
     {
         _slots.Clear();
         _slotLocals.Clear();
@@ -496,6 +530,9 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                     (_entrySlotLocals.TryGetValue(block, out var em) ? em : _entrySlotLocals[block] = [])[k] = le.Local;
                 continue;
             }
+
+            if (ArgumentLocations.Abi != NativeAbi.Win32)
+                continue;
 
             if (vals.All(v => v is PackedFloatsExpr))
             {

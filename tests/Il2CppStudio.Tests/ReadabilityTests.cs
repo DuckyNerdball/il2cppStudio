@@ -1,5 +1,6 @@
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Fingerprinting;
@@ -652,5 +653,156 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         Assert.DoesNotContain("throw null", output);
         Assert.DoesNotContain("(object)", output);
         Assert.Contains("if (u is not null)", output);
+    }
+
+    private sealed class StaticTemplateProvider(Dictionary<string, IReadOnlyList<CalleeTemplate>> map)
+        : IInlinedCallTemplateProvider
+    {
+        public IReadOnlyList<CalleeTemplate> GetTemplatesForType(string typeFullName) =>
+            map.GetValueOrDefault(typeFullName) ?? [];
+    }
+
+    [Fact]
+    public void InlinedCallReconstructor_SyntheticGuards_PreventCyclesAndSideEffectDuplication()
+    {
+        // 1. Anti-self-recursion (inside TypeDeclaration AND standalone single-method SyntaxTree)
+        //    plus anti-false-positive on 1-statement `this` field setter (`bDoorLocked = false;`).
+        var classTree = new SyntaxTree();
+        var td = new TypeDeclaration { Name = "SampleDoor", ClassType = ClassType.Class };
+        td.Members.Add(new FieldDeclaration
+        {
+            ReturnType = new PrimitiveType("bool"),
+            Variables = { new VariableInitializer("bDoorLocked") },
+        });
+        td.Members.Add(new FieldDeclaration
+        {
+            ReturnType = new PrimitiveType("int"),
+            Variables = { new VariableInitializer("counter") },
+        });
+        td.Members.Add(new MethodDeclaration
+        {
+            Name = "UnlockDoor",
+            Modifiers = Modifiers.Public,
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression("bDoorLocked"), new PrimitiveExpression(false))),
+                },
+            },
+        });
+        td.Members.Add(new MethodDeclaration
+        {
+            Name = "Helper",
+            Modifiers = Modifiers.Private,
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression("bDoorLocked"), new PrimitiveExpression(true))),
+                    new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression("counter"), new PrimitiveExpression(1))),
+                },
+            },
+        });
+        td.Members.Add(new MethodDeclaration
+        {
+            Name = "Caller",
+            Modifiers = Modifiers.Public,
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    // 1-stmt setter on `this` must stay `bDoorLocked = false;` (NOT `UnlockDoor();`).
+                    new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression("bDoorLocked"), new PrimitiveExpression(false))),
+                    // Multi-stmt helper on `this` DOES outline to `Helper();` when caller is larger.
+                    new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression("bDoorLocked"), new PrimitiveExpression(true))),
+                    new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression("counter"), new PrimitiveExpression(1))),
+                },
+            },
+        });
+        classTree.Members.Add(td);
+
+        Assert.True(InlinedCallReconstructor.Apply(classTree));
+        var sw = new StringWriter();
+        classTree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        var classOut = sw.ToString();
+        Assert.DoesNotContain("UnlockDoor();", classOut);
+        Assert.Contains("bDoorLocked = false;", classOut);
+        Assert.Contains("Helper();", classOut);
+        Assert.DoesNotContain("Helper()\n\t{\n\t\tHelper();", classOut);
+
+        // Standalone single-method SyntaxTree matching its own provider template must NEVER rewrite to self-call.
+        var templates = TemplateExtractor.ExtractFromType(classTree, "SampleDoor");
+        var provider = new StaticTemplateProvider(new Dictionary<string, IReadOnlyList<CalleeTemplate>>(StringComparer.Ordinal)
+        {
+            ["SampleDoor"] = templates,
+        });
+        var standaloneTree = new SyntaxTree();
+        standaloneTree.Members.Add(new MethodDeclaration
+        {
+            Name = "Helper",
+            Modifiers = Modifiers.Private,
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression("bDoorLocked"), new PrimitiveExpression(true))),
+                    new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression("counter"), new PrimitiveExpression(1))),
+                },
+            },
+        });
+        Assert.False(InlinedCallReconstructor.Apply(standaloneTree, provider, "SampleDoor"));
+
+        // 2. Anti-false-positive: side-effecting argument `NextVal()` must NOT outline into a 2-use parameter `x + x`.
+        var sideEffectTree = new SyntaxTree();
+        var seType = new TypeDeclaration { Name = "MathUtil", ClassType = ClassType.Class };
+        seType.Members.Add(new MethodDeclaration
+        {
+            Name = "DoubleWithPadding",
+            Modifiers = Modifiers.Public | Modifiers.Static,
+            ReturnType = new PrimitiveType("int"),
+            Parameters = { new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "x" } },
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    new ReturnStatement(new BinaryOperatorExpression(
+                        new IdentifierExpression("x"),
+                        BinaryOperatorType.Add,
+                        new IdentifierExpression("x"))),
+                },
+            },
+        });
+        seType.Members.Add(new MethodDeclaration
+        {
+            Name = "Compute",
+            Modifiers = Modifiers.Public | Modifiers.Static,
+            ReturnType = new PrimitiveType("int"),
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    new ReturnStatement(new BinaryOperatorExpression(
+                        new InvocationExpression(new IdentifierExpression("NextVal")),
+                        BinaryOperatorType.Add,
+                        new InvocationExpression(new IdentifierExpression("NextVal")))),
+                },
+            },
+        });
+        sideEffectTree.Members.Add(seType);
+
+        Assert.False(InlinedCallReconstructor.Apply(sideEffectTree));
     }
 }

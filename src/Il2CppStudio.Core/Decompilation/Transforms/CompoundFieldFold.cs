@@ -59,10 +59,18 @@ public static class CompoundFieldFold
             if (fieldExpr is null) continue;
             var fieldText = fieldExpr.ToString();
 
-            if (decl.NextSibling is not ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Right: IdentifierExpression rhs } store } nextStmt
+            var deltaExpr = fieldExpr == bin.Left ? bin.Right : bin.Left;
+            Statement? cursor = decl.NextSibling as Statement;
+            while (cursor is VariableDeclarationStatement { Variables.Count: 1 } interDecl
+                   && !AstWalk.HasAny(interDecl, n => (n is IdentifierExpression id && id.Identifier == v.Name)
+                       || (n is InvocationExpression or ObjectCreateExpression))
+                   && !WritesField(interDecl, fieldText))
+            {
+                cursor = cursor.NextSibling as Statement;
+            }
+            if (cursor is not ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Right: IdentifierExpression rhs } store } nextStmt
                 || rhs.Identifier != v.Name || store.Left.ToString() != fieldText) continue;
 
-            var deltaExpr = fieldExpr == bin.Left ? bin.Right : bin.Left;
             blockUses ??= new Dictionary<BlockStatement, Dictionary<string, List<IdentifierExpression>>>();
             if (!blockUses.TryGetValue(block, out var byName))
                 blockUses[block] = byName = CollectBlockUses(block);
@@ -78,6 +86,11 @@ public static class CompoundFieldFold
             if (AstWalk.IsAttachedTo(decl, block)) decl.Remove();
         }
     }
+
+    private static bool WritesField(AstNode root, string field) =>
+        AstWalk.HasAny(root, n =>
+            (n is AssignmentExpression a && a.Left.ToString() == field)
+            || (n is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement } u && u.Expression.ToString() == field));
 
     private static Dictionary<string, List<IdentifierExpression>> CollectBlockUses(BlockStatement block)
     {

@@ -353,4 +353,87 @@ public sealed class Unity6000Tests
         var spriteCs = ws.Render(sprite, spriteUpdate, CodeView.CSharp);
         Assert.DoesNotContain("unchecked(", spriteCs, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Unity6000_3_Win64_FieldMutationAliasing_BootAnimation_PlayerMove_And_DeInlining()
+    {
+        var dir = Target("template il2cpp 6000.3 win64");
+        using var ws = Il2CppWorkspace.Load(dir, Sink(), new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+
+        string Render(string typeName, string? methodName = null)
+        {
+            var t = ws.FindTypes(typeName).Single();
+            var m = methodName is null ? null : t.Methods.Single(x => x.Name == methodName);
+            return ws.Render(t, m, CodeView.CSharp);
+        }
+
+        // Part 1: Win64 semantic fixes
+        var exitReached = Render("GameControllerScript", "ExitReached");
+        Assert.Contains("int num = exitsReached;", exitReached, StringComparison.Ordinal);
+        Assert.Contains("exitsReached++;", exitReached, StringComparison.Ordinal);
+        Assert.Contains("if (num == 0)", exitReached, StringComparison.Ordinal);
+
+        var baldiAngry = Render("BaldiScript", "GetAngry");
+        Assert.Contains("if ((baldiAnger = value + baldiAnger) < 0.5f)", baldiAngry, StringComparison.Ordinal);
+        Assert.DoesNotContain("value + baldiAnger < 0.5f", baldiAngry, StringComparison.Ordinal);
+
+        var baldiUpdate = Render("BaldiScript", "Update");
+        Assert.Contains("float num2 = angerRate + baldiAnger;", baldiUpdate, StringComparison.Ordinal);
+        Assert.Contains("if (num2 < 0.5f)", baldiUpdate, StringComparison.Ordinal);
+        Assert.DoesNotContain("angerRate + baldiAnger < 0.5f", baldiUpdate, StringComparison.Ordinal);
+
+        var gcAngry = Render("GameControllerScript", "GetAngry");
+        Assert.Contains("if (num < 0.5f)", gcAngry, StringComparison.Ordinal);
+
+        var mathExit = Render("MathGameScript", "ExitGame");
+        Assert.Contains("if (num2 < 0.5f)", mathExit, StringComparison.Ordinal);
+        Assert.DoesNotContain("baldiAnger - 1f < 0.5f", mathExit, StringComparison.Ordinal);
+
+        var bootAnim = Render("GameControllerScript", "BootAnimation");
+        Assert.Contains("height = Time.deltaTime * 375f + height;", bootAnim, StringComparison.Ordinal);
+
+        var playerMove = Render("PlayerMovement", "PlayerMove");
+        Assert.Contains("num + right.z * axis", playerMove, StringComparison.Ordinal);
+        Assert.DoesNotContain("(float)default(int)", playerMove, StringComparison.Ordinal);
+
+        // Part 2: Win64 de-inlining & anti-recursion
+        var principal = Render("PrincipalScript");
+        Assert.Contains("TargetPlayer();", principal, StringComparison.Ordinal);
+        Assert.Contains("Wander();", principal, StringComparison.Ordinal);
+        Assert.Contains("officeDoor.LockDoor(lockTime[detentions]);", principal, StringComparison.Ordinal);
+
+        var craftersTrigger = Render("CraftersTriggerScript");
+        Assert.Contains("crafters.GiveLocation(goTarget.position, false);", craftersTrigger, StringComparison.Ordinal);
+        Assert.Contains("crafters.GiveLocation(fleeTarget.position, true);", craftersTrigger, StringComparison.Ordinal);
+
+        var door = Render("DoorScript");
+        Assert.Contains("OpenDoor();", door, StringComparison.Ordinal);
+
+        var alarmClock = Render("AlarmClockScript", "Update");
+        Assert.Contains("Alarm();", alarmClock, StringComparison.Ordinal);
+
+        var facultyTrigger = Render("FacultyTriggerScript", "OnTriggerStay");
+        Assert.Contains("ps.ResetGuilt(\"faculty\", 1f);", facultyTrigger, StringComparison.Ordinal);
+
+        var bullyStay = Render("BullyScript", "OnTriggerStay");
+        Assert.Contains("Reset();", bullyStay, StringComparison.Ordinal);
+        Assert.DoesNotContain("OnTriggerStay(other);", bullyStay, StringComparison.Ordinal);
+
+        var audioQueue = Render("AudioQueueScript");
+        Assert.Contains("PlayQueue();", audioQueue, StringComparison.Ordinal);
+        Assert.Contains("UnqueueAudio();", audioQueue, StringComparison.Ordinal);
+
+        var gc = Render("GameControllerScript");
+        Assert.Contains("LockMouse();", gc, StringComparison.Ordinal);
+        Assert.Contains("UnlockMouse();", gc, StringComparison.Ordinal);
+        Assert.Contains("!component.DoorLocked", gc, StringComparison.Ordinal);
+        Assert.Contains("playtimeScript.Disappoint();", gc, StringComparison.Ordinal);
+        Assert.Contains("firstPrizeScript.GoCrazy();", gc, StringComparison.Ordinal);
+        Assert.Contains("player.ActivateBoots();", gc, StringComparison.Ordinal);
+
+        var mathNewProblem = Render("MathGameScript", "NewProblem");
+        Assert.Contains("num7 = Mathf.RoundToInt(num1);", mathNewProblem, StringComparison.Ordinal);
+        Assert.Contains("QueueAudio(array2[num7]);", mathNewProblem, StringComparison.Ordinal);
+    }
 }

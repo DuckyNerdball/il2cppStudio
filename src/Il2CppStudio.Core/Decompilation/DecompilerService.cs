@@ -42,6 +42,10 @@ public sealed class DecompilerService : IDisposable
     private readonly ConcurrentDictionary<string, PEFile?> _bclFiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<(int ImageIndex, bool IsPristine), (MetadataFile File, DecompilerTypeSystem TypeSystem)> _typeSystems = new();
     private readonly ConcurrentDictionary<int, byte> _preLiftedImages = new();
+    private readonly ConcurrentDictionary<(int ImageIndex, string TypeFullName), IReadOnlyList<Transforms.CalleeTemplate>> _inlinedTemplateCache = new();
+    private readonly ConcurrentDictionary<(int ImageIndex, string TypeFullName), Lock> _inlinedTemplateGates = new();
+    private readonly ConcurrentDictionary<int, Dictionary<string, TypeModel>> _imageTypesByName = new();
+    [ThreadStatic] private static HashSet<string>? t_inProgressTemplateTypes;
 
     public bool SubstituteBcl { get; set; }
 
@@ -77,74 +81,20 @@ public sealed class DecompilerService : IDisposable
     /// <summary>Annotates (stub output only), prints and scrubs a syntax tree.</summary>
     private string Finish(ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree, int image, bool annotate,
         Func<ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree, ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree?>? select = null,
-        HashSet<uint>? crossTypeTokens = null, bool? noAstTransforms = null)
+        HashSet<uint>? crossTypeTokens = null, bool? noAstTransforms = null,
+        Transforms.IInlinedCallTemplateProvider? templateProvider = null, string? declaringTypeFullName = null)
     {
         var tAnn = ExportProfiler.Start();
         if (annotate && Annotations is { } a && Mapper() is { } mapper) new AstAnnotator(a, mapper).Annotate(tree);
         ExportProfiler.RecordFinishAnnotate(tAnn);
 
         // Diagnostic switch: IL2CPPSTUDIO_NO_AST_TRANSFORMS=1 prints the raw ILSpy tree (no coroutine / else-if rewrites).
+        var skipAstTransforms = noAstTransforms ?? (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_AST_TRANSFORMS") == "1");
         var flags = annotate ? Transforms.AstWalk.ScanFlags(tree) : default;
-        if (annotate && flags.HasBodies && !(noAstTransforms ?? (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_AST_TRANSFORMS") == "1")))
+        if (annotate && flags.HasBodies && !skipAstTransforms)
         {
-            var tCore = ExportProfiler.Start();
-            Transforms.ElseIfFlattener.Apply(tree);
-            Transforms.SelfAliasAndTailSink.Apply(tree);
-            Coroutines.CoroutineTransform.Apply(tree, in flags, (type, reason) =>
-                ErrorLog.Add(_stubs.ImageName(image), "CoroutineNotReconstructed", type, null, reason, "State machine class kept as decompiled."));
-            Transforms.EmptyIfRemover.Apply(tree);
-            Transforms.NullGuardCleaner.Apply(tree);
-            Transforms.IdenticalBranchFolder.Apply(tree);
-            Transforms.RedundantCastRemover.Apply(tree);
-            Transforms.ArrayIndexAndBoundsCleaner.Apply(tree);
-            Transforms.DistanceRecognizer.Apply(tree, in flags);
-            Transforms.ComparisonNormalizer.Apply(tree);
-            Transforms.BankersRoundRecognizer.Apply(tree, in flags);
-            Transforms.StringEqualitySugar.Apply(tree, in flags);
-            Transforms.BoolNormalizer.Apply(tree);
-            Transforms.StringConcatFolder.Apply(tree);
-            Transforms.UnityInlineRecognizer.Apply(tree, in flags);
-            Transforms.VectorComponentCollapse.Apply(tree, in flags);
-            Transforms.UnityInlineRecognizer.Apply(tree, in flags);
-            Transforms.VectorOperatorRecognizer.Apply(tree, in flags);
-            Transforms.CompoundFieldFold.Apply(tree);
-            Transforms.NamedConstants.Apply(tree, in flags);
-            ExportProfiler.RecordFinishCoreTransform(tCore);
-
-            var tLoop = ExportProfiler.Start();
-            var changedAfterInline = false;
-            Transforms.AstWalk.Visit<ICSharpCode.Decompiler.CSharp.Syntax.MethodDeclaration>(tree, m =>
-            {
-                if (!m.Body.IsNull)
-                    changedAfterInline |= Coroutines.TempInliner.Run(m.Body);
-            });
-            changedAfterInline |= Transforms.WhileConditionRestorer.Apply(tree);
-            if (changedAfterInline)
-            {
-                Transforms.DistanceRecognizer.Apply(tree, in flags);
-                Transforms.WhileConditionRestorer.Apply(tree);
-                Transforms.NullGuardCleaner.Apply(tree);
-                Transforms.StringConcatFolder.Apply(tree);
-                Transforms.UnityInlineRecognizer.Apply(tree, in flags);
-                Transforms.VectorComponentCollapse.Apply(tree, in flags);
-                Transforms.UnityInlineRecognizer.Apply(tree, in flags);
-                Transforms.VectorOperatorRecognizer.Apply(tree, in flags);
-                Transforms.BoolNormalizer.Apply(tree);
-                Transforms.ComparisonNormalizer.Apply(tree);
-                Transforms.ArrayIndexAndBoundsCleaner.Apply(tree);
-            }
-            else
-            {
-                Transforms.StringConcatFolder.Apply(tree);
-                Transforms.NullGuardCleaner.Apply(tree);
-            }
-            Transforms.LoopShapeRestorer.Apply(tree);
-            Transforms.ForeachRestorer.Apply(tree, in flags);
-            Transforms.LoopShapeRestorer.NameLoopCounters(tree);
-            Transforms.ElseIfFlattener.Apply(tree);
-            Transforms.SelfAliasAndTailSink.Apply(tree);
+            ApplyCoreAndLoopTransforms(tree, image, in flags);
             flags = Transforms.AstWalk.ScanFlags(tree);
-            ExportProfiler.RecordFinishLoopTransform(tLoop);
         }
         var tHyg = ExportProfiler.Start();
         if (annotate)
@@ -159,6 +109,18 @@ public sealed class DecompilerService : IDisposable
 
             tSub = ExportProfiler.Start();
             Transforms.InlinedGetterRestorer.Apply(tree, in flags);
+            if (!skipAstTransforms && templateProvider is not null)
+            {
+                if (Transforms.InlinedCallReconstructor.Apply(tree, templateProvider, declaringTypeFullName))
+                {
+                    Transforms.AstWalk.Visit<ICSharpCode.Decompiler.CSharp.Syntax.MethodDeclaration>(tree, static m =>
+                    {
+                        if (!m.Body.IsNull)
+                            Coroutines.TempInliner.Run(m.Body);
+                    });
+                    flags = Transforms.AstWalk.ScanFlags(tree);
+                }
+            }
             ExportProfiler.RecordHygGetter(tSub);
 
             tSub = ExportProfiler.Start();
@@ -201,6 +163,74 @@ public sealed class DecompilerService : IDisposable
         return scrubbed;
     }
 
+    private void ApplyCoreAndLoopTransforms(
+        ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree,
+        int image,
+        in Transforms.TreeFlags flags,
+        bool recordErrorLog = true)
+    {
+        var tCore = ExportProfiler.Start();
+        Transforms.ElseIfFlattener.Apply(tree);
+        Transforms.SelfAliasAndTailSink.Apply(tree);
+        Coroutines.CoroutineTransform.Apply(tree, in flags, (type, reason) =>
+        {
+            if (recordErrorLog)
+                ErrorLog.Add(_stubs.ImageName(image), "CoroutineNotReconstructed", type, null, reason, "State machine class kept as decompiled.");
+        });
+        Transforms.EmptyIfRemover.Apply(tree);
+        Transforms.NullGuardCleaner.Apply(tree);
+        Transforms.IdenticalBranchFolder.Apply(tree);
+        Transforms.RedundantCastRemover.Apply(tree);
+        Transforms.ArrayIndexAndBoundsCleaner.Apply(tree);
+        Transforms.DistanceRecognizer.Apply(tree, in flags);
+        Transforms.ComparisonNormalizer.Apply(tree);
+        Transforms.BankersRoundRecognizer.Apply(tree, in flags);
+        Transforms.StringEqualitySugar.Apply(tree, in flags);
+        Transforms.BoolNormalizer.Apply(tree);
+        Transforms.StringConcatFolder.Apply(tree);
+        Transforms.UnityInlineRecognizer.Apply(tree, in flags);
+        Transforms.VectorComponentCollapse.Apply(tree, in flags);
+        Transforms.UnityInlineRecognizer.Apply(tree, in flags);
+        Transforms.VectorOperatorRecognizer.Apply(tree, in flags);
+        Transforms.CompoundFieldFold.Apply(tree);
+        Transforms.NamedConstants.Apply(tree, in flags);
+        ExportProfiler.RecordFinishCoreTransform(tCore);
+
+        var tLoop = ExportProfiler.Start();
+        var changedAfterInline = false;
+        Transforms.AstWalk.Visit<ICSharpCode.Decompiler.CSharp.Syntax.MethodDeclaration>(tree, m =>
+        {
+            if (!m.Body.IsNull)
+                changedAfterInline |= Coroutines.TempInliner.Run(m.Body);
+        });
+        changedAfterInline |= Transforms.WhileConditionRestorer.Apply(tree);
+        if (changedAfterInline)
+        {
+            Transforms.DistanceRecognizer.Apply(tree, in flags);
+            Transforms.WhileConditionRestorer.Apply(tree);
+            Transforms.NullGuardCleaner.Apply(tree);
+            Transforms.UnityInlineRecognizer.Apply(tree, in flags);
+            Transforms.VectorComponentCollapse.Apply(tree, in flags);
+            Transforms.UnityInlineRecognizer.Apply(tree, in flags);
+            Transforms.VectorOperatorRecognizer.Apply(tree, in flags);
+            Transforms.StringConcatFolder.Apply(tree);
+            Transforms.BoolNormalizer.Apply(tree);
+            Transforms.ComparisonNormalizer.Apply(tree);
+            Transforms.ArrayIndexAndBoundsCleaner.Apply(tree);
+        }
+        else
+        {
+            Transforms.StringConcatFolder.Apply(tree);
+            Transforms.NullGuardCleaner.Apply(tree);
+        }
+        Transforms.LoopShapeRestorer.Apply(tree);
+        Transforms.ForeachRestorer.Apply(tree, in flags);
+        Transforms.LoopShapeRestorer.NameLoopCounters(tree);
+        Transforms.ElseIfFlattener.Apply(tree);
+        Transforms.SelfAliasAndTailSink.Apply(tree);
+        ExportProfiler.RecordFinishLoopTransform(tLoop);
+    }
+
     public IMethodBodyProvider? BodyProvider { get; set; }
 
     public DecompilerService(StubAssemblyBuilder stubs, MetadataModel model, BclReferenceProvider bcl, bool substituteBcl, IDiagnosticSink sink)
@@ -238,6 +268,9 @@ public sealed class DecompilerService : IDisposable
     {
         _typeSystems.Clear();
         _stubBytes.Clear();
+        _inlinedTemplateCache.Clear();
+        _inlinedTemplateGates.Clear();
+        _imageTypesByName.Clear();
         foreach (var kv in _images)
             kv.Value.File.Dispose();
         _images.Clear();
@@ -264,7 +297,8 @@ public sealed class DecompilerService : IDisposable
         ct.ThrowIfCancellationRequested();
         var file = GetStubFile(image);
         ct.ThrowIfCancellationRequested();
-        return Guard(() => Header(image, false) + Finish(NewDecompiler(image, file, isPristine: false, ct).DecompileType(new FullTypeName(TopLevelOf(type).FullName)), image, annotate: true), type.FullName);
+        var provider = new TemplateProvider(this, image, GetOrCreateTypeSystem(image, file, isPristine: false), ct);
+        return Guard(() => Header(image, false) + Finish(NewDecompiler(image, file, isPristine: false, ct).DecompileType(new FullTypeName(TopLevelOf(type).FullName)), image, annotate: true, templateProvider: provider, declaringTypeFullName: type.FullName), type.FullName);
     }
 
     public string DecompileMethod(TypeModel type, MethodModel method, CancellationToken ct = default)
@@ -280,11 +314,12 @@ public sealed class DecompilerService : IDisposable
         var isPristine = substituted is not null;
         var file = substituted ?? GetStubFile(image);
         ct.ThrowIfCancellationRequested();
+        var provider = isPristine ? null : new TemplateProvider(this, image, GetOrCreateTypeSystem(image, file, isPristine: false), ct);
         return Guard(() =>
         {
             var handle = FindMethod(file, type, method);
             if (handle.IsNil) return $"// Method {type.FullName}::{method.Name} not found in {(isPristine ? "BCL reference" : "stub")} module.";
-            return Header(image, isPristine) + Finish(NewDecompiler(image, file, isPristine, ct).Decompile(handle), image, annotate: !isPristine);
+            return Header(image, isPristine) + Finish(NewDecompiler(image, file, isPristine, ct).Decompile(handle), image, annotate: !isPristine, templateProvider: provider, declaringTypeFullName: type.FullName);
         }, $"{type.FullName}::{method.Name}");
     }
 
@@ -298,8 +333,9 @@ public sealed class DecompilerService : IDisposable
         ct.ThrowIfCancellationRequested();
         var file = GetStubFile(image);
         ct.ThrowIfCancellationRequested();
+        var provider = new TemplateProvider(this, image, GetOrCreateTypeSystem(image, file, isPristine: false), ct);
         return Guard(() => Header(image, false) + Finish(NewDecompiler(image, file, isPristine: false, ct).DecompileType(new FullTypeName(TopLevelOf(type).FullName)), image,
-            annotate: true, select: t => MemberExtractor.Extract(t, type.Name, method.Name, method.ParameterNames)), $"{type.FullName}::{method.Name}");
+            annotate: true, select: t => MemberExtractor.Extract(t, type.Name, method.Name, method.ParameterNames), templateProvider: provider, declaringTypeFullName: type.FullName), $"{type.FullName}::{method.Name}");
     }
 
     public string DisassembleType(TypeModel type, CancellationToken ct = default)
@@ -418,6 +454,7 @@ public sealed class DecompilerService : IDisposable
         var isPristine = pristine is not null;
         var settings = isPristine ? CreateBclSettings() : CreateSettings();
         var typeSystem = new DecompilerTypeSystem(file, _sharedResolver, settings);
+        var templateProvider = isPristine ? null : new TemplateProvider(this, imageIndex, typeSystem, ct);
         var options = new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism ?? Environment.ProcessorCount, CancellationToken = ct };
         // Schedule heaviest types first without range-chunk buffering so no worker is stranded on a huge class at the tail.
         var ordered = new int[types.Count];
@@ -436,7 +473,7 @@ public sealed class DecompilerService : IDisposable
             {
                 ct.ThrowIfCancellationRequested();
                 var t = types[i];
-                var (cs, il) = DecompileSingleType(decompiler, file, imageIndex, t, isPristine, includeIl, crossTypeTokens, noAstTransforms);
+                var (cs, il) = DecompileSingleType(decompiler, file, imageIndex, t, isPristine, includeIl, crossTypeTokens, noAstTransforms, templateProvider);
                 sink(i, t, cs, il);
                 return decompiler;
             },
@@ -451,7 +488,8 @@ public sealed class DecompilerService : IDisposable
         bool isPristine,
         bool includeIl,
         HashSet<uint>? crossTypeTokens,
-        bool noAstTransforms)
+        bool noAstTransforms,
+        Transforms.IInlinedCallTemplateProvider? templateProvider = null)
     {
         string cs;
         if (isPristine)
@@ -471,7 +509,7 @@ public sealed class DecompilerService : IDisposable
                 var tNat = ExportProfiler.Start();
                 var syntax = decompiler.DecompileType(new FullTypeName(t.FullName));
                 ExportProfiler.RecordIlspyNative(tNat);
-                return Finish(syntax, imageIndex, annotate: true, crossTypeTokens: crossTypeTokens, noAstTransforms: noAstTransforms);
+                return Finish(syntax, imageIndex, annotate: true, crossTypeTokens: crossTypeTokens, noAstTransforms: noAstTransforms, templateProvider: templateProvider, declaringTypeFullName: t.FullName);
             }, t.FullName);
         }
 
@@ -600,6 +638,7 @@ public sealed class DecompilerService : IDisposable
                 if (effectiveIl && !isPristine) _ = TypeMapFor(file);
                 var settings = isPristine ? CreateBclSettings() : CreateSettings();
                 var typeSystem = new DecompilerTypeSystem(file, _sharedResolver, settings);
+                var templateProvider = isPristine ? null : new TemplateProvider(this, req.ImageIndex, typeSystem, ct);
 
                 var types = req.TopLevelTypes;
                 var ordered = new int[types.Count];
@@ -623,7 +662,7 @@ public sealed class DecompilerService : IDisposable
                     {
                         ct.ThrowIfCancellationRequested();
                         var t = types[slot];
-                        var (cs, il) = DecompileSingleType(decompiler, file, req.ImageIndex, t, isPristine, effectiveIl, crossTypeTokens, noAstTransforms);
+                        var (cs, il) = DecompileSingleType(decompiler, file, req.ImageIndex, t, isPristine, effectiveIl, crossTypeTokens, noAstTransforms, templateProvider);
                         onTypeDecompiled(reqIdx, t, cs, il);
                         if (cacheBuf is not null)
                             cacheBuf[slot] = new CachedDecompiledType(t.Index, Workspace.WorkspaceSerializer.Sanitize(t.Name), cs, il);
@@ -657,6 +696,7 @@ public sealed class DecompilerService : IDisposable
                     if (effectiveIl && !isPristine) _ = TypeMapFor(file);
                     var settings = isPristine ? CreateBclSettings() : CreateSettings();
                     var typeSystem = new DecompilerTypeSystem(file, _sharedResolver, settings);
+                    var templateProvider = isPristine ? null : new TemplateProvider(this, req.ImageIndex, typeSystem, ct);
                     var decompiler = new CSharpDecompiler(typeSystem, settings);
 
                     var types = req.TopLevelTypes;
@@ -667,7 +707,7 @@ public sealed class DecompilerService : IDisposable
                     {
                         ct.ThrowIfCancellationRequested();
                         var t = types[slot];
-                        var (cs, il) = DecompileSingleType(decompiler, file, req.ImageIndex, t, isPristine, effectiveIl, crossTypeTokens, noAstTransforms);
+                        var (cs, il) = DecompileSingleType(decompiler, file, req.ImageIndex, t, isPristine, effectiveIl, crossTypeTokens, noAstTransforms, templateProvider);
                         onTypeDecompiled(reqIdx, t, cs, il);
                         if (cacheBuf is not null)
                             cacheBuf[slot] = new CachedDecompiledType(t.Index, Workspace.WorkspaceSerializer.Sanitize(t.Name), cs, il);
@@ -700,6 +740,103 @@ public sealed class DecompilerService : IDisposable
     }
 
     // ------------------------------------------------------------------ internals
+
+    private TypeModel? FindImageType(int imageIndex, string typeFullName)
+    {
+        var map = _imageTypesByName.GetOrAdd(imageIndex, idx =>
+        {
+            var dict = new Dictionary<string, TypeModel>(StringComparer.Ordinal);
+            var (start, count) = _stubs.ImageTypeRange(idx);
+            for (var i = 0; i < count; i++)
+            {
+                var t = _model.Types[start + i];
+                dict.TryAdd(t.FullName, t);
+            }
+            return dict;
+        });
+        return map.GetValueOrDefault(typeFullName);
+    }
+
+    private sealed class TemplateProvider(
+        DecompilerService owner,
+        int imageIndex,
+        DecompilerTypeSystem sharedTypeSystem,
+        CancellationToken ct) : Transforms.IInlinedCallTemplateProvider
+    {
+        public IReadOnlyList<Transforms.CalleeTemplate> GetTemplatesForType(string typeFullName)
+        {
+            var key = (imageIndex, typeFullName);
+            if (owner._inlinedTemplateCache.TryGetValue(key, out var cached))
+                return cached;
+
+            var inProg = t_inProgressTemplateTypes ??= new HashSet<string>(StringComparer.Ordinal);
+            if (!inProg.Add(typeFullName))
+                return [];
+
+            try
+            {
+                var tm = owner.FindImageType(imageIndex, typeFullName);
+                if (tm is null || tm.Name.Contains('<') || tm.GenericParameters.Count > 0)
+                {
+                    owner._inlinedTemplateCache[key] = [];
+                    return [];
+                }
+
+                // Lift eligible helper methods lazily before taking the per-type extraction gate.
+                var liftedNow = 0;
+                if (owner.BodyProvider is not null)
+                {
+                    var methodIndices = new List<int>();
+                    foreach (var m in tm.Methods)
+                    {
+                        if (m.Name is ".ctor" or ".cctor" || m.Name.Contains('<') || m.IsAbstract)
+                            continue;
+                        methodIndices.Add(m.Index);
+                    }
+                    if (methodIndices.Count > 0)
+                        liftedNow = owner.BodyProvider.EnsureLifted(methodIndices, ct);
+                }
+
+                lock (owner._inlinedTemplateGates.GetOrAdd(key, static _ => new Lock()))
+                {
+                    if (owner._inlinedTemplateCache.TryGetValue(key, out cached))
+                        return cached;
+
+                    var ts = sharedTypeSystem;
+                    if (liftedNow > 0)
+                    {
+                        var freshFile = owner.GetStubFile(imageIndex);
+                        ts = owner.GetOrCreateTypeSystem(imageIndex, freshFile, isPristine: false);
+                    }
+
+                    try
+                    {
+                        var decompiler = new CSharpDecompiler(ts, CreateSettings()) { CancellationToken = ct };
+                        var syntax = decompiler.DecompileType(new FullTypeName(TopLevelOf(tm).FullName));
+                        var flags = Transforms.AstWalk.ScanFlags(syntax);
+                        if (flags.HasBodies)
+                        {
+                            owner.ApplyCoreAndLoopTransforms(syntax, imageIndex, in flags, recordErrorLog: false);
+                            Transforms.InlinedCallReconstructor.Apply(syntax, provider: null, declaringTypeFullName: tm.FullName);
+                        }
+                        var extracted = Transforms.TemplateExtractor.ExtractFromType(syntax, tm.FullName);
+                        owner._inlinedTemplateCache[key] = extracted;
+                        return extracted;
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch
+                    {
+                        owner._inlinedTemplateCache[key] = [];
+                        return [];
+                    }
+                }
+            }
+            finally
+            {
+                inProg.Remove(typeFullName);
+            }
+        }
+    }
 
     private int ImageOf(TypeModel type) => _stubs.ImageOfType(type.Index);
 

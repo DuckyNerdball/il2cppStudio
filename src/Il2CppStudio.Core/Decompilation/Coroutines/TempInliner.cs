@@ -36,6 +36,9 @@ public static class TempInliner
             });
             if (decls is null || usesByName is null) break;
 
+            var enclosing = body.Ancestors.FirstOrDefault(static a => a is MethodDeclaration or ConstructorDeclaration or Accessor or OperatorDeclaration);
+            var localAndParamNames = CollectLocalAndParamNames(enclosing);
+
             foreach (var decl in decls)
             {
                 if (decl.Parent is not BlockStatement || !AstWalk.IsAttachedTo(decl, body)) continue;
@@ -54,13 +57,14 @@ public static class TempInliner
                 if (!directAssign && !directIf && !IsPure(v.Initializer)) continue;
 
                 var names = Names(v.Initializer);
+                var readsMemory = ReadsNonLocalMemory(v.Initializer, localAndParamNames);
                 Statement? cursor = decl.NextSibling as Statement;
                 while (cursor is not null && !IsAncestor(use, cursor))
                 {
-                    if (!IsPureDecl(cursor) || Writes(cursor, names)) { cursor = null; break; }
+                    if (!IsPureDecl(cursor) || Writes(cursor, names, readsMemory)) { cursor = null; break; }
                     cursor = cursor.NextSibling as Statement;
                 }
-                if (cursor is null || WritesBefore(ScopeOfUse(cursor, use), use, names)) continue;
+                if (cursor is null || WritesBefore(ScopeOfUse(cursor, use), use, names, readsMemory)) continue;
                 var replacement = v.Initializer.Detach();
                 if (replacement is BinaryOperatorExpression && use.Parent is BinaryOperatorExpression or UnaryOperatorExpression or MemberReferenceExpression)
                     replacement = new ParenthesizedExpression(replacement);
@@ -134,13 +138,63 @@ public static class TempInliner
         return false;
     }
 
-    private static bool Writes(AstNode node, HashSet<string> names)
+    private static HashSet<string> CollectLocalAndParamNames(AstNode? entity)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        if (entity is null) return set;
+        AstWalk.Visit<VariableInitializer>(entity, vi => set.Add(vi.Name));
+        if (entity is MethodDeclaration md)
+            foreach (var p in md.Parameters) set.Add(p.Name);
+        else if (entity is ConstructorDeclaration cd)
+            foreach (var p in cd.Parameters) set.Add(p.Name);
+        else if (entity is Accessor)
+            set.Add("value");
+        return set;
+    }
+
+    private static bool ReadsNonLocalMemory(Expression e, HashSet<string> localAndParamNames)
+    {
+        var stack = new Stack<AstNode>(8);
+        stack.Push(e);
+        while (stack.Count > 0)
+        {
+            var n = stack.Pop();
+            if (n is MemberReferenceExpression mr)
+            {
+                if (IsImmutableStaticMember(mr))
+                    continue;
+                return true;
+            }
+            if (n is IndexerExpression) return true;
+            if (n is IdentifierExpression id && !localAndParamNames.Contains(id.Identifier)) return true;
+            var ch = n.LastChild;
+            while (ch is not null) { stack.Push(ch); ch = ch.PrevSibling; }
+        }
+        return false;
+    }
+
+    private static bool IsImmutableStaticMember(MemberReferenceExpression mr)
+    {
+        if (mr.MemberName == "Reinterpret" && mr.Target is TypeReferenceExpression or IdentifierExpression { Identifier: "NativeIntrinsics" })
+            return true;
+        if (mr.MemberName is not ("MinValue" or "MaxValue" or "Empty" or "PositiveInfinity" or "NegativeInfinity" or "NaN"
+            or "PI" or "zero" or "one" or "up" or "down" or "left" or "right" or "forward" or "back" or "identity"
+            or "red" or "green" or "blue" or "white" or "black" or "clear"))
+            return false;
+        return mr.Target is TypeReferenceExpression
+            or IdentifierExpression { Identifier: "int" or "Int32" or "uint" or "UInt32" or "long" or "Int64" or "ulong" or "UInt64"
+                or "float" or "Single" or "double" or "Double" or "string" or "String" or "Math" or "MathF" or "Mathf"
+                or "Vector2" or "Vector3" or "Vector4" or "Quaternion" or "Color" or "Color32" };
+    }
+
+    private static bool Writes(AstNode node, HashSet<string> names, bool readsMemory)
     {
         var stack = new Stack<AstNode>(8);
         stack.Push(node);
         while (stack.Count > 0)
         {
             var n = stack.Pop();
+            if (readsMemory && n is InvocationExpression or ObjectCreateExpression) return true;
             if (n is DirectionExpression) return true;
             if (n is AssignmentExpression a && OverlapsNames(a.Left, names)) return true;
             if (n is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement
@@ -151,7 +205,7 @@ public static class TempInliner
         return false;
     }
 
-    private static bool WritesBefore(AstNode scope, AstNode use, HashSet<string> names)
+    private static bool WritesBefore(AstNode scope, AstNode use, HashSet<string> names, bool readsMemory)
     {
         var stack = new Stack<AstNode>(16);
         stack.Push(scope);
@@ -159,6 +213,7 @@ public static class TempInliner
         {
             var n = stack.Pop();
             if (n == use) break;
+            if (readsMemory && n is InvocationExpression or ObjectCreateExpression && !IsAncestor(use, n)) return true;
             if (n is DirectionExpression) return true;
             if (n is AssignmentExpression a && OverlapsNames(a.Left, names)) return true;
             if (n is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement

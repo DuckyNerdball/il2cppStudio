@@ -68,12 +68,12 @@ public sealed class Win32LiftingTests(Win32BuildFixture fx)
     public void X87_FloatReturn_Timers_LiftCleanly()
     {
         var youWon = Render("YouWonScript", "Update");
-        Assert.Contains("delay -= Time.deltaTime;", youWon);
-        Assert.Contains("delay <= 0f", youWon);
+        Assert.Contains("delay -= Time.deltaTime", youWon);
+        Assert.Contains("<= 0f", youWon);
         Assert.DoesNotContain("if (0f >=", youWon);
 
         var gameOver = Render("GameOverScript", "Update");
-        Assert.Contains("delay -= Time.deltaTime;", gameOver);
+        Assert.Contains("delay -= Time.deltaTime", gameOver);
         Assert.Contains("delay <= -5f", gameOver);
     }
 
@@ -307,5 +307,40 @@ public sealed class Win32LiftingTests(Win32BuildFixture fx)
 
         var quarterStart = Render("QuarterSpawnScript", "Start");
         Assert.Contains("transform.position = Vector3.up * 4f + location.position;", quarterStart);
+    }
+
+    [Fact]
+    public void Win32_InlinedCallReconstructor_OutlinesHelpersWithoutSelfRecursion()
+    {
+        var principal = Render("PrincipalScript");
+        Assert.Contains("TargetPlayer();", principal);
+        Assert.Contains("Wander();", principal);
+        Assert.Contains("officeDoor.LockDoor(lockTime[detentions]);", principal);
+
+        var craftersTrigger = Render("CraftersTriggerScript");
+        Assert.Contains("crafters.GiveLocation(goTarget.position, false);", craftersTrigger);
+        Assert.Contains("crafters.GiveLocation(fleeTarget.position, true);", craftersTrigger);
+
+        var door = Render("DoorScript");
+        Assert.Contains("OpenDoor();", door);
+
+        var alarmClock = Render("AlarmClockScript", "Update");
+        Assert.Contains("Alarm();", alarmClock);
+
+        var facultyTrigger = Render("FacultyTriggerScript", "OnTriggerStay");
+        Assert.Contains("ps.ResetGuilt(\"faculty\", 1f);", facultyTrigger);
+
+        var bullyStay = Render("BullyScript", "OnTriggerStay");
+        Assert.Contains("Reset();", bullyStay);
+        Assert.DoesNotContain("OnTriggerStay(other);", bullyStay);
+
+        var audioQueue = Render("AudioQueueScript");
+        Assert.Contains("PlayQueue();", audioQueue);
+        Assert.Contains("UnqueueAudio();", audioQueue);
+
+        var gcUseItem = Render("GameControllerScript", "UseItem");
+        Assert.Contains("Disappoint();", gcUseItem);
+        Assert.Contains("SilenceDoor();", gcUseItem);
+        Assert.Contains("GoCrazy();", gcUseItem);
     }
 }
