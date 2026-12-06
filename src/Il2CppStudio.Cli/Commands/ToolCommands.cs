@@ -19,7 +19,7 @@ internal static class ToolCommands
         {
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true);
             var summary = ws.ExportArtifacts(pr.GetValue(output)!, !pr.GetValue(noRaw));
-            if (pr.GetValue(json)) CliHost.WriteJson(summary);
+            if (pr.GetValue(json)) CliHost.WriteJson(summary, CliHost.JsonContext.SerializationSummary);
             else Console.WriteLine($"{summary.Resources} resources from {summary.ResourceFiles} containers, {summary.StringLiterals:N0} string literals, {summary.Sections} sections -> {summary.OutputDirectory} ({summary.Files.Count} files)");
             return sink.HasErrors ? 1 : 0;
         }));
@@ -51,7 +51,7 @@ internal static class ToolCommands
                 if (cfg.Set(kv[..eq].Trim(), kv[(eq + 1)..].Trim()) is { } c) changes.Add(c);
             }
             if (!pr.GetValue(dryRun) && changes.Count > 0) cfg.Save();
-            if (pr.GetValue(json)) CliHost.WriteJson(new { cfg.Path, Changes = changes, DryRun = pr.GetValue(dryRun), Values = cfg.ToDictionary() });
+            if (pr.GetValue(json)) CliHost.WriteJson(new CliEnableDebugOutput(cfg.Path, changes, pr.GetValue(dryRun), cfg.ToDictionary()), CliHost.JsonContext.CliEnableDebugOutput);
             else
             {
                 Console.WriteLine(cfg.Path);
@@ -78,7 +78,7 @@ internal static class ToolCommands
             var hits = CliHost.FindMethods(ws, pr.GetValue(method)!, pr.GetValue(type))
                 .Select(h => (h.Type, h.Method, Target: HexEditorLauncher.Resolve(ws, h.Method))).Where(h => h.Target is not null).ToList();
             if (hits.Count == 0) { Console.Error.WriteLine("No method with native code matched."); return 2; }
-            if (pr.GetValue(json)) CliHost.WriteJson(hits.Select(h => new { Type = h.Type.FullName, Method = h.Method.DisplaySignature, h.Target!.Rva, h.Target.FileOffset, h.Target.File }));
+            if (pr.GetValue(json)) CliHost.WriteJson(hits.Select(h => new CliHexHit(h.Type.FullName, h.Method.DisplaySignature, h.Target!.Rva, h.Target.FileOffset, h.Target.File)).ToList(), CliHost.JsonContext.ListCliHexHit);
             else foreach (var h in hits) Console.WriteLine($"{h.Type.FullName}::{h.Method.DisplaySignature}  RVA 0x{h.Target!.Rva:X}  file offset 0x{h.Target.FileOffset:X}");
             if (hits.Count > 1) Console.Error.WriteLine($"{hits.Count} matches; opening the first. Use --type or Type::Method to disambiguate.");
             if (!pr.GetValue(noLaunch))
@@ -119,8 +119,8 @@ internal static class ToolCommands
             }
 
             var result = CilAccuracyScorer.Compare(pr.GetValue(gt)!, images, ws.Files.Root, ws.ModeLabel, sink);
-            WorkspaceSerializer.WriteJson(pr.GetValue(report)!, result);
-            if (pr.GetValue(json)) CliHost.WriteJson(result with { Methods = [] });
+            WorkspaceSerializer.WriteJson(pr.GetValue(report)!, result, WorkspaceSerializer.JsonContext.AccuracyReport);
+            if (pr.GetValue(json)) CliHost.WriteJson(result with { Methods = [] }, CliHost.JsonContext.AccuracyReport);
             else
             {
                 Console.WriteLine($"Opcode Sequence Match Rate      : {result.OpcodeSequenceMatchRate,6:F2} %   (strict {result.StrictOpcodeSequenceMatchRate:F2} %)");

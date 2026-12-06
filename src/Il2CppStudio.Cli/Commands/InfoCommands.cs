@@ -26,7 +26,8 @@ internal static class InfoCommands
             var model = MetadataModel.Build(md, sink);
             if (pr.GetValue(json))
             {
-                CliHost.WriteJson(new { files, model.Statistics, Sections = md.SectionReports, Assemblies = model.Assemblies.Select(a => new { a.Name, a.Version, a.TypeCount, a.References }) });
+                var asms = model.Assemblies.Select(a => new CliMetadataAssembly(a.Name, a.Version, a.TypeCount, a.References)).ToList();
+                CliHost.WriteJson(new CliMetadataOutput(CliGameFiles.From(files), model.Statistics, md.SectionReports, asms), CliHost.JsonContext.CliMetadataOutput);
                 return sink.HasErrors ? 1 : 0;
             }
             var s = model.Statistics;
@@ -82,8 +83,9 @@ internal static class InfoCommands
             var rich = RichHeader.TryParse(pe.Data.Span);
             if (pr.GetValue(json))
             {
-                CliHost.WriteJson(new { pe.Headers, pe.Architecture, pe.Sections, CodeView = cv, Rich = rich, Imports = imports,
-                    Il2CppExports = exports.Count(e => e.Name?.StartsWith("il2cpp_") == true), ExportCount = exports.Count, RuntimeFunctions = pe.GetRuntimeFunctions().Count });
+                CliHost.WriteJson(new CliPeOutput(pe.Headers, pe.Architecture, pe.Sections, cv, rich, imports,
+                    exports.Count(e => e.Name?.StartsWith("il2cpp_") == true), exports.Count, pe.GetRuntimeFunctions().Count),
+                    CliHost.JsonContext.CliPeOutput);
                 return sink.HasErrors ? 1 : 0;
             }
             var h = pe.Headers;
@@ -122,7 +124,12 @@ internal static class InfoCommands
             var map = ws.RuntimeHelpers;
             if (map is null) { Console.Error.WriteLine("No native code available."); return 2; }
             var rows = map.Helpers.OrderBy(h => h.Kind).ThenByDescending(h => h.CallSites).ToList();
-            if (pr.GetValue(json)) { CliHost.WriteJson(rows.Select(h => new { Rva = $"0x{h.Va - ws.Binary!.ImageBase:X}", h.Kind, h.CallSites, h.Evidence })); return 0; }
+            if (pr.GetValue(json))
+            {
+                CliHost.WriteJson(rows.Select(h => new CliHelperEntry($"0x{h.Va - ws.Binary!.ImageBase:X}", h.Kind, h.CallSites, h.Evidence)).ToList(),
+                    CliHost.JsonContext.ListCliHelperEntry);
+                return 0;
+            }
             foreach (var h in rows) Console.WriteLine($"sub_{h.Va - ws.Binary!.ImageBase:X8}  {h.Kind,-16} {h.CallSites,6} sites  {h.Evidence}");
             if (pr.GetValue(unclassified) is var n and > 0)
             {

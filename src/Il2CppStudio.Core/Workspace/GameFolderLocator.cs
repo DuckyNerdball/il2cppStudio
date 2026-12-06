@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.IO;
@@ -12,7 +13,7 @@ public sealed record GameFiles(
     string? DataFolder,
     string? BackupFolder,
     string? LegacyAsmJsPath = null,
-    VirtualArchiveSession? Archive = null);
+    [property: JsonIgnore] VirtualArchiveSession? Archive = null);
 
 /// <summary>
 /// Locates the IL2CPP binary, global-metadata.dat and (optionally) the build backup folder from a game

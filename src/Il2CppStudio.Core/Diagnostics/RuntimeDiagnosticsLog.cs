@@ -465,17 +465,13 @@ public sealed class RuntimeDiagnosticsLog : IDisposable
     private static string FormatTargetSite(Exception? ex)
     {
         if (ex is null) return "";
-        var site = ex.TargetSite;
-        if (site is not null)
-        {
-            var decl = site.DeclaringType?.Name;
-            return string.IsNullOrEmpty(decl) ? site.Name : $"{decl}.{site.Name}";
-        }
         var st = ex.StackTrace;
         if (string.IsNullOrWhiteSpace(st)) return "";
         var line = st.AsSpan().TrimStart();
         var nl = line.IndexOf('\n');
         if (nl >= 0) line = line[..nl].TrimEnd('\r');
+        if (line.StartsWith("at ", StringComparison.Ordinal))
+            line = line[3..].TrimStart();
         return line.Length > 120 ? line[..120].ToString() : line.ToString();
     }
 

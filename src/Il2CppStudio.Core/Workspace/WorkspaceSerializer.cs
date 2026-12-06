@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.IO;
 using Il2CppStudio.Core.Metadata;
@@ -17,6 +18,25 @@ public sealed record ExportedStringLiteral(int Index, int Length, int DataIndex,
 
 public sealed record SerializationSummary(
     string OutputDirectory, int ResourceFiles, int Resources, int StringLiterals, int Sections, IReadOnlyList<string> Files);
+
+public sealed record MetadataAssemblyReport(
+    string Name,
+    string Version,
+    string Culture,
+    string PublicKeyToken,
+    string ImageName,
+    int TypeCount,
+    IReadOnlyList<string> References);
+
+public sealed record MetadataReport(
+    string Path,
+    string Version,
+    string UnityRange,
+    int FileSize,
+    int HeaderSize,
+    MetadataStatistics? Statistics,
+    IReadOnlyList<MetadataSectionReport> Sections,
+    IReadOnlyList<MetadataAssemblyReport>? Assemblies);
 
 /// <summary>
 /// Serializes workspace artifacts to disk: managed resources from *-resources.dat containers, the string
@@ -34,8 +54,26 @@ public static class WorkspaceSerializer
         IncludeFields = true,
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        Converters = { new JsonStringEnumConverter() },
+        Converters =
+        {
+            new JsonStringEnumConverter<DiagnosticSeverity>(),
+            new JsonStringEnumConverter<DiagnosticCategory>(),
+        },
+        TypeInfoResolver = CoreJsonContext.Default,
     };
+
+    public static readonly CoreJsonContext JsonContext = new(new JsonSerializerOptions
+    {
+        WriteIndented = true,
+        IncludeFields = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Converters =
+        {
+            new JsonStringEnumConverter<DiagnosticSeverity>(),
+            new JsonStringEnumConverter<DiagnosticCategory>(),
+        },
+    });
 
     /// <summary>Exports everything: resources, string literals and metadata sections.</summary>
     public static SerializationSummary ExportAll(GlobalMetadata md, MetadataModel? model, string? resourcesFolder, string outDir,
@@ -48,7 +86,7 @@ public static class WorkspaceSerializer
         var sections = ExportMetadataReport(md, model, Path.Combine(outDir, "metadata"), includeRawSections, files);
 
         var summary = new SerializationSummary(outDir, resources.Select(r => r.Assembly).Distinct().Count(), resources.Count, literals, sections, files);
-        WriteJson(Path.Combine(outDir, "workspace-artifacts.json"), summary, files);
+        WriteJson(Path.Combine(outDir, "workspace-artifacts.json"), summary, JsonContext.SerializationSummary, files);
         sink.Info(DiagnosticCategory.Extraction, DiagnosticCodes.ExtractionCompleted,
             $"Serialized {resources.Count} resource(s), {literals:N0} string literal(s), {sections} metadata section(s) to '{outDir}'.", new() { File = outDir });
         return summary with { Files = files };
@@ -66,7 +104,7 @@ public static class WorkspaceSerializer
                 var dat = ResourceDatFile.Load(datPath, sink);
                 if (dat is not null) ExportResourceDat(dat, datPath, outDir, sink, files, result);
             }
-            WriteJson(Path.Combine(outDir, "resources.json"), result, files);
+            WriteJson(Path.Combine(outDir, "resources.json"), result, JsonContext.ListExportedResource, files);
             return result;
         }
 
@@ -83,7 +121,7 @@ public static class WorkspaceSerializer
                 var dat = ResourceDatFile.Load(buf.VirtualPath, buf.ToByteArray(), sink);
                 if (dat is not null) ExportResourceDat(dat, buf.VirtualPath, outDir, sink, files, result);
             }
-            WriteJson(Path.Combine(outDir, "resources.json"), result, files);
+            WriteJson(Path.Combine(outDir, "resources.json"), result, JsonContext.ListExportedResource, files);
         }
 
         return result;
@@ -109,7 +147,7 @@ public static class WorkspaceSerializer
                 {
                     var pairs = ResourceDatFile.DecodeResourcesContainer(data, $"{dat.AssemblyName}/{entry.Name}", sink);
                     decoded = pairs.Count;
-                    WriteJson(target + ".json", pairs.ToDictionary(p => p.Key, p => p.Value), files);
+                    WriteJson(target + ".json", pairs.ToDictionary(p => p.Key, p => p.Value), JsonContext.DictionaryStringString, files);
                 }
                 result.Add(new ExportedResource(dat.AssemblyName, entry.Name, entry.Kind.ToString(), entry.Size,
                     Convert.ToHexStringLower(SHA256.HashData(data)), Path.GetRelativePath(outDir, target), decoded));
@@ -133,7 +171,7 @@ public static class WorkspaceSerializer
             var lit = md.StringLiterals[i];
             list.Add(new ExportedStringLiteral(i, (int)lit.Length, lit.DataIndex, md.GetStringLiteral(i)));
         }
-        WriteJson(Path.Combine(outDir, "strings.json"), list, files);
+        WriteJson(Path.Combine(outDir, "strings.json"), list, JsonContext.ListExportedStringLiteral, files);
 
         var binPath = Path.Combine(outDir, "strings.bin");
         using (var fs = File.Create(binPath))
@@ -161,18 +199,16 @@ public static class WorkspaceSerializer
     {
         files ??= [];
         Directory.CreateDirectory(outDir);
-        var report = new
-        {
+        var report = new MetadataReport(
             md.Path,
-            Version = md.Version.ToString(),
+            md.Version.ToString(),
             md.Version.UnityRange,
             md.FileSize,
             md.Header.HeaderSize,
-            Statistics = model?.Statistics,
-            Sections = md.SectionReports.OrderBy(r => r.Offset).ToList(),
-            Assemblies = model?.Assemblies.Select(a => new { a.Name, a.Version, a.Culture, a.PublicKeyToken, a.ImageName, a.TypeCount, a.References }),
-        };
-        WriteJson(Path.Combine(outDir, "metadata-report.json"), report, files);
+            model?.Statistics,
+            md.SectionReports.OrderBy(r => r.Offset).ToList(),
+            model?.Assemblies.Select(a => new MetadataAssemblyReport(a.Name, a.Version, a.Culture, a.PublicKeyToken, a.ImageName, a.TypeCount, a.References)).ToList());
+        WriteJson(Path.Combine(outDir, "metadata-report.json"), report, JsonContext.MetadataReport, files);
 
         if (includeRawSections)
         {
@@ -191,11 +227,11 @@ public static class WorkspaceSerializer
         return md.SectionReports.Count;
     }
 
-    public static void WriteJson<T>(string path, T value, List<string>? files = null)
+    public static void WriteJson<T>(string path, T value, JsonTypeInfo<T> typeInfo, List<string>? files = null)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         using var fs = File.Create(path);
-        JsonSerializer.Serialize(fs, value, Json);
+        JsonSerializer.Serialize(fs, value, typeInfo);
         files?.Add(path);
     }
 

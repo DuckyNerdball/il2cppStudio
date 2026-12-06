@@ -47,10 +47,10 @@ internal static class CodeCommands
                     filter = AssemblyClosure.Filter(ws.Model.Assemblies.Where(filter).SelectMany(a => AssemblyClosure.Of(ws.Model, a)).ToList());
                 var summary = ExportService.ExportAll(ws, outDir, !pr.GetValue(noIl), filter,
                     new Progress<string>(m => Console.Error.WriteLine(m)), includeScripts: pr.GetValue(exportScripts));
-                if (pr.GetValue(json)) CliHost.WriteJson(summary);
+                if (pr.GetValue(json)) CliHost.WriteJson(summary, CliHost.JsonContext.ExportSummary);
                 else Console.WriteLine($"Exported {summary.Assemblies.Count} assemblies to {outDir} in {summary.Elapsed.TotalSeconds:F1}s.");
             }
-            else if (pr.GetValue(json)) CliHost.WriteJson(new { ws.ModeLabel, ws.Files, s, ws.Environment, ws.Toolchain });
+            else if (pr.GetValue(json)) CliHost.WriteJson(new CliLoadOutput(ws.ModeLabel, CliGameFiles.From(ws.Files), s, ws.Environment, ws.Toolchain), CliHost.JsonContext.CliLoadOutput);
             return sink.HasErrors ? 1 : 0;
         }));
         return cmd;
@@ -83,16 +83,16 @@ internal static class CodeCommands
                 _ => [CodeView.Cpp, CodeView.Il, CodeView.CSharp],
             };
             var targets = methods.Count == 0 ? [null] : methods.Cast<Core.Metadata.MethodModel?>().ToList();
-            var results = new List<object>();
+            var results = new List<CliInspectEntry>();
             foreach (var m in targets)
                 foreach (var v in views)
                 {
                     var text = ws.Render(t, m, v);
-                    if (pr.GetValue(json)) { results.Add(new { Type = t.FullName, Method = m?.DisplaySignature, Rva = m is null ? 0 : ws.GetMethodRva(m), View = v.ToString(), Text = text }); continue; }
+                    if (pr.GetValue(json)) { results.Add(new CliInspectEntry(t.FullName, m?.DisplaySignature, m is null ? 0 : ws.GetMethodRva(m), v.ToString(), text)); continue; }
                     Console.WriteLine($"==================== {v} :: {t.FullName}{(m is null ? "" : "::" + m.DisplaySignature)}{(m is not null && ws.GetMethodRva(m) is var rva and > 0 ? $"  (RVA 0x{rva:X})" : "")}");
                     Console.WriteLine(text);
                 }
-            if (pr.GetValue(json)) CliHost.WriteJson(results);
+            if (pr.GetValue(json)) CliHost.WriteJson(results, CliHost.JsonContext.ListCliInspectEntry);
             return 0;
         }));
         return cmd;

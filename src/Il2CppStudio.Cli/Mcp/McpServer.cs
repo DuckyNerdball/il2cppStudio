@@ -18,7 +18,6 @@ public sealed class McpServer : IDisposable
 {
     private const string DefaultProtocolVersion = "2024-11-05";
     private static readonly JsonSerializerOptions WireJson = new() { WriteIndented = false };
-    private static readonly JsonSerializerOptions PrettyJson = new() { WriteIndented = true };
 
     private readonly Logger _logger;
     private readonly DiagnosticCollector _sink;
@@ -282,38 +281,34 @@ public sealed class McpServer : IDisposable
         _workspacePath = path;
 
         var s = next.Model.Statistics;
-        var result = new
-        {
+        var result = new McpWorkspaceOutput(
             path,
-            mode = next.ModeLabel,
-            unityVersion = next.Environment.UnityVersion,
-            metadataVersion = s.Version,
-            architecture = next.Binary?.Architecture.ToString(),
-            format = next.Binary?.Format.ToString(),
-            toolchain = next.Toolchain.Display,
-            substituteBcl = next.SubstituteBcl,
-            assemblies = s.Assemblies,
-            types = s.Types,
-            methods = s.Methods,
-            stringLiterals = s.StringLiterals,
-            resolvedMethods = next.AddressMap?.ResolvedMethodCount ?? 0,
-            genericInstances = next.AddressMap?.GenericInstanceCount ?? 0,
-        };
-        return JsonSerializer.Serialize(result, PrettyJson);
+            next.ModeLabel,
+            next.Environment.UnityVersion,
+            s.Version,
+            next.Binary?.Architecture.ToString(),
+            next.Binary?.Format.ToString(),
+            next.Toolchain.Display,
+            next.SubstituteBcl,
+            s.Assemblies,
+            s.Types,
+            s.Methods,
+            s.StringLiterals,
+            next.AddressMap?.ResolvedMethodCount ?? 0,
+            next.AddressMap?.GenericInstanceCount ?? 0);
+        return JsonSerializer.Serialize(result, McpJsonContext.Default.McpWorkspaceOutput);
     }
 
     private string ToolListAssemblies()
     {
         var ws = RequireWorkspace();
-        var items = ws.Model.Assemblies.Select(a => new
-        {
-            name = a.Name,
-            imageName = a.ImageName,
-            version = a.Version,
-            typeCount = a.TypeCount,
-            references = a.References,
-        });
-        return JsonSerializer.Serialize(items, PrettyJson);
+        var items = ws.Model.Assemblies.Select(a => new McpAssemblyItem(
+            a.Name,
+            a.ImageName,
+            a.Version,
+            a.TypeCount,
+            a.References)).ToList();
+        return JsonSerializer.Serialize(items, McpJsonContext.Default.ListMcpAssemblyItem);
     }
 
     private string ToolSearchTypes(JsonObject args)
@@ -328,17 +323,16 @@ public sealed class McpServer : IDisposable
                 && (t.FullName.Contains(query, StringComparison.OrdinalIgnoreCase)
                     || t.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)))
             .Take(limit)
-            .Select(t => new
-            {
-                fullName = t.FullName,
-                displayName = t.DisplayName,
-                kind = t.Kind,
-                imageName = t.ImageName,
-                token = $"0x{t.Token:X8}",
-                methodCount = t.Methods.Count,
-                fieldCount = t.Fields.Count,
-            });
-        return JsonSerializer.Serialize(matches, PrettyJson);
+            .Select(t => new McpTypeItem(
+                t.FullName,
+                t.DisplayName,
+                t.Kind,
+                t.ImageName,
+                $"0x{t.Token:X8}",
+                t.Methods.Count,
+                t.Fields.Count))
+            .ToList();
+        return JsonSerializer.Serialize(matches, McpJsonContext.Default.ListMcpTypeItem);
     }
 
     private string ToolSearchMethods(JsonObject args)
@@ -361,7 +355,7 @@ public sealed class McpServer : IDisposable
             : ws.Model.Types.Where(t => t.FullName.Contains(typeFilter, StringComparison.OrdinalIgnoreCase)
                 || t.DisplayName.Contains(typeFilter, StringComparison.OrdinalIgnoreCase));
 
-        var results = new List<object>();
+        var results = new List<McpMethodItem>();
         foreach (var t in scope)
         {
             if (!MatchesAssembly(t.ImageName, assembly)) continue;
@@ -372,23 +366,21 @@ public sealed class McpServer : IDisposable
                     continue;
 
                 var rva = ws.GetMethodRva(m);
-                results.Add(new
-                {
-                    type = t.FullName,
-                    imageName = t.ImageName,
-                    method = m.Name,
-                    signature = m.DisplaySignature,
-                    access = m.Access,
-                    isStatic = m.IsStatic,
-                    isVirtual = m.IsVirtual,
-                    token = $"0x{m.Token:X8}",
-                    rva = rva != 0 ? $"0x{rva:X8}" : null,
-                });
+                results.Add(new McpMethodItem(
+                    t.FullName,
+                    t.ImageName,
+                    m.Name,
+                    m.DisplaySignature,
+                    m.Access,
+                    m.IsStatic,
+                    m.IsVirtual,
+                    $"0x{m.Token:X8}",
+                    rva != 0 ? $"0x{rva:X8}" : null));
                 if (results.Count >= limit)
-                    return JsonSerializer.Serialize(results, PrettyJson);
+                    return JsonSerializer.Serialize(results, McpJsonContext.Default.ListMcpMethodItem);
             }
         }
-        return JsonSerializer.Serialize(results, PrettyJson);
+        return JsonSerializer.Serialize(results, McpJsonContext.Default.ListMcpMethodItem);
     }
 
     private string ToolSearchStrings(JsonObject args)
@@ -397,15 +389,15 @@ public sealed class McpServer : IDisposable
         var query = RequireString(args, "query");
         var limit = ClampLimit(OptionalInt(args, "limit", 50));
 
-        var results = new List<object>();
+        var results = new List<McpStringItem>();
         var count = ws.Metadata.StringLiterals.Length;
         for (var i = 0; i < count && results.Count < limit; i++)
         {
             var value = ws.Metadata.GetStringLiteral(i);
             if (value.Contains(query, StringComparison.OrdinalIgnoreCase))
-                results.Add(new { index = i, value });
+                results.Add(new McpStringItem(i, value));
         }
-        return JsonSerializer.Serialize(results, PrettyJson);
+        return JsonSerializer.Serialize(results, McpJsonContext.Default.ListMcpStringItem);
     }
 
     private string ToolInspectType(JsonObject args)
@@ -416,54 +408,46 @@ public sealed class McpServer : IDisposable
         var fields = type.Fields.Select((f, ordinal) =>
         {
             var offset = ws.Registration?.GetFieldOffset(type.Index, ordinal) ?? -1;
-            return new
-            {
+            return new McpFieldInspectItem(
                 ordinal,
-                name = f.Name,
-                type = ws.Names.CSharpName(f.TypeIndex),
-                token = $"0x{f.Token:X8}",
-                offset = offset >= 0 ? $"0x{offset:X}" : null,
-            };
-        });
+                f.Name,
+                ws.Names.CSharpName(f.TypeIndex),
+                $"0x{f.Token:X8}",
+                offset >= 0 ? $"0x{offset:X}" : null);
+        }).ToList();
 
-        var properties = type.Properties.Select(p => new
-        {
-            name = p.Name,
-            getter = p.GetterName,
-            setter = p.SetterName,
-            token = $"0x{p.Token:X8}",
-        });
+        var properties = type.Properties.Select(p => new McpPropertyInspectItem(
+            p.Name,
+            p.GetterName,
+            p.SetterName,
+            $"0x{p.Token:X8}")).ToList();
 
         var methods = type.Methods.Select(m =>
         {
             var rva = ws.GetMethodRva(m);
-            return new
-            {
-                name = m.Name,
-                signature = m.DisplaySignature,
-                access = m.Access,
-                isStatic = m.IsStatic,
-                isVirtual = m.IsVirtual,
-                returnType = ws.Names.CSharpName(m.ReturnTypeIndex),
-                token = $"0x{m.Token:X8}",
-                rva = rva != 0 ? $"0x{rva:X8}" : null,
-            };
-        });
+            return new McpMethodInspectItem(
+                m.Name,
+                m.DisplaySignature,
+                m.Access,
+                m.IsStatic,
+                m.IsVirtual,
+                ws.Names.CSharpName(m.ReturnTypeIndex),
+                $"0x{m.Token:X8}",
+                rva != 0 ? $"0x{rva:X8}" : null);
+        }).ToList();
 
-        var result = new
-        {
-            fullName = type.FullName,
-            displayName = type.DisplayName,
-            @namespace = type.Namespace,
-            kind = type.Kind,
-            imageName = type.ImageName,
-            token = $"0x{type.Token:X8}",
-            genericParameters = type.GenericParameters,
+        var result = new McpTypeInspectOutput(
+            type.FullName,
+            type.DisplayName,
+            type.Namespace,
+            type.Kind,
+            type.ImageName,
+            $"0x{type.Token:X8}",
+            type.GenericParameters,
             fields,
             properties,
-            methods,
-        };
-        return JsonSerializer.Serialize(result, PrettyJson);
+            methods);
+        return JsonSerializer.Serialize(result, McpJsonContext.Default.McpTypeInspectOutput);
     }
 
     private string ToolDecompileType(JsonObject args)
@@ -509,7 +493,7 @@ public sealed class McpServer : IDisposable
             outDir,
             includeIl: includeIl,
             filter: a => a.Index == target.Index);
-        return JsonSerializer.Serialize(summary, PrettyJson);
+        return JsonSerializer.Serialize(summary, McpJsonContext.Default.ExportSummary);
     }
 
     private string ToolFindCallers(JsonObject args)
@@ -532,18 +516,17 @@ public sealed class McpServer : IDisposable
             throw new McpToolException("Provide either 'method_name' (optionally with 'type_name') or 'rva'.");
 
         var callers = ws.CrossReferences.FindCallers(typeName, methodName, assembly, parsedRva, limit)
-            .Select(c => new
-            {
-                callerType = c.CallerType,
-                callerMethod = c.CallerMethod,
-                callerSignature = c.CallerSignature,
-                callerAssembly = c.CallerAssembly,
-                callerRva = c.CallerRva != 0 ? $"0x{c.CallerRva:X8}" : null,
-                callSiteRva = $"0x{c.CallSiteRva:X8}",
-                kind = c.Kind.ToString(),
-                targetName = c.TargetName,
-            });
-        return JsonSerializer.Serialize(callers, PrettyJson);
+            .Select(c => new McpCallerItem(
+                c.CallerType,
+                c.CallerMethod,
+                c.CallerSignature,
+                c.CallerAssembly,
+                c.CallerRva != 0 ? $"0x{c.CallerRva:X8}" : null,
+                $"0x{c.CallSiteRva:X8}",
+                c.Kind.ToString(),
+                c.TargetName))
+            .ToList();
+        return JsonSerializer.Serialize(callers, McpJsonContext.Default.ListMcpCallerItem);
     }
 
     private string ToolFindFieldRefs(JsonObject args)
@@ -555,20 +538,19 @@ public sealed class McpServer : IDisposable
         var limit = ClampLimit(OptionalInt(args, "limit", 50));
 
         var refs = ws.CrossReferences.FindFieldRefs(typeName, fieldName, assembly, limit)
-            .Select(r => new
-            {
-                type = r.DeclaringType,
-                method = r.MethodName,
-                signature = r.MethodSignature,
-                assembly = r.Assembly,
-                methodRva = r.MethodRva != 0 ? $"0x{r.MethodRva:X8}" : null,
-                siteRva = $"0x{r.SiteRva:X8}",
-                fieldOwner = r.FieldOwnerType,
-                fieldName = r.FieldName,
-                isStatic = r.IsStatic,
-                kind = r.Kind.ToString(),
-            });
-        return JsonSerializer.Serialize(refs, PrettyJson);
+            .Select(r => new McpFieldRefItem(
+                r.DeclaringType,
+                r.MethodName,
+                r.MethodSignature,
+                r.Assembly,
+                r.MethodRva != 0 ? $"0x{r.MethodRva:X8}" : null,
+                $"0x{r.SiteRva:X8}",
+                r.FieldOwnerType,
+                r.FieldName,
+                r.IsStatic,
+                r.Kind.ToString()))
+            .ToList();
+        return JsonSerializer.Serialize(refs, McpJsonContext.Default.ListMcpFieldRefItem);
     }
 
     private string ToolFindStringRefs(JsonObject args)
@@ -578,18 +560,17 @@ public sealed class McpServer : IDisposable
         var limit = ClampLimit(OptionalInt(args, "limit", 50));
 
         var refs = ws.CrossReferences.FindStringRefs(query, limit)
-            .Select(r => new
-            {
-                stringIndex = r.StringIndex,
-                value = r.Value,
-                type = r.DeclaringType,
-                method = r.MethodName,
-                signature = r.MethodSignature,
-                assembly = r.Assembly,
-                methodRva = r.MethodRva != 0 ? $"0x{r.MethodRva:X8}" : null,
-                siteRva = $"0x{r.SiteRva:X8}",
-            });
-        return JsonSerializer.Serialize(refs, PrettyJson);
+            .Select(r => new McpStringRefItem(
+                r.StringIndex,
+                r.Value,
+                r.DeclaringType,
+                r.MethodName,
+                r.MethodSignature,
+                r.Assembly,
+                r.MethodRva != 0 ? $"0x{r.MethodRva:X8}" : null,
+                $"0x{r.SiteRva:X8}"))
+            .ToList();
+        return JsonSerializer.Serialize(refs, McpJsonContext.Default.ListMcpStringRefItem);
     }
 
     private string ToolExportScripts(JsonObject args)
@@ -600,7 +581,7 @@ public sealed class McpServer : IDisposable
         var exportGhidra = OptionalBool(args, "ghidra", defaultValue: true);
 
         var summary = AnnotationScriptExporter.Export(ws, outDir, exportIda, exportGhidra);
-        return JsonSerializer.Serialize(summary, PrettyJson);
+        return JsonSerializer.Serialize(summary, McpJsonContext.Default.ScriptExportSummary);
     }
 
     private Il2CppWorkspace RequireWorkspace() =>

@@ -269,12 +269,12 @@ public static class ExportService
             ws.Sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExportCompleted, $"Error log written: {log}", new() { File = log });
         var collector = ws.Sink as DiagnosticCollector;
         if (collector is not null)
-            WorkspaceSerializer.WriteJson(Path.Combine(outDir, "diagnostics.json"), collector.Snapshot());
+            WorkspaceSerializer.WriteJson(Path.Combine(outDir, "diagnostics.json"), collector.Snapshot(), WorkspaceSerializer.JsonContext.IReadOnlyListDiagnostic);
 
         var summary = new ExportSummary(outDir, ws.ModeLabel, ws.SubstituteBcl, results, artifacts,
             collector?.CountOf(DiagnosticSeverity.Warning) ?? 0, (collector?.CountOf(DiagnosticSeverity.Error) ?? 0) + (collector?.CountOf(DiagnosticSeverity.Fatal) ?? 0),
             sw.Elapsed);
-        WorkspaceSerializer.WriteJson(Path.Combine(outDir, "export-summary.json"), summary);
+        WorkspaceSerializer.WriteJson(Path.Combine(outDir, "export-summary.json"), summary, WorkspaceSerializer.JsonContext.ExportSummary);
         ws.Sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExportCompleted,
             $"Exported {results.Count} assemblies to '{outDir}' in {sw.Elapsed.TotalSeconds:F1}s.", new() { File = outDir });
         ExportProfiler.Report(sw.Elapsed);

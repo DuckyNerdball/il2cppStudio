@@ -68,19 +68,17 @@ internal static class XrefCommands
             if (!string.IsNullOrWhiteSpace(fieldQuery))
             {
                 var refs = xrefs.FindFieldRefs(typeFilter ?? "", fieldQuery, asmFilter, max);
-                if (asJson) CliHost.WriteJson(refs.Select(r => new
-                {
-                    type = r.DeclaringType,
-                    method = r.MethodName,
-                    signature = r.MethodSignature,
-                    assembly = r.Assembly,
-                    methodRva = r.MethodRva != 0 ? $"0x{r.MethodRva:X}" : null,
-                    siteRva = $"0x{r.SiteRva:X}",
-                    fieldOwner = r.FieldOwnerType,
-                    fieldName = r.FieldName,
-                    isStatic = r.IsStatic,
-                    kind = r.Kind.ToString(),
-                }));
+                if (asJson) CliHost.WriteJson(refs.Select(r => new McpFieldRefItem(
+                    r.DeclaringType,
+                    r.MethodName,
+                    r.MethodSignature,
+                    r.Assembly,
+                    r.MethodRva != 0 ? $"0x{r.MethodRva:X}" : null,
+                    $"0x{r.SiteRva:X}",
+                    r.FieldOwnerType,
+                    r.FieldName,
+                    r.IsStatic,
+                    r.Kind.ToString())).ToList(), CliHost.JsonContext.ListMcpFieldRefItem);
                 else
                 {
                     Console.WriteLine($"Field refs for '{(typeFilter is null ? "" : typeFilter + "::")}{fieldQuery}' ({refs.Count}):");
@@ -93,17 +91,15 @@ internal static class XrefCommands
             if (!string.IsNullOrWhiteSpace(stringQuery))
             {
                 var refs = xrefs.FindStringRefs(stringQuery, max);
-                if (asJson) CliHost.WriteJson(refs.Select(r => new
-                {
-                    stringIndex = r.StringIndex,
-                    value = r.Value,
-                    type = r.DeclaringType,
-                    method = r.MethodName,
-                    signature = r.MethodSignature,
-                    assembly = r.Assembly,
-                    methodRva = r.MethodRva != 0 ? $"0x{r.MethodRva:X}" : null,
-                    siteRva = $"0x{r.SiteRva:X}",
-                }));
+                if (asJson) CliHost.WriteJson(refs.Select(r => new McpStringRefItem(
+                    r.StringIndex,
+                    r.Value,
+                    r.DeclaringType,
+                    r.MethodName,
+                    r.MethodSignature,
+                    r.Assembly,
+                    r.MethodRva != 0 ? $"0x{r.MethodRva:X}" : null,
+                    $"0x{r.SiteRva:X}")).ToList(), CliHost.JsonContext.ListMcpStringRefItem);
                 else
                 {
                     Console.WriteLine($"String literal refs matching \"{stringQuery}\" ({refs.Count}):");
@@ -117,17 +113,15 @@ internal static class XrefCommands
             var callerRefs = xrefs.FindCallers(typeFilter, targetMethod, asmFilter, parsedRva, max);
             if (asJson)
             {
-                CliHost.WriteJson(callerRefs.Select(c => new
-                {
-                    callerType = c.CallerType,
-                    callerMethod = c.CallerMethod,
-                    callerSignature = c.CallerSignature,
-                    callerAssembly = c.CallerAssembly,
-                    callerRva = c.CallerRva != 0 ? $"0x{c.CallerRva:X}" : null,
-                    callSiteRva = $"0x{c.CallSiteRva:X}",
-                    kind = c.Kind.ToString(),
-                    targetName = c.TargetName,
-                }));
+                CliHost.WriteJson(callerRefs.Select(c => new McpCallerItem(
+                    c.CallerType,
+                    c.CallerMethod,
+                    c.CallerSignature,
+                    c.CallerAssembly,
+                    c.CallerRva != 0 ? $"0x{c.CallerRva:X}" : null,
+                    $"0x{c.CallSiteRva:X}",
+                    c.Kind.ToString(),
+                    c.TargetName)).ToList(), CliHost.JsonContext.ListMcpCallerItem);
             }
             else
             {
@@ -169,7 +163,7 @@ internal static class XrefCommands
             var summary = AnnotationScriptExporter.Export(ws, pr.GetValue(outDir)!, exportIda, exportGhidra);
             if (pr.GetValue(json))
             {
-                CliHost.WriteJson(summary);
+                CliHost.WriteJson(summary, CliHost.JsonContext.ScriptExportSummary);
             }
             else
             {

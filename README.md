@@ -134,9 +134,15 @@ Run the desktop GUI directly:
 dotnet run --project src/Il2CppStudio.Gui -c Release
 ```
 
-Build self-contained release packages for all 7 targets (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`, and `android-arm64`) into `dist/` on Windows `cmd`:
+Build self-contained release packages for all 7 targets (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`, and `android-arm64`) into `dist/` on Windows `cmd` (pass `--aot` to also emit Native AOT `win-x64` CLI in `dist/win-x64-aot`):
 ```cmd
 release.cmd
+release.cmd --aot
+```
+
+Publish the **Native AOT** CLI / `--mcp` binary (zero .NET runtime dependency, near-instant cold startup; requires matching native C++/linker toolchain on the host OS, e.g. `win-x64`, `linux-x64`, or `osx-arm64`):
+```bash
+dotnet publish src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -o dist/win-x64-aot
 ```
 
 Or publish an individual desktop target manually:

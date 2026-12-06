@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Workspace;
@@ -84,7 +85,7 @@ internal static class CliHost
         return [.. types.SelectMany(t => t.Methods.Where(m => m.Name == spec).Select(m => (t, m)))];
     }
 
-    public static readonly JsonSerializerOptions Json = WorkspaceSerializer.Json;
+    public static readonly CliJsonContext JsonContext = CliJsonContext.Create();
 
-    public static void WriteJson(object value) => Console.WriteLine(JsonSerializer.Serialize(value, Json));
+    public static void WriteJson<T>(T value, JsonTypeInfo<T> typeInfo) => Console.WriteLine(JsonSerializer.Serialize(value, typeInfo));
 }
