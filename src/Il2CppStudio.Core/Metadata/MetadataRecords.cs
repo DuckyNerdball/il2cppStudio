@@ -56,7 +56,7 @@ public readonly record struct Il2CppTypeDefinition(
     int InterfacesStart, int VtableStart, int InterfaceOffsetsStart,
     ushort MethodCount, ushort PropertyCount, ushort FieldCount, ushort EventCount,
     ushort NestedTypeCount, ushort VtableCount, ushort InterfacesCount, ushort InterfaceOffsetsCount,
-    uint Bitfield, uint Token) : IMetadataRecord<Il2CppTypeDefinition>
+    uint Bitfield, uint Token, int RgctxStartIndex = -1, int RgctxCount = 0) : IMetadataRecord<Il2CppTypeDefinition>
 {
     public bool IsValueType => (Bitfield & 0x1) != 0;
     public bool IsEnum => ((Bitfield >> 1) & 0x1) != 0;
@@ -79,7 +79,8 @@ public readonly record struct Il2CppTypeDefinition(
         var byval = r.ReadInt32();
         if (v.HasByrefTypeIndex) r.ReadInt32();
         int declaring = r.ReadInt32(), parent = r.ReadInt32(), element = v.HasElementTypeIndex ? r.ReadInt32() : -1;
-        if (v.HasCodegenIndices) { r.ReadInt32(); r.ReadInt32(); }   // rgctxStartIndex, rgctxCount
+        int rgctxStart = -1, rgctxCount = 0;
+        if (v.HasCodegenIndices) { rgctxStart = r.ReadInt32(); rgctxCount = r.ReadInt32(); }
         var genericContainer = r.ReadInt32();
         if (v.HasTypeDelegateAndMarshalingIndices) { r.ReadInt32(); r.ReadInt32(); }   // delegateWrapperFromManagedToNativeIndex, marshalingFunctionsIndex
         if (v.HasTypeCcwAndGuidIndices) { r.ReadInt32(); r.ReadInt32(); }              // ccwFunctionIndex, guidIndex
@@ -88,7 +89,7 @@ public readonly record struct Il2CppTypeDefinition(
             r.ReadInt32(), r.ReadInt32(), r.ReadInt32(),
             r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16(),
             r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16(),
-            r.ReadUInt32(), v.HasTokens ? r.ReadUInt32() : 0u);
+            r.ReadUInt32(), v.HasTokens ? r.ReadUInt32() : 0u, rgctxStart, rgctxCount);
     }
 
     public static Il2CppTypeDefinition ReadCompact(ref SpanReader r, MetadataVersion v, in SerializedIndexSizes s)
@@ -122,7 +123,7 @@ public readonly record struct Il2CppTypeDefinition(
 public readonly record struct Il2CppMethodDefinition(
     int NameIndex, int DeclaringType, int ReturnType, uint ReturnParameterToken, int ParameterStart,
     int GenericContainerIndex, uint Token, ushort Flags, ushort IFlags, ushort Slot, ushort ParameterCount,
-    int MethodIndex = -1, int InvokerIndex = -1)
+    int MethodIndex = -1, int InvokerIndex = -1, int RgctxStartIndex = -1, int RgctxCount = 0)
     : IMetadataRecord<Il2CppMethodDefinition>
 {
     /// <summary>
@@ -141,16 +142,18 @@ public readonly record struct Il2CppMethodDefinition(
         var paramStart = r.ReadInt32();
         if (v.HasCustomAttributeIndex) r.ReadInt32();
         var container = r.ReadInt32();
-        int methodIndex = -1, invokerIndex = -1;
+        int methodIndex = -1, invokerIndex = -1, rgctxStart = -1, rgctxCount = 0;
         if (v.HasCodegenIndices)
         {
             methodIndex = r.ReadInt32();
             invokerIndex = r.ReadInt32();
-            r.ReadInt32(); r.ReadInt32(); r.ReadInt32();   // delegateWrapperIndex, rgctxStartIndex, rgctxCount
+            r.ReadInt32();   // delegateWrapperIndex
+            rgctxStart = r.ReadInt32();
+            rgctxCount = r.ReadInt32();
         }
         return new(name, declaring, ret, retToken, paramStart, container,
             NormalizeToken(r.ReadUInt32(), 0x06000000u, v),
-            r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16(), methodIndex, invokerIndex);
+            r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16(), methodIndex, invokerIndex, rgctxStart, rgctxCount);
     }
 
     public static Il2CppMethodDefinition ReadCompact(ref SpanReader r, in SerializedIndexSizes s) =>

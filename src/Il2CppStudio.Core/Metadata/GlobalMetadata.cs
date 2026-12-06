@@ -85,6 +85,7 @@ public sealed class GlobalMetadata : IDisposable
     public Il2CppAssemblyDefinition[] Assemblies { get; }
     public Il2CppFieldRef[] FieldRefs { get; }
     public int[] ReferencedAssemblies { get; }
+    public Registration.Il2CppRgctxEntry[] RgctxEntries { get; } = [];
     public Il2CppCustomAttributeTypeRange[] AttributeTypeRanges { get; } = [];   // v27
     public int[] AttributeTypes { get; } = [];                                   // v27
     public Il2CppCustomAttributeDataRange[] AttributeDataRanges { get; } = [];   // v29+
@@ -229,8 +230,19 @@ public sealed class GlobalMetadata : IDisposable
                 : ReadTable<Il2CppAssemblyDefinition>("assemblies");
             FieldRefs = version.HasFieldRefs ? ReadTable<Il2CppFieldRef>("fieldRefs") : [];
             ReferencedAssemblies = version.HasReferencedAssemblies ? ReadInts("referencedAssemblies") : [];
-            if (Header.TryGet("rgctxEntries", out _))
+            if (Header.TryGet("rgctxEntries", out var rgctxSec))
+            {
                 ReportBlob("rgctxEntries");
+                if (rgctxSec.Offset >= 0 && rgctxSec.Size >= 0 && rgctxSec.End <= _file.Length)
+                {
+                    var count = rgctxSec.Size / 8;
+                    var entries = new Registration.Il2CppRgctxEntry[count];
+                    var r = new SpanReader(_file.Span.Slice(rgctxSec.Offset, count * 8));
+                    for (var i = 0; i < count; i++)
+                        entries[i] = new Registration.Il2CppRgctxEntry((Registration.Il2CppRgctxDataType)r.ReadInt32(), r.ReadInt32());
+                    RgctxEntries = entries;
+                }
+            }
             if (version.HasMetadataUsageTables)
             {
                 MetadataUsageLists = ReadTable<Il2CppMetadataUsageList>("metadataUsageLists");

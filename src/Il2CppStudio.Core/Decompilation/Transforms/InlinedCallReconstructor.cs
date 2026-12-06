@@ -187,7 +187,7 @@ public static class InlinedCallReconstructor
                 var ownerDef = ownerTd?.GetSymbol() as ITypeDefinition
                     ?? (entity.GetSymbol() as IMember)?.DeclaringTypeDefinition
                     ?? ((entity.Parent as PropertyDeclaration)?.GetSymbol() as IMember)?.DeclaringTypeDefinition;
-                var ownerFullName = declaringTypeFullName ?? ownerDef?.FullName ?? (ownerTd is not null ? GetTypeFullName(ownerTd) : "");
+                var ownerFullName = ownerDef?.FullName ?? declaringTypeFullName ?? (ownerTd is not null ? GetTypeFullName(ownerTd) : "");
                 var ownerShortName = ownerDef?.Name ?? ownerTd?.Name ?? ownerFullName.Split('.').Last();
                 var callerInfo = new CallerContext(
                     ownerFullName,
@@ -2035,8 +2035,18 @@ public static class InlinedCallReconstructor
         return true;
     }
 
+    private static string StripGenericArity(string name)
+    {
+        var tick = name.LastIndexOf('`');
+        if (tick <= 0) return name;
+        for (var i = tick + 1; i < name.Length; i++)
+            if (!char.IsAsciiDigit(name[i])) return name;
+        return name[..tick];
+    }
+
     private static bool IsCallerSameType(CalleeTemplate tmpl, CallerContext caller) =>
-        string.Equals(tmpl.DeclaringTypeFullName, caller.TypeFullName, StringComparison.Ordinal);
+        string.Equals(tmpl.DeclaringTypeFullName, caller.TypeFullName, StringComparison.Ordinal)
+        || string.Equals(StripGenericArity(tmpl.DeclaringTypeFullName), StripGenericArity(caller.TypeFullName), StringComparison.Ordinal);
 
     private static bool IsCallerSameOrDerivedOf(CalleeTemplate tmpl, CallerContext caller) =>
         IsCallerSameType(tmpl, caller)

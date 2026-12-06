@@ -11,7 +11,7 @@ namespace Il2CppStudio.Core.Binary;
 /// </summary>
 internal sealed class ElfRelocator(ElfBinaryImage image, byte[] data)
 {
-    private const long DtNull = 0, DtStrTab = 5, DtSymTab = 6, DtRela = 7, DtRelaSz = 8, DtRel = 17, DtRelSz = 18, DtJmpRel = 23, DtPltRelSz = 2,
+    private const long DtNull = 0, DtPltGot = 3, DtStrTab = 5, DtSymTab = 6, DtRela = 7, DtRelaSz = 8, DtRel = 17, DtRelSz = 18, DtJmpRel = 23, DtPltRelSz = 2,
         DtPltRel = 20, DtRelrSz = 35, DtRelr = 36, DtAndroidRela = 0x60000011, DtAndroidRel = 0x6000000F, DtGnuHash = 0x6FFFFEF5, DtHash = 4,
         DtSceJmpRel = 0x61000029, DtScePltRelSz = 0x6100002D,
         DtSceRela = 0x6100002F, DtSceRelaSz = 0x61000031,
@@ -179,7 +179,7 @@ internal sealed class ElfRelocator(ElfBinaryImage image, byte[] data)
     /// </summary>
     public IEnumerable<(string Name, ulong Rva)> PltImportSymbols()
     {
-        if (image.Architecture != CpuArchitecture.Arm64) yield break;
+        if (image.Architecture is not (CpuArchitecture.Arm64 or CpuArchitecture.Arm or CpuArchitecture.X86)) yield break;
         if (!_dyn.TryGetValue(DtJmpRel, out var jmp) || !_dyn.TryGetValue(DtPltRelSz, out var jmpSz)) yield break;
         if (!ToOffset(jmp, out var jmpOff) || !TryGetSymTabOffset(out var symOff, out var symEnd)) yield break;
         if (!_dyn.TryGetValue(DtStrTab, out var strtab) || !ToOffset(strtab, out var strOff)) yield break;
@@ -207,28 +207,87 @@ internal sealed class ElfRelocator(ElfBinaryImage image, byte[] data)
         if (gotToName.Count == 0) yield break;
 
         var plt = image.Sections.FirstOrDefault(s => s.Name == ".plt");
-        if (plt is null || plt.RawSize < 8) yield break;
+        if (plt is null || plt.RawSize < 6) yield break;
         var start = (int)plt.FileOffset;
-        var end = (int)Math.Min(data.Length - 8, plt.FileOffset + plt.RawSize - 8);
-        for (var pos = start; pos <= end; pos += 4)
+
+        if (image.Architecture == CpuArchitecture.Arm64)
         {
-            var w0 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos, 4));
-            var w1 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos + 4, 4));
-            if ((w0 & 0x9F00001Fu) != 0x90000010u || (w1 & 0xFFC003FFu) != 0xF9400211u) continue;
-            var pc = plt.Rva + (ulong)(pos - start);
-            var immlo = (long)((w0 >> 29) & 3u);
-            var immhi = (long)((w0 >> 5) & 0x7FFFFu);
-            var imm21 = (immhi << 2) | immlo;
-            if ((imm21 & 0x100000L) != 0) imm21 |= ~0x1FFFFFL;
-            var imm12 = (ulong)((w1 >> 10) & 0xFFFu);
-            var gotVa = unchecked((pc & ~0xFFFUL) + (ulong)(imm21 << 12) + (imm12 << 3));
-            if (!gotToName.TryGetValue(gotVa, out var name)) continue;
-            var stubRva = pc;
-            if (pos - 4 >= start && BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos - 4, 4)) == 0xD503245Fu)
+            if (plt.RawSize < 8) yield break;
+            var end = (int)Math.Min(data.Length - 8, plt.FileOffset + plt.RawSize - 8);
+            for (var pos = start; pos <= end; pos += 4)
             {
-                yield return (name, pc - 4);   // BTI c landing pad
+                var w0 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos, 4));
+                var w1 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos + 4, 4));
+                if ((w0 & 0x9F00001Fu) != 0x90000010u || (w1 & 0xFFC003FFu) != 0xF9400211u) continue;
+                var pc = plt.Rva + (ulong)(pos - start);
+                var immlo = (long)((w0 >> 29) & 3u);
+                var immhi = (long)((w0 >> 5) & 0x7FFFFu);
+                var imm21 = (immhi << 2) | immlo;
+                if ((imm21 & 0x100000L) != 0) imm21 |= ~0x1FFFFFL;
+                var imm12 = (ulong)((w1 >> 10) & 0xFFFu);
+                var gotVa = unchecked((pc & ~0xFFFUL) + (ulong)(imm21 << 12) + (imm12 << 3));
+                if (!gotToName.TryGetValue(gotVa, out var name)) continue;
+                if (pos - 4 >= start && BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos - 4, 4)) == 0xD503245Fu)
+                    yield return (name, pc - 4);   // BTI c landing pad
+                yield return (name, pc);
             }
-            yield return (name, stubRva);
+            yield break;
+        }
+
+        if (image.Architecture == CpuArchitecture.Arm)
+        {
+            if (plt.RawSize < 12) yield break;
+            static uint Ror32(uint imm8, uint rot)
+            {
+                var r = (int)(rot * 2);
+                return r == 0 ? imm8 : (imm8 >> r) | (imm8 << (32 - r));
+            }
+            var end = (int)Math.Min(data.Length - 12, plt.FileOffset + plt.RawSize - 12);
+            for (var pos = start; pos <= end; pos += 4)
+            {
+                var w0 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos, 4));
+                var w1 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos + 4, 4));
+                var w2 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos + 8, 4));
+                if ((w0 & 0xFFFFF000u) != 0xE28FC000u || (w1 & 0xFFFFF000u) != 0xE28CC000u || (w2 & 0xFFFFF000u) != 0xE5BCF000u)
+                    continue;
+                var pc = plt.Rva + (ulong)(pos - start);
+                var gotVa = (ulong)(uint)(unchecked((uint)pc + 8u)
+                    + Ror32(w0 & 0xFFu, (w0 >> 8) & 0xFu)
+                    + Ror32(w1 & 0xFFu, (w1 >> 8) & 0xFu)
+                    + (w2 & 0xFFFu));
+                if (gotToName.TryGetValue(gotVa, out var name))
+                    yield return (name, pc);
+            }
+            yield break;
+        }
+
+        if (image.Architecture == CpuArchitecture.X86)
+        {
+            var gotPltBase = _dyn.TryGetValue(DtPltGot, out var pltGot) ? (uint)pltGot
+                : (uint)(image.Sections.FirstOrDefault(s => s.Name == ".got.plt")?.Rva ?? 0);
+            var end = (int)Math.Min(data.Length - 6, plt.FileOffset + plt.RawSize - 6);
+            for (var pos = start; pos <= end; pos++)
+            {
+                if (data[pos] != 0xFF) continue;
+                var modrm = data[pos + 1];
+                ulong gotVa;
+                if (modrm == 0xA3 && gotPltBase != 0)
+                {
+                    var disp = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(pos + 2, 4));
+                    gotVa = (uint)unchecked(gotPltBase + (uint)disp);
+                }
+                else if (modrm == 0x25)
+                {
+                    gotVa = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos + 2, 4));
+                }
+                else continue;
+
+                if (gotToName.TryGetValue(gotVa, out var name))
+                {
+                    yield return (name, plt.Rva + (ulong)(pos - start));
+                    pos += 5;
+                }
+            }
         }
     }
 }

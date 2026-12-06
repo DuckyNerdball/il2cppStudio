@@ -33,21 +33,141 @@ internal static class Arm32A32Decoder
     public static List<Arm32Insn> DecodeSequence(ReadOnlySpan<byte> code, ulong va, out int decodedBytes)
     {
         var count = code.Length / 4;
-        var list = new List<Arm32Insn>(count);
-        var pos = 0;
-        while (pos + 4 <= code.Length)
+        var decoded = new SortedDictionary<int, Arm32Insn>();
+        var visited = new HashSet<int>(count);
+        var literalOffsets = new HashSet<int>();
+        var work = new SortedSet<int> { 0 };
+        var maxTargetEnd = 0;
+
+        while (work.Count > 0)
         {
-            var word = BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(pos, 4));
-            var addr = va + (ulong)pos;
-            if (!TryDecodeWord(word, addr, out var insn))
-                break;
-            list.Add(insn);
-            pos += 4;
-            if (insn.Mnemonic is "udf" or "bkpt")
-                break;
+            var pos = work.Min;
+            work.Remove(pos);
+            while (pos >= 0 && pos + 4 <= code.Length && !visited.Contains(pos) && !literalOffsets.Contains(pos))
+            {
+                var word = BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(pos, 4));
+                var addr = va + (ulong)pos;
+                if (!TryDecodeWord(word, addr, out var insn))
+                    break;
+
+                visited.Add(pos);
+                decoded[pos] = insn;
+
+                // Track [pc, #disp] literal-pool loads inside this function so inline pools aren't decoded as code.
+                if (TryGetPcRelativePoolOffset(insn, pos, out var poolOff, out var isDouble))
+                {
+                    if (poolOff >= 0 && poolOff + 4 <= code.Length)
+                    {
+                        literalOffsets.Add(poolOff);
+                        if (isDouble && poolOff + 8 <= code.Length)
+                            literalOffsets.Add(poolOff + 4);
+                    }
+                }
+
+                // Queue intra-function branch targets (covering code islands after inline literal pools).
+                var isUncondBranch = IsUnconditionalBranch(insn, va, code.Length, out var branchOff);
+                if (branchOff >= 0 && branchOff + 4 <= code.Length && (branchOff & 3) == 0)
+                {
+                    if (!visited.Contains(branchOff) && !literalOffsets.Contains(branchOff))
+                        work.Add(branchOff);
+                    if (branchOff + 4 > maxTargetEnd)
+                        maxTargetEnd = branchOff + 4;
+                }
+
+                pos += 4;
+
+                if (insn.Mnemonic is "udf" or "bkpt" || IsReturnInsn(insn))
+                    break;
+
+                if (isUncondBranch)
+                {
+                    // Stop before inline constant pools; allow Clang EH landing pads (e.g. `str r0, [fp, #-off]` before maxTargetEnd).
+                    if (pos + 4 > code.Length || literalOffsets.Contains(pos))
+                        break;
+                    var nextWord = BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(pos, 4));
+                    var isEhPad = (nextWord >> 28) == 0xE && pos < maxTargetEnd && IsLikelyEhLandingPad(nextWord);
+                    if (!isEhPad)
+                        break;
+                }
+            }
         }
-        decodedBytes = pos;
+
+        // Remove any instruction accidentally decoded before its referencing [pc, #disp] literal load (rare),
+        // and build sorted list.
+        var list = new List<Arm32Insn>(decoded.Count);
+        var maxEnd = 0;
+        foreach (var (off, insn) in decoded)
+        {
+            if (literalOffsets.Contains(off)) continue;
+            list.Add(insn);
+            if (off + 4 > maxEnd) maxEnd = off + 4;
+        }
+        decodedBytes = maxEnd;
         return list;
+    }
+
+    private static bool IsReturnInsn(in Arm32Insn ins) =>
+        ins.Mnemonic == "bx" && ins.Operands.Trim().Equals("lr", StringComparison.OrdinalIgnoreCase)
+        || (ins.Mnemonic.StartsWith("pop", StringComparison.Ordinal) || ins.Mnemonic.StartsWith("ldm", StringComparison.Ordinal))
+           && ins.Operands.Contains("pc", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsUnconditionalBranch(in Arm32Insn ins, ulong funcStart, int codeLen, out int targetOff)
+    {
+        targetOff = -1;
+        var m = ins.Mnemonic;
+        var isUncond = m == "b";
+        var isCondBranch = m.Length == 3 && m[0] == 'b'
+            && m is not ("bic" or "bfc" or "bfi" or "blx");
+        if (!isUncond && !isCondBranch && m is not ("cbz" or "cbnz"))
+            return false;
+
+        var span = ins.Operands.AsSpan();
+        var comma = span.LastIndexOf(',');
+        if (comma >= 0) span = span[(comma + 1)..];
+        span = span.Trim();
+        if (span.StartsWith("#")) span = span[1..].Trim();
+        ulong target = 0;
+        var parsed = span.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            ? ulong.TryParse(span[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out target)
+            : ulong.TryParse(span, NumberStyles.Integer, CultureInfo.InvariantCulture, out target);
+        if (parsed && target >= funcStart && target < funcStart + (ulong)codeLen)
+            targetOff = (int)(target - funcStart);
+        return isUncond;
+    }
+
+    private static bool TryGetPcRelativePoolOffset(in Arm32Insn ins, int insOff, out int poolOff, out bool isDouble)
+    {
+        poolOff = -1;
+        isDouble = false;
+        var m = ins.Mnemonic;
+        if (!(m.StartsWith("ldr", StringComparison.Ordinal) || m.StartsWith("vldr", StringComparison.Ordinal)))
+            return false;
+        var idx = ins.Operands.IndexOf("[pc,", StringComparison.OrdinalIgnoreCase);
+        if (idx < 0) return false;
+        var close = ins.Operands.IndexOf(']', idx);
+        if (close < 0) return false;
+        var immSpan = ins.Operands.AsSpan(idx + 4, close - (idx + 4)).Trim();
+        if (immSpan.StartsWith("#")) immSpan = immSpan[1..].Trim();
+        var neg = immSpan.StartsWith("-");
+        if (neg) immSpan = immSpan[1..];
+        long disp;
+        var ok = immSpan.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            ? long.TryParse(immSpan[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out disp)
+            : long.TryParse(immSpan, NumberStyles.Integer, CultureInfo.InvariantCulture, out disp);
+        if (!ok) return false;
+        if (neg) disp = -disp;
+        poolOff = insOff + 8 + (int)disp;
+        isDouble = m.StartsWith("vldr", StringComparison.Ordinal) && ins.Operands.TrimStart().StartsWith('d');
+        return true;
+    }
+
+    private static bool IsLikelyEhLandingPad(uint word)
+    {
+        // Clang ARMv7 EH landing pads start with `str r0, [fp/sp, #imm]` (0xE50B0... / 0xE58D0...)
+        // or `bl __cxa_begin_catch` / `__cxa_end_catch` (0xEB......) or unconditional branch `b` (0xEA......).
+        if ((word & 0xFFFF0000u) is 0xE50B0000u or 0xE58D0000u) return true;
+        if ((word & 0xFF000000u) is 0xEB000000u or 0xEA000000u) return true;
+        return false;
     }
 
     public static bool TryDecodeWord(uint word, ulong addr, out Arm32Insn insn)
@@ -849,13 +969,19 @@ internal static class Arm32A32Decoder
         var nReg = Reg(vn, nBit);
         var mReg = Reg(vm, mBit);
 
-        // Modified immediate VMOV/VORR/VMVN/VBIC: bits[27:25]=0b001, bit[23]=1, bit[4]=0
-        if (((word >> 23) & 1) != 0 && !bit4 && ((word >> 19) & 0x7) == 0 && (opCode is 0 or 2 or 4 or 6 or 8 or 10 or 12 or 14))
+        // Modified immediate VMOV/VORR/VMVN/VBIC: bits[27:25]=0b001, bit[23]=1, bits[21:19]=0b000, bit[4]=1
+        if (((word >> 23) & 1) != 0 && bit4 && ((word >> 19) & 0x7) == 0 && (opCode is 0 or 2 or 4 or 6 or 8 or 10 or 12 or 14 or 15))
         {
             var cmode = opCode;
+            var opImm = (word >> 5) & 1;
             var imm8 = (((word >> 24) & 1) << 7) | (((word >> 16) & 7) << 4) | (word & 0xF);
-            var typeSfx = cmode is 12 or 13 ? ".i16" : cmode == 14 ? ".i8" : ".i32";
-            insn = new Arm32Insn(addr, 4, "vmov" + typeSfx, $"{dReg}, #0x{imm8:x}");
+            var typeSfx = opImm != 0 && cmode == 14 ? ".i64"
+                : cmode == 15 ? ".f32"
+                : cmode is 8 or 10 ? ".i16"
+                : cmode == 14 ? ".i8"
+                : ".i32";
+            var immMnem = (opImm != 0 && cmode != 14) ? "vmvn" : "vmov";
+            insn = new Arm32Insn(addr, 4, immMnem + typeSfx, $"{dReg}, #0x{imm8:x}");
             return true;
         }
 

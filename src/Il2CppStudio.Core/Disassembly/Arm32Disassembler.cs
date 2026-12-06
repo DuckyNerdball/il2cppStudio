@@ -78,13 +78,15 @@ public sealed class Arm32Disassembler : ITextDisassembler
         if (insns.Count == 0 || code.Length < 4) return int.MinValue / 2;
 
         // Strong A32 signal: unconditional (cond == 0xE) word density and standard AAPCS32 prologues.
-        var score = Math.Min(decodedBytes, code.Length) * 2;
+        var score = Math.Min(decodedBytes, 64) * 2;
         var word0 = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(code);
         var cond0 = word0 >> 28;
         if (cond0 == 0xE || (word0 & 0xFE000000u) == 0xFA000000u)
             score += 40;
         else
             score -= 60;
+        if ((word0 & 0xFFFF0000u) == 0xE92D0000u)
+            score += 80;
 
         var m0 = insns[0].Mnemonic;
         if (m0 is "push" or "vpush" or "mov" or "movw" or "sub" or "add" or "ldr" or "b" or "bx")
@@ -120,7 +122,7 @@ public sealed class Arm32Disassembler : ITextDisassembler
     {
         if (insns.Count == 0 || code.Length < 2) return int.MinValue / 2;
 
-        var score = Math.Min(decodedBytes, code.Length) * 2;
+        var score = Math.Min(decodedBytes, 64) * 2;
         var hw0 = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(code);
         var m0 = insns[0].Mnemonic;
 

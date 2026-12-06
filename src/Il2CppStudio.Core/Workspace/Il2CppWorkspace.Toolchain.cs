@@ -18,6 +18,13 @@ public sealed partial class Il2CppWorkspace
     {
         ToolchainInfo info;
         if (Files.BinaryPath is not { } path) return new(NativeCompiler.Unknown, "unknown", "none", null, ["No native binary in the game folder."]);
+        if (Binary is Core.Binary.AsmJsBinaryImage)
+        {
+            info = new(NativeCompiler.Emscripten, "asm.js", "WebGL", null, ["Unity pre-5.6 WebGL builds use Emscripten (Clang/LLVM -> asm.js)."]);
+            Sink.Info(DiagnosticCategory.Fingerprint, DiagnosticCodes.CompilerFingerprint,
+                $"Toolchain: {info.Display}. Evidence: {string.Join(" ", info.Evidence)}");
+            return info;
+        }
         try
         {
             IEnumerable<int>? starts = null;
@@ -25,9 +32,11 @@ public sealed partial class Il2CppWorkspace
                 starts = pe.GetFunctionTable()
                     .Select(f => pe.TryRvaToFileOffset(f.Begin, out var off) ? (int)off : -1)
                     .Where(o => o >= 0).ToList();
-            ReadOnlySpan<byte> bytes = Files.Archive?.Binary is { } archBin
-                ? archBin.Span
-                : File.ReadAllBytes(path);
+            ReadOnlySpan<byte> bytes = Binary?.Data is { IsEmpty: false } binData
+                ? binData.Span
+                : Files.Archive?.Binary is { } archBin
+                    ? archBin.Span
+                    : File.ReadAllBytes(path);
             info = ToolchainDetector.Detect(bytes, starts);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

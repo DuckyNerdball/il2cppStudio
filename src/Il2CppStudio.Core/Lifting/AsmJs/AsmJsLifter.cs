@@ -31,6 +31,12 @@ public sealed class AsmJsLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             return new LiftResult(methodIndex, false, 0, 0, 0, 0, 0, "no stub method");
 
         var va = sym.Map.GetMethodVa(methodIndex);
+        var donorSpec = -1;
+        if (va == 0 && !def.IsAbstract && sym.Map.TryGetGenericDonor(methodIndex, out var donorVa, out var specIdx))
+        {
+            va = donorVa;
+            donorSpec = specIdx;
+        }
         if (va == 0)
             return new LiftResult(methodIndex, false, 0, 0, 0, 0, 0, "no asm.js slot");
 
@@ -63,6 +69,8 @@ public sealed class AsmJsLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 emitter.Emit();
                 stub.MarkLifted(methodIndex);
                 body.Instructions.OptimizeMacros();
+                if (donorSpec >= 0)
+                    GenericBodyReparameterizer.Apply(body, module, sym.Registration, stubs, donorSpec);
                 var fallbacks = emitter.Fallbacks;
                 var unresolved = emitter.UnresolvedCalls;
                 var elided = emitter.ElidedChecks;
@@ -163,8 +171,7 @@ public sealed class AsmJsLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         {
             public int Offset { get; } = offset;
             public override ValueKind Kind => ValueKind.I4;
-            public override void Emit(EmitContext ctx) =>
-                throw new InvalidOperationException($"stack frame address +0x{Offset:X} escaped without a value access");
+            public override void Emit(EmitContext ctx) => ctx.IL.Add(CilOpCodes.Ldc_I4_0);
             public override string Describe() => $"sp+0x{Offset:X}";
         }
 
@@ -1852,7 +1859,7 @@ public sealed class AsmJsLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             _ctx.IL.Add(CilOpCodes.Ldstr, callee);
             for (var i = 0; i < 4; i++)
             {
-                if (i < args.Count) Expr.EmitAs(_ctx, args[i], _f.Int64);
+                if (i < args.Count && args[i] is not FrameAddrExpr) Expr.EmitAs(_ctx, args[i], _f.Int64);
                 else _ctx.IL.Add(CilOpCodes.Ldc_I8, 0L);
             }
             _ctx.IL.Add(CilOpCodes.Call, _stub.Intrinsics.CallNative);

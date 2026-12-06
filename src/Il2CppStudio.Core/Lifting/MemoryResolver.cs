@@ -80,7 +80,7 @@ public sealed class MemoryResolver
     // Il2CppClass/Il2CppObject/Il2CppArray/Il2CppString layouts differ with pointer width (and v108 reordered Il2CppClass).
     public int StaticFieldsOffset => _ptr == 8
         ? (_md.Version.Major >= 108 ? StaticFieldsOffset64V108 : StaticFieldsOffset64)
-        : (_md.Version.Major >= 108 ? 0x4C : 0x5C);
+        : (_md.Version.Major >= 108 ? 0x4C : _md.Version.Major < 21 ? 0x50 : 0x5C);
     public int RgctxDataOffset => StaticFieldsOffset + _ptr;
     public int MethodInfoKlassOffset => _ptr == 8
         ? (_md.Version.Major >= 29 ? 0x20 : 0x18)
@@ -90,7 +90,7 @@ public sealed class MemoryResolver
         ? (_md.Version.Major >= 108 ? VTableOffset64V108 : VTableOffset64)
         : (_md.Version.Major >= 29 ? 0xC0 : 0xB8);
     public int VTableEntrySize => _ptr * 2;
-    public int ElementClassOffset => _ptr == 8 ? ElementClassOffset64 : 0x20;
+    public int ElementClassOffset => _ptr == 8 ? ElementClassOffset64 : (_md.Version.Major < 21 ? 0x18 : 0x20);
     public int ArrayLengthOffset => _ptr == 8 ? ArrayLengthOffset64 : 0x0C;
     public int ArrayDataOffset => _ptr == 8 ? ArrayDataOffset64 : 0x10;
     public int StringLengthOffset => _ptr == 8 ? StringLengthOffset64 : 0x08;
@@ -202,6 +202,9 @@ public sealed class MemoryResolver
         while ((uint)current < (uint)_md.TypeDefinitions.Length && seen.Add(current))
         {
             var def = _md.TypeDefinitions[current];
+            var curFields = new List<ResolvedField>(def.FieldCount);
+            var curInstanceCount = 0;
+            var needsNaturalLayout = false;
             for (var k = 0; k < def.FieldCount; k++)
             {
                 var fi = def.FieldStart + k;
@@ -210,9 +213,45 @@ public sealed class MemoryResolver
                 var isLiteral = (ft.Attrs & 0x40) != 0;
                 if (isLiteral) continue;
                 var off = _reg.GetFieldOffset(current, k);
-                if (off < 0) continue;
-                if (!isStatic && def.IsValueType) off -= ObjectHeaderSize;
-                list.Add(new ResolvedField(fi, current, off, fd.TypeIndex, isStatic));
+                if (off < 0)
+                {
+                    if (!isStatic && def.GenericContainerIndex >= 0) needsNaturalLayout = true;
+                    continue;
+                }
+                if (!isStatic)
+                {
+                    curInstanceCount++;
+                    if (def.IsValueType) off -= ObjectHeaderSize;
+                    if (def.GenericContainerIndex >= 0 && off <= 0 && (!def.IsValueType || curInstanceCount > 1))
+                        needsNaturalLayout = true;
+                }
+                curFields.Add(new ResolvedField(fi, current, off, fd.TypeIndex, isStatic));
+            }
+            if (needsNaturalLayout)
+            {
+                // Open generic type definitions in v16-v20 may report 0/-1 in MetadataRegistration.FieldOffsets:
+                // synthesize natural-alignment layout matching the reference-shared donor.
+                foreach (var cf in curFields)
+                    if (cf.IsStatic) list.Add(cf);
+                var cursor = def.IsValueType ? 0 : ObjectHeaderSize;
+                for (var k = 0; k < def.FieldCount; k++)
+                {
+                    var fi = def.FieldStart + k;
+                    var fd = _md.Fields[fi];
+                    var isStatic = _reg.TryGetType(fd.TypeIndex, out var ft) && (ft.Attrs & 0x10) != 0;
+                    var isLiteral = (ft.Attrs & 0x40) != 0;
+                    if (isLiteral || isStatic) continue;
+                    var fType = _stubs.ToSig(_module, fd.TypeIndex);
+                    var align = FieldAlignment(fType);
+                    cursor = (cursor + align - 1) / align * align;
+                    var off = cursor;
+                    cursor += Math.Max(1, ValueSize(fType));
+                    list.Add(new ResolvedField(fi, current, off, fd.TypeIndex, false));
+                }
+            }
+            else
+            {
+                list.AddRange(curFields);
             }
             if (def.ParentIndex < 0 || !_reg.TryGetType(def.ParentIndex, out var parent)) break;
             current = _names.ResolveTypeDefIndex(parent);
@@ -457,7 +496,7 @@ public sealed class MemoryResolver
         if (baseExpr.Kind != ValueKind.Ref || baseExpr.Type is null) return null;
         var td = TypeDefOf(baseExpr.Type);
         if (td < 0) return null;
-        if (FindInstanceField(td, disp) is { } f && FieldRef(f) is { } fr)
+        if (FindInstanceField(td, disp) is { } f && FieldRef(f, baseExpr.Type) is { } fr)
             return new AddressExpr(new FieldExpr(baseExpr, fr, FieldType(f, baseExpr.Type)));
         if (FindContainingInstance(td, disp) is { } of && FieldRef(of) is { } ofr)
         {
@@ -608,6 +647,10 @@ public sealed class MemoryResolver
                     }
                     return null;
                 }
+                case MarkerKind.Klass when disp == StaticFieldsOffset && index is null:
+                    return new MarkerExpr(MarkerKind.StaticFields, m.Index, $"{_names.TypeDefName(m.Index, true)}.static_fields", usage: m.Usage);
+                case MarkerKind.Klass when disp == RgctxDataOffset && index is null && size == _ptr:
+                    return new MarkerExpr(MarkerKind.RgctxData, m.Index, $"{_names.TypeDefName(m.Index, true)}.rgctx_data", usage: m.Usage);
                 case MarkerKind.Klass when index is null && disp == ElementClassOffset && size == _ptr:
                     // Il2CppClass::element_class - read by the array-store covariance check before stelem.ref.
                     return new MarkerExpr(MarkerKind.ElementClass, m.Index, $"{m.Describe()}.element_class", m.Base);
@@ -628,26 +671,9 @@ public sealed class MemoryResolver
             return new MarkerExpr(MarkerKind.StaticFields, -1, $"{ne.Describe()}.static_fields");
         }
 
+        NormalizeArrayPointerExpr(ref baseExpr, ref index, ref scale, ref disp);
         var kind = baseExpr.Kind;
         var type = baseExpr.Type;
-        if (type is not SzArrayTypeSignature && scale == 1 && index is { Type: SzArrayTypeSignature })
-        {
-            (baseExpr, index) = (index, baseExpr);
-            type = baseExpr.Type;
-            kind = baseExpr.Kind;
-        }
-        if (type is not SzArrayTypeSignature && baseExpr is BinaryExpr { Op.Code: CilCode.Add, Left: var bLeft, Right: var bRight } && index is null)
-        {
-            if (bLeft.Type is SzArrayTypeSignature) { baseExpr = bLeft; index = bRight; scale = 1; type = baseExpr.Type; kind = baseExpr.Kind; }
-            else if (bRight.Type is SzArrayTypeSignature) { baseExpr = bRight; index = bLeft; scale = 1; type = baseExpr.Type; kind = baseExpr.Kind; }
-        }
-        else if (index is not null && baseExpr is BinaryExpr { Op.Code: CilCode.Add, Left: var arrL, Right: ConstExpr arrC } && arrL.Type is SzArrayTypeSignature)
-        {
-            baseExpr = arrL;
-            disp += arrC.Value;
-            type = baseExpr.Type;
-            kind = baseExpr.Kind;
-        }
         if (kind != ValueKind.Ref || type is null) return null;
 
         if (disp == 0 && index is null && size == _ptr)
@@ -700,7 +726,7 @@ public sealed class MemoryResolver
             }
         }
         if (td < 0 || index is not null) return null;
-        if (FindInstanceField(td, disp) is { } f && FieldRef(f) is { } fr)
+        if (FindInstanceField(td, disp) is { } f && FieldRef(f, baseExpr.Type) is { } fr)
         {
             var ft = FieldType(f, type);
             var fe = new FieldExpr(baseExpr, fr, ft);
@@ -747,6 +773,48 @@ public sealed class MemoryResolver
         return null;
     }
 
+    private static void NormalizeArrayPointerExpr(ref Expr baseExpr, ref Expr? index, ref int scale, ref long disp)
+    {
+        if (baseExpr.Type is not SzArrayTypeSignature && scale == 1 && index is { Type: SzArrayTypeSignature })
+            (baseExpr, index) = (index, baseExpr);
+
+        if (baseExpr.Type is not SzArrayTypeSignature && index is null
+            && baseExpr is BinaryExpr { Op.Code: CilCode.Add, Left: var bLeft, Right: var bRight })
+        {
+            if (bLeft.Type is SzArrayTypeSignature)
+            {
+                baseExpr = bLeft;
+                if (bRight is ConstExpr rc) disp += rc.Value;
+                else { index = bRight; scale = 1; }
+            }
+            else if (bRight.Type is SzArrayTypeSignature)
+            {
+                baseExpr = bRight;
+                if (bLeft is ConstExpr lc) disp += lc.Value;
+                else { index = bLeft; scale = 1; }
+            }
+            else if (bLeft is BinaryExpr { Op.Code: CilCode.Add, Left: var lArr, Right: ConstExpr lOff } && lArr.Type is SzArrayTypeSignature)
+            {
+                baseExpr = lArr;
+                disp += lOff.Value;
+                if (bRight is ConstExpr rOff) disp += rOff.Value;
+                else { index = bRight; scale = 1; }
+            }
+            else if (bRight is BinaryExpr { Op.Code: CilCode.Add, Left: var rArr, Right: ConstExpr rOff } && rArr.Type is SzArrayTypeSignature)
+            {
+                baseExpr = rArr;
+                disp += rOff.Value;
+                if (bLeft is ConstExpr lOff2) disp += lOff2.Value;
+                else { index = bLeft; scale = 1; }
+            }
+        }
+        else if (index is not null && baseExpr is BinaryExpr { Op.Code: CilCode.Add, Left: var arrL, Right: ConstExpr arrC } && arrL.Type is SzArrayTypeSignature)
+        {
+            baseExpr = arrL;
+            disp += arrC.Value;
+        }
+    }
+
     private ResolvedField? FindContainingInstance(int td, long disp) =>
         FieldsOf(td).Where(f => !f.IsStatic && disp > f.Offset).Select(f => (f, t: _stubs.ToSig(_module, f.TypeIndex)))
             .Where(x => Expr.KindOf(x.t) == ValueKind.Struct && disp < x.f.Offset + ValueSize(x.t)).Select(x => (ResolvedField?)x.f).FirstOrDefault();
@@ -766,23 +834,37 @@ public sealed class MemoryResolver
 
     private Expr? ResolveRgctxLoad(MarkerExpr m, int slot)
     {
-        int img;
-        uint token;
-        if (m.Usage is { Kind: MetadataUsageKind.MethodDef } mu)
+        IReadOnlyList<Il2CppRgctxEntry> entries = [];
+        if (_md.RgctxEntries.Length > 0)
         {
-            if ((uint)mu.Index >= (uint)_md.Methods.Length) return null;
-            var decl = _md.Methods[mu.Index].DeclaringType;
-            img = _stubs.ImageOfType(decl);
-            token = _md.Methods[mu.Index].Token;
+            var (start, count) = m.Usage is { Kind: MetadataUsageKind.MethodDef } mu2 && (uint)mu2.Index < (uint)_md.Methods.Length
+                ? (_md.Methods[mu2.Index].RgctxStartIndex, _md.Methods[mu2.Index].RgctxCount)
+                : (uint)m.Index < (uint)_md.TypeDefinitions.Length
+                    ? (_md.TypeDefinitions[m.Index].RgctxStartIndex, _md.TypeDefinitions[m.Index].RgctxCount)
+                    : (-1, 0);
+            if (start >= 0 && count > 0 && start + count <= _md.RgctxEntries.Length)
+                entries = new ArraySegment<Il2CppRgctxEntry>(_md.RgctxEntries, start, count);
         }
-        else
+        if (entries.Count == 0)
         {
-            if ((uint)m.Index >= (uint)_md.TypeDefinitions.Length) return null;
-            img = _stubs.ImageOfType(m.Index);
-            token = _md.TypeDefinitions[m.Index].Token;
+            int img;
+            uint token;
+            if (m.Usage is { Kind: MetadataUsageKind.MethodDef } mu)
+            {
+                if ((uint)mu.Index >= (uint)_md.Methods.Length) return null;
+                var decl = _md.Methods[mu.Index].DeclaringType;
+                img = _stubs.ImageOfType(decl);
+                token = _md.Methods[mu.Index].Token;
+            }
+            else
+            {
+                if ((uint)m.Index >= (uint)_md.TypeDefinitions.Length) return null;
+                img = _stubs.ImageOfType(m.Index);
+                token = _md.TypeDefinitions[m.Index].Token;
+            }
+            if (img < 0 || token == 0) return null;
+            entries = _reg.GetRgctx(_stubs.ImageName(img), token);
         }
-        if (img < 0 || token == 0) return null;
-        var entries = _reg.GetRgctx(_stubs.ImageName(img), token);
         if ((uint)slot >= (uint)entries.Count) return null;
         var e = entries[slot];
         if (e.Index < 0) return null;
@@ -950,18 +1032,7 @@ public sealed class MemoryResolver
             return false;
         }
 
-        if (baseExpr.Type is not SzArrayTypeSignature && scale == 1 && index is { Type: SzArrayTypeSignature })
-            (baseExpr, index) = (index, baseExpr);
-        if (baseExpr.Type is not SzArrayTypeSignature && baseExpr is BinaryExpr { Op.Code: CilCode.Add, Left: var bLeft, Right: var bRight } && index is null)
-        {
-            if (bLeft.Type is SzArrayTypeSignature) { baseExpr = bLeft; index = bRight; scale = 1; }
-            else if (bRight.Type is SzArrayTypeSignature) { baseExpr = bRight; index = bLeft; scale = 1; }
-        }
-        else if (index is not null && baseExpr is BinaryExpr { Op.Code: CilCode.Add, Left: var arrL, Right: ConstExpr arrC } && arrL.Type is SzArrayTypeSignature)
-        {
-            baseExpr = arrL;
-            disp += arrC.Value;
-        }
+        NormalizeArrayPointerExpr(ref baseExpr, ref index, ref scale, ref disp);
         if (baseExpr.Kind != ValueKind.Ref || baseExpr.Type is null) return false;
 
         if (baseExpr.Type is SzArrayTypeSignature arr)
@@ -1006,7 +1077,7 @@ public sealed class MemoryResolver
             return Store(ctx, baseExpr, null, 1, disp, 8, new ConstExpr(unchecked((long)c128Obj.Lo), ValueKind.I8))
                 && Store(ctx, baseExpr, null, 1, disp + 8, 8, new ConstExpr(unchecked((long)c128Obj.Hi), ValueKind.I8));
         }
-        if (FindInstanceField(td, disp) is { } f && FieldRef(f) is { } fr)
+        if (FindInstanceField(td, disp) is { } f && FieldRef(f, baseExpr.Type) is { } fr)
         {
             var ft = FieldType(f, baseExpr.Type);
             if (size is 2 or 4 or 8 && ValueSize(ft) < size

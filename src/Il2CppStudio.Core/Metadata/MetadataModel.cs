@@ -94,24 +94,43 @@ public sealed class MetadataModel
 
     public static MetadataModel Build(GlobalMetadata md, IDiagnosticSink sink)
     {
+        var imageOfType = new int[md.TypeDefinitions.Length];
+        Array.Fill(imageOfType, -1);
         var imageNameOfType = new string[md.TypeDefinitions.Length];
-        foreach (var img in md.Images)
+        for (var imgIdx = 0; imgIdx < md.Images.Length; imgIdx++)
         {
+            var img = md.Images[imgIdx];
             var name = md.GetString(img.NameIndex);
             for (var t = img.TypeStart; t < img.TypeStart + img.TypeCount && t < imageNameOfType.Length; t++)
-                if (t >= 0) imageNameOfType[t] = name;
+            {
+                if (t >= 0)
+                {
+                    imageOfType[t] = imgIdx;
+                    imageNameOfType[t] = name;
+                }
+            }
         }
+
+        var synthesizeTokens = !md.Version.HasTokens;
+        var nextTypeRid = new uint[md.Images.Length + 1];
+        var nextMethodRid = new uint[md.Images.Length + 1];
+        var nextFieldRid = new uint[md.Images.Length + 1];
+        var nextPropRid = new uint[md.Images.Length + 1];
+        var nextEventRid = new uint[md.Images.Length + 1];
+        static uint NextRid(uint[] counters, int imgIdx) => ++counters[imgIdx >= 0 ? imgIdx : counters.Length - 1];
 
         var types = new TypeModel[md.TypeDefinitions.Length];
         for (var i = 0; i < types.Length; i++)
         {
             var def = md.TypeDefinitions[i];
+            var imgIdx = imageOfType[i];
+            var typeToken = def.Token != 0 ? def.Token : synthesizeTokens ? 0x02000000u | NextRid(nextTypeRid, imgIdx) : 0u;
             var type = new TypeModel
             {
                 Index = i,
                 Name = md.GetString(def.NameIndex),
                 Namespace = md.GetString(def.NamespaceIndex),
-                Token = def.Token,
+                Token = typeToken,
                 Flags = def.Flags,
                 Raw = def,
                 GenericParameters = GenericParameterNames(md, def.GenericContainerIndex),
@@ -122,22 +141,26 @@ public sealed class MetadataModel
             {
                 var mi = def.MethodStart + m;
                 if ((uint)mi >= (uint)md.Methods.Length) break;
-                type.Methods.Add(BuildMethod(md, mi));
+                var mToken = md.Methods[mi].Token;
+                var synthMToken = synthesizeTokens && mToken == 0 ? 0x06000000u | NextRid(nextMethodRid, imgIdx) : (uint?)null;
+                type.Methods.Add(BuildMethod(md, mi, synthMToken));
             }
             for (var f = 0; f < def.FieldCount; f++)
             {
                 var fi = def.FieldStart + f;
                 if ((uint)fi >= (uint)md.Fields.Length) break;
                 var fd = md.Fields[fi];
-                type.Fields.Add(new FieldModel(fi, md.GetString(fd.NameIndex), fd.Token, fd.TypeIndex));
+                var fToken = fd.Token != 0 ? fd.Token : synthesizeTokens ? 0x04000000u | NextRid(nextFieldRid, imgIdx) : 0u;
+                type.Fields.Add(new FieldModel(fi, md.GetString(fd.NameIndex), fToken, fd.TypeIndex));
             }
             for (var p = 0; p < def.PropertyCount; p++)
             {
                 var pi = def.PropertyStart + p;
                 if ((uint)pi >= (uint)md.Properties.Length) break;
                 var pd = md.Properties[pi];
+                var pToken = pd.Token != 0 ? pd.Token : synthesizeTokens ? 0x17000000u | NextRid(nextPropRid, imgIdx) : 0u;
                 // get/set are indices relative to the declaring type's methodStart; -1 = absent.
-                type.Properties.Add(new PropertyModel(pi, md.GetString(pd.NameIndex), pd.Token,
+                type.Properties.Add(new PropertyModel(pi, md.GetString(pd.NameIndex), pToken,
                     RelativeMethodName(md, def, pd.Get), RelativeMethodName(md, def, pd.Set)));
             }
             for (var e = 0; e < def.EventCount; e++)
@@ -145,7 +168,8 @@ public sealed class MetadataModel
                 var ei = def.EventStart + e;
                 if ((uint)ei >= (uint)md.Events.Length) break;
                 var ed = md.Events[ei];
-                type.Events.Add(new EventModel(ei, md.GetString(ed.NameIndex), ed.Token, ed.TypeIndex));
+                var eToken = ed.Token != 0 ? ed.Token : synthesizeTokens ? 0x14000000u | NextRid(nextEventRid, imgIdx) : 0u;
+                type.Events.Add(new EventModel(ei, md.GetString(ed.NameIndex), eToken, ed.TypeIndex));
             }
             types[i] = type;
         }
@@ -219,7 +243,7 @@ public sealed class MetadataModel
         return new MetadataModel(assemblies, types, stats);
     }
 
-    private static MethodModel BuildMethod(GlobalMetadata md, int index)
+    private static MethodModel BuildMethod(GlobalMetadata md, int index, uint? synthesizedToken = null)
     {
         var def = md.Methods[index];
         var names = new List<string>(def.ParameterCount);
@@ -235,7 +259,7 @@ public sealed class MetadataModel
         {
             Index = index,
             Name = md.GetString(def.NameIndex),
-            Token = def.Token,
+            Token = synthesizedToken ?? def.Token,
             Flags = def.Flags,
             ImplFlags = def.IFlags,
             Slot = def.Slot,
