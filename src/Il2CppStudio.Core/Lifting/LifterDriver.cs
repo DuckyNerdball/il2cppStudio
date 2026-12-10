@@ -79,7 +79,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
 
             var regs = new RegisterTracker(body, f);
             var slots = new StructSlotTable(regs);
-            var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex);
+            var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex, hasTypeObjectField: sym.HasTypeObjectField);
             var ops = new OperandReader(regs, slots, mem, sym, f);
             var writer = new OperandWriter(regs, slots, mem);
             var arith = new InstructionTranslators(regs, ops, writer, f, new ScalarIdioms(regs, ops, writer, f, sym.Registration.Reader, mem));

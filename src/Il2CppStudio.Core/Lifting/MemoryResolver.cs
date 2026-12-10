@@ -87,7 +87,7 @@ public sealed class MemoryResolver
         : (_md.Version.Major >= 29 ? 0x10 : 0x0C);
     public int MethodInfoRgctxOffset => _ptr == 8 ? 0x38 : 0x1C;
     public int VTableOffset => _ptr == 8
-        ? (_md.Version.Major >= 108 ? VTableOffset64V108 : VTableOffset64)
+        ? (_md.Version.Major >= 108 && !_hasTypeObjectField ? VTableOffset64V108 : VTableOffset64)
         : (_md.Version.Major >= 29 ? 0xC0 : 0xB8);
     public int VTableEntrySize => _ptr * 2;
     public int ElementClassOffset => _ptr == 8 ? ElementClassOffset64 : (_md.Version.Major < 21 ? 0x18 : 0x20);
@@ -108,11 +108,14 @@ public sealed class MemoryResolver
     public Action<EmitContext, Expr, Expr>? BeforeFieldStored { get; set; }
     public Action<Expr, Expr>? OnFieldStored { get; set; }
 
+    private readonly bool _hasTypeObjectField;
+
     public MemoryResolver(GlobalMetadata md, MetadataModel model, Il2CppRegistration reg, TypeNameService names, StubAssemblyBuilder stubs,
-        ModuleDefinition module, Dictionary<string, int> typeDefByName, int? pointerSize = null)
+        ModuleDefinition module, Dictionary<string, int> typeDefByName, int? pointerSize = null, bool hasTypeObjectField = false)
     {
         _md = md; _model = model; _reg = reg; _names = names; _stubs = stubs; _module = module; _typeDefByName = typeDefByName;
         _ptr = pointerSize ?? reg.Ptr;
+        _hasTypeObjectField = hasTypeObjectField;
     }
 
     public static Dictionary<string, int> BuildTypeIndex(MetadataModel model)

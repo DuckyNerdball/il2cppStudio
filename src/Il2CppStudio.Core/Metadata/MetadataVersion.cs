@@ -8,7 +8,7 @@ namespace Il2CppStudio.Core.Metadata;
 public readonly record struct MetadataVersion(int Major, int Minor = 0) : IComparable<MetadataVersion>
 {
     public static readonly MetadataVersion MinSupported = new(16);
-    public static readonly MetadataVersion MaxSupported = new(108);
+    public static readonly MetadataVersion MaxSupported = new(112);
 
     public int CompareTo(MetadataVersion other) =>
         Major != other.Major ? Major.CompareTo(other.Major) : Minor.CompareTo(other.Minor);
@@ -101,6 +101,9 @@ public readonly record struct MetadataVersion(int Major, int Minor = 0) : ICompa
     /// <summary>v108+ embeds methodSpecs, genericMethodFunctionsDefinitions, invokerIndices, and RGCTX tables in metadata.</summary>
     public bool HasV108EmbeddedGenerics => Major >= 108;
 
+    /// <summary>v112+: method signatures moved to methodSigs blob, member tokens computed from image starts, generated method side tables.</summary>
+    public bool HasV112CompactMetadata => Major >= 112;
+
     /// <summary>Approximate Unity editor range that writes this version (for display only).</summary>
     public string UnityRange => Major switch
     {
@@ -116,7 +119,8 @@ public readonly record struct MetadataVersion(int Major, int Minor = 0) : ICompa
         31 => "Unity 2022.2 - 6000.2",
         39 => "Unity 6000.3 - 6000.4",
         104 or 105 or 106 or 107 => "Unity 6000.5",
-        108 => "Unity 6000.6+",
+        108 => "Unity 6000.6",
+        112 => "Unity 6000.7+",
         _ => "unknown",
     };
 

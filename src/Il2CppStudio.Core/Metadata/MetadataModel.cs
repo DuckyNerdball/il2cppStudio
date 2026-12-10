@@ -252,7 +252,8 @@ public sealed class MetadataModel
         {
             var pi = def.ParameterStart + p;
             if ((uint)pi >= (uint)md.Parameters.Length) break;
-            names.Add(md.GetString(md.Parameters[pi].NameIndex));
+            var pNameIdx = md.Parameters[pi].NameIndex;
+            names.Add(pNameIdx >= 0 ? md.GetString(pNameIdx) : "");
             typeIdx.Add(md.Parameters[pi].TypeIndex);
         }
         return new MethodModel

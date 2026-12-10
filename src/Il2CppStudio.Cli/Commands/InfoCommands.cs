@@ -15,7 +15,7 @@ internal static class InfoCommands
         var types = new Option<int>("--types") { Description = "Print the first N types with members.", DefaultValueFactory = _ => 0 };
         var filter = new Option<string?>("--filter") { Description = "Only print types whose full name contains this text." };
         var xorKey = new Option<string?>("--metadata-xor-key") { Description = "Hex XOR key to decrypt obfuscated global-metadata.dat (e.g. 5A or DEADBEEF)." };
-        var cmd = new Command("metadata", "Parse global-metadata.dat (v16-v108) and report its structure.") { path, types, filter, xorKey };
+        var cmd = new Command("metadata", "Parse global-metadata.dat (v16-v112) and report its structure.") { path, types, filter, xorKey };
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
             var files = GameFolderLocator.Locate(pr.GetValue(path)!, sink);

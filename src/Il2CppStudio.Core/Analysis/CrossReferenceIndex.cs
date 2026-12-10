@@ -164,7 +164,7 @@ public sealed class CrossReferenceIndex
             ? (md.Version.Major >= 108 ? MemoryResolver.StaticFieldsOffset64V108 : MemoryResolver.StaticFieldsOffset64)
             : (md.Version.Major >= 108 ? 0x4C : 0x5C);
         var vtableOff = ptrSize == 8
-            ? (md.Version.Major >= 108 ? MemoryResolver.VTableOffset64V108 : MemoryResolver.VTableOffset64)
+            ? (md.Version.Major >= 108 && !sym.HasTypeObjectField ? MemoryResolver.VTableOffset64V108 : MemoryResolver.VTableOffset64)
             : (md.Version.Major >= 29 ? 0xC0 : 0xB8);
         var vtableEntrySize = ptrSize * 2;
         var abi = ws.Abi;

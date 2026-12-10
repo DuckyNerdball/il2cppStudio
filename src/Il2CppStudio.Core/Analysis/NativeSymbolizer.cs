@@ -4,13 +4,22 @@ using Il2CppStudio.Core.Registration;
 namespace Il2CppStudio.Core.Analysis;
 
 /// <summary>Describes native addresses: method symbols, runtime metadata globals (string literals, TypeInfo, ...).</summary>
-public sealed class NativeSymbolizer(GlobalMetadata md, MetadataModel model, Il2CppRegistration reg, TypeNameService names, MethodAddressMap map)
+public sealed class NativeSymbolizer(GlobalMetadata md, MetadataModel model, Il2CppRegistration reg, TypeNameService names, MethodAddressMap map, string? unityVersion = null)
 {
     public GlobalMetadata Metadata => md;
     public MetadataModel Model => model;
     public Il2CppRegistration Registration => reg;
     public TypeNameService Names => names;
     public MethodAddressMap Map => map;
+    public string? UnityVersion => unityVersion;
+    public bool HasTypeObjectField => IsUnity7000OrNewer(unityVersion);
+
+    public static bool IsUnity7000OrNewer(string? version)
+    {
+        if (string.IsNullOrWhiteSpace(version)) return false;
+        var dot = version.IndexOf('.');
+        return dot > 0 && int.TryParse(version.AsSpan(0, dot), out var major) && major >= 7000;
+    }
 
     public bool TryGetUsage(ulong va, out MetadataUsage usage) => reg.MetadataUsages.TryGetValue(va, out usage);
 

@@ -590,7 +590,7 @@ public sealed class StubAssemblyBuilder
             var pattrs = _reg is not null && _reg.TryGetType(pd.TypeIndex, out var pt) ? (ParameterAttributes)pt.Attrs : 0;
             if (paramTypes[p] is ByReferenceTypeSignature)
                 pattrs &= ~(ParameterAttributes.HasDefault | ParameterAttributes.Optional);
-            var pname = _md.GetString(pd.NameIndex);
+            var pname = pd.NameIndex >= 0 ? _md.GetString(pd.NameIndex) : "";
             if (string.IsNullOrEmpty(pname) || !usedParamNames.Add(pname))
             {
                 var unique = "arg" + p;

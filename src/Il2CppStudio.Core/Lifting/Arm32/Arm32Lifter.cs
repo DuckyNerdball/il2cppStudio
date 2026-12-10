@@ -89,7 +89,7 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             var body = new CilMethodBody { InitializeLocals = true };
             var notes = new List<string>();
             var ctx = new EmitContext(body.Instructions, stub.Module, stub.Intrinsics) { Log = notes.Add };
-            var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex, pointerSize: 4);
+            var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex, pointerSize: 4, hasTypeObjectField: sym.HasTypeObjectField);
             var shape = MethodShape.Create(md, sym.Registration, stubs, mem, stub.Module, methodIndex, -1);
 
             var ehPlan = Arm32EhRecovery.TryAnalyze(insns, analyzerInput, reachableSet, helperResolver, sym, stubs, stub.Module, v16Usages, isThumb);

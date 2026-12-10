@@ -80,6 +80,12 @@ public sealed class MetadataHeader
         ("staticConstructorTypeIndices", "TypeDefinitionIndex per eager-init type"),
     ];
 
+    private static readonly (string Name, string Description)[] V112Tail =
+    [
+        ("generatedMethodTypeInfos", "Il2CppGeneratedMethodTypeInfo"),
+        ("generatedMethodTokens", "Il2CppGeneratedMethodToken"),
+    ];
+
     public uint Sanity { get; }
     public int RawVersion { get; }
     public MetadataVersion Version { get; }
@@ -107,19 +113,28 @@ public sealed class MetadataHeader
     public static int SizeFor(MetadataVersion v) => 8 + SectionNames(v).Count * (v.HasSectionCounts ? 12 : 8);
 
     /// <summary>
-    /// Section order for a version (v16 through v108).
+    /// Section order for a version (v16 through v112).
     /// </summary>
     public static List<(string Name, string Description)> SectionNames(MetadataVersion v)
     {
-        var names = new List<(string, string)>(44);
+        var names = new List<(string, string)>(48);
         foreach (var entry in CommonPrefix)
         {
+            if (entry.Name == "methods")
+            {
+                if (v.HasV112CompactMetadata)
+                    names.Add(("methodSigs", "Method type signatures blob"));
+                names.Add(entry);
+                continue;
+            }
             if (entry.Name == "images")
             {
                 if (v.HasCodegenIndices)
                     names.Add(("rgctxEntries", "Il2CppRGCTXDefinition"));
                 if (v.HasTypeInlineArrays)
                     names.Add(("typeInlineArrays", "Il2CppInlineArrayLength"));
+                if (v.HasV112CompactMetadata)
+                    names.Add(("typeExplicitSizes", "Il2CppTypeIndexAndLength"));
                 names.Add(entry);
                 continue;
             }
@@ -163,6 +178,8 @@ public sealed class MetadataHeader
 
         if (v.HasV108EmbeddedGenerics)
             names.AddRange(V108Tail);
+        if (v.HasV112CompactMetadata)
+            names.AddRange(V112Tail);
 
         return names;
     }

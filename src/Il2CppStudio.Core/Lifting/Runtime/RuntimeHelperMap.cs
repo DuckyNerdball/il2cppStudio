@@ -52,7 +52,7 @@ public sealed class RuntimeHelperMap
         // Il2CppClass::element_class - the same offset MemoryResolver resolves to MarkerKind.ElementClass at lift time.
         var elementClassOff = sym.Registration.Ptr == 8 ? MemoryResolver.ElementClassOffset64 : (sym.Metadata.Version.Major < 21 ? 0x18 : 0x20);
         var vtableOff = sym.Registration.Ptr == 8
-            ? (sym.Metadata.Version.Major >= 108 ? MemoryResolver.VTableOffset64V108 : MemoryResolver.VTableOffset64)
+            ? (sym.Metadata.Version.Major >= 108 && !sym.HasTypeObjectField ? MemoryResolver.VTableOffset64V108 : MemoryResolver.VTableOffset64)
             : (sym.Metadata.Version.Major >= 29 ? 0xC0 : 0xB8);
         var ifaceSlowLookups = new List<ulong>();
 

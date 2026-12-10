@@ -275,7 +275,26 @@ public static class ApkExtractor
     }
 
     private static bool HasMetadata(string dir) =>
-        Directory.Exists(dir) && Directory.EnumerateFiles(dir, "global-metadata.dat", SearchOption.AllDirectories).Any();
+        Directory.Exists(dir) &&
+        (Directory.EnumerateFiles(dir, "global-metadata.dat", SearchOption.AllDirectories).Any()
+         || Directory.EnumerateFiles(dir, "libil2cpp-global-metadata.dat.so", SearchOption.AllDirectories).Any());
+
+    internal static bool IsMetadataFileName(string fileName) =>
+        fileName.Equals("global-metadata.dat", StringComparison.OrdinalIgnoreCase)
+        || fileName.Equals("libil2cpp-global-metadata.dat.so", StringComparison.OrdinalIgnoreCase);
+
+    private static bool TryStripSoResourceName(string norm, string fileName, out string resourceName)
+    {
+        if (norm.StartsWith("lib/", StringComparison.OrdinalIgnoreCase)
+            && fileName.StartsWith("libil2cpp-", StringComparison.OrdinalIgnoreCase)
+            && fileName.EndsWith("-resources.dat.so", StringComparison.OrdinalIgnoreCase))
+        {
+            resourceName = fileName["libil2cpp-".Length..^3];
+            return true;
+        }
+        resourceName = "";
+        return false;
+    }
 
     private static int ExtractFromArchive(ZipArchive archive, string cache, string fullCachePrefix, ref bool hasBinary)
     {
@@ -319,6 +338,7 @@ public static class ApkExtractor
         var owners = new List<IDisposable>();
         VirtualFileBuffer? metadata = null;
         string? metadataVirtual = null;
+        var metadataScore = -1;
         VirtualFileBuffer? binary = null;
         string? binaryVirtual = null;
         var binaryScore = -1;
@@ -334,12 +354,15 @@ public static class ApkExtractor
 
                 var vPath = $"{containerPath}::{norm}";
                 var fileName = Path.GetFileName(norm);
-                if (fileName.Equals("global-metadata.dat", StringComparison.OrdinalIgnoreCase))
+                if (IsMetadataFileName(fileName))
                 {
-                    if (metadata is null)
+                    var score = fileName.Equals("global-metadata.dat", StringComparison.OrdinalIgnoreCase) ? 100 : AbiPriority(norm);
+                    if (score > metadataScore)
                     {
+                        metadata?.Dispose();
                         metadata = reader.OpenBuffer(entry);
                         metadataVirtual = vPath;
+                        metadataScore = score;
                     }
                     continue;
                 }
@@ -358,8 +381,9 @@ public static class ApkExtractor
                     continue;
                 }
 
-                if (!dataFiles.ContainsKey(fileName))
-                    dataFiles[fileName] = reader.OpenBuffer(entry);
+                var keyName = TryStripSoResourceName(norm, fileName, out var strippedResName) ? strippedResName : fileName;
+                if (!dataFiles.ContainsKey(keyName))
+                    dataFiles[keyName] = reader.OpenBuffer(entry);
             }
         }
 
@@ -375,12 +399,15 @@ public static class ApkExtractor
 
                 var vPath = $"{containerPath}::{norm}";
                 var fileName = Path.GetFileName(norm);
-                if (fileName.Equals("global-metadata.dat", StringComparison.OrdinalIgnoreCase))
+                if (IsMetadataFileName(fileName))
                 {
-                    if (metadata is null)
+                    var score = fileName.Equals("global-metadata.dat", StringComparison.OrdinalIgnoreCase) ? 100 : AbiPriority(norm);
+                    if (score > metadataScore)
                     {
+                        metadata?.Dispose();
                         metadata = VirtualFileBuffer.FromArray(vPath, ReadAll(entry));
                         metadataVirtual = vPath;
+                        metadataScore = score;
                     }
                     continue;
                 }
@@ -399,8 +426,9 @@ public static class ApkExtractor
                     continue;
                 }
 
-                if (!dataFiles.ContainsKey(fileName))
-                    dataFiles[fileName] = VirtualFileBuffer.FromArray(vPath, ReadAll(entry));
+                var keyName = TryStripSoResourceName(norm, fileName, out var strippedResName) ? strippedResName : fileName;
+                if (!dataFiles.ContainsKey(keyName))
+                    dataFiles[keyName] = VirtualFileBuffer.FromArray(vPath, ReadAll(entry));
             }
         }
 
@@ -502,15 +530,17 @@ public static class ApkExtractor
 
     private static bool IsWantedEntry(string norm)
     {
+        var fileName = Path.GetFileName(norm);
         if (norm.StartsWith("lib/", StringComparison.OrdinalIgnoreCase) &&
-            norm.EndsWith("/libil2cpp.so", StringComparison.OrdinalIgnoreCase))
+            (norm.EndsWith("/libil2cpp.so", StringComparison.OrdinalIgnoreCase)
+             || fileName.Equals("libil2cpp-global-metadata.dat.so", StringComparison.OrdinalIgnoreCase)
+             || TryStripSoResourceName(norm, fileName, out _)))
             return true;
 
         if (norm.StartsWith("assets/bin/Data/Managed/Resources/", StringComparison.OrdinalIgnoreCase) &&
             norm.EndsWith("-resources.dat", StringComparison.OrdinalIgnoreCase))
             return true;
 
-        var fileName = Path.GetFileName(norm);
         if (!WantedExactNames.Contains(fileName, StringComparer.OrdinalIgnoreCase))
             return false;
 

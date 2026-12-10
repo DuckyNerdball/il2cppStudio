@@ -235,9 +235,7 @@ public static class GameFolderLocator
         {
             webArchive?.Dispose();
             webArchive = null;
-            var metadataCandidates = Directory.EnumerateFiles(searchRoot, "global-metadata.dat", SearchOption.AllDirectories)
-                .Where(p => !p.Contains("BackUpThisFolder", StringComparison.OrdinalIgnoreCase))
-                .ToList();
+            var metadataCandidates = FindDiskMetadataFiles(searchRoot);
             // Android ships one tree per ABI: take the metadata from the same tree as the chosen binary.
             if (binary is not null && metadataCandidates.Count > 1)
                 metadataCandidates = [.. metadataCandidates.OrderByDescending(m => CommonPrefix(m, binary))];
@@ -394,6 +392,7 @@ public static class GameFolderLocator
     {
         var name = Path.GetFileName(path);
         return name.Equals("global-metadata.dat", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("libil2cpp-global-metadata.dat.so", StringComparison.OrdinalIgnoreCase)
             || (name.EndsWith(".dat", StringComparison.OrdinalIgnoreCase)
                 && name.Contains("metadata", StringComparison.OrdinalIgnoreCase));
     }
@@ -437,11 +436,21 @@ public static class GameFolderLocator
         return binary;
     }
 
+    private static List<string> FindDiskMetadataFiles(string root)
+    {
+        var standard = Directory.EnumerateFiles(root, "global-metadata.dat", SearchOption.AllDirectories)
+            .Where(p => !p.Contains("BackUpThisFolder", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (standard.Count > 0) return standard;
+        return Directory.EnumerateFiles(root, "libil2cpp-global-metadata.dat.so", SearchOption.AllDirectories)
+            .Where(p => !p.Contains("BackUpThisFolder", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+    }
+
     private static bool HasMetadataInRoot(string root)
     {
         if (!Directory.Exists(root)) return false;
-        if (Directory.EnumerateFiles(root, "global-metadata.dat", SearchOption.AllDirectories)
-            .Any(p => !p.Contains("BackUpThisFolder", StringComparison.OrdinalIgnoreCase)))
+        if (FindDiskMetadataFiles(root).Count > 0)
             return true;
         return WebDataExtractor.FindDataFile(root) is not null;
     }
@@ -459,8 +468,7 @@ public static class GameFolderLocator
                 || Directory.Exists(Path.Combine(cur, "Data", "Managed", "Metadata"))
                 || Directory.Exists(Path.Combine(cur, "Contents", "Resources", "Data"))
                 || File.Exists(Path.Combine(cur, "Media", "globalgamemanagers"))
-                || (i == 0 && Directory.EnumerateFiles(cur, "global-metadata.dat", SearchOption.AllDirectories)
-                    .Any(p => !p.Contains("BackUpThisFolder", StringComparison.OrdinalIgnoreCase))))
+                || (i == 0 && FindDiskMetadataFiles(cur).Count > 0))
                 return cur;
             cur = Directory.GetParent(cur)?.FullName;
         }

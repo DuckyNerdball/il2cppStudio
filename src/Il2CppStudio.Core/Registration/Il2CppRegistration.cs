@@ -635,7 +635,7 @@ public sealed partial class Il2CppRegistration
 
     private void ReadModuleRgctx(ulong moduleVa, string moduleName)
     {
-        if (_md.Version.Major < 24 || _md.Version.HasCodegenIndices) return;
+        if (_md.Version.Major < 24 || _md.Version.HasCodegenIndices || _md.Version.HasV108EmbeddedGenerics) return;
         ulong rangesOff = Ptr == 8 ? 0x40UL : 0x20UL;
         ulong rangesPtrOff = Ptr == 8 ? 0x48UL : 0x24UL;
         ulong valuesOff = Ptr == 8 ? 0x50UL : 0x28UL;

@@ -64,6 +64,7 @@ public readonly record struct Il2CppTypeDefinition(
     public bool HasStaticConstructor => ((Bitfield >> 3) & 0x1) != 0;
     public bool IsBlittable => ((Bitfield >> 4) & 0x1) != 0;
     public bool IsInterface => (Flags & 0x20) != 0; // TypeAttributes.Interface
+    public bool HasGeneratedMethods => ((Bitfield >> 19) & 0x1) != 0;
 
     public static int SizeOf(MetadataVersion v) => 16 * 4 + 8 * 2 + (v.HasTokens ? 8 : 4)   // 88 (v27+) or 84 without token
         + (v.HasCustomAttributeIndex ? 4 : 0)
@@ -116,7 +117,7 @@ public readonly record struct Il2CppTypeDefinition(
             fieldStart, methodStart, eventStart, propStart, nestedStart, ifStart, vtableStart, ifOffStart,
             r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16(),
             r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16(),
-            r.ReadUInt32(), r.ReadUInt32());
+            r.ReadUInt32(), v.HasV112CompactMetadata ? 0u : r.ReadUInt32());
     }
 }
 
@@ -166,6 +167,28 @@ public readonly record struct Il2CppMethodDefinition(
             r.ReadUInt32(),
             r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16(), r.ReadUInt16());
 
+    public static Il2CppMethodDefinition ReadCompactV112(ref SpanReader r, in SerializedIndexSizes s, out int methodSigOffset)
+    {
+        const ushort flagIsUnmanagedCallersOnly = 0x8000;
+        const ushort flagHasReturnParameterDef = 0x4000;
+
+        var nameIndex = r.ReadInt32();
+        var declaringType = SerializedIndexSizes.ReadIndex(ref r, s.TypeDefinitionIndex);
+        var parameterStart = SerializedIndexSizes.ReadIndex(ref r, s.ParameterIndex);
+        var genericContainerIndex = SerializedIndexSizes.ReadIndex(ref r, s.GenericContainerIndex);
+        var flags = r.ReadUInt16();
+        var rawIFlags = r.ReadUInt16();
+        var slot = r.ReadUInt16();
+        methodSigOffset = r.ReadInt32();
+
+        var iflags = (ushort)(rawIFlags & ~(flagIsUnmanagedCallersOnly | flagHasReturnParameterDef));
+        var retToken = (rawIFlags & flagHasReturnParameterDef) != 0 && parameterStart > 0
+            ? 0x08000000u | (uint)parameterStart
+            : 0x08000000u;
+
+        return new(nameIndex, declaringType, -1, retToken, parameterStart, genericContainerIndex, 0u, flags, iflags, slot, 0);
+    }
+
     private static uint NormalizeToken(uint token, uint tableBit, MetadataVersion v) =>
         !v.HasTokens && token != 0 && (token & 0xFF000000u) == 0 ? token | tableBit : token;
 }
@@ -183,8 +206,10 @@ public readonly record struct Il2CppParameterDefinition(int NameIndex, uint Toke
         return new(name, token, r.ReadInt32());
     }
 
-    public static Il2CppParameterDefinition ReadCompact(ref SpanReader r, in SerializedIndexSizes s) =>
-        new(r.ReadInt32(), r.ReadUInt32(), SerializedIndexSizes.ReadIndex(ref r, s.TypeIndex));
+    public static Il2CppParameterDefinition ReadCompact(ref SpanReader r, MetadataVersion v, in SerializedIndexSizes s) =>
+        v.HasV112CompactMetadata
+            ? new(r.ReadInt32(), 0u, -1)
+            : new(r.ReadInt32(), r.ReadUInt32(), SerializedIndexSizes.ReadIndex(ref r, s.TypeIndex));
 }
 
 public readonly record struct Il2CppFieldDefinition(int NameIndex, int TypeIndex, uint Token)
@@ -198,8 +223,10 @@ public readonly record struct Il2CppFieldDefinition(int NameIndex, int TypeIndex
         return new(name, type, v.HasTokens ? r.ReadUInt32() : 0u);
     }
 
-    public static Il2CppFieldDefinition ReadCompact(ref SpanReader r, in SerializedIndexSizes s) =>
-        new(r.ReadInt32(), SerializedIndexSizes.ReadIndex(ref r, s.TypeIndex), r.ReadUInt32());
+    public static Il2CppFieldDefinition ReadCompact(ref SpanReader r, MetadataVersion v, in SerializedIndexSizes s) =>
+        new(r.ReadInt32(),
+            SerializedIndexSizes.ReadIndex(ref r, s.TypeIndex),
+            v.HasV112CompactMetadata ? 0u : r.ReadUInt32());
 }
 
 /// <summary>Used for both field and parameter default values (identical layout).</summary>
@@ -247,7 +274,8 @@ public readonly record struct Il2CppPropertyDefinition(int NameIndex, int Get, i
     {
         var name = r.ReadInt32();
         var mSize = v.HasCompactMethodIndex ? s.MethodIndex : 4;
-        return new(name, SerializedIndexSizes.ReadIndex(ref r, mSize), SerializedIndexSizes.ReadIndex(ref r, mSize), r.ReadUInt32(), r.ReadUInt32());
+        return new(name, SerializedIndexSizes.ReadIndex(ref r, mSize), SerializedIndexSizes.ReadIndex(ref r, mSize), r.ReadUInt32(),
+            v.HasV112CompactMetadata ? 0u : r.ReadUInt32());
     }
 }
 
@@ -267,7 +295,8 @@ public readonly record struct Il2CppEventDefinition(int NameIndex, int TypeIndex
         var name = r.ReadInt32();
         var type = SerializedIndexSizes.ReadIndex(ref r, s.TypeIndex);
         var mSize = v.HasCompactMethodIndex ? s.MethodIndex : 4;
-        return new(name, type, SerializedIndexSizes.ReadIndex(ref r, mSize), SerializedIndexSizes.ReadIndex(ref r, mSize), SerializedIndexSizes.ReadIndex(ref r, mSize), r.ReadUInt32());
+        return new(name, type, SerializedIndexSizes.ReadIndex(ref r, mSize), SerializedIndexSizes.ReadIndex(ref r, mSize), SerializedIndexSizes.ReadIndex(ref r, mSize),
+            v.HasV112CompactMetadata ? 0u : r.ReadUInt32());
     }
 }
 
@@ -297,7 +326,8 @@ public readonly record struct Il2CppGenericParameter(int OwnerIndex, int NameInd
 
 public readonly record struct Il2CppImageDefinition(
     int NameIndex, int AssemblyIndex, int TypeStart, uint TypeCount, int ExportedTypeStart, uint ExportedTypeCount,
-    int EntryPointIndex, uint Token, int CustomAttributeStart, uint CustomAttributeCount)
+    int EntryPointIndex, uint Token, int CustomAttributeStart, uint CustomAttributeCount,
+    int FieldStart = 0, int PropertyStart = 0, int EventStart = 0, int MethodStart = 0)
     : IMetadataRecord<Il2CppImageDefinition>
 {
     public static int SizeOf(MetadataVersion v) => 20
@@ -334,7 +364,16 @@ public readonly record struct Il2CppImageDefinition(
             SerializedIndexSizes.ReadIndex(ref r, s.TypeDefinitionIndex); // staticConstructorStart
             r.ReadUInt32(); // staticConstructorCount
         }
-        return new(name, asm, typeStart, typeCount, expStart, expCount, entry, tok, caStart, caCount);
+        int fieldStart = 0, propStart = 0, eventStart = 0, methodStart = 0;
+        if (v.HasV112CompactMetadata)
+        {
+            fieldStart = r.ReadInt32();
+            propStart = r.ReadInt32();
+            eventStart = r.ReadInt32();
+            methodStart = SerializedIndexSizes.ReadIndex(ref r, s.MethodIndex);
+        }
+        return new(name, asm, typeStart, typeCount, expStart, expCount, entry, tok, caStart, caCount,
+            fieldStart, propStart, eventStart, methodStart);
     }
 }
 

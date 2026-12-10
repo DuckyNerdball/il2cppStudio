@@ -141,12 +141,29 @@ public sealed class GlobalMetadata : IDisposable
         {
             Events = ReadCompact("events", (ref r) => Il2CppEventDefinition.ReadCompact(ref r, version, sz));
             Properties = ReadCompact("properties", (ref r) => Il2CppPropertyDefinition.ReadCompact(ref r, version, sz));
-            Methods = ReadCompact("methods", (ref r) => Il2CppMethodDefinition.ReadCompact(ref r, sz));
+            int[]? methodSigOffsets = null;
+            if (version.HasV112CompactMetadata)
+            {
+                ReportBlob("methodSigs");
+                var sigOffsets = new int[Math.Max(0, Header["methods"].Count)];
+                var mIdx = 0;
+                Methods = ReadCompact("methods", (ref r) =>
+                {
+                    var m = Il2CppMethodDefinition.ReadCompactV112(ref r, sz, out var sigOff);
+                    sigOffsets[mIdx++] = sigOff;
+                    return m;
+                });
+                methodSigOffsets = sigOffsets;
+            }
+            else
+            {
+                Methods = ReadCompact("methods", (ref r) => Il2CppMethodDefinition.ReadCompact(ref r, sz));
+            }
             ParameterDefaultValues = ReadCompact("parameterDefaultValues", (ref r) => Il2CppDefaultValue.ReadParamCompact(ref r, version, sz));
             FieldDefaultValues = ReadCompact("fieldDefaultValues", (ref r) => Il2CppDefaultValue.ReadFieldCompact(ref r, version, sz));
             FieldMarshaledSizes = ReadCompact("fieldMarshaledSizes", (ref r) => Il2CppFieldMarshaledSize.ReadCompact(ref r, version, sz));
-            Parameters = ReadCompact("parameters", (ref r) => Il2CppParameterDefinition.ReadCompact(ref r, sz));
-            Fields = ReadCompact("fields", (ref r) => Il2CppFieldDefinition.ReadCompact(ref r, sz));
+            var parameters = ReadCompact("parameters", (ref r) => Il2CppParameterDefinition.ReadCompact(ref r, version, sz));
+            Fields = ReadCompact("fields", (ref r) => Il2CppFieldDefinition.ReadCompact(ref r, version, sz));
             GenericParameters = ReadCompact("genericParameters", (ref r) => Il2CppGenericParameter.ReadCompact(ref r, sz));
             GenericParameterConstraints = ReadCompactInts("genericParameterConstraints", sz.TypeIndex);
             GenericContainers = ReadCompact("genericContainers", (ref r) => Il2CppGenericContainer.ReadCompact(ref r, version, sz));
@@ -156,6 +173,7 @@ public sealed class GlobalMetadata : IDisposable
             InterfaceOffsets = ReadCompact("interfaceOffsets", (ref r) => Il2CppInterfaceOffsetPair.ReadCompact(ref r, sz));
             TypeDefinitions = ReadCompact("typeDefinitions", (ref r) => Il2CppTypeDefinition.ReadCompact(ref r, version, sz));
             if (Header.TryGet("typeInlineArrays", out _)) ReportCounted("typeInlineArrays");
+            if (Header.TryGet("typeExplicitSizes", out _)) ReportCounted("typeExplicitSizes");
             Images = ReadCompact("images", (ref r) => Il2CppImageDefinition.ReadCompact(ref r, version, sz));
             Assemblies = ReadTable<Il2CppAssemblyDefinition>("assemblies");
             FieldRefs = ReadCompact("fieldRefs", (ref r) => Il2CppFieldRef.ReadCompact(ref r, version, sz));
@@ -204,6 +222,19 @@ public sealed class GlobalMetadata : IDisposable
                 ReportCounted("rgctxValues");
                 ReportCounted("staticConstructorTypeIndices");
             }
+            if (version.HasV112CompactMetadata && methodSigOffsets is not null)
+            {
+                var gtSec = Header["generatedMethodTypeInfos"];
+                var gtStride = gtSec.Count > 0 ? gtSec.Size / gtSec.Count : 12;
+                var genTypeInfos = ReadCompact("generatedMethodTypeInfos", (ref r) => gtStride == 12
+                    ? (TypeIndex: r.ReadInt32(), GenStart: r.ReadInt32(), GenCount: r.ReadUInt32())
+                    : (TypeIndex: SerializedIndexSizes.ReadIndex(ref r, sz.TypeDefinitionIndex),
+                       GenStart: SerializedIndexSizes.ReadIndex(ref r, sz.MethodIndex),
+                       GenCount: r.ReadUInt32()));
+                var genMethodTokens = ReadTable<Int32Element>("generatedMethodTokens").Select(e => unchecked((uint)e.Value)).ToArray();
+                parameters = ApplyV112PostProcessing(methodSigOffsets, sz, parameters, genTypeInfos, genMethodTokens);
+            }
+            Parameters = parameters;
         }
         else
         {
@@ -378,7 +409,7 @@ public sealed class GlobalMetadata : IDisposable
     {
         switch (raw)
         {
-            case 16 or 19 or 20 or 21 or 22 or 23 or 27 or 29 or 31 or 39 or 104 or 105 or 106 or 107 or 108:
+            case 16 or 19 or 20 or 21 or 22 or 23 or 27 or 29 or 31 or 39 or 104 or 105 or 106 or 107 or 108 or 112:
                 return new MetadataVersion(raw);
             case 24:
                 return ResolveV24Minor();
@@ -387,10 +418,10 @@ public sealed class GlobalMetadata : IDisposable
                     $"Metadata v{raw} was never shipped by Unity; the header has likely been altered.");
             case < 16:
                 throw Fail(DiagnosticCodes.MetadataVersionUnsupported,
-                    $"Metadata v{raw} (pre Unity 5.3) is outside the supported range 16-108.");
+                    $"Metadata v{raw} (pre Unity 5.3) is outside the supported range 16-112.");
             default:
                 throw Fail(DiagnosticCodes.MetadataVersionUnsupported,
-                    $"Metadata v{raw} is newer than the supported range 16-108. Add a layout for it before parsing.");
+                    $"Metadata v{raw} is newer than the supported range 16-112. Add a layout for it before parsing.");
         }
     }
 
@@ -399,6 +430,187 @@ public sealed class GlobalMetadata : IDisposable
     /// is 24.2+, and 24.4 when assemblies are 64-byte records. Otherwise 24.1 if any image token read with the
     /// 24.0 (32-byte) image layout is not 1, else 24.0.
     /// </summary>
+    private Il2CppParameterDefinition[] ApplyV112PostProcessing(
+        int[] methodSigOffsets,
+        in SerializedIndexSizes sz,
+        Il2CppParameterDefinition[] parameters,
+        (int TypeIndex, int GenStart, uint GenCount)[] genTypeInfos,
+        uint[] genMethodTokens)
+    {
+        var sigSec = Header["methodSigs"];
+        var sigSpan = sigSec.Offset >= 0 && sigSec.Size >= 0 && sigSec.End <= _file.Length
+            ? _file.Span.Slice(sigSec.Offset, sigSec.Size)
+            : ReadOnlySpan<byte>.Empty;
+
+        List<Il2CppParameterDefinition>? extraParams = null;
+        var baseParamCount = parameters.Length;
+
+        for (var mi = 0; mi < Methods.Length; mi++)
+        {
+            var m = Methods[mi];
+            var sigOff = methodSigOffsets[mi];
+            if ((uint)sigOff >= (uint)sigSpan.Length) continue;
+
+            var r = new SpanReader(sigSpan[sigOff..]);
+            var retType = SerializedIndexSizes.ReadIndex(ref r, sz.TypeIndex);
+            var paramCountRaw = ReadCompressedUInt32(ref r);
+            var paramCount = (ushort)Math.Min(paramCountRaw, ushort.MaxValue);
+            var finalParamStart = m.ParameterStart;
+
+            if (paramCount > 0)
+            {
+                var paramTypes = new int[paramCount];
+                for (var p = 0; p < paramCount; p++)
+                    paramTypes[p] = SerializedIndexSizes.ReadIndex(ref r, sz.TypeIndex);
+
+                var canWriteInPlace = m.ParameterStart >= 0 && (long)m.ParameterStart + paramCount <= baseParamCount;
+                if (canWriteInPlace)
+                {
+                    for (var p = 0; p < paramCount; p++)
+                    {
+                        if (parameters[m.ParameterStart + p].TypeIndex != -1)
+                        {
+                            canWriteInPlace = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (canWriteInPlace)
+                {
+                    for (var p = 0; p < paramCount; p++)
+                    {
+                        var slot = m.ParameterStart + p;
+                        parameters[slot] = parameters[slot] with
+                        {
+                            TypeIndex = paramTypes[p],
+                            Token = 0x08000000u | (uint)(slot + 1),
+                        };
+                    }
+                }
+                else
+                {
+                    extraParams ??= [];
+                    finalParamStart = baseParamCount + extraParams.Count;
+                    for (var p = 0; p < paramCount; p++)
+                        extraParams.Add(new Il2CppParameterDefinition(-1, 0x08000000u, paramTypes[p]));
+                }
+            }
+
+            Methods[mi] = m with
+            {
+                ReturnType = retType,
+                ParameterCount = paramCount,
+                ParameterStart = finalParamStart,
+            };
+        }
+
+        if (extraParams is { Count: > 0 })
+            parameters = [.. parameters, .. extraParams];
+
+        var genByType = new Dictionary<int, (int GenStart, int GenCount)>(genTypeInfos.Length);
+        foreach (var (typeIdx, genStart, genCount) in genTypeInfos)
+        {
+            if ((uint)typeIdx >= (uint)TypeDefinitions.Length) continue;
+            var gc = (int)genCount;
+            genByType[typeIdx] = (genStart, gc);
+            var td = TypeDefinitions[typeIdx];
+            if (td.MethodStart < 0 && td.MethodCount == gc)
+                TypeDefinitions[typeIdx] = td with { MethodStart = genStart };
+        }
+
+        var generatedMethodsStart = Methods.Length - genMethodTokens.Length;
+        foreach (var img in Images)
+        {
+            for (var t = 0; t < img.TypeCount; t++)
+            {
+                var tdIdx = img.TypeStart + t;
+                if ((uint)tdIdx >= (uint)TypeDefinitions.Length) break;
+
+                var td = TypeDefinitions[tdIdx];
+                TypeDefinitions[tdIdx] = td with { Token = 0x02000000u | (uint)(t + 1) };
+
+                if (td.FieldStart >= 0)
+                {
+                    for (var f = 0; f < td.FieldCount; f++)
+                    {
+                        var fi = td.FieldStart + f;
+                        if ((uint)fi >= (uint)Fields.Length) break;
+                        Fields[fi] = Fields[fi] with { Token = 0x04000000u | (uint)(fi - img.FieldStart + 1) };
+                    }
+                }
+
+                if (td.PropertyStart >= 0)
+                {
+                    for (var p = 0; p < td.PropertyCount; p++)
+                    {
+                        var pi = td.PropertyStart + p;
+                        if ((uint)pi >= (uint)Properties.Length) break;
+                        Properties[pi] = Properties[pi] with { Token = 0x17000000u | (uint)(pi - img.PropertyStart + 1) };
+                    }
+                }
+
+                if (td.EventStart >= 0)
+                {
+                    for (var e = 0; e < td.EventCount; e++)
+                    {
+                        var ei = td.EventStart + e;
+                        if ((uint)ei >= (uint)Events.Length) break;
+                        Events[ei] = Events[ei] with { Token = 0x14000000u | (uint)(ei - img.EventStart + 1) };
+                    }
+                }
+
+                if (genByType.TryGetValue(tdIdx, out var gi))
+                {
+                    var nonGenCount = Math.Max(0, td.MethodCount - gi.GenCount);
+                    for (var m = 0; m < nonGenCount; m++)
+                    {
+                        var mi = td.MethodStart + m;
+                        if ((uint)mi >= (uint)Methods.Length) break;
+                        Methods[mi] = Methods[mi] with { Token = 0x06000000u | (uint)(mi - img.MethodStart + 1) };
+                    }
+                    for (var g = 0; g < gi.GenCount; g++)
+                    {
+                        var mi = gi.GenStart + g;
+                        if ((uint)mi >= (uint)Methods.Length) break;
+                        var genIdx = mi - generatedMethodsStart;
+                        var tok = (uint)genIdx < (uint)genMethodTokens.Length
+                            ? genMethodTokens[genIdx]
+                            : (0x06000000u | (uint)(mi - img.MethodStart + 1));
+                        Methods[mi] = Methods[mi] with { Token = tok };
+                    }
+                }
+                else if (td.MethodStart >= 0)
+                {
+                    for (var m = 0; m < td.MethodCount; m++)
+                    {
+                        var mi = td.MethodStart + m;
+                        if ((uint)mi >= (uint)Methods.Length) break;
+                        Methods[mi] = Methods[mi] with { Token = 0x06000000u | (uint)(mi - img.MethodStart + 1) };
+                    }
+                }
+            }
+        }
+
+        return parameters;
+    }
+
+    private static uint ReadCompressedUInt32(ref SpanReader r)
+    {
+        var b = r.ReadByte();
+        if ((b & 0x80) == 0) return b;
+        if ((b & 0xC0) == 0x80) return ((uint)(b & ~0x80) << 8) | r.ReadByte();
+        if ((b & 0xE0) == 0xC0)
+            return ((uint)(b & ~0xC0) << 24) | ((uint)r.ReadByte() << 16) | ((uint)r.ReadByte() << 8) | r.ReadByte();
+        return b switch
+        {
+            0xF0 => r.ReadUInt32(),
+            0xFE => uint.MaxValue - 1,
+            0xFF => uint.MaxValue,
+            _ => b,
+        };
+    }
+
     private MetadataVersion ResolveV24Minor()
     {
         var data = _file.Span;
@@ -464,8 +676,8 @@ public sealed class GlobalMetadata : IDisposable
             Header.TryGet(name, out var s) && s.Count > 0 ? s.Size / s.Count : fallback;
 
         var typeIdx = Header["interfaces"].Count > 0 ? Stride("interfaces", 4)
-            : Header["fields"].Count > 0 ? Stride("fields", 12) - 8
-            : Header["parameters"].Count > 0 ? Stride("parameters", 12) - 8
+            : Header["fields"].Count > 0 ? Stride("fields", version.HasV112CompactMetadata ? 8 : 12) - (version.HasV112CompactMetadata ? 4 : 8)
+            : (!version.HasV112CompactMetadata && Header["parameters"].Count > 0) ? Stride("parameters", 12) - 8
             : Header["genericParameterConstraints"].Count > 0 ? Stride("genericParameterConstraints", 4)
             : 4;
         var tdIdx = SerializedIndexSizes.GetIndexSize(Header["typeDefinitions"].Count);

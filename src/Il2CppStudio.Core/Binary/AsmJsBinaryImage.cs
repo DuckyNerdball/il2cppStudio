@@ -421,6 +421,7 @@ public sealed partial class AsmJsBinaryImage : IBinaryImage
 
         var files = Directory.EnumerateFiles(dir).ToList();
         var isMem = jsOrMemPath.EndsWith(".memgz", StringComparison.OrdinalIgnoreCase)
+            || jsOrMemPath.EndsWith(".membr", StringComparison.OrdinalIgnoreCase)
             || jsOrMemPath.EndsWith(".js.mem", StringComparison.OrdinalIgnoreCase)
             || jsOrMemPath.EndsWith(".mem", StringComparison.OrdinalIgnoreCase)
             || jsOrMemPath.EndsWith(".asm.memory.unityweb", StringComparison.OrdinalIgnoreCase);
@@ -429,9 +430,13 @@ public sealed partial class AsmJsBinaryImage : IBinaryImage
         {
             memPath = jsOrMemPath;
             jsPath = files.FirstOrDefault(f => !IsHelperScript(f) && (
-                f.EndsWith(".jsgz", StringComparison.OrdinalIgnoreCase)
+                f.EndsWith(".asm.jsbr", StringComparison.OrdinalIgnoreCase)
+                || f.EndsWith(".asm.jsgz", StringComparison.OrdinalIgnoreCase)
                 || f.EndsWith(".asm.code.unityweb", StringComparison.OrdinalIgnoreCase)
-                || f.EndsWith(".asm.js", StringComparison.OrdinalIgnoreCase)
+                || f.EndsWith(".asm.js", StringComparison.OrdinalIgnoreCase)))
+                ?? files.FirstOrDefault(f => !IsHelperScript(f) && (
+                f.EndsWith(".jsgz", StringComparison.OrdinalIgnoreCase)
+                || f.EndsWith(".jsbr", StringComparison.OrdinalIgnoreCase)
                 || f.EndsWith(".js", StringComparison.OrdinalIgnoreCase))) ?? "";
         }
         else
@@ -440,6 +445,7 @@ public sealed partial class AsmJsBinaryImage : IBinaryImage
             memPath = files.FirstOrDefault(f =>
                 f.EndsWith(".js.memgz", StringComparison.OrdinalIgnoreCase)
                 || f.EndsWith(".memgz", StringComparison.OrdinalIgnoreCase)
+                || f.EndsWith(".membr", StringComparison.OrdinalIgnoreCase)
                 || f.EndsWith(".asm.memory.unityweb", StringComparison.OrdinalIgnoreCase)
                 || f.EndsWith(".js.mem", StringComparison.OrdinalIgnoreCase)
                 || f.EndsWith(".mem", StringComparison.OrdinalIgnoreCase)) ?? "";
@@ -456,7 +462,7 @@ public sealed partial class AsmJsBinaryImage : IBinaryImage
             using var ms = new MemoryStream(raw);
             Stream stream = raw.Length >= 2 && raw[0] == 0x1F && raw[1] == 0x8B
                 ? new GZipStream(ms, CompressionMode.Decompress)
-                : jsPath.EndsWith(".unityweb", StringComparison.OrdinalIgnoreCase) || jsPath.EndsWith(".br", StringComparison.OrdinalIgnoreCase)
+                : IsBrotliPath(jsPath)
                     ? new BrotliStream(ms, CompressionMode.Decompress)
                     : ms;
             using (stream)
@@ -491,7 +497,7 @@ public sealed partial class AsmJsBinaryImage : IBinaryImage
             gz.CopyTo(outMs);
             return outMs.ToArray();
         }
-        if (path.EndsWith(".br", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".unityweb", StringComparison.OrdinalIgnoreCase))
+        if (IsBrotliPath(path))
         {
             using var ms = new MemoryStream(raw);
             using var br = new BrotliStream(ms, CompressionMode.Decompress);
@@ -501,6 +507,12 @@ public sealed partial class AsmJsBinaryImage : IBinaryImage
         }
         return raw;
     }
+
+    private static bool IsBrotliPath(string path) =>
+        path.EndsWith(".br", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".jsbr", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".membr", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".unityweb", StringComparison.OrdinalIgnoreCase);
 
     [GeneratedRegex(@"STATIC_BASE\s*=\s*(\d+)", RegexOptions.CultureInvariant)]
     private static partial Regex StaticBaseRegex();

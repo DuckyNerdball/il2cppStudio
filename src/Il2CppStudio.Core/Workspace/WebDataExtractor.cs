@@ -32,14 +32,19 @@ public static partial class WebDataExtractor
         || path.EndsWith(".data.br", StringComparison.OrdinalIgnoreCase)
         || path.EndsWith(".data.gz", StringComparison.OrdinalIgnoreCase)
         || path.EndsWith(".data.unityweb", StringComparison.OrdinalIgnoreCase)
-        || path.EndsWith(".datagz", StringComparison.OrdinalIgnoreCase);
+        || path.EndsWith(".datagz", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".databr", StringComparison.OrdinalIgnoreCase);
 
     public static bool IsLegacyAsmJsPath(string path) =>
         path.EndsWith(".jsgz", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".jsbr", StringComparison.OrdinalIgnoreCase)
         || path.EndsWith(".js.memgz", StringComparison.OrdinalIgnoreCase)
         || path.EndsWith(".memgz", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".membr", StringComparison.OrdinalIgnoreCase)
         || path.EndsWith(".asm.code.unityweb", StringComparison.OrdinalIgnoreCase)
         || path.EndsWith(".asm.memory.unityweb", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".asm.jsgz", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".asm.jsbr", StringComparison.OrdinalIgnoreCase)
         || path.EndsWith(".asm.js", StringComparison.OrdinalIgnoreCase)
         || path.EndsWith(".js.mem", StringComparison.OrdinalIgnoreCase);
 
@@ -67,14 +72,19 @@ public static partial class WebDataExtractor
         }
 
         var primary = files.FirstOrDefault(f => !IsHelperScript(f) && (
-            f.EndsWith(".jsgz", StringComparison.OrdinalIgnoreCase)
+            f.EndsWith(".asm.jsbr", StringComparison.OrdinalIgnoreCase)
+            || f.EndsWith(".asm.jsgz", StringComparison.OrdinalIgnoreCase)
             || f.EndsWith(".asm.code.unityweb", StringComparison.OrdinalIgnoreCase)
-            || f.EndsWith(".asm.js", StringComparison.OrdinalIgnoreCase)));
+            || f.EndsWith(".asm.js", StringComparison.OrdinalIgnoreCase)))
+            ?? files.FirstOrDefault(f => !IsHelperScript(f) && (
+            f.EndsWith(".jsgz", StringComparison.OrdinalIgnoreCase)
+            || f.EndsWith(".jsbr", StringComparison.OrdinalIgnoreCase)));
         if (primary is not null) return primary;
 
         var memInit = files.FirstOrDefault(f =>
             f.EndsWith(".js.memgz", StringComparison.OrdinalIgnoreCase)
             || f.EndsWith(".memgz", StringComparison.OrdinalIgnoreCase)
+            || f.EndsWith(".membr", StringComparison.OrdinalIgnoreCase)
             || f.EndsWith(".js.mem", StringComparison.OrdinalIgnoreCase)
             || f.EndsWith(".mem", StringComparison.OrdinalIgnoreCase)
             || f.EndsWith(".asm.memory.unityweb", StringComparison.OrdinalIgnoreCase));
@@ -273,7 +283,7 @@ public static partial class WebDataExtractor
         var raw = BinaryPrimitives.ReadInt32LittleEndian(blob[4..]);
         MetadataVersion version = raw switch
         {
-            16 or 19 or 20 or 21 or 22 or 23 or 27 or 29 or 31 => new(raw),
+            16 or 19 or 20 or 21 or 22 or 23 or 27 or 29 or 31 or 39 or 104 or 105 or 106 or 107 or 108 or 112 => new(raw),
             24 => blob.Length >= 12 && BinaryPrimitives.ReadInt32LittleEndian(blob[8..]) == MetadataHeader.SizeFor(new(24, 2))
                 ? new(24, 2)
                 : new(24, 0),
