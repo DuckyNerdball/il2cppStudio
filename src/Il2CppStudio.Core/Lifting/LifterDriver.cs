@@ -78,9 +78,13 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             };
             var f = stub.Module.CorLibTypeFactory;
 
-            var regs = new RegisterTracker(body, f);
+            var isIteratorMoveNext = IsIteratorMoveNext(method);
+            var regs = new RegisterTracker(body, f) { KeepHomeSlotsEnabled = !isIteratorMoveNext };
             var slots = new StructSlotTable(regs);
-            var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex, hasTypeObjectField: sym.HasTypeObjectField);
+            var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex, hasTypeObjectField: sym.HasTypeObjectField)
+            {
+                RecoverStructMemory = abi == NativeAbi.Win64 && !isIteratorMoveNext,
+            };
             var ops = new OperandReader(regs, slots, mem, sym, f);
             var writer = new OperandWriter(regs, slots, mem);
             var arith = new InstructionTranslators(regs, ops, writer, f, new ScalarIdioms(regs, ops, writer, f, sym.Registration.Reader, mem));
@@ -131,7 +135,6 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var loads = new LoadMaterializer(graph, regs, branch);
             regs.Slots = slots;
             regs.Mem = mem;
-            regs.KeepHomeSlotsEnabled = !IsIteratorMoveNext(method);
             mem.OnFieldStored = (val, fieldExpr) => { regs.ReplaceStructurallyEqual(val, fieldExpr); branch.ReplaceStructurallyEqual(val, fieldExpr); arith.ReplaceLastResult(val, fieldExpr); };
             Func<ulong, Runtime.RuntimeHelperKind>? helperKind = helpers is null ? null : helpers.KindOf;
             var inlineJoinBlocks = ComputeInlineJoinBlocks(graph, helperKind);

@@ -650,6 +650,27 @@ public sealed class MemoryResolver
 
     // ------------------------------------------------------------------ loads
 
+    internal bool RecoverStructMemory { get; init; }
+
+    /// <summary>A pointer-sized struct with one reference at offset zero carries that reference in a register.</summary>
+    internal FieldExpr? SingleReferenceField(Expr value)
+    {
+        if (!RecoverStructMemory || value is not (LocalExpr or FieldExpr or StaticFieldExpr or ArrayElementExpr)
+            || value is not { Kind: ValueKind.Struct, Type: TypeDefOrRefSignature { IsValueType: true } type }
+            || TypeDefOf(type) is not (>= 0 and var typeDef)
+            || _md.TypeDefinitions[typeDef] is not { IsValueType: true, IsEnum: false, GenericContainerIndex: < 0 }
+            || _reg.GetValueTypeSize(typeDef) != _ptr)
+            return null;
+
+        var (fields, needsNaturalLayout) = DeclaredFields(typeDef);
+        if (needsNaturalLayout || fields.Where(f => !f.IsStatic).ToArray() is not [{ Offset: 0 } field]
+            || FieldRef(field, type) is not { } fieldRef)
+            return null;
+
+        var fieldType = FieldType(field, type);
+        return Expr.KindOf(fieldType) == ValueKind.Ref ? new FieldExpr(value, fieldRef, fieldType) : null;
+    }
+
     /// <summary>
     /// Value loaded from [base + index*scale + disp] with the given access size, or null when unrecognized.
     /// </summary>
@@ -1026,6 +1047,14 @@ public sealed class MemoryResolver
             && (!ReferenceEquals(rb, baseExpr) || rd != disp))
             return Store(ctx, rb, null, scale, rd, size, value);
         var il = ctx.IL;
+        if (RecoverStructMemory && baseExpr is AddressExpr { Target: LocalExpr { Kind: ValueKind.Struct } destination }
+            && index is null && disp == 0 && value.Type is { } sourceType
+            && SignatureComparer.Default.Equals(sourceType, destination.Type) && size == ValueSize(destination.Type))
+        {
+            value.Emit(ctx);
+            il.Add(CilOpCodes.Stloc, destination.Local);
+            return true;
+        }
         if (value is StructChunkExpr chunk && baseExpr is AddressExpr dst && TypeDefOf(dst.Target.Type) is var dtd and >= 0)
             return CopyChunk(ctx, chunk, dst.Target, dtd, (int)disp, size);
 

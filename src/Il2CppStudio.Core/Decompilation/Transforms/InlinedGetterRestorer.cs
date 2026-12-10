@@ -187,7 +187,7 @@ public static class InlinedGetterRestorer
         return n.ToLowerInvariant();
     }
 
-    private static bool IsWrite(MemberReferenceExpression e)
+    internal static bool IsWrite(MemberReferenceExpression e)
     {
         if (e.Parent is AssignmentExpression a && a.Left == e) return true;
         if (e.Parent is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement or UnaryOperatorType.AddressOf }) return true;
