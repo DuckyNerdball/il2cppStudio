@@ -9,8 +9,8 @@
     <RootNamespace>Il2CppStudio.Android</RootNamespace>
     <AssemblyName>Il2CppStudio.Android</AssemblyName>
     <ApplicationId>com.il2cppstudio.app</ApplicationId>
-    <ApplicationVersion>20400</ApplicationVersion>
-    <ApplicationDisplayVersion>2.4.0</ApplicationDisplayVersion>
+    <ApplicationVersion>20500</ApplicationVersion>
+    <ApplicationDisplayVersion>2.5.0</ApplicationDisplayVersion>
     <AndroidPackageFormat>apk</AndroidPackageFormat>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>

@@ -62,11 +62,13 @@ Designed to replace juggling 4,000 different unpackers, dumpers, and Python scri
 
 ---
 
-## Recent Highlights on `main` (Since v2.4.0)
+## What's New in v2.5.0
 
 - **Metadata `v112` & Unity 6000.7 / 7000.0 Support:** Added full `v112` 45-section header parsing, compact `methodSigs` & per-image ECMA-335 token reconstruction, Unity 7000 Android APK `lib/<abi>/libil2cpp-global-metadata.dat.so` extraction, and Unity 7000+ `Il2CppClass.vtable` (`0x138`) layout handling.
 - **Unity 5.3 (`v16`) & Legacy WebGL Parity:** Added synthetic ECMA-335 token generation, `v16` RGCTX/32-bit `< v21` offsets, full ARMv7/Thumb-2 & ELF32 x86 PLT/EH/helper lifting, Unity 5.5 Brotli WebGL (`.databr`/`.asm.jsbr`/`.membr`), and legacy Mono BCL directory resolution (`Mono\lib\mono\unity`, `2.0`).
-- **Lifter & C# Decompilation Upgrades:** Added Win64 interface-slot tail-call proving, `Interlocked.CompareExchange<T>` atomic helper recovery, closed `Nullable<T>` / `KeyValuePair<K, V>` / anonymous-type field layouts, P/Invoke `[DllImport]` recovery, publicized reference-assembly pre-warming, `ExportService` thread-pool deadlock fix, and `InlinedCallReconstructor` match budgets.
+- **WebAssembly (`Wasm32`) Modern Unity 6000.5–7000.0 Support (Pass 3):** Extended `WasmDisassembler` (`WasmMnemonic : ushort`), `WasmBinaryImage` (`DataCount`/`Tag` sections), and `WasmLifter` with sign-extension ops (`0xC0`–`0xC4`), reference types (`0xD0`–`0xD6`), legacy Wasm exception handling (`try`/`catch`/`catch_all`/`delegate`/`throw`/`rethrow`), bit/float ops (`rotl`/`rotr`/`clz`/`ctz`/`popcnt`/`copysign`), `0xFC` saturating truncations & bulk-memory (`memory.copy`/`memory.fill`), and `0xFD` `v128` SIMD lifting—cutting Unity `6000.5`–`7000.0` WebGL `Assembly-CSharp` lift failures from `90–98` down to `12–14`.
+- **Win32 (`x86`) Lifter & FairPlay Mach-O Guard (Pass 2):** Added clean-room x86 runtime helper classification (`_ftol2`, `_aullshr`/`_allshr`/`_allshl`, `CastClass`, `CompareExchange`, `_chkstk`/`__alloca_probe`) and SIMD/bit-op lifting (`andps`, `shufps`, `psrldq`, `unpckhpd`, `shrd`/`shld`, `btr`/`bts`, `adc`), plus a FairPlay-encrypted Mach-O (`cryptid != 0`) `IS2001` range guard with clean metadata-only fallback.
+- **Lifter & C# Decompilation Upgrades (PR #2, #3, #4, #6, #7):** Added Win64 interface-slot tail-call proving, `Interlocked.CompareExchange<T>` atomic helper recovery, closed `Nullable<T>` / `KeyValuePair<K, V>` / anonymous-type field layouts, P/Invoke `[DllImport]` recovery, spilled-argument preservation across joins, resolved-member rewrite protection, all-zero reinterpretation folding (`null`/`default(T)`) with named local/binary `Asm` addresses, Win64 single-field pointer-sized struct reference carrier recovery, getter-sugar write-position blocking, publicized reference-assembly pre-warming, `ExportService` thread-pool deadlock fix, and `InlinedCallReconstructor` match budgets.
 - **GUI & Dependency Maintenance:** Updated to **Avalonia `12.2.1`**, refreshed Load File dialogs/filters across all supported targets, and added two-step companion-file pickers when opening standalone binaries or `global-metadata.dat` files.
 
 ## What's New in v2.4.0
@@ -168,7 +170,7 @@ dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r osx-x6
 
 ## Testing & Validation
 
-Il2CppStudio includes an automated **315+ test** unit and cross-platform integration suite (`tests/Il2CppStudio.Tests`) guarding against regressions across Windows (`x64`/`x86`/`arm64`), Linux, Android & Chrome OS (`arm64-v8a`/`armeabi-v7a`/`x86`/`x64`/Split APKs), WebGL (`.wasm`/`asm.js`, Brotli/Gzip/uncompressed), PS4, Switch, iOS/Mach-O, and **Unity `5.3` through `7000.0`** (`v16`–`v112`).
+Il2CppStudio includes an automated suite of **350+ tests** covering unit and cross-platform integration scenarios (`tests/Il2CppStudio.Tests`) guarding against regressions across Windows (`x64`/`x86`/`arm64`), Linux, Android & Chrome OS (`arm64-v8a`/`armeabi-v7a`/`x86`/`x64`/Split APKs), WebGL (`.wasm`/`asm.js`, Brotli/Gzip/uncompressed), PS4, Switch, iOS/Mach-O, and **Unity `5.3` through `7000.0`** (`v16`–`v112`).
 
 ```bash
 dotnet test -c Release

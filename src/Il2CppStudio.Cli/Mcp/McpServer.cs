@@ -113,7 +113,7 @@ public sealed class McpServer : IDisposable
         var ver = typeof(McpServer).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
             ?? typeof(McpServer).Assembly.GetName().Version?.ToString()
-            ?? "2.4.0";
+            ?? "2.5.0";
         var plus = ver.IndexOf('+');
         if (plus > 0) ver = ver[..plus];
 

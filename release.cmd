@@ -5,7 +5,7 @@ pushd "%~dp0"
 set "BUILD_AOT=0"
 if /i "%~1"=="--aot" set "BUILD_AOT=1"
 
-echo === Il2CppStudio Release Build (v2.4.0) ===
+echo === Il2CppStudio Release Build (v2.5.0) ===
 
 if exist "dist" (
     echo Cleaning dist\ ...
