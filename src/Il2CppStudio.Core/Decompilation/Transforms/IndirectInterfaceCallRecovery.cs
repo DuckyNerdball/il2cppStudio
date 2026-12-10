@@ -34,8 +34,6 @@ public static class IndirectInterfaceCallRecovery
             TryRewrite(inv);
     }
 
-    private static readonly bool Debug = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_DEBUG_INDIRECT") == "1";
-
     private static bool IsIndirectCallNative(InvocationExpression inv) =>
         inv.Target is MemberReferenceExpression { MemberName: "CallNative" }
         && inv.Arguments.Count >= 2
@@ -59,10 +57,7 @@ public static class IndirectInterfaceCallRecovery
         var args = inv.Arguments.ToList();
         var receiver = Unwrap(args[1]);
         if (receiver is null || TypeOf(receiver) is not { Kind: TypeKind.Interface } receiverType)
-        {
-            if (Debug) Console.Error.WriteLine($"[iir] skip {inv.Arguments.First()}: receiver type {TypeOf(receiver!)?.FullName ?? "<null>"}");
             return;
-        }
 
         // Drop the trailing dispatch/system-vector arguments the intrinsic carries (`Asm("*(LocalExpr + 0x8)")`,
         // or a literal 0 placeholder); whatever remains is the real argument list.
@@ -81,7 +76,6 @@ public static class IndirectInterfaceCallRecovery
         // dispatch is never recovered - the fit would be vacuous and would bind whatever the type happens to have.
         for (var count = Math.Min(callArgs.Count, 4); count >= 1; count--)
         {
-            if (Debug) Console.Error.WriteLine($"[iir] site {inv.Arguments.First()} recv={receiverType.FullName} count={count}");
             var candidate = FindUnique(receiverType, callArgs, count);
             if (candidate is null) continue;
             if (Build(candidate, receiver, callArgs.GetRange(0, count), expectedReturn) is not { } replacement) continue;
@@ -170,7 +164,6 @@ public static class IndirectInterfaceCallRecovery
                 fit = fit == 0 ? s : Math.Min(fit, s);
             }
             if (fit == 0) continue;
-            if (Debug) Console.Error.WriteLine($"[iir]   candidate {m.Name}/{m.Parameters.Count} fit={fit}");
             if (fit > best) { best = fit; found = m; ties = 1; }
             else if (fit == best) ties++;
         }

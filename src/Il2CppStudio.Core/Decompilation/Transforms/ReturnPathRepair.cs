@@ -24,11 +24,10 @@ public static class ReturnPathRepair
                 added++;
             }
         }
-        // A getter is the only accessor that returns a value; a setter's `void` spelling is not worth trusting.
         foreach (var accessor in AstWalk.Collect<Accessor>(root))
         {
             if (accessor.Body.IsNull || !AstWalk.IsAttachedTo(accessor.Body, root) || !IsGetter(accessor)) continue;
-            if (!IsVoid(accessor.ReturnType) && Needs(accessor.Body))
+            if (Needs(accessor.Body))
             {
                 accessor.Body.Add(ThrowNull());
                 added++;

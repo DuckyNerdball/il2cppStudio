@@ -20,6 +20,8 @@ public interface IUiServices
 {
     Task<string?> PickFolderAsync(string title);
     Task<string?> PickFileAsync(string title);
+    Task<string?> PickBinaryFileAsync(string title);
+    Task<string?> PickMetadataFileAsync(string title);
     Task<string?> PickKeysetFileAsync(string title);
     Task<InstalledAndroidApp?> PickInstalledAppAsync();
     Task<string?> PromptTextAsync(string title, string message, string watermark, bool maskInput = false);

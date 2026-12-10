@@ -29,7 +29,7 @@ public static class AnonymousMethodToLambda
                 // Passing an untyped lambda to a generic method loses the argument its type parameter was inferred
                 // from (`SendPacketCallback<Res>(packet, result => …)` cannot infer `Res`), so a type that is passed
                 // as a call argument keeps its parameter types.
-                if (!PassedAsArgument(method)) copy.Type = null;
+                if (!PassedAsArgument(method)) copy.Type = AstType.Null;
                 lambda.Parameters.Add(copy);
             }
             method.ReplaceWith(lambda);

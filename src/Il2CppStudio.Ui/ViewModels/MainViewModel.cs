@@ -56,8 +56,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _title = "Il2CppStudio";
     [ObservableProperty] private string _modeLabel = "No folder loaded";
     [ObservableProperty] private string _status = OperatingSystem.IsAndroid()
-        ? "Tap File → Load File to open an APK, NSP, PKG, IPA, or game binary..."
-        : "Drop a game file/folder here, or use File → Load File / Load Folder…";
+        ? "Tap File → Load File to open an APK/XAPK/APKS/APKM, iOS IPA/Mach-O, PS4 PKG/PRX, Switch NSP/main, IL2CPP binary, WebGL build, or global-metadata.dat"
+        : "Drop or open a game folder, APK/XAPK/APKS/APKM, IPA/Mach-O, PKG/PRX, NSP/main, GameAssembly.dll/.so, WebGL .wasm/asm.js, or global-metadata.dat";
     [ObservableProperty] private string _searchText = "";
 
     public bool IsAndroid => OperatingSystem.IsAndroid();
@@ -394,7 +394,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private async Task LoadFile()
     {
         if (Ui is null) return;
-        var file = await Ui.PickFileAsync("Select an APK, XAPK, APKS, APKM, iOS IPA/Mach-O, PS4 PKG/PRX, Switch NSP/main, IL2CPP binary, WebGL wasm, or global-metadata.dat");
+        var file = await Ui.PickFileAsync("Load IL2CPP File (APK/XAPK/APKS/APKM, iOS IPA/Mach-O, PS4 PKG/PRX, Switch NSP/main, GameAssembly.dll/.so, WebGL, global-metadata.dat)");
         if (file is null) return;
         await LoadPathAsync(file);
     }
@@ -441,7 +441,33 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (string.IsNullOrWhiteSpace(ps4Passcode)) return;
         }
 
-        await LoadFolderAsync(path, keysetPath, ps4Passcode);
+        string? explicitBinaryPath = null;
+        string? explicitMetadataPath = null;
+        switch (GameFolderLocator.ProbeStandaloneFile(path))
+        {
+            case CompanionFileRequirement.NeedsBinary:
+                explicitBinaryPath = await Ui.PickBinaryFileAsync(
+                    "Select matching IL2CPP binary (GameAssembly.dll, GameAssembly.so, libil2cpp.so, Mach-O, PRX, main, WebGL)");
+                if (string.IsNullOrWhiteSpace(explicitBinaryPath))
+                {
+                    Status = "Load cancelled — matching IL2CPP binary was not selected.";
+                    return;
+                }
+                break;
+            case CompanionFileRequirement.NeedsMetadata:
+                explicitMetadataPath = await Ui.PickMetadataFileAsync(
+                    "Select matching global-metadata.dat");
+                if (string.IsNullOrWhiteSpace(explicitMetadataPath))
+                {
+                    Status = "Load cancelled — matching global-metadata.dat was not selected.";
+                    return;
+                }
+                break;
+        }
+
+        await LoadFolderAsync(path, keysetPath, ps4Passcode,
+            explicitBinaryPath: explicitBinaryPath,
+            explicitMetadataPath: explicitMetadataPath);
     }
 
     public Task LoadFolderAsync(string folder) => LoadFolderAsync(folder, null, null);
@@ -451,7 +477,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         string? switchKeysetPath,
         string? ps4Passcode,
         IReadOnlyList<string>? additionalApkPaths = null,
-        string? nativeLibraryDir = null)
+        string? nativeLibraryDir = null,
+        string? explicitBinaryPath = null,
+        string? explicitMetadataPath = null)
     {
         CancelSearch();
         CancelRender();
@@ -485,6 +513,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 AdditionalApkPaths = additionalApkPaths,
                 NativeLibraryDir = nativeLibraryDir,
                 MetadataXorKey = string.IsNullOrWhiteSpace(MetadataXorKey) ? null : MetadataXorKey,
+                ExplicitBinaryPath = explicitBinaryPath,
+                ExplicitMetadataPath = explicitMetadataPath,
             });
             WorkspaceSetup.Attach(ws);
             _searchIndex = WorkspaceSearchIndex.Build(ws.Model);

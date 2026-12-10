@@ -15,6 +15,13 @@ public sealed record GameFiles(
     string? LegacyAsmJsPath = null,
     [property: JsonIgnore] VirtualArchiveSession? Archive = null);
 
+public enum CompanionFileRequirement
+{
+    None,
+    NeedsBinary,
+    NeedsMetadata,
+}
+
 /// <summary>
 /// Locates the IL2CPP binary, global-metadata.dat and (optionally) the build backup folder from a game
 /// root, a *_Data folder, an APK/XAPK/APKS/APKM archive, an extracted split-APK folder, or a direct file path.
@@ -23,18 +30,57 @@ public static class GameFolderLocator
 {
     private static readonly string[] BinaryNames = ["GameAssembly.dll", "GameAssembly.so", "GameAssembly.dylib", "libil2cpp.so", "Il2CppUserAssemblies.prx"];
 
+    /// <summary>
+    /// Checks whether a standalone file selection needs a companion binary or <c>global-metadata.dat</c> before loading.
+    /// Archives, containers, and standalone executables return <see cref="CompanionFileRequirement.None"/>.
+    /// </summary>
+    public static CompanionFileRequirement ProbeStandaloneFile(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            return CompanionFileRequirement.None;
+
+        var full = Path.GetFullPath(path);
+        if (ApkExtractor.IsApkPath(full) || IpaExtractor.IsIpaPath(full)
+            || Ps4PkgExtractor.IsPkgPath(full) || SwitchNspExtractor.IsNspPath(full)
+            || full.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            || WebDataExtractor.IsDataFilePath(full))
+            return CompanionFileRequirement.None;
+
+        if (IsMetadataFile(full))
+        {
+            var root = FindAncestorGameRoot(Path.GetDirectoryName(full)!);
+            return FindAutoDetectedBinary(root) is not null
+                ? CompanionFileRequirement.None
+                : CompanionFileRequirement.NeedsBinary;
+        }
+
+        if (IsStandaloneBinaryFile(full))
+        {
+            var dir = Path.GetDirectoryName(full)!;
+            var root = (WasmFiles.IsWasmPath(full) || WebDataExtractor.IsLegacyAsmJsPath(full))
+                       && WebDataExtractor.IsWebGlSubdir(Path.GetFileName(dir))
+                ? (Directory.GetParent(dir)?.FullName ?? dir)
+                : FindAncestorGameRoot(dir);
+            return HasMetadataInRoot(root)
+                ? CompanionFileRequirement.None
+                : CompanionFileRequirement.NeedsMetadata;
+        }
+
+        return CompanionFileRequirement.None;
+    }
+
     public static GameFiles Locate(string path, IDiagnosticSink sink) => Locate(path, sink, null);
 
     public static GameFiles Locate(string path, IDiagnosticSink sink, WorkspaceOptions? options) =>
-        LocateCore(path, sink, explicitBinary: null, options);
+        LocateCore(path, sink, explicitBinary: options?.ExplicitBinaryPath, options);
 
     private static GameFiles LocateCore(string path, IDiagnosticSink sink, string? explicitBinary, WorkspaceOptions? options = null)
     {
         path = Path.GetFullPath(path);
 
-        if (explicitBinary is null && File.Exists(path))
+        if (File.Exists(path))
         {
-            if (ApkExtractor.IsApkPath(path))
+            if (explicitBinary is null && ApkExtractor.IsApkPath(path))
             {
                 var archive = ApkExtractor.OpenZeroCopy(path, options?.AdditionalApkPaths, options?.NativeLibraryDir, sink);
                 if (archive is null) return new GameFiles(path, null, null, null, null);
@@ -94,29 +140,50 @@ public static class GameFolderLocator
                     : new GameFiles(path, null, null, null, null);
             }
 
-            var name = Path.GetFileName(path);
-            if (name.Equals("global-metadata.dat", StringComparison.OrdinalIgnoreCase))
-                return new GameFiles(Path.GetDirectoryName(path)!, null, path, null, null);
-
-            if (BinaryNames.Contains(name, StringComparer.OrdinalIgnoreCase)
-                || name.Equals("UnityFramework", StringComparison.OrdinalIgnoreCase)
-                || ConsoleBinaryPluginRegistry.CanOpen(path)
-                || MachOBinaryImage.IsMachO(path))
+            if (IsMetadataFile(path))
             {
-                var root = FindAncestorGameRoot(Path.GetDirectoryName(path)!);
-                return LocateCore(root, sink, explicitBinary: path);
+                var pairedBinary = explicitBinary ?? options?.ExplicitBinaryPath;
+                if (!string.IsNullOrWhiteSpace(pairedBinary))
+                {
+                    var pairedRoot = Directory.Exists(Path.GetDirectoryName(pairedBinary)!)
+                        ? FindAncestorGameRoot(Path.GetDirectoryName(pairedBinary)!)
+                        : Path.GetDirectoryName(path)!;
+                    var pairedData = Directory.Exists(pairedRoot) ? FindDataFolder(pairedRoot, pairedRoot, path) : null;
+                    return new GameFiles(pairedRoot, pairedBinary, path, pairedData, FindBackup(pairedRoot));
+                }
+                var ancestorRoot = FindAncestorGameRoot(Path.GetDirectoryName(path)!);
+                if (FindAutoDetectedBinary(ancestorRoot) is { } autoBinary)
+                    return new GameFiles(ancestorRoot, autoBinary, path, FindDataFolder(ancestorRoot, ancestorRoot, path), FindBackup(ancestorRoot));
+                return new GameFiles(Path.GetDirectoryName(path)!, null, path, null, null);
             }
 
-            if (WasmFiles.IsWasmPath(path) || WebDataExtractor.IsDataFilePath(path) || WebDataExtractor.IsLegacyAsmJsPath(path))
+            if (explicitBinary is null && WebDataExtractor.IsDataFilePath(path))
             {
                 var dir = Path.GetDirectoryName(path)!;
                 var root = WebDataExtractor.IsWebGlSubdir(Path.GetFileName(dir))
                     ? (Directory.GetParent(dir)?.FullName ?? dir)
                     : dir;
-                return LocateCore(root, sink, explicitBinary: WasmFiles.IsWasmPath(path) ? path : null);
+                return LocateCore(root, sink, explicitBinary: null, options);
             }
 
-            if (path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && Path.GetDirectoryName(path) is { } exeDir)
+            if (explicitBinary is null && IsStandaloneBinaryFile(path))
+            {
+                var dir = Path.GetDirectoryName(path)!;
+                var isWeb = WasmFiles.IsWasmPath(path) || WebDataExtractor.IsLegacyAsmJsPath(path);
+                var root = isWeb && WebDataExtractor.IsWebGlSubdir(Path.GetFileName(dir))
+                    ? (Directory.GetParent(dir)?.FullName ?? dir)
+                    : FindAncestorGameRoot(dir);
+                if (options?.ExplicitMetadataPath is { Length: > 0 } pairedMeta)
+                {
+                    var pairedData = Directory.Exists(root) ? FindDataFolder(root, root, pairedMeta) : null;
+                    var resolvedBin = WebDataExtractor.IsLegacyAsmJsPath(path) && !AsmJsBinaryImage.CanLoad(path) ? null : path;
+                    var legacyPath = WebDataExtractor.IsLegacyAsmJsPath(path) ? path : null;
+                    return new GameFiles(root, resolvedBin, pairedMeta, pairedData, FindBackup(root), legacyPath);
+                }
+                return LocateCore(root, sink, explicitBinary: isWeb && !WasmFiles.IsWasmPath(path) ? null : path, options);
+            }
+
+            if (explicitBinary is null && path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && Path.GetDirectoryName(path) is { } exeDir)
                 return LocateCore(exeDir, sink, explicitBinary: null, options);
         }
 
@@ -156,7 +223,11 @@ public static class GameFolderLocator
         }
 
         string? metadata;
-        if (webArchive?.Metadata is not null)
+        if (!string.IsNullOrWhiteSpace(options?.ExplicitMetadataPath))
+        {
+            metadata = options.ExplicitMetadataPath;
+        }
+        else if (webArchive?.Metadata is not null)
         {
             metadata = webArchive.MetadataVirtualPath;
         }
@@ -314,6 +385,67 @@ public static class GameFolderLocator
         return null;
     }
 
+    private static string? FindBackup(string root) =>
+        Directory.Exists(root)
+            ? Directory.EnumerateDirectories(root, "*BackUpThisFolder_ButDontShipItWithYourGame").FirstOrDefault()
+            : null;
+
+    private static bool IsMetadataFile(string path)
+    {
+        var name = Path.GetFileName(path);
+        return name.Equals("global-metadata.dat", StringComparison.OrdinalIgnoreCase)
+            || (name.EndsWith(".dat", StringComparison.OrdinalIgnoreCase)
+                && name.Contains("metadata", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsStandaloneBinaryFile(string path)
+    {
+        var name = Path.GetFileName(path);
+        return BinaryNames.Contains(name, StringComparer.OrdinalIgnoreCase)
+            || name.Equals("UnityFramework", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".so", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".prx", StringComparison.OrdinalIgnoreCase)
+            || ConsoleBinaryPluginRegistry.CanOpen(path)
+            || SafeIsElf(path)
+            || MachOBinaryImage.IsMachO(path)
+            || WasmFiles.IsWasmPath(path)
+            || WebDataExtractor.IsLegacyAsmJsPath(path);
+    }
+
+    private static bool SafeIsElf(string path)
+    {
+        try { return ElfBinaryImage.IsElf(path); }
+        catch { return false; }
+    }
+
+    private static string? FindAutoDetectedBinary(string root)
+    {
+        if (!Directory.Exists(root)) return null;
+        var binary = BinaryNames.Select(n => Path.Combine(root, n)).FirstOrDefault(File.Exists);
+        binary ??= FindMachOBinary(root);
+        binary ??= PreferAbi(Directory.EnumerateFiles(root, "libil2cpp.so", SearchOption.AllDirectories));
+        binary ??= new[] { Path.Combine(root, "main"), Path.Combine(root, "exefs", "main"), Path.Combine(root, "0", "main") }
+            .Concat(Directory.EnumerateFiles(root, "main", SearchOption.AllDirectories))
+            .FirstOrDefault(p => File.Exists(p) && ConsoleBinaryPluginRegistry.CanOpen(p));
+        binary ??= new[] { Path.Combine(root, "Media", "Modules", "Il2CppUserAssemblies.prx"), Path.Combine(root, "Il2CppUserAssemblies.prx") }
+            .Concat(Directory.EnumerateFiles(root, "Il2CppUserAssemblies.prx", SearchOption.AllDirectories))
+            .FirstOrDefault(p => File.Exists(p) && (SafeIsElf(p) || ConsoleBinaryPluginRegistry.CanOpen(p)));
+        binary ??= WasmFiles.Find(root);
+        binary ??= WebDataExtractor.FindLegacyAsmJs(root) is { } asmJs && AsmJsBinaryImage.CanLoad(asmJs) ? asmJs : null;
+        return binary;
+    }
+
+    private static bool HasMetadataInRoot(string root)
+    {
+        if (!Directory.Exists(root)) return false;
+        if (Directory.EnumerateFiles(root, "global-metadata.dat", SearchOption.AllDirectories)
+            .Any(p => !p.Contains("BackUpThisFolder", StringComparison.OrdinalIgnoreCase)))
+            return true;
+        return WebDataExtractor.FindDataFile(root) is not null;
+    }
+
     private static string FindAncestorGameRoot(string dir)
     {
         var cur = dir;
@@ -327,7 +459,8 @@ public static class GameFolderLocator
                 || Directory.Exists(Path.Combine(cur, "Data", "Managed", "Metadata"))
                 || Directory.Exists(Path.Combine(cur, "Contents", "Resources", "Data"))
                 || File.Exists(Path.Combine(cur, "Media", "globalgamemanagers"))
-                || Directory.EnumerateFiles(cur, "global-metadata.dat", SearchOption.AllDirectories).Any())
+                || (i == 0 && Directory.EnumerateFiles(cur, "global-metadata.dat", SearchOption.AllDirectories)
+                    .Any(p => !p.Contains("BackUpThisFolder", StringComparison.OrdinalIgnoreCase))))
                 return cur;
             cur = Directory.GetParent(cur)?.FullName;
         }

@@ -343,15 +343,81 @@ public sealed partial class MainView : UserControl, IUiServices
             AllowMultiple = false,
             FileTypeFilter =
             [
-                new FilePickerFileType("IL2CPP Packages & Binaries")
+                new FilePickerFileType("All Supported IL2CPP Files")
                 {
                     Patterns =
                     [
-                        "*.apk", "*.xapk", "*.apks", "*.apkm", "*.ipa", "*.pkg", "*.prx", "*.nsp", "*.dylib",
-                        "GameAssembly.dll", "GameAssembly.so", "libil2cpp.so", "Il2CppUserAssemblies.prx", "UnityFramework",
+                        "*.apk", "*.xapk", "*.apks", "*.apkm", "*.ipa", "*.pkg", "*.prx", "*.nsp",
+                        "GameAssembly.dll", "GameAssembly.so", "GameAssembly.dylib", "libil2cpp.so",
+                        "Il2CppUserAssemblies.prx", "UnityFramework", "main", "global-metadata.dat",
+                        "*.exe", "*.dll", "*.so", "*.dylib",
                         "*.wasm", "*.wasm.br", "*.wasm.gz", "*.wasm.unityweb", "*.wasm.code", "*.wasm.code.br", "*.wasm.code.gz", "*.wasm.code.unityweb",
-                        "*.data", "*.data.br", "*.data.gz", "*.data.unityweb", "*.datagz", "*.jsgz", "main", "global-metadata.dat"
+                        "*.data", "*.data.br", "*.data.gz", "*.data.unityweb", "*.datagz", "*.js", "*.jsgz"
                     ]
+                },
+                new FilePickerFileType("Mobile & Console Packages (APK, IPA, PKG, NSP)")
+                {
+                    Patterns = ["*.apk", "*.xapk", "*.apks", "*.apkm", "*.ipa", "*.pkg", "*.prx", "*.nsp", "main"]
+                },
+                new FilePickerFileType("Native & WebGL Binaries (DLL, SO, Mach-O, WASM, asm.js)")
+                {
+                    Patterns =
+                    [
+                        "GameAssembly.dll", "GameAssembly.so", "GameAssembly.dylib", "libil2cpp.so",
+                        "Il2CppUserAssemblies.prx", "UnityFramework", "main",
+                        "*.dll", "*.so", "*.dylib", "*.prx",
+                        "*.wasm", "*.wasm.br", "*.wasm.gz", "*.wasm.unityweb", "*.wasm.code", "*.wasm.code.br", "*.wasm.code.gz", "*.wasm.code.unityweb",
+                        "*.data", "*.data.br", "*.data.gz", "*.data.unityweb", "*.datagz", "*.js", "*.jsgz"
+                    ]
+                },
+                new FilePickerFileType("IL2CPP Metadata (global-metadata.dat)")
+                {
+                    Patterns = ["global-metadata.dat", "*.dat"]
+                },
+                FilePickerFileTypes.All
+            ],
+        });
+        return result.Count > 0 ? await MaterializeStorageFileAsync(result[0]) : null;
+    }
+
+    public async Task<string?> PickBinaryFileAsync(string title)
+    {
+        if (HostTopLevel?.StorageProvider is not { } sp) return null;
+        var result = await sp.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = title,
+            AllowMultiple = false,
+            FileTypeFilter =
+            [
+                new FilePickerFileType("IL2CPP Binaries (GameAssembly.dll/.so, libil2cpp.so, Mach-O, PRX, main, WebGL)")
+                {
+                    Patterns =
+                    [
+                        "GameAssembly.dll", "GameAssembly.so", "GameAssembly.dylib", "libil2cpp.so",
+                        "Il2CppUserAssemblies.prx", "UnityFramework", "main",
+                        "*.dll", "*.so", "*.dylib", "*.prx",
+                        "*.wasm", "*.wasm.br", "*.wasm.gz", "*.wasm.unityweb", "*.wasm.code", "*.wasm.code.br", "*.wasm.code.gz", "*.wasm.code.unityweb",
+                        "*.js", "*.jsgz"
+                    ]
+                },
+                FilePickerFileTypes.All
+            ],
+        });
+        return result.Count > 0 ? await MaterializeStorageFileAsync(result[0]) : null;
+    }
+
+    public async Task<string?> PickMetadataFileAsync(string title)
+    {
+        if (HostTopLevel?.StorageProvider is not { } sp) return null;
+        var result = await sp.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = title,
+            AllowMultiple = false,
+            FileTypeFilter =
+            [
+                new FilePickerFileType("IL2CPP Metadata (global-metadata.dat)")
+                {
+                    Patterns = ["global-metadata.dat", "*.dat"]
                 },
                 FilePickerFileTypes.All
             ],

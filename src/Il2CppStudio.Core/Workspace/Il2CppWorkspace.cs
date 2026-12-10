@@ -35,6 +35,12 @@ public sealed record WorkspaceOptions
 
     /// <summary>Optional hex XOR key (e.g. "5A" or "DEADBEEF") for decrypting obfuscated global-metadata.dat.</summary>
     public string? MetadataXorKey { get; init; }
+
+    /// <summary>Optional explicit IL2CPP binary path paired when loading a standalone global-metadata.dat.</summary>
+    public string? ExplicitBinaryPath { get; init; }
+
+    /// <summary>Optional explicit global-metadata.dat path paired when loading a standalone IL2CPP binary.</summary>
+    public string? ExplicitMetadataPath { get; init; }
 }
 
 /// <summary>

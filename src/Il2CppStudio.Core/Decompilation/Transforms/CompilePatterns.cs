@@ -215,7 +215,6 @@ internal static class CompilePatterns
         public static BclNodes Collect(SyntaxTree tree)
         {
             var nodes = new BclNodes();
-            var HasCustomEvents = false;
             AstWalk.ForEachNode(tree, n =>
             {
                 switch (n)

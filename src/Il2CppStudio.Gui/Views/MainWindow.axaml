@@ -19,7 +19,7 @@
             BorderThickness="2"
             CornerRadius="8"
             Margin="12">
-      <TextBlock Text="Drop a game folder, EXE, APK, XAPK, APKS, APKM, IPA, NSP, PKG, PRX, WASM, Mach-O, or global-metadata.dat to load"
+      <TextBlock Text="Drop a game folder, APK/XAPK/APKS/APKM, IPA/Mach-O, PKG/PRX, NSP/main, GameAssembly.dll/.so, WebGL .wasm/.unityweb/.br/.gz/asm.js, or global-metadata.dat to load"
                  IsHitTestVisible="False"
                  HorizontalAlignment="Center"
                  VerticalAlignment="Center"

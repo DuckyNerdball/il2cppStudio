@@ -79,27 +79,6 @@ public sealed class DecompilerService : IDisposable
     /// <summary>Cross-type private accesses of the current stub image (recomputed when lifting rebuilds the image).</summary>
     private HashSet<uint> CrossTypeTokens(byte[] image) => _crossTypeTokens.GetValue(image, CrossTypeAccessScanner.Scan);
 
-    /// <summary>
-    /// Type system used by AST transforms for metadata lookups. It is built on its own module over the same stub bytes:
-    /// the export decompiles types in parallel through a shared type system, and resolving members through that shared
-    /// instance while other threads decompile corrupts their generic substitutions.
-    /// </summary>
-    private static int _stageSeq;
-
-    /// <summary>TEMPORARY diagnostic: dump the tree after each transform when IL2CPPSTUDIO_DUMP_STAGES is a directory.</summary>
-    private static void DumpStage(ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree, string name)
-    {
-        var dir = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_DUMP_STAGES");
-        if (string.IsNullOrEmpty(dir)) return;
-        var w = new StringWriter();
-        tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });
-        tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(
-            new ICSharpCode.Decompiler.CSharp.OutputVisitor.TextWriterTokenWriter(w), SharedFormattingOptions));
-        Directory.CreateDirectory(dir);
-        var seq = Interlocked.Increment(ref _stageSeq);
-        File.WriteAllText(Path.Combine(dir, $"{seq:D3}-{name}.cs"), w.ToString());
-    }
-
     /// <summary>Compiler-generated nested types (state machines) that other types reference by name.</summary>
     private HashSet<string> CrossTypeNestedTypes(byte[] image) =>
         _crossTypeNestedTypes.GetValue(image, CrossTypeAccessScanner.ScanCrossTypeNestedTypes);
@@ -122,13 +101,12 @@ public sealed class DecompilerService : IDisposable
         {
             Transforms.CallBindingRepair.RestoreByRefValueConversions(tree);
             ApplyCoreAndLoopTransforms(tree, image, in flags, compilation: compilation);
-            DumpStage(tree, "core-loop");
             flags = Transforms.AstWalk.ScanFlags(tree);
         }
         var tHyg = ExportProfiler.Start();
         if (annotate)
         {
-            var             tSub = ExportProfiler.Start();
+            var tSub = ExportProfiler.Start();
             Transforms.InheritedStaticSimplifier.Apply(tree);
             ExportProfiler.RecordHygInheritedStatic(tSub);
 
@@ -152,12 +130,10 @@ public sealed class DecompilerService : IDisposable
                     flags = Transforms.AstWalk.ScanFlags(tree);
                 }
             }
-            DumpStage(tree, "getter-inline");
             ExportProfiler.RecordHygGetter(tSub);
 
             tSub = ExportProfiler.Start();
             Transforms.CompileHygiene.Apply(tree, in flags);
-            DumpStage(tree, "hygiene");
             ExportProfiler.RecordHygCore(tSub);
 
             tSub = ExportProfiler.Start();
@@ -187,14 +163,12 @@ public sealed class DecompilerService : IDisposable
             Transforms.NestedTypeQualification.Apply(tree);
             Transforms.StructLambdaThisCopier.Apply(tree);
             Transforms.NullGuardCleaner.CleanNullComparisonCasts(tree);
-            DumpStage(tree, "fixups");
             ExportProfiler.RecordHygFixups(tSub);
 
             tSub = ExportProfiler.Start();
             Transforms.DefiniteAssignment.Apply(tree, in flags);
             Transforms.StructPropertyStoreHoister.Apply(tree);
             Transforms.LocalDeclarationCleaner.Apply(tree);
-            DumpStage(tree, "defassign");
             ExportProfiler.RecordHygDefAssign(tSub);
 
             tSub = ExportProfiler.Start();
@@ -202,7 +176,6 @@ public sealed class DecompilerService : IDisposable
             Transforms.LocalNameCollisionRepair.Apply(tree);
             Transforms.ReturnPathRepair.Apply(tree);
             Transforms.CompileHygiene.PruneUnusedNativeUsing(tree);
-            DumpStage(tree, "escape");
             ExportProfiler.RecordHygEscape(tSub);
         }
         ExportProfiler.RecordFinishHygiene(tHyg);
@@ -217,17 +190,14 @@ public sealed class DecompilerService : IDisposable
         // these members through the concrete type.
         Transforms.ExplicitInterfaceFlattening.Apply(tree);
         Transforms.NonAssignableStoreDropper.Apply(tree);
-        DumpStage(tree, "late");
         // After the drops above: both work on the statements that survived to the printed form.
         Transforms.LocalNameCollisionRepair.DropParameterShadowingDeclarations(tree);
-        DumpStage(tree, "shadow-drop");
         // Reads can precede the declaration the lift placed at the first store; hoisting is the last word on layout.
         Transforms.LocalHoistRepair.Apply(tree);
         // Inlining a write-once temp is not valid where it read: a by-ref argument handed the literal back (`ref 0f`),
         // so the temp is materialized again on the tree that is about to be printed.
         Transforms.CompileFixups.MaterializeRefArguments(tree);
         Transforms.CompileFixups.DropHiddenStateMachineCalls(tree);
-        DumpStage(tree, "hoist");
         var writer = new StringWriter();
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(
@@ -254,7 +224,7 @@ public sealed class DecompilerService : IDisposable
             if (recordErrorLog)
                 ErrorLog.Add(_stubs.ImageName(image), "CoroutineNotReconstructed", type, null, reason, "State machine class kept as decompiled.");
         }, referencedStateMachines);
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_LITERAL_FOLD") != "1") Transforms.LiteralComparisonFolder.Apply(tree);
+        Transforms.LiteralComparisonFolder.Apply(tree);
         Transforms.EmptyIfRemover.Apply(tree);
         Transforms.NullGuardCleaner.Apply(tree);
         Transforms.IdenticalBranchFolder.Apply(tree);

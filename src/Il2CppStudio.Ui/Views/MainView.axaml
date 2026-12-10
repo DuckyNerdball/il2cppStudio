@@ -20,7 +20,10 @@
         <Menu DockPanel.Dock="Top" IsVisible="{Binding IsDesktop}">
           <MenuItem Header="_File">
             <MenuItem Header="_Load Folder…" Command="{Binding LoadFolderCommand}" InputGesture="Ctrl+O" />
-            <MenuItem Header="Load _File…" Command="{Binding LoadFileCommand}" InputGesture="Ctrl+Shift+O" />
+            <MenuItem Header="Load _File…"
+                      Command="{Binding LoadFileCommand}"
+                      InputGesture="Ctrl+Shift+O"
+                      ToolTip.Tip="Open an APK/XAPK/APKS/APKM, iOS IPA/Mach-O, PS4 PKG/PRX, Switch NSP/main, Windows GameAssembly.dll, Linux GameAssembly.so, WebGL .wasm/.unityweb/.br/.gz/asm.js, or global-metadata.dat" />
             <MenuItem Header="_Export All…" Command="{Binding ExportAllCommand}" InputGesture="Ctrl+E" />
             <MenuItem Header="Export IDA / Ghidra _Scripts…" Command="{Binding ExportScriptsCommand}" />
             <Separator />
@@ -53,7 +56,9 @@
               <Button.Flyout>
                 <MenuFlyout Placement="BottomEdgeAlignedLeft">
                   <MenuItem Header="Open Installed App…" Command="{Binding LoadInstalledAppCommand}" />
-                  <MenuItem Header="Load File…" Command="{Binding LoadFileCommand}" />
+                  <MenuItem Header="Load File…"
+                            Command="{Binding LoadFileCommand}"
+                            ToolTip.Tip="Open an APK/XAPK/APKS/APKM, iOS IPA/Mach-O, PS4 PKG/PRX, Switch NSP/main, GameAssembly.dll/.so, WebGL .wasm/.unityweb/.br/.gz/asm.js, or global-metadata.dat" />
                   <MenuItem Header="Load Folder…" Command="{Binding LoadFolderCommand}" />
                   <MenuItem Header="Export All…" Command="{Binding ExportAllCommand}" />
                   <MenuItem Header="Export IDA / Ghidra Scripts…" Command="{Binding ExportScriptsCommand}" />

@@ -383,6 +383,73 @@ public sealed class DiagnosticsAndStabilityTests
         Assert.Contains(vm.Roots, r => r.Assembly?.Name == "Assembly-CSharp");
     }
 
+    [Fact]
+    public async Task CompanionFilePicker_ProbesStandaloneInputsAndCancelsCleanly()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"il2cpp-companion-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var metaOnly = Path.Combine(tmp, "global-metadata.dat");
+            File.WriteAllBytes(metaOnly, [0xAF, 0x1B, 0xB1, 0xFA, 0x1D, 0, 0, 0]);
+            Assert.Equal(CompanionFileRequirement.NeedsBinary, GameFolderLocator.ProbeStandaloneFile(metaOnly));
+
+            var binSub = Path.Combine(tmp, "binonly");
+            Directory.CreateDirectory(binSub);
+            var dllOnly = Path.Combine(binSub, "GameAssembly.dll");
+            File.WriteAllBytes(dllOnly, [0x4D, 0x5A, 0x90, 0x00]);
+            Assert.Equal(CompanionFileRequirement.NeedsMetadata, GameFolderLocator.ProbeStandaloneFile(dllOnly));
+
+            // When both live together in a folder, no second prompt is needed.
+            var pairedDir = Path.Combine(tmp, "paired");
+            Directory.CreateDirectory(pairedDir);
+            var pairedDll = Path.Combine(pairedDir, "GameAssembly.dll");
+            var pairedMeta = Path.Combine(pairedDir, "global-metadata.dat");
+            File.WriteAllBytes(pairedDll, [0x4D, 0x5A, 0x90, 0x00]);
+            File.WriteAllBytes(pairedMeta, [0xAF, 0x1B, 0xB1, 0xFA, 0x1D, 0, 0, 0]);
+            Assert.Equal(CompanionFileRequirement.None, GameFolderLocator.ProbeStandaloneFile(pairedDll));
+            Assert.Equal(CompanionFileRequirement.None, GameFolderLocator.ProbeStandaloneFile(pairedMeta));
+
+            // Cancelling the companion dialog aborts cleanly without mutating the loaded workspace state.
+            var ui = new TrackingCompanionUiServices();
+            using var vm = new MainViewModel { Ui = ui };
+            await vm.LoadPathAsync(metaOnly);
+            Assert.Equal(1, ui.BinaryPrompts);
+            Assert.Equal(0, ui.MetadataPrompts);
+            Assert.Equal("No folder loaded", vm.ModeLabel);
+            Assert.Contains("cancelled", vm.Status, StringComparison.OrdinalIgnoreCase);
+
+            await vm.LoadPathAsync(dllOnly);
+            Assert.Equal(1, ui.BinaryPrompts);
+            Assert.Equal(1, ui.MetadataPrompts);
+            Assert.Equal("No folder loaded", vm.ModeLabel);
+            Assert.Contains("cancelled", vm.Status, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+        }
+    }
+
+    private sealed class TrackingCompanionUiServices : IUiServices
+    {
+        public int BinaryPrompts { get; private set; }
+        public int MetadataPrompts { get; private set; }
+
+        public Task<string?> PickFolderAsync(string title) => Task.FromResult<string?>(null);
+        public Task<string?> PickFileAsync(string title) => Task.FromResult<string?>(null);
+        public Task<string?> PickBinaryFileAsync(string title) { BinaryPrompts++; return Task.FromResult<string?>(null); }
+        public Task<string?> PickMetadataFileAsync(string title) { MetadataPrompts++; return Task.FromResult<string?>(null); }
+        public Task<string?> PickKeysetFileAsync(string title) => Task.FromResult<string?>(null);
+        public Task<InstalledAndroidApp?> PickInstalledAppAsync() => Task.FromResult<InstalledAndroidApp?>(null);
+        public Task<string?> PromptTextAsync(string title, string message, string watermark, bool maskInput = false) => Task.FromResult<string?>(null);
+        public Task<string?> SaveFileAsync(string title, string suggestedName, string extension) => Task.FromResult<string?>(null);
+        public Task<string?> SaveTextFileAsync(string title, string suggestedName, string extension, string content) => Task.FromResult<string?>(null);
+        public Task SetClipboardAsync(string text) => Task.CompletedTask;
+        public Task ShowBootConfigDialogAsync(BootConfigViewModel vm) => Task.CompletedTask;
+        public void Post(Action action) => action();
+    }
+
     private sealed class AsyncHeadlessUiServices : IUiServices
     {
         private readonly Lock _gate = new();
@@ -390,6 +457,8 @@ public sealed class DiagnosticsAndStabilityTests
 
         public Task<string?> PickFolderAsync(string title) => Task.FromResult<string?>(null);
         public Task<string?> PickFileAsync(string title) => Task.FromResult<string?>(null);
+        public Task<string?> PickBinaryFileAsync(string title) => Task.FromResult<string?>(null);
+        public Task<string?> PickMetadataFileAsync(string title) => Task.FromResult<string?>(null);
         public Task<string?> PickKeysetFileAsync(string title) => Task.FromResult<string?>(null);
         public Task<InstalledAndroidApp?> PickInstalledAppAsync() => Task.FromResult<InstalledAndroidApp?>(null);
         public Task<string?> PromptTextAsync(string title, string message, string watermark, bool maskInput = false) => Task.FromResult<string?>(null);
@@ -423,6 +492,8 @@ public sealed class DiagnosticsAndStabilityTests
     {
         public Task<string?> PickFolderAsync(string title) => Task.FromResult<string?>(null);
         public Task<string?> PickFileAsync(string title) => Task.FromResult<string?>(null);
+        public Task<string?> PickBinaryFileAsync(string title) => Task.FromResult<string?>(null);
+        public Task<string?> PickMetadataFileAsync(string title) => Task.FromResult<string?>(null);
         public Task<string?> PickKeysetFileAsync(string title) => Task.FromResult<string?>(null);
         public Task<InstalledAndroidApp?> PickInstalledAppAsync() => Task.FromResult<InstalledAndroidApp?>(null);
         public Task<string?> PromptTextAsync(string title, string message, string watermark, bool maskInput = false) => Task.FromResult<string?>(null);
