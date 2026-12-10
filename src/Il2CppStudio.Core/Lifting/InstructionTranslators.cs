@@ -223,8 +223,58 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
                 return true;
             }
         }
-        Write(ctx, ins, LastResult = new BinaryExpr(op, left, right, IntKind(ins)));
+        // Fold integer constant arithmetic. Beyond tidiness this is what lets ILSpy expand
+        // `newarr; ldtoken field; RuntimeHelpers.InitializeArray` into a real array initializer: the helper requires the
+        // array length to be a literal, and lifted code routinely computes it as `0 + <n>` from the native sequence.
+        var kind = IntKind(ins);
+        if (FoldInt(op, left, right, kind) is { } folded)
+        {
+            Write(ctx, ins, LastResult = folded);
+            return true;
+        }
+        Write(ctx, ins, LastResult = new BinaryExpr(op, left, right, kind));
         return true;
+    }
+
+    private static ConstExpr? FoldInt(CilOpCode op, Expr left, Expr right, ValueKind kind)
+    {
+        if (left is not ConstExpr lc || right is not ConstExpr rc) return null;
+        if (lc.Kind is not (ValueKind.I4 or ValueKind.I8) || rc.Kind is not (ValueKind.I4 or ValueKind.I8)) return null;
+        if (kind == ValueKind.I4)
+        {
+            var a = unchecked((int)lc.Value);
+            var b = unchecked((int)rc.Value);
+            int? r = op.Code switch
+            {
+                CilCode.Add => unchecked(a + b),
+                CilCode.Sub => unchecked(a - b),
+                CilCode.Mul => unchecked(a * b),
+                CilCode.And => a & b,
+                CilCode.Or => a | b,
+                CilCode.Xor => a ^ b,
+                CilCode.Shl => a << (b & 31),
+                CilCode.Shr => a >> (b & 31),
+                CilCode.Shr_Un => unchecked((int)((uint)a >> (b & 31))),
+                _ => null,
+            };
+            return r is { } value ? new ConstExpr(value, ValueKind.I4) : null;
+        }
+        var x = lc.Value;
+        var y = rc.Value;
+        long? wide = op.Code switch
+        {
+            CilCode.Add => unchecked(x + y),
+            CilCode.Sub => unchecked(x - y),
+            CilCode.Mul => unchecked(x * y),
+            CilCode.And => x & y,
+            CilCode.Or => x | y,
+            CilCode.Xor => x ^ y,
+            CilCode.Shl => x << (int)(y & 63),
+            CilCode.Shr => x >> (int)(y & 63),
+            CilCode.Shr_Un => unchecked((long)((ulong)x >> (int)(y & 63))),
+            _ => null,
+        };
+        return wide is { } w ? new ConstExpr(w, ValueKind.I8) : null;
     }
 
     private bool Float(EmitContext ctx, in Instruction ins, CilOpCode op)

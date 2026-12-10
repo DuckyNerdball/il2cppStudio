@@ -1,0 +1,471 @@
+using System.Text;
+using ICSharpCode.Decompiler.CSharp.OutputVisitor;
+using ICSharpCode.Decompiler.CSharp.Syntax;
+using Il2CppStudio.Core.Decompilation.Coroutines;
+using Il2CppStudio.Core.Decompilation.Transforms;
+
+namespace Il2CppStudio.Tests;
+
+/// <summary>
+/// One shape per test for the expression-level transforms. These rules are cheap to get wrong in a way that is only
+/// visible in a full export (a pass that fires where it should not, or stops firing after an unrelated refactor), so
+/// each one is pinned to the smallest syntax tree that reaches it.
+/// </summary>
+public sealed class TransformTests
+{
+    [Fact]
+    public void NormalizingIteratorReturnsPreservesTheNestedPredicate()
+    {
+        var predicateBody = new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "result", new PrimitiveExpression(1)),
+            new ReturnStatement(new BinaryOperatorExpression(
+                new IdentifierExpression("result"), BinaryOperatorType.InEquality, new PrimitiveExpression(0))),
+        };
+        var body = new BlockStatement
+        {
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Wait"),
+                new AnonymousMethodExpression { Body = predicateBody })),
+        };
+
+        YieldRewriter.NormalizeBoolResultReturn(body);
+
+        Assert.IsType<VariableDeclarationStatement>(predicateBody.Statements.First());
+        Assert.IsType<ReturnStatement>(predicateBody.Statements.Last());
+    }
+
+    [Fact]
+    public void RemovesStoreIntoThis()
+    {
+        var tree = TreeWithBody(
+            new ExpressionStatement(new AssignmentExpression(new ThisReferenceExpression(), new PrimitiveExpression(1))),
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Keep"))));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("this = ", output);
+        Assert.Contains("Keep();", output);
+    }
+
+    [Fact]
+    public void StripsBoxingCastFromAssignment()
+    {
+        var cast = new CastExpression(new PrimitiveType("object"), new IdentifierExpression("value"));
+        var tree = TreeWithBody(new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("target"), cast)));
+
+        CompileFixups.Apply(tree);
+
+        Assert.Contains("target = value;", Render(tree));
+    }
+
+    [Fact]
+    public void KeepsCastWhenItIsNotTheValueBeingStored()
+    {
+        // (object)value passed as an argument is a real boxing conversion; only an assignment of it is redundant.
+        var call = new InvocationExpression(new IdentifierExpression("Take"),
+            new CastExpression(new PrimitiveType("object"), new IdentifierExpression("value")));
+        var tree = TreeWithBody(new ExpressionStatement(call));
+
+        CompileFixups.Apply(tree);
+
+        Assert.Contains("Take((object)value);", Render(tree));
+    }
+
+    [Fact]
+    public void TurnsAddressOfReinterpretCastIntoAsPointer()
+    {
+        var tree = TreeWithBody(new VariableDeclarationStatement(new SimpleType("Vector3"), "copy",
+            new UnaryOperatorExpression(UnaryOperatorType.Dereference,
+                new CastExpression(PointerTo("Vector3"), ReinterpretCall("Vector3", "slot")))));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("AsPointer<Vector3>(slot)", output);
+        Assert.DoesNotContain("(Vector3*)", output);
+    }
+
+    [Fact]
+    public void TurnsStoreThroughReinterpretIntoAsRef()
+    {
+        var store = new AssignmentExpression(
+            new MemberReferenceExpression(ReinterpretCall("Vector3", "slot"), "Length"),
+            new IdentifierExpression("length"));
+        var tree = TreeWithBody(new ExpressionStatement(store));
+
+        CompileFixups.Apply(tree);
+
+        Assert.Contains("AsRef<Vector3>(slot).Length = length;", Render(tree));
+    }
+
+    [Fact]
+    public void MaterializesRefLiteralWhenTheCallIsTheWholeStatement()
+    {
+        var call = new InvocationExpression(new IdentifierExpression("Clock"),
+            new DirectionExpression(FieldDirection.Ref, new PrimitiveExpression(0f)));
+        var tree = TreeWithBody(new ExpressionStatement(call));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("var __ref", output);
+        Assert.Contains("Clock(ref __ref", output);
+    }
+
+    [Fact]
+    public void MaterializesRefLiteralThatIsAConditionItself()
+    {
+        // `if (Clock(ref 0f))` is CS1510 like any other by-ref literal. Only the type is taken from the literal, so
+        // the temporary cannot be mistyped; the earlier rule left this shape alone and it stayed an error (measured:
+        // 87 with the hoist, 88 without).
+        var call = new InvocationExpression(new IdentifierExpression("Clock"),
+            new DirectionExpression(FieldDirection.Ref, new PrimitiveExpression(0f)));
+        var tree = TreeWithBody(new IfElseStatement(call, new BlockStatement()));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("Clock(ref 0f)", output);
+        Assert.Contains("ref ", output);
+    }
+
+    [Fact]
+    public void MarksPointerUserUnsafe()
+    {
+        var tree = TreeWithBody(
+            new VariableDeclarationStatement(PointerTo("int"), "numberPointer"),
+            new ExpressionStatement(new UnaryOperatorExpression(UnaryOperatorType.Dereference,
+                new IdentifierExpression("numberPointer"))));
+
+        CompileHygiene.RefreshUnsafe(tree);
+
+        Assert.Contains("unsafe", Render(tree));
+    }
+
+    [Fact]
+    public void RemovesEmptyIfWithPureCondition()
+    {
+        var tree = TreeWithBody(
+            new IfElseStatement(new IdentifierExpression("flag"), new BlockStatement()),
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Keep"))));
+
+        EmptyIfRemover.Apply(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("if (flag)", output);
+        Assert.Contains("Keep();", output);
+    }
+
+    [Fact]
+    public void DropsLocalDeclarationThatRepeatsAParameter()
+    {
+        // The coroutine reconstruction copies the signature and then also declares every lifted state-machine field,
+        // so a field that mirrors a parameter comes back as a second declaration of that name (CS0136).
+        var tree = TreeWithMethod(new SimpleType("Mode"), [Parameter("Mode", "mode")],
+            new VariableDeclarationStatement(new SimpleType("Mode"), "mode", new DefaultValueExpression(new SimpleType("Mode"))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("mode"), new IdentifierExpression("next"))));
+
+        LocalNameCollisionRepair.DropParameterShadowingDeclarations(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("Mode mode =", output);
+        Assert.Contains("mode = next;", output);
+    }
+
+    [Fact]
+    public void KeepsLocalDeclarationWhoseTypeDiffersFromTheParameter()
+    {
+        var tree = TreeWithMethod(new SimpleType("Mode"), [Parameter("Other", "mode")],
+            new VariableDeclarationStatement(new SimpleType("Mode"), "mode", new DefaultValueExpression(new SimpleType("Mode"))));
+
+        LocalNameCollisionRepair.DropParameterShadowingDeclarations(tree);
+
+        Assert.Contains("Mode mode =", Render(tree));
+    }
+
+    [Fact]
+    public void AddsThrowTailToValueBodyThatCanFallThrough()
+    {
+        var tree = TreeWithMethod(new PrimitiveType("bool"), [],
+            new IfElseStatement(new IdentifierExpression("flag"), new ReturnStatement(new PrimitiveExpression(true))));
+
+        ReturnPathRepair.Apply(tree);
+
+        Assert.Contains("throw null;", Render(tree));
+    }
+
+    [Fact]
+    public void LeavesValueBodyThatAlwaysReturnsAlone()
+    {
+        // Both branches return, so there is no tail to invent and no unreachable statement to add.
+        var tree = TreeWithMethod(new PrimitiveType("bool"), [],
+            new IfElseStatement(new IdentifierExpression("flag"),
+                new ReturnStatement(new PrimitiveExpression(true)),
+                new ReturnStatement(new PrimitiveExpression(false))));
+
+        ReturnPathRepair.Apply(tree);
+
+        Assert.DoesNotContain("throw null;", Render(tree));
+    }
+
+    [Fact]
+    public void LeavesIteratorBodyAlone()
+    {
+        var tree = TreeWithMethod(new SimpleType("IEnumerator"), [],
+            new YieldReturnStatement { Expression = new NullReferenceExpression() });
+
+        ReturnPathRepair.Apply(tree);
+
+        Assert.DoesNotContain("throw null;", Render(tree));
+    }
+
+    [Fact]
+    public void DropsIncrementOfALiteral()
+    {
+        var tree = TreeWithBody(new ExpressionStatement(
+            new UnaryOperatorExpression(UnaryOperatorType.PostDecrement, new PrimitiveExpression(0))));
+
+        NonAssignableStoreDropper.Apply(tree);
+
+        Assert.DoesNotContain("0--", Render(tree));
+    }
+
+    [Fact]
+    public void UnaddressesAddressOfInsideAnIterator()
+    {
+        // An iterator frame lives on the heap, so `&local` cannot compile there (CS9239); the struct's stack address
+        // was only ever a two-register call artifact.
+        var readHighHalf = new CastExpression(new PrimitiveType("int"), new BinaryOperatorExpression(
+            new ParenthesizedExpression(new CastExpression(new PrimitiveType("ulong"),
+                new ParenthesizedExpression(new UnaryOperatorExpression(UnaryOperatorType.AddressOf, new IdentifierExpression("pair"))))),
+            BinaryOperatorType.ShiftRight, new PrimitiveExpression(32)));
+        var tree = TreeWithMethod(new SimpleType("IEnumerator"), [],
+            new YieldReturnStatement { Expression = new NullReferenceExpression() },
+            new VariableDeclarationStatement(new PrimitiveType("int"), "high", readHighHalf));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Reinterpret<ulong>(pair)", output);
+        Assert.DoesNotContain("&pair", output);
+    }
+
+    [Theory]
+    [InlineData("Event2D_Controller/CgEffectParam/Type", "Type", "Event2D_Controller.CgEffectParam.Type")]
+    [InlineData("A.B.MarketList/ListMode", "ListMode", "A.B.MarketList.ListMode")]
+    [InlineData("A.B.ListMode", "ListMode", "ListMode")]
+    [InlineData("System.Type", "Type", "Type")]
+    public void SpellsEnumArgumentThroughItsDeclaringChain(string fullName, string shortName, string expected)
+    {
+        // A nested enum is only reachable through the chain that declares it (CS0426); a top-level one is already
+        // bound by its short name, and respelling it would take it out of the call site's usings.
+        var param = new TemplateParam(0, "kind", fullName, shortName, IsBool: false, IsEnum: true, EnumNames: null);
+
+        Assert.Equal(expected, InlinedCallReconstructor.QualifiedTypeName(param));
+    }
+
+    [Fact]
+    public void WrapsNullSubjectOfIsPatternWithADesignation()
+    {
+        var tree = TreeWithBody(new IfElseStatement(
+            new BinaryOperatorExpression(new NullReferenceExpression(), BinaryOperatorType.IsPattern,
+                new TypeReferenceExpression(new SimpleType("IWindow"))),
+            Keep()));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("(object)null is IWindow", output);
+        Assert.DoesNotContain("if (null is", output);
+    }
+
+    [Fact]
+    public void WrapsNullSubjectOfIsPatternWithoutADesignation()
+    {
+        var tree = TreeWithBody(new IfElseStatement(
+            new BinaryOperatorExpression(new NullReferenceExpression(), BinaryOperatorType.IsPattern,
+                new TypeReferenceExpression(new SimpleType("IWindow"))),
+            Keep()));
+
+        CompileFixups.Apply(tree);
+
+        Assert.Contains("(object)null is IWindow", Render(tree));
+    }
+
+    [Fact]
+    public void LeavesNonNullIsSubjectAlone()
+    {
+        // A real subject has to keep its own type: boxing it would still compile but would no longer be the test
+        // the metadata declared.
+        var tree = TreeWithBody(new IfElseStatement(
+            new BinaryOperatorExpression(new IdentifierExpression("value"), BinaryOperatorType.IsPattern,
+                new TypeReferenceExpression(new SimpleType("IWindow"))),
+            Keep()));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("if (value is IWindow", output);
+        Assert.DoesNotContain("(object)value", output);
+    }
+
+    [Fact]
+    public void LeavesAddressOfOutsideAnIteratorAlone()
+    {
+        // Outside an iterator `&local` is a real address, and the two-register call artifact only loses its
+        // meaning when the frame moves to the heap.
+        var readHighHalf = new CastExpression(new PrimitiveType("int"), new BinaryOperatorExpression(
+            new CastExpression(new PrimitiveType("ulong"),
+                new UnaryOperatorExpression(UnaryOperatorType.AddressOf, new IdentifierExpression("pair"))),
+            BinaryOperatorType.ShiftRight, new PrimitiveExpression(32)));
+        var tree = TreeWithBody(new VariableDeclarationStatement(new PrimitiveType("int"), "high", readHighHalf));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("&pair", output);
+        Assert.DoesNotContain("Reinterpret<ulong>(pair)", output);
+    }
+
+    [Fact]
+    public void UnaddressesAddressOfWidenedThroughLongInsideAnIterator()
+    {
+        var store = new VariableDeclarationStatement(new PrimitiveType("long"), "address",
+            new CastExpression(new PrimitiveType("long"),
+                new UnaryOperatorExpression(UnaryOperatorType.AddressOf, new IdentifierExpression("pair"))));
+        var tree = TreeWithMethod(new SimpleType("IEnumerator"), [],
+            new YieldReturnStatement { Expression = new NullReferenceExpression() }, store);
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Reinterpret<ulong>(pair)", output);
+        Assert.DoesNotContain("&pair", output);
+    }
+
+    private static BlockStatement Keep()
+    {
+        var block = new BlockStatement();
+        block.Statements.Add(new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Keep"))));
+        return block;
+    }
+
+    [Fact]
+    public void MakesMathRoundOverloadUnambiguous()
+    {
+        // Math.Round(0, 2, MidpointRounding.X) is ambiguous between the decimal and double overloads: the native
+        // constant reached the tree as an integer literal.
+        var round = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("Math"), "Round"),
+            new PrimitiveExpression(0), new PrimitiveExpression(2),
+            new MemberReferenceExpression(new IdentifierExpression("MidpointRounding"), "AwayFromZero"));
+        var tree = TreeWithBody(new ExpressionStatement(
+            new AssignmentExpression(new IdentifierExpression("result"), round)));
+
+        CompileFixups.Apply(tree);
+
+        Assert.Contains("Math.Round((double)0, 2, MidpointRounding.AwayFromZero)", Render(tree));
+    }
+
+    [Fact]
+    public void KeepsMathRoundWithTypedArgument()
+    {
+        var round = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("Math"), "Round"),
+            new IdentifierExpression("value"), new PrimitiveExpression(2),
+            new MemberReferenceExpression(new IdentifierExpression("MidpointRounding"), "AwayFromZero"));
+        var tree = TreeWithBody(new ExpressionStatement(
+            new AssignmentExpression(new IdentifierExpression("result"), round)));
+
+        CompileFixups.Apply(tree);
+
+        Assert.Contains("Math.Round(value, 2, MidpointRounding.AwayFromZero)", Render(tree));
+    }
+
+    [Fact]
+    public void DropsCleanupCallThroughHiddenStateMachine()
+    {
+        // The state-machine type is never emitted, so the leftover finally call cannot name its receiver (CS0426).
+        var call = new InvocationExpression(
+            new MemberReferenceExpression(
+                new CastExpression(new MemberType(new SimpleType("Subject"), "_Move_d__12"),
+                    new CastExpression(new PrimitiveType("object"), new ThisReferenceExpression())),
+                "__m__Finally1"));
+        var tree = TreeWithBody(new ExpressionStatement(call),
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Keep"))));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("__m__Finally1", output);
+        Assert.Contains("Keep();", output);
+    }
+
+    [Fact]
+    public void KeepsCleanupCallOnNamedType()
+    {
+        var call = new InvocationExpression(
+            new MemberReferenceExpression(
+                new CastExpression(new MemberType(new SimpleType("Subject"), "Helper"),
+                    new CastExpression(new PrimitiveType("object"), new ThisReferenceExpression())),
+                "__m__Finally1"));
+        var tree = TreeWithBody(new ExpressionStatement(call));
+
+        CompileFixups.Apply(tree);
+
+        Assert.Contains("__m__Finally1", Render(tree));
+    }
+
+    private static SyntaxTree TreeWithMethod(AstType returnType, ParameterDeclaration[] parameters, params Statement[] statements)
+    {
+        var tree = TreeWithBody(statements);
+        var method = tree.Members.OfType<TypeDeclaration>().Single().Members.OfType<MethodDeclaration>().Single();
+        method.ReturnType = returnType;
+        foreach (var parameter in parameters) method.Parameters.Add(parameter);
+        return tree;
+    }
+
+    private static SyntaxTree TreeWithBody(params Statement[] statements)
+    {
+        var body = new BlockStatement();
+        foreach (var statement in statements) body.Statements.Add(statement);
+        var method = new MethodDeclaration
+        {
+            Name = "Target",
+            ReturnType = new PrimitiveType("void"),
+            Modifiers = Modifiers.Static,
+            Body = body,
+        };
+        var type = new TypeDeclaration
+        {
+            Name = "Subject",
+            ClassType = ClassType.Class,
+            Members = { method },
+        };
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+        return tree;
+    }
+
+    private static ParameterDeclaration Parameter(string type, string name) =>
+        new() { Type = new SimpleType(type), Name = name };
+
+    private static ComposedType PointerTo(string element) => new()
+    {
+        BaseType = new SimpleType(element),
+        PointerRank = 1,
+    };
+
+    private static InvocationExpression ReinterpretCall(string typeArgument, string argument) =>
+        new(new MemberReferenceExpression(
+            new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
+            "Reinterpret", new SimpleType(typeArgument)), new IdentifierExpression(argument));
+
+    private static string Render(SyntaxTree tree)
+    {
+        var writer = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(writer, FormattingOptionsFactory.CreateAllman()));
+        return writer.ToString();
+    }
+}

@@ -33,11 +33,12 @@ internal static class CliHost
         }
     }
 
-    public static Il2CppWorkspace Load(string path, DiagnosticCollector sink, bool substituteBcl, string? bclDir = null, string? switchKeysetPath = null, string? ps4Passcode = null, bool useBuildBackup = true, string? metadataXorKey = null)
+    public static Il2CppWorkspace Load(string path, DiagnosticCollector sink, bool substituteBcl, string? bclDir = null, string? switchKeysetPath = null, string? ps4Passcode = null, bool useBuildBackup = true, string? metadataXorKey = null, bool relaxInlinedAccess = false)
     {
         var ws = Il2CppWorkspace.Load(path, sink, new WorkspaceOptions
         {
             SubstituteBcl = substituteBcl,
+            RelaxInlinedAccess = relaxInlinedAccess,
             BclReferenceDirectory = bclDir,
             UseBuildBackup = useBuildBackup,
             SwitchKeysetPath = switchKeysetPath,
@@ -53,7 +54,17 @@ internal static class CliHost
     {
         type = null!;
         methods = [];
+        // The ambiguity message below promises "Name [Image]", so accept it (the same type name can be in several assemblies).
+        string? image = null;
+        if (typeName.EndsWith(']') && typeName.LastIndexOf(" [", StringComparison.Ordinal) is > 0 and var bracket)
+        {
+            image = typeName[(bracket + 2)..^1];
+            typeName = typeName[..bracket];
+        }
         var types = ws.FindTypes(typeName);
+        if (image is not null)
+            types = [.. types.Where(t => string.Equals(System.IO.Path.GetFileNameWithoutExtension(t.ImageName),
+                System.IO.Path.GetFileNameWithoutExtension(image), StringComparison.OrdinalIgnoreCase))];
         if (types.Count == 0)
         {
             var suggestions = ws.Model.Types.Where(t => t.FullName.Contains(typeName, StringComparison.OrdinalIgnoreCase)).Take(10).ToList();

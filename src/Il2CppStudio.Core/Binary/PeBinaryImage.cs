@@ -68,6 +68,14 @@ public sealed class PeBinaryImage : IBinaryImage
             s.Name.ToString(), s.Rva, s.GetVirtualSize(), (long)s.Offset, s.GetPhysicalSize(),
             s.IsMemoryExecute, s.IsMemoryWrite, s.IsMemoryRead))];
 
+        // Sections that reach past the readable bytes make every pointer table read as empty, which surfaces as
+        // "registration not found"; say what is actually wrong instead.
+        var requiredBytes = Sections.Select(s => s.FileOffset + s.RawSize).DefaultIfEmpty(0).Max();
+        if (requiredBytes > _file.Length)
+            _sink.Warn(DiagnosticCategory.Binary, DiagnosticCodes.BinaryTruncated,
+                $"Only {_file.Length:N0} of {requiredBytes:N0} bytes described by the section table are readable; " +
+                "registration tables cannot be located in a truncated image.", new() { File = Path });
+
         Headers = new PeHeaderInfo(
             fh.Machine.ToString(),
             fh.TimeDateStamp,

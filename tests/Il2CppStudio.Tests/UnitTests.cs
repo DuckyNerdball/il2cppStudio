@@ -1,4 +1,9 @@
 using System.Buffers.Binary;
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
+using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
+using AsmResolver.PE.DotNet.Metadata.Tables;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using Il2CppStudio.Core.Accuracy;
@@ -226,6 +231,45 @@ public sealed class UnitTests
         Assert.Equal("__c", IdentifierEscaper.Escape("<>c"));
         Assert.Equal("_0abc", IdentifierEscaper.Escape("0abc"));
         Assert.Equal("Valid_1", IdentifierEscaper.Escape("Valid_1"));
+    }
+
+    [Fact]
+    public void ReferencePublicizer_RemovesHelperTypeFromLiftedReferenceCopy()
+    {
+        var module = new ModuleDefinition("Stub", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var f = module.CorLibTypeFactory;
+        var helperType = new TypeDefinition("Il2CppStudio.Native", "NativeIntrinsics",
+            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.Class | TypeAttributes.BeforeFieldInit,
+            f.Object.Type);
+        var helper = new MethodDefinition("Asm",
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+            MethodSignature.CreateStatic(f.Int64, [f.String]));
+        helper.CilMethodBody = new CilMethodBody();
+        helper.CilMethodBody.Instructions.Add(CilOpCodes.Ldnull);
+        helper.CilMethodBody.Instructions.Add(CilOpCodes.Throw);
+        helperType.Methods.Add(helper);
+        module.TopLevelTypes.Add(helperType);
+
+        var callerType = new TypeDefinition("Game", "Caller", TypeAttributes.Public | TypeAttributes.Class, f.Object.Type);
+        var caller = new MethodDefinition("M",
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+            MethodSignature.CreateStatic(f.Void));
+        caller.CilMethodBody = new CilMethodBody();
+        caller.CilMethodBody.Instructions.Add(CilOpCodes.Ldstr, "x");
+        caller.CilMethodBody.Instructions.Add(CilOpCodes.Call, helper);
+        caller.CilMethodBody.Instructions.Add(CilOpCodes.Pop);
+        caller.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+        callerType.Methods.Add(caller);
+        module.TopLevelTypes.Add(callerType);
+
+        using var ms = new MemoryStream();
+        module.Write(ms);
+
+        // The lifted body calls the helper, so the publicized copy must clear bodies before dropping that type.
+        var publicized = ReferencePublicizer.Publicize(ms.ToArray());
+        var round = ModuleDefinition.FromBytes(publicized);
+        Assert.DoesNotContain(round.GetAllTypes(), t =>
+            t.Namespace == "Il2CppStudio.Native" && t.Name == "NativeIntrinsics");
     }
 
     [Fact]

@@ -41,17 +41,19 @@ public static class InlinedGetterRestorer
 
         foreach (var access in accesses)
         {
-            if (access.Annotation<MemberResolveResult>()?.Member is IField { Accessibility: not Accessibility.Public } field)
+            if (access.Annotation<MemberResolveResult>()?.Member is IField field)
             {
                 var isBacking = field.Name.StartsWith('<') && field.Name.EndsWith(">k__BackingField", StringComparison.Ordinal);
                 var isExternal = curModule is not null && field.DeclaringTypeDefinition?.ParentModule != curModule;
                 var isWrite = IsWrite(access);
+                if (isBacking && isExternal && ReplaceBackingFieldRefStore(access, field)) continue;
+                if (field.Accessibility == Accessibility.Public) continue;
                 if (isWrite)
                 {
                     if (!(isBacking && isExternal && access.Parent is AssignmentExpression a && a.Left == access)) continue;
                     var wKey = Normalize(field.Name);
                     var wProp = field.DeclaringTypeDefinition?.Properties.FirstOrDefault(p =>
-                        p.CanSet && p.IsStatic == field.IsStatic
+                        p.CanSet && p.IsStatic == field.IsStatic && !p.IsExplicitInterfaceImplementation
                         && Normalize(p.Name) == wKey && p.ReturnType.Equals(field.ReturnType));
                     if (wProp is null) continue;
                     access.MemberName = wProp.Name;
@@ -60,8 +62,11 @@ public static class InlinedGetterRestorer
                 }
                 if (SameType(access, field.DeclaringTypeDefinition)) continue;
                 var key = Normalize(field.Name);
+                // An explicit interface implementation is not reachable through the declaring type (`x.Prop` is a
+                // CS1061); its backing field, which is widened by AccessRelaxer, is what the code actually needs.
                 var property = field.DeclaringTypeDefinition?.Properties.FirstOrDefault(p =>
                     p.CanGet && (p.Getter!.Accessibility == Accessibility.Public || (isBacking && isExternal))
+                    && !p.IsExplicitInterfaceImplementation
                     && p.IsStatic == field.IsStatic && Normalize(p.Name) == key && p.ReturnType.Equals(field.ReturnType));
                 if (property is null) continue;
                 access.MemberName = property.Name;
@@ -86,6 +91,7 @@ public static class InlinedGetterRestorer
                     var isStatic = access.Target is TypeReferenceExpression;
                     var matches = targetDef.GetProperties(p =>
                         p.CanGet && p.Getter!.Accessibility == Accessibility.Public && !p.IsIndexer
+                        && !p.IsExplicitInterfaceImplementation
                         && p.IsStatic == isStatic && Normalize(p.Name) == key).ToList();
                     if (matches.Count == 1)
                     {
@@ -146,6 +152,27 @@ public static class InlinedGetterRestorer
             inv.RemoveAnnotations<InvocationResolveResult>();
             mref.RemoveAnnotations<MemberResolveResult>();
         }
+    }
+
+    private static bool ReplaceBackingFieldRefStore(MemberReferenceExpression access, IField field)
+    {
+        if (access.Parent is not DirectionExpression { FieldDirection: FieldDirection.Ref, Parent: VariableInitializer local }
+            || local.Parent is not VariableDeclarationStatement { Parent: BlockStatement block, Variables.Count: 1 } declaration
+            || declaration.NextSibling is not ExpressionStatement
+            {
+                Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression target } store,
+            }
+            || target.Identifier != local.Name
+            || AstWalk.Collect<IdentifierExpression>(block, id => id.Identifier == local.Name).Count != 1)
+            return false;
+        var propertyName = field.Name[1..^16];
+        var property = field.DeclaringTypeDefinition?.Properties.FirstOrDefault(p => p.Name == propertyName
+            && p.IsStatic == field.IsStatic && p.CanSet && p.Setter!.Accessibility == Accessibility.Public
+            && p.ReturnType.Equals(field.ReturnType));
+        if (property is null) return false;
+        store.Left = new MemberReferenceExpression(access.Target.Detach(), property.Name);
+        declaration.Remove();
+        return true;
     }
 
     private static string Normalize(string name)

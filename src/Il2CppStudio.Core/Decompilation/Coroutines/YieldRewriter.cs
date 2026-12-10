@@ -13,7 +13,7 @@ public static class YieldRewriter
     public static bool Rewrite(BlockStatement body, StateMachineInfo info, IReadOnlyDictionary<long, string> labels, ISet<string> parameters)
     {
         InlineSharedReturns(body);
-        foreach (var ret in body.Descendants.OfType<ReturnStatement>().ToList())
+        foreach (var ret in OwnNodes<ReturnStatement>(body).ToList())
         {
             if (ret.Expression is PrimitiveExpression { Value: false }) { ret.ReplaceWith(new YieldBreakStatement()); continue; }
             if (ret.Expression is not PrimitiveExpression { Value: true } || ret.Parent is not BlockStatement block) return false;
@@ -42,14 +42,14 @@ public static class YieldRewriter
             ret.ReplaceWith(new YieldReturnStatement { Expression = yielded });
             block.Statements.InsertAfter(block.Statements.OfType<YieldReturnStatement>().Last(), new GotoStatement(label));
         }
-        foreach (var s in body.Descendants.OfType<ExpressionStatement>().Where(s => StateStore(s) is not null || IsFieldStore(s, StateMachineInfo.StateField, out _)).ToList())
+        foreach (var s in OwnNodes<ExpressionStatement>(body).Where(s => StateStore(s) is not null || IsFieldStore(s, StateMachineInfo.StateField, out _)).ToList())
             s.Remove();
         return RewriteFields(body, info, parameters);
     }
 
     public static void NormalizeBoolResultReturn(BlockStatement body)
     {
-        foreach (var finalRet in body.Descendants.OfType<ReturnStatement>().Where(r => r.Expression is BinaryOperatorExpression { Operator: BinaryOperatorType.InEquality, Right: PrimitiveExpression { Value: 0 } }).ToList())
+        foreach (var finalRet in OwnNodes<ReturnStatement>(body).Where(r => r.Expression is BinaryOperatorExpression { Operator: BinaryOperatorType.InEquality, Right: PrimitiveExpression { Value: 0 } }).ToList())
         {
             var bin = (BinaryOperatorExpression)finalRet.Expression;
             var resId = (bin.Left is CastExpression c ? c.Expression : bin.Left) as IdentifierExpression;
@@ -57,7 +57,7 @@ public static class YieldRewriter
             var name = resId.Identifier;
             if (finalRet.PrevSibling is LabelStatement retLbl)
             {
-                foreach (var g in body.Descendants.OfType<GotoStatement>().Where(g => g.Label == retLbl.Label).ToList())
+                foreach (var g in OwnNodes<GotoStatement>(body).Where(g => g.Label == retLbl.Label).ToList())
                 {
                     if (g.PrevSibling is ExpressionStatement { Expression: AssignmentExpression { Left: IdentifierExpression l1, Right: PrimitiveExpression { Value: int gv } } } s1 && l1.Identifier == name)
                     {
@@ -93,22 +93,22 @@ public static class YieldRewriter
                     }
                 }
             }
-            foreach (var s in body.Descendants.OfType<ExpressionStatement>().Where(s => s.Expression is AssignmentExpression { Left: IdentifierExpression l } && l.Identifier == name).ToList()) s.Remove();
-            foreach (var d in body.Descendants.OfType<VariableDeclarationStatement>().Where(d => d.Variables.Count == 1 && d.Variables.Single().Name == name).ToList()) d.Remove();
+            foreach (var s in OwnNodes<ExpressionStatement>(body).Where(s => s.Expression is AssignmentExpression { Left: IdentifierExpression l } && l.Identifier == name).ToList()) s.Remove();
+            foreach (var d in OwnNodes<VariableDeclarationStatement>(body).Where(d => d.Variables.Count == 1 && d.Variables.Single().Name == name).ToList()) d.Remove();
             finalRet.Remove();
         }
     }
 
     public static void InlineSharedStateReturns(BlockStatement body)
     {
-        foreach (var lbl in body.Descendants.OfType<LabelStatement>().ToList())
+        foreach (var lbl in OwnNodes<LabelStatement>(body).ToList())
         {
             if (lbl.NextSibling is not ExpressionStatement s1
                 || !IsFieldStore(s1, StateMachineInfo.StateField, out var rhs)
                 || rhs is not IdentifierExpression stateVar
                 || s1.NextSibling is not ReturnStatement { Expression: PrimitiveExpression { Value: true } } ret)
                 continue;
-            var gotos = body.Descendants.OfType<GotoStatement>().Where(g => g.Label == lbl.Label).ToList();
+            var gotos = OwnNodes<GotoStatement>(body).Where(g => g.Label == lbl.Label).ToList();
             if (gotos.Count == 0) continue;
             var pairs = new List<(ExpressionStatement Assign, GotoStatement Goto, int StateVal)>(gotos.Count);
             var ok = true;
@@ -146,29 +146,29 @@ public static class YieldRewriter
 
     private static void InlineSharedReturns(BlockStatement body)
     {
-        foreach (var lbl in body.Descendants.OfType<LabelStatement>().ToList())
+        foreach (var lbl in OwnNodes<LabelStatement>(body).ToList())
         {
             if (lbl.NextSibling is not ReturnStatement { Expression: PrimitiveExpression { Value: bool } } ret) continue;
-            var gotos = body.Descendants.OfType<GotoStatement>().Where(g => g.Label == lbl.Label).ToList();
+            var gotos = OwnNodes<GotoStatement>(body).Where(g => g.Label == lbl.Label).ToList();
             if (gotos.Count == 0) continue;
             var fallsIn = DispatchLayout.CanFallThrough(lbl.PrevSibling as Statement);
             foreach (var g in gotos) g.ReplaceWith(ret.Clone());
             lbl.Remove();
             if (!fallsIn) ret.Remove();
         }
-        foreach (var s in body.Descendants.OfType<ExpressionStatement>().Where(s => IsFieldStore(s, StateMachineInfo.CurrentField, out _)).ToList())
+        foreach (var s in OwnNodes<ExpressionStatement>(body).Where(s => IsFieldStore(s, StateMachineInfo.CurrentField, out _)).ToList())
         {
             if (s.NextSibling is not IfElseStatement ifs) continue;
             foreach (var b in new[] { ifs.TrueStatement as BlockStatement, ifs.FalseStatement as BlockStatement })
             {
                 if (b is not null
                     && b.Statements.Count > 0
-                    && b.Descendants.OfType<ReturnStatement>().Any(r => r.Expression is PrimitiveExpression { Value: true })
-                    && !b.Descendants.OfType<ExpressionStatement>().Any(x => IsFieldStore(x, StateMachineInfo.CurrentField, out _)))
+                    && OwnNodes<ReturnStatement>(b).Any(r => r.Expression is PrimitiveExpression { Value: true })
+                    && !OwnNodes<ExpressionStatement>(b).Any(x => IsFieldStore(x, StateMachineInfo.CurrentField, out _)))
                     b.Statements.InsertBefore(b.Statements.First(), s.Clone());
             }
         }
-        foreach (var ret in body.Descendants.OfType<ReturnStatement>().Where(r => r.Expression is PrimitiveExpression { Value: true }).ToList())
+        foreach (var ret in OwnNodes<ReturnStatement>(body).Where(r => r.Expression is PrimitiveExpression { Value: true }).ToList())
         {
             if (ret.PrevSibling is IfElseStatement { FalseStatement.IsNull: false } ifs
                 && DispatchLayout.CanFallThrough(ifs.TrueStatement) && DispatchLayout.CanFallThrough(ifs.FalseStatement)
@@ -180,7 +180,7 @@ public static class YieldRewriter
             }
             else if (ret.PrevSibling is WhileStatement { Condition: PrimitiveExpression { Value: true }, EmbeddedStatement: BlockStatement wb })
             {
-                var breaks = wb.Descendants.OfType<BreakStatement>().Where(b => b.Ancestors.First(a => a is WhileStatement or DoWhileStatement or ForStatement or ForeachStatement or SwitchStatement) == wb.Parent).ToList();
+                var breaks = OwnNodes<BreakStatement>(wb).Where(b => b.Ancestors.First(a => a is WhileStatement or DoWhileStatement or ForStatement or ForeachStatement or SwitchStatement) == wb.Parent).ToList();
                 if (breaks.Count > 0) { foreach (var b in breaks) b.ReplaceWith(ret.Clone()); ret.Remove(); }
             }
         }
@@ -221,4 +221,9 @@ public static class YieldRewriter
     /// <summary>All non-negative states the iterator suspends in.</summary>
     public static IReadOnlyCollection<long> ResumeStates(BlockStatement moveNext) =>
         [.. moveNext.Descendants.OfType<ExpressionStatement>().Select(StateStore).OfType<long>().Distinct()];
+
+    // The delegate bodies are moved with MoveNext, but their labels and returns belong to the delegate.
+    private static IEnumerable<T> OwnNodes<T>(BlockStatement body) where T : AstNode =>
+        body.Descendants.OfType<T>().Where(node => !node.Ancestors.TakeWhile(a => a != body)
+            .Any(a => a is LambdaExpression or AnonymousMethodExpression or LocalFunctionDeclarationStatement));
 }

@@ -48,6 +48,8 @@ public sealed partial class Il2CppRegistration
     public IReadOnlyDictionary<ulong, MetadataUsage> MetadataUsages { get; private set; } = new Dictionary<ulong, MetadataUsage>();
 
     private readonly Dictionary<ulong, int> _typeIndexByVa = [];
+    private readonly Dictionary<ulong, int> _typeDefByTypeVa = [];
+    private readonly Dictionary<ulong, int> _typeDefByTypeData = [];
     private readonly ConcurrentDictionary<ulong, Il2CppTypeRecord> _typeCache = new();
     private readonly Dictionary<(string Module, uint Token), Il2CppRgctxEntry[]> _rgctxByModuleToken = [];
 
@@ -161,6 +163,89 @@ public sealed partial class Il2CppRegistration
     }
 
     public int TypeIndexOfVa(ulong va) => _typeIndexByVa.GetValueOrDefault(va, -1);
+
+    /// <summary>
+    /// Mapped address of the metadata blob when the build stores metadata-table pointers in <c>Il2CppType.data</c>
+    /// instead of table indices (Unity relocates the loaded metadata), or 0 when the blob keeps plain indices.
+    /// </summary>
+    public ulong MetadataVa { get; private set; }
+
+    /// <summary>
+    /// Detects the relocated-metadata layout from the type definitions themselves: each definition's own
+    /// Il2CppType then points at its record, so <c>data - recordOffset - recordSize * index</c> is the same blob
+    /// address for every definition. Plain-index builds yield scattered, implausible values and stay at 0.
+    /// </summary>
+    private void DetectMetadataVa()
+    {
+        if (!_md.Header.TryGet("typeDefinitions", out var section) || _md.TypeDefinitions.Length == 0) return;
+        var recordSize = section.Size / _md.TypeDefinitions.Length;
+        if (recordSize <= 0) return;
+
+        var votes = new Dictionary<ulong, int>();
+        for (var td = 0; td < _md.TypeDefinitions.Length; td++)
+        {
+            var byval = _md.TypeDefinitions[td].ByvalTypeIndex;
+            if ((uint)byval >= (uint)TypeVas.Count) continue;
+            var type = GetTypeAt(TypeVas[byval]);
+            if (type.Type is not (Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType)) continue;
+            var candidate = type.Data - (ulong)section.Offset - (ulong)((long)recordSize * td);
+            if (candidate is < 0x10000 or > 0x0000_7FFF_FFFF_FFFF) continue;
+            votes[candidate] = votes.GetValueOrDefault(candidate) + 1;
+        }
+        if (votes.Count == 0) return;
+        var (best, count) = votes.MaxBy(v => v.Value);
+        if (count >= 64) MetadataVa = best;
+    }
+
+    /// <summary>Table index for a metadata pointer carried in <c>data</c>, or -1 when it is not one.</summary>
+    public int IndexOfMetadataPointer(ulong data, string sectionName, int elementCount)
+    {
+        if (MetadataVa == 0 || elementCount == 0 || data < MetadataVa) return -1;
+        if (!_md.Header.TryGet(sectionName, out var section)) return -1;
+        var size = section.Size / elementCount;
+        if (size <= 0 || data < MetadataVa + (ulong)section.Offset) return -1;
+        var index = (data - MetadataVa - (ulong)section.Offset) / (ulong)size;
+        return index < (ulong)elementCount ? (int)index : -1;
+    }
+
+    /// <summary>The generic parameter index carried by a VAR/MVAR type, or -1 when it cannot be identified.</summary>
+    public int GenericParameterIndexOf(in Il2CppTypeRecord type)
+    {
+        var raw = type.GenericParameterIndex;
+        if ((uint)raw < (uint)_md.GenericParameters.Length) return raw;
+        return IndexOfMetadataPointer(type.Data, "genericParameters", _md.GenericParameters.Length);
+    }
+
+    /// <summary>
+    /// Maps each Il2CppTypeDefinition's own Il2CppType back to the definition, by the type's address and — for
+    /// CLASS/VALUETYPE — by its <c>data</c> word. Builds that relocate the metadata at load time store the
+    /// definition's address in that word instead of its index, so neither form can be assumed.
+    /// </summary>
+    private void IndexTypeDefinitions()
+    {
+        for (var td = 0; td < _md.TypeDefinitions.Length; td++)
+        {
+            var byval = _md.TypeDefinitions[td].ByvalTypeIndex;
+            if ((uint)byval >= (uint)TypeVas.Count) continue;
+            var va = TypeVas[byval];
+            _typeDefByTypeVa[va] = td;
+            var record = GetTypeAt(va);
+            if (record.Type is Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType)
+                _typeDefByTypeData[record.Data] = td;
+        }
+    }
+
+    /// <summary>The Il2CppTypeDefinition index of a CLASS/VALUETYPE type, or -1 when it cannot be identified.</summary>
+    public int TypeDefIndexOf(in Il2CppTypeRecord type)
+    {
+        if (_typeDefByTypeVa.TryGetValue(type.Va, out var td)) return td;
+        if (type.Type is Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType && _typeDefByTypeData.TryGetValue(type.Data, out td))
+            return td;
+        var relocated = IndexOfMetadataPointer(type.Data, "typeDefinitions", _md.TypeDefinitions.Length);
+        if (relocated >= 0) return relocated;
+        var index = type.KlassIndex;
+        return (uint)index < (uint)_md.TypeDefinitions.Length ? index : -1;
+    }
 
     /// <summary>
     /// Il2CppGenericClass. v27+: { Il2CppType* type; context; cached_class }. Pre-v27: the first field is the generic
@@ -357,6 +442,8 @@ public sealed partial class Il2CppRegistration
             _flatTypeInstanceSizes = ReadArray(typeSizeVa, typeSizeCount, 16, s => BitConverter.ToInt32(s));
         }
         for (var i = 0; i < TypeVas.Count; i++) _typeIndexByVa.TryAdd(TypeVas[i], i);
+        DetectMetadataVa();
+        IndexTypeDefinitions();
 
         _sink.Info(DiagnosticCategory.Registration, DiagnosticCodes.RegistrationFound,
             $"MetadataRegistration at RVA 0x{va - Reader.ImageBase:X}: {TypeVas.Count:N0} types, {GenericInstVas.Count:N0} generic insts, " +

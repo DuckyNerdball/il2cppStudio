@@ -27,7 +27,9 @@ internal static class CodeCommands
         var cmd = new Command("load", "Load a game folder, report the workspace and optionally export everything.") { path, exportAll, bcl, bclDir, noIl, exportScripts, only, withRefs, keyset, passcode, noBackup, xorKey };
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
-            using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), pr.GetValue(bclDir), pr.GetValue(keyset), pr.GetValue(passcode), !pr.GetValue(noBackup), pr.GetValue(xorKey));
+            // An export is a compile-only reconstruction: IL inlines private/protected accesses that no faithful
+            // C# declaration can express, so widen exactly those members when a project is generated.
+            using var ws = CliHost.Load(pr.GetValue(path)!, sink, pr.GetValue(bcl), pr.GetValue(bclDir), pr.GetValue(keyset), pr.GetValue(passcode), !pr.GetValue(noBackup), pr.GetValue(xorKey), relaxInlinedAccess: pr.GetValue(exportAll) is not null);
             WorkspaceSetup.Attach(ws);
             var s = ws.Model.Statistics;
             if (!pr.GetValue(json))

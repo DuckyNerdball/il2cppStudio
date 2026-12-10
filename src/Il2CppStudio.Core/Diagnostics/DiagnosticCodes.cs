@@ -39,6 +39,7 @@ public static class DiagnosticCodes
     public const string ApiCompatibilityEstimate = "IS2014";
     public const string StrippingEstimate = "IS2015";
     public const string Il2CppExportsMissing = "IS2016";
+    public const string BinaryTruncated = "IS2017";
 
     // Metadata
     public const string MetadataBadMagic = "IS3000";

@@ -23,7 +23,7 @@ public static class ProjectReferences
         var uniqueDeps = new Dictionary<string, AssemblyModel>(StringComparer.OrdinalIgnoreCase);
         foreach (var asm in assemblies)
         {
-            foreach (var dep in AssemblyClosure.Of(ws.Model, asm))
+            foreach (var dep in DependenciesOf(ws, asm))
                 if (dep.Name != asm.Name)
                     uniqueDeps.TryAdd(dep.Name, dep);
         }
@@ -37,6 +37,7 @@ public static class ProjectReferences
 
         foreach (var dep in uniqueDeps.Values)
         {
+            if (SkipDuplicateUnsafe(dep.Name, sharedBcl)) continue;
             if (BclReferenceProvider.IsBclAssembly(dep.Name) && sharedBcl.Find(dep.Name) is { } pristine)
             {
                 tasks.Add(GetOrCreateBclLazy(pristine, fullRefDir, materialized));
@@ -77,8 +78,9 @@ public static class ProjectReferences
 
         var depEntries = new List<(string? PristineFallback, Lazy<string?> Lazy)>();
         var uncachedStubs = new List<(AssemblyModel Dep, string Target)>();
-        foreach (var dep in AssemblyClosure.Of(ws.Model, asm).Where(d => d.Name != asm.Name))
+        foreach (var dep in DependenciesOf(ws, asm).Where(d => d.Name != asm.Name))
         {
+            if (SkipDuplicateUnsafe(dep.Name, bcl)) continue;
             if (BclReferenceProvider.IsBclAssembly(dep.Name) && bcl.Find(dep.Name) is { } pristine)
             {
                 if (materialized is not null)
@@ -128,6 +130,65 @@ public static class ProjectReferences
                 if (r is not null) paths.Add(r);
         }
         return paths;
+    }
+
+    /// <summary>
+    /// The assemblies a generated project needs: the metadata reference closure plus every assembly scope the emitted
+    /// stub actually names. IL2CPP builds do not always list statically referenced assemblies in the metadata reference
+    /// table (merged plugin images can reference none while their code still calls into UniTask/MessagePack/…), so the
+    /// stub's own assembly references are the authoritative set — missing them leaves the project with CS0246 usings.
+    /// </summary>
+    private static List<AssemblyModel> DependenciesOf(Il2CppWorkspace ws, AssemblyModel asm)
+    {
+        var closure = new List<AssemblyModel>(AssemblyClosure.Of(ws.Model, asm));
+        var known = closure.Select(a => a.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var image = ws.Stubs.FindImage(asm.ImageName);
+        if (image < 0) return closure;
+        byte[]? bytes;
+        try { bytes = ws.Decompiler.GetStubImage(image); }
+        catch (InvalidOperationException) { return closure; }
+        if (bytes is null) return closure;
+
+        Dictionary<string, AssemblyModel> bySimpleName = new(StringComparer.OrdinalIgnoreCase);
+        foreach (var a in ws.Model.Assemblies)
+        {
+            bySimpleName.TryAdd(a.Name, a);
+            bySimpleName.TryAdd(Path.GetFileNameWithoutExtension(a.ImageName), a);
+        }
+        AsmResolver.DotNet.ModuleDefinition module;
+        try { module = AsmResolver.DotNet.ModuleDefinition.FromBytes(bytes); }
+        catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException) { return closure; }
+        foreach (var reference in module.AssemblyReferences)
+        {
+            if (reference.Name?.Value is not { } name) continue;
+            if (!known.Add(name)) continue;
+            if (bySimpleName.TryGetValue(name, out var dep) && dep.Name != asm.Name) closure.Add(dep);
+        }
+        return closure;
+    }
+
+    private static readonly ConcurrentDictionary<string, bool> MscorlibHasUnsafe = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Unity's mscorlib already declares <c>System.Runtime.CompilerServices.Unsafe</c>; referencing the standalone
+    /// assembly as well makes every use ambiguous (CS0433), so only add it when the BCL really lacks the type.
+    /// </summary>
+    private static bool SkipDuplicateUnsafe(string name, BclReferenceProvider bcl)
+    {
+        if (!name.Equals("System.Runtime.CompilerServices.Unsafe", StringComparison.OrdinalIgnoreCase)) return false;
+        if (bcl.Find("mscorlib") is not { } mscorlib) return false;
+        return MscorlibHasUnsafe.GetOrAdd(Path.GetFullPath(mscorlib), static path =>
+        {
+            try
+            {
+                return AsmResolver.DotNet.ModuleDefinition.FromFile(path).GetAllTypes().Any(t =>
+                    t.Namespace == "System.Runtime.CompilerServices" && t.Name == "Unsafe");
+            }
+            catch
+            {
+                return false;
+            }
+        });
     }
 
     private static Lazy<string?> GetOrCreateBclLazy(string pristine, string fullRefDir, ConcurrentDictionary<string, Lazy<string?>> materialized)

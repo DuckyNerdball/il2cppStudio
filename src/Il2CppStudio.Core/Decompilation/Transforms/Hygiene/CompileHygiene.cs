@@ -3,6 +3,8 @@ using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
 
+using Il2CppStudio.Core.Decompilation.Transforms.Hygiene;
+
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
 /// <summary>
@@ -19,6 +21,9 @@ public static class CompileHygiene
 
     internal static void Apply(SyntaxTree tree, in TreeFlags flags)
     {
+        InteropTypeRepair.Apply(tree);
+        PrimaryConstructorMerge.Apply(tree);
+        DuplicateSignatureRemoval.Apply(tree);
         if (flags.HasBodies)
             CleanSelfAssignsAndParentheses(tree);
         MarkUnsafe(tree, flags);
@@ -140,6 +145,7 @@ public static class CompileHygiene
     {
         return AstWalk.HasAny(member, n =>
             n is PointerReferenceExpression || n is ComposedType { PointerRank: > 0 } || n is FixedStatement
+            || n is InvocationExpression { Target: MemberReferenceExpression { MemberName: "AsPointer" } }
             || n is UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference or UnaryOperatorType.AddressOf }
             || (n is Expression e && e.Annotation<ResolveResult>()?.Type.Kind == TypeKind.Pointer)
             || (ptrFields is not null && (n is IdentifierExpression id && ptrFields.Contains(id.Identifier)
@@ -160,6 +166,17 @@ public static class CompileHygiene
             if (Unwrap(u.Expression) is CastExpression { Type: ComposedType { PointerRank: 1 } ct } cast
                 && u.Parent is not DirectionExpression && !(u.Parent is AssignmentExpression a && a.Left == u))
                 u.ReplaceWith(Reinterpret(ct, cast.Expression.Detach()));
+        foreach (var statement in AstWalk.Collect<Statement>(member, s => s is ExpressionStatement or ReturnStatement))
+        {
+            if (statement.Parent is not BlockStatement block || statement.GetParent<UnsafeStatement>() is not null
+                || !UsesPointers(statement, null))
+                continue;
+            // C# allows isolated unsafe blocks in iterators. Keep the pointer operation within the
+            // statement, with any yields and locals referenced by a resume arm in their existing scope.
+            var unsafeBlock = new UnsafeStatement { Body = new BlockStatement() };
+            block.Statements.InsertBefore(statement, unsafeBlock);
+            unsafeBlock.Body.Add(statement.Detach());
+        }
         if (AstWalk.HasAny(member, static n => n is ComposedType { PointerRank: > 0 }))
             member.Modifiers |= Modifiers.Unsafe;   // remaining pointer syntax (writes / out args): report via the compiler, unchanged
     }
@@ -182,7 +199,6 @@ public static class CompileHygiene
         foreach (var u in nsList) nsSet.Add(u.Namespace);
         if (nsSet.Count < 2) return;
 
-        var hasSystem = nsSet.Contains("System");
         var hasVideoClash = nsSet.Contains("UnityEngine.Video") && nsSet.Contains("UnityEngine.Switch");
         var hasIoLinq = nsSet.Contains("System.IO") && nsSet.Contains("System.Linq");
 
@@ -201,7 +217,9 @@ public static class CompileHygiene
                     simpleTypes.Add(st);
                     break;
                 case InvocationExpression inv when toArrayCalls is not null && inv.Arguments.Count == 0
-                    && inv.Target is MemberReferenceExpression { MemberName: "ToArray" } mr2 && !mr2.TypeArguments.Any():
+                    && inv.Target is MemberReferenceExpression { MemberName: "ToArray" } mr2 && !mr2.TypeArguments.Any()
+                    && inv.Annotation<InvocationResolveResult>()?.Member is IMethod
+                        { IsExtensionMethod: true, DeclaringType.FullName: "System.Linq.Enumerable" }:
                     toArrayCalls.Add(inv);
                     break;
             }
@@ -228,8 +246,9 @@ public static class CompileHygiene
 
         foreach (var id in ids)
         {
-            if (hasSystem && KnownClashes.TryGetValue(id.Identifier, out var cns)
-                && nsSet.Contains(cns)
+            if (KnownClashes.TryGetValue(id.Identifier, out var clash)
+                && nsSet.Contains(clash.Namespace) && nsSet.Contains(clash.Other)
+                && clash.Namespace is var cns
                 && (id.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type is not { } it || it.Namespace == cns))
             {
                 id.ReplaceWith(new TypeReferenceExpression(new MemberType(QualifierFor(cns), id.Identifier)));
@@ -265,9 +284,11 @@ public static class CompileHygiene
                 ?? (st.Parent is DefaultValueExpression dve && dve.Type == st ? dve.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type : null)
                 ?? (st.Parent is CastExpression ce && ce.Type == st ? ce.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type : null)
                 ?? (st.Parent is TypeOfExpression toe && toe.Type == st ? toe.Type.Annotation<TypeResolveResult>()?.Type : null);
-            if (hasSystem && KnownClashes.TryGetValue(st.Identifier, out var ns) && (resolved is null || resolved.Namespace == ns) && nsSet.Contains(ns))
+            if (KnownClashes.TryGetValue(st.Identifier, out var clash)
+                && nsSet.Contains(clash.Namespace) && nsSet.Contains(clash.Other)
+                && (resolved is null || resolved.Namespace == clash.Namespace))
             {
-                st.ReplaceWith(new MemberType(QualifierFor(ns), st.Identifier));   // unannotated reference: Unity's type is the one IL2CPP code uses
+                st.ReplaceWith(new MemberType(QualifierFor(clash.Namespace), st.Identifier));
                 continue;
             }
             if (hasVideoClash && st.Identifier == "VideoPlayer")
@@ -300,7 +321,11 @@ public static class CompileHygiene
         }
     }
 
-    private static readonly Dictionary<string, string> KnownClashes = new() { ["Random"] = "UnityEngine" };
+    private static readonly Dictionary<string, (string Namespace, string Other)> KnownClashes = new()
+    {
+        ["Random"] = ("UnityEngine", "System"),
+        ["ThreadPriority"] = ("UnityEngine", "System.Threading"),
+    };
 
     private static AstType QualifierFor(string ns)
     {

@@ -40,11 +40,15 @@ public static class AdjustorThunkMatcher
             var ins = fn.Instructions;
             for (var k = 0; k + 1 < ins.Count && k < 3; k++)
             {
-                var isAdjust = is32
-                    ? (ins[k].Mnemonic == Mnemonic.Add && ins[k].Op0Kind == OpKind.Memory && ins[k].MemoryBase == Register.ESP
-                       && ins[k].MemoryIndex == Register.None && ins[k].MemoryDisplacement32 == 4 && ins[k].GetImmediate(1) == (ulong)objectHeader)
-                    : (ins[k].Mnemonic == Mnemonic.Add && ins[k].Op0Kind == OpKind.Register && ins[k].Op0Register == Register.RCX
-                       && ins[k].GetImmediate(1) == (ulong)objectHeader);
+                // "add <this>, 10h" only; the same shape with a register/memory source is not an unbox adjustment.
+                var sourceIsImmediate = ins[k].Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to16 or OpKind.Immediate8to32
+                    or OpKind.Immediate8to64 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate32to64 or OpKind.Immediate64;
+                var isAdjust = sourceIsImmediate
+                    && (is32
+                        ? (ins[k].Mnemonic == Mnemonic.Add && ins[k].Op0Kind == OpKind.Memory && ins[k].MemoryBase == Register.ESP
+                           && ins[k].MemoryIndex == Register.None && ins[k].MemoryDisplacement32 == 4 && ins[k].GetImmediate(1) == (ulong)objectHeader)
+                        : (ins[k].Mnemonic == Mnemonic.Add && ins[k].Op0Kind == OpKind.Register && ins[k].Op0Register == Register.RCX
+                           && ins[k].GetImmediate(1) == (ulong)objectHeader));
                 if (isAdjust && ins[k + 1].Mnemonic == Mnemonic.Jmp && ins[k + 1].Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                     && wanted.Contains(ins[k + 1].NearBranchTarget))
                 {

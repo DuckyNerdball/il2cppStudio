@@ -12,6 +12,43 @@ namespace Il2CppStudio.Core.Decompilation;
 /// </summary>
 public static class CrossTypeAccessScanner
 {
+    /// <summary>
+    /// Compiler-generated nested types (iterator/async state machines, closure classes) that code in <em>other</em> types
+    /// names directly, keyed <c>DeclaringType/NestedType</c>. Hiding such a state machine behind a reconstructed
+    /// coroutine leaves the qualified reference in the output unresolved.
+    /// </summary>
+    public static HashSet<string> ScanCrossTypeNestedTypes(byte[] image)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        var module = ModuleDefinition.FromBytes(image);
+        foreach (var type in module.GetAllTypes())
+        {
+            foreach (var method in type.Methods)
+            {
+                if (method.CilMethodBody is not { } body) continue;
+                foreach (var ins in body.Instructions)
+                {
+                    var owner = ins.Operand switch
+                    {
+                        MethodDefinition m => m.DeclaringType,
+                        FieldDefinition f => f.DeclaringType,
+                        TypeDefinition t => t,
+                        MethodSpecification { Method: { } ms } => ms.DeclaringType,
+                        MemberReference mr => mr.Parent as TypeDefinition
+                            ?? (mr.Parent is TypeSpecification { Signature: GenericInstanceTypeSignature { GenericType: TypeDefinition g } } ? g : null),
+                        _ => null,
+                    };
+                    if (owner is not TypeDefinition { IsNested: true } nested) continue;
+                    if (nested.DeclaringType is not TypeDefinition declaring) continue;
+                    if (nested.Name?.Value is not { } name || !name.StartsWith('<')) continue;
+                    if (Encloses(declaring, type)) continue;
+                    keys.Add($"{declaring.Name?.Value}/{name}");
+                }
+            }
+        }
+        return keys;
+    }
+
     public static HashSet<uint> Scan(byte[] image)
     {
         var tokens = new HashSet<uint>();
@@ -23,22 +60,24 @@ public static class CrossTypeAccessScanner
                 tokens.Add(n.MetadataToken.ToUInt32());
         }
 
-        void ScanTypeSig(TypeSignature? sig, TypeDefinition? callerType)
+        void ScanTypeSig(TypeSignature? sig, TypeDefinition? callerType, bool inSignature = false)
         {
             switch (sig)
             {
                 case TypeDefOrRefSignature tdor:
-                    if (tdor.Type is TypeDefinition td && td.IsNested && (callerType is null || !Encloses(td.DeclaringType ?? td, callerType)))
+                    // A nested type named by a *visible signature* is part of that signature's accessibility, so it has to
+                    // be at least internal even when the signature sits inside the type that declares it.
+                    if (tdor.Type is TypeDefinition td && td.IsNested && (inSignature || callerType is null || !Encloses(td.DeclaringType ?? td, callerType)))
                         AddNestedOwners(td);
                     break;
                 case GenericInstanceTypeSignature gi:
-                    if (gi.GenericType is TypeDefinition gtd && gtd.IsNested && (callerType is null || !Encloses(gtd.DeclaringType ?? gtd, callerType)))
+                    if (gi.GenericType is TypeDefinition gtd && gtd.IsNested && (inSignature || callerType is null || !Encloses(gtd.DeclaringType ?? gtd, callerType)))
                         AddNestedOwners(gtd);
                     foreach (var ta in gi.TypeArguments)
-                        ScanTypeSig(ta, callerType);
+                        ScanTypeSig(ta, callerType, inSignature);
                     break;
                 case TypeSpecificationSignature ts:
-                    ScanTypeSig(ts.BaseType, callerType);
+                    ScanTypeSig(ts.BaseType, callerType, inSignature);
                     break;
             }
         }
@@ -68,6 +107,12 @@ public static class CrossTypeAccessScanner
                         else if (mr.Signature is MethodSignature msig)
                             operand = parentTd.Methods.FirstOrDefault(m => m.Name == mr.Name && (m.Signature?.ParameterTypes.Count ?? 0) == msig.ParameterTypes.Count);
                     }
+                    else if (mr.Parent is GenericParameter gp && ResolveMemberOnConstraints(gp, mr) is { } constrained)
+                    {
+                        // A lifted generic body reaches the concrete type only through its constraint: the same member is
+                        // the real declaration, so its access has to be judged (and widened) like any other.
+                        operand = constrained;
+                    }
                 }
 
                 if (operand is TypeDefinition or TypeSpecification)
@@ -89,6 +134,12 @@ public static class CrossTypeAccessScanner
                         (m.Attributes & MethodAttributes.MemberAccessMask) is MethodAttributes.Family or MethodAttributes.FamilyAndAssembly),
                     _ => (null, 0u, false, false),
                 };
+                // A public member of a private nested type (closure display classes, state machines) is unusable from
+                // another top-level type, so the nested type itself has to be widened too.
+                if (owner is { IsNested: true }
+                    && (owner.Attributes & TypeAttributes.VisibilityMask) == TypeAttributes.NestedPrivate
+                    && (callerType is null || !Encloses(owner.DeclaringType ?? owner, callerType)))
+                    AddNestedOwners(owner);
                 if (owner is null || (!isPrivate && !isProtected)) continue;
                 if (callerType is not null && Encloses(owner, callerType)) continue;
                 if (isProtected && callerType is not null && InheritsFrom(callerType, owner)) continue;
@@ -112,22 +163,25 @@ public static class CrossTypeAccessScanner
                 {
                     var fVisible = (typeVisible && (field.Attributes & FieldAttributes.FieldAccessMask) != FieldAttributes.Private)
                         || tokens.Contains(field.MetadataToken.ToUInt32());
-                    if (fVisible) ScanTypeSig(field.Signature?.FieldType, type);
+                    if (fVisible) ScanTypeSig(field.Signature?.FieldType, type, inSignature: true);
                 }
                 foreach (var method in type.Methods)
                 {
                     var mVisible = (typeVisible && (method.Attributes & MethodAttributes.MemberAccessMask) != MethodAttributes.Private)
                         || tokens.Contains(method.MetadataToken.ToUInt32());
                     if (!mVisible || method.Signature is not { } sig) continue;
-                    ScanTypeSig(sig.ReturnType, type);
-                    foreach (var p in sig.ParameterTypes) ScanTypeSig(p, type);
+                    ScanTypeSig(sig.ReturnType, type, inSignature: true);
+                    foreach (var p in sig.ParameterTypes) ScanTypeSig(p, type, inSignature: true);
                 }
             }
         }
 
+        // A body inside a compiler-generated type (closure display class, iterator/async machine) is not emitted where
+        // the metadata puts it: the lifter reconstructs it inside the declaring type's tree, and from there a private
+        // member of a sibling type is no longer reachable. Judge those bodies as if they ran in an unrelated type.
         foreach (var type in module.GetAllTypes())
             foreach (var method in type.Methods)
-                ScanMethod(method, type);
+                ScanMethod(method, IsCompilerGenerated(type) ? null : type);
 
         ScanSignatures();
 
@@ -165,6 +219,48 @@ public static class CrossTypeAccessScanner
         }
 
         return tokens;
+    }
+
+    /// <summary>
+    /// Resolves <paramref name="member"/> against the type constraints of a generic parameter. Lifted generic bodies
+    /// reference the instantiated type's members through the parameter, so the declaration is only reachable this way.
+    /// </summary>
+    private static IMetadataMember? ResolveMemberOnConstraints(GenericParameter parameter, MemberReference member)
+    {
+        foreach (var constraint in parameter.Constraints)
+        {
+            var type = constraint.Constraint switch
+            {
+                TypeDefinition td => td,
+                TypeSpecification { Signature: GenericInstanceTypeSignature { GenericType: TypeDefinition gtd } } => gtd,
+                _ => null,
+            };
+            if (type is null) continue;
+            if (member.Signature is FieldSignature)
+            {
+                if (type.Fields.FirstOrDefault(f => f.Name == member.Name) is { } field) return field;
+            }
+            else if (member.Signature is MethodSignature sig)
+            {
+                if (type.Methods.FirstOrDefault(m => m.Name == member.Name
+                        && (m.Signature?.ParameterTypes.Count ?? 0) == sig.ParameterTypes.Count) is { } method)
+                    return method;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>True when the type (or an enclosing type) is a closure/iterator/async artifact rather than a declared class.</summary>
+    private static bool IsCompilerGenerated(TypeDefinition type)
+    {
+        for (var t = type; t is not null; t = t.DeclaringType)
+        {
+            var name = t.Name?.Value;
+            if (name is null) continue;
+            if (name.StartsWith('<') || name.StartsWith("__c", StringComparison.Ordinal)) return true;
+            if (name.StartsWith('_') && name.Contains("d__", StringComparison.Ordinal)) return true;
+        }
+        return false;
     }
 
     private static string? ParseCoroutineMethod(string stateMachineName)

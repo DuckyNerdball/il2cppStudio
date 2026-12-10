@@ -303,7 +303,7 @@ public sealed class CustomAttributeReader
     private int ResolveTypeDef(int typeIndex)
     {
         if (typeIndex < 0) return -1;
-        if (_reg is not null && _reg.TryGetType(typeIndex, out var t)) return t.KlassIndex;
+        if (_reg is not null && _reg.TryGetType(typeIndex, out var t)) return _reg.TypeDefIndexOf(t);
         return _byvalToTypeDef.GetValueOrDefault(typeIndex, -1);
     }
 

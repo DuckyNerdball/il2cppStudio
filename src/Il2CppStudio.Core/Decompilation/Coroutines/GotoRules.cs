@@ -24,7 +24,10 @@ public static class GotoRules
                 segment.Add(s);
                 if (!DispatchLayout.CanFallThrough(s)) break;
             }
-            if (segment.Count == 0 || DispatchLayout.CanFallThrough(segment[^1]) || segment.Any(s => jumps[0].Ancestors.Contains(s))
+            // The jump site itself can fall inside the segment (a self-jump: `A: … goto A`). Moving the segment
+            // would detach the goto from the tree before it is used as the insertion point.
+            if (segment.Count == 0 || DispatchLayout.CanFallThrough(segment[^1])
+                || segment.Any(s => ReferenceEquals(s, jumps[0]) || jumps[0].Ancestors.Contains(s))
                 || DeclaresEscapingLocal(body, segment)) continue;
 
             var site = jumps[0];

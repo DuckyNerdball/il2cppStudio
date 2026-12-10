@@ -37,16 +37,26 @@ public sealed unsafe class MappedFile : MemoryManager<byte>
     public static MappedFile Open(string path)
     {
         var fullPath = System.IO.Path.GetFullPath(path);
-        var info = new FileInfo(fullPath);
-        if (!info.Exists) throw new FileNotFoundException("File not found.", fullPath);
-        if (info.Length > int.MaxValue)
-            throw new IOException($"'{fullPath}' is {info.Length:N0} bytes; files over 2 GiB are not supported by span-based parsing.");
-        if (info.Length == 0) return new MappedFile(fullPath, null, null, 0);
+        if (!File.Exists(fullPath)) throw new FileNotFoundException("File not found.", fullPath);
 
+        // Measure the opened stream, not FileInfo.Length: on Unix the latter reports the size of a symbolic
+        // link itself (a few hundred bytes), so a symlinked GameAssembly.dll was mapped as a truncated image.
         var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var length = fs.Length;
+        if (length > int.MaxValue)
+        {
+            fs.Dispose();
+            throw new IOException($"'{fullPath}' is {length:N0} bytes; files over 2 GiB are not supported by span-based parsing.");
+        }
+        if (length == 0)
+        {
+            fs.Dispose();
+            return new MappedFile(fullPath, null, null, 0);
+        }
+
         var mmf = MemoryMappedFile.CreateFromFile(fs, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
-        var view = mmf.CreateViewAccessor(0, info.Length, MemoryMappedFileAccess.Read);
-        return new MappedFile(fullPath, mmf, view, (int)info.Length);
+        var view = mmf.CreateViewAccessor(0, length, MemoryMappedFileAccess.Read);
+        return new MappedFile(fullPath, mmf, view, (int)length);
     }
 
     public ReadOnlySpan<byte> Span => GetSpan();

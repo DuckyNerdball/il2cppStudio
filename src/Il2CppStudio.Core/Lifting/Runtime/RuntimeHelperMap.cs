@@ -1,3 +1,4 @@
+using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Disassembly;
@@ -44,6 +45,8 @@ public sealed class RuntimeHelperMap
         var arrayLenOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayLengthOffset64 : 0x0C;
         var arrayDataOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayDataOffset64 : 0x10;
         var ifaceCountOff = sym.Registration.Ptr == 8 ? 0x12E : 0xB6;
+        // Il2CppClass::element_class - the same offset MemoryResolver resolves to MarkerKind.ElementClass at lift time.
+        var elementClassOff = sym.Registration.Ptr == 8 ? MemoryResolver.ElementClassOffset64 : (sym.Metadata.Version.Major < 21 ? 0x18 : 0x20);
         var vtableOff = sym.Registration.Ptr == 8
             ? (sym.Metadata.Version.Major >= 108 ? MemoryResolver.VTableOffset64V108 : MemoryResolver.VTableOffset64)
             : (sym.Metadata.Version.Major >= 29 ? 0xC0 : 0xB8);
@@ -54,6 +57,11 @@ public sealed class RuntimeHelperMap
             var impl = RuntimeHelperAnchors.ResolveImplementation(reader, va);
             if (anchors.TryGetValue(impl, out var a) || anchors.TryGetValue(va, out a))
                 map.Add(va, a.Kind, $"thunk chain reaches {a.Api} (impl 0x{impl - reader.ImageBase:X})", s.Sites);
+            else if (s.Sites >= 2 && IsStackProbe(disasm, va))
+                map.Add(va, RuntimeHelperKind.ScopeCleanup, "reads the TEB stack limit (gs:[10]) to probe guard pages before a dynamic stack allocation", s.Sites);
+            else if (s.Sites >= 2 && Ratio(s.RaxUsedAfter, s) < 0.1 && IsArrayStoreCheck(disasm, va, elementClassOff))
+                map.Add(va, RuntimeHelperKind.ArrayStoreCheck,
+                    $"null-checked IsInst of the stored value against [arr->klass+0x{elementClassOff:X}] (element_class), raising when it fails; writes nothing", s.Sites);
             else if (Agrees(s.WriteBarrierShape, s, 0.5) && s.FollowedByInt3 == 0)
                 map.Add(va, RuntimeHelperKind.WriteBarrier, $"{s.WriteBarrierShape}/{s.Sites} sites: store [B+D] then lea rcx,[B+D]", s.Sites);
             else if (s.Sites >= 2 && ((Ratio(s.RcxLeaUsage, s) >= 0.8 && (s.Sites >= 10 || s.FollowedByInitFlagWrite > 0 || s.RaxUsedAfter == 0))
@@ -64,10 +72,21 @@ public sealed class RuntimeHelperMap
                     $"{s.FollowedByTrap}/{s.Sites} sites end in int3/another trap call (no return), rcx set before {s.RcxSetJustBefore}/{s.Sites}", s.Sites);
             else if (s.Sites >= 2 && Ratio(s.FollowedByIndirectCallAtRax, s) >= 0.5)
                 map.Add(va, RuntimeHelperKind.InterfaceLookup, $"{s.FollowedByIndirectCallAtRax}/{s.Sites} sites followed by call [rax]", s.Sites);
-            else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsArrayElementStore(disasm, va, arrayLenOff, arrayDataOff))
-                map.Add(va, RuntimeHelperKind.ArrayElementStore, $"bounds-checked [ecx+0x{arrayLenOff:X}] array element store (ret 8)", s.Sites);
+            else if (s.Sites >= 2 && s.FollowedByInt3 == 0
+                     && (abi == Lifting.NativeAbi.Win32
+                         ? IsArrayElementStore(disasm, va, arrayLenOff, arrayDataOff)
+                         : IsArrayElementStoreSysV(disasm, va, arrayLenOff, arrayDataOff)))
+                map.Add(va, RuntimeHelperKind.ArrayElementStore,
+                    abi == Lifting.NativeAbi.Win32
+                        ? $"bounds-checked [ecx+0x{arrayLenOff:X}] array element store (ret 8)"
+                        : $"bounds-checked [rcx+0x{arrayLenOff:X}] array element store with write barrier tail jump", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsVirtSlotCall(disasm, va, vtableOff))
                 map.Add(va, RuntimeHelperKind.VirtSlotCall, $"Win32 virtual slot invoker (+0x{vtableOff:X})", s.Sites);
+            else if (s.Sites >= 2 && Ratio(s.RaxUsedAfter, s) < 0.1 && Agrees(s.RdxFromTypeInfo, s, 0.5)
+                     && IsIfaceTailDispatch(disasm, va, ifaceCountOff))
+                map.Add(va, RuntimeHelperKind.IfaceSlotTailCall,
+                    $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx, no result use ({s.RaxUsedAfter}/{s.Sites}), " +
+                    $"body scans [klass+0x{ifaceCountOff:X}] and tail-jumps through the invoke data", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsIfaceSlotCall(disasm, va, ifaceCountOff, out var slowLookup))
             {
                 map.Add(va, RuntimeHelperKind.IfaceSlotCall, $"Win32 interface slot invoker (0x{ifaceCountOff:X})", s.Sites);
@@ -75,6 +94,9 @@ public sealed class RuntimeHelperMap
             }
             else if (s.Sites >= 2 && (Ratio(s.RcxLeaStack, s) >= 0.8 || abi == Lifting.NativeAbi.Win32) && Ratio(s.RaxUsedAfter, s) < 0.3 && s.FollowedByInt3 == 0 && IsScopeGuardDestructor(disasm, va, ifaceCountOff))
                 map.Add(va, RuntimeHelperKind.ScopeCleanup, $"{s.RcxLeaStack}/{s.Sites} sites pass lea rcx,[rsp+d] to scope-guard destructor", s.Sites);
+            else if (Agrees(s.RdxFromTypeInfo, s, 0.25) && Ratio(s.RaxUsedAfter, s) >= 0.8 && s.FollowedByInt3 == 0 && IsInstHelper(disasm, va))
+                map.Add(va, RuntimeHelperKind.IsInst,
+                    $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx; body tests the object, reads [object] for its class and returns the object or null (failing yields null, so this is isinst, not castclass)", s.Sites);
             else if (Agrees(s.RdxFromTypeInfo, s, abi == Lifting.NativeAbi.Win32 ? 0.3 : 0.4) && Ratio(s.RaxUsedAfter, s) >= 0.8 && s.FollowedByInt3 == 0)
                 map.Add(va, RuntimeHelperKind.Cast, $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx, result used {s.RaxUsedAfter}/{s.Sites}", s.Sites);
             else if (abi is Lifting.NativeAbi.SysV or Lifting.NativeAbi.Win32 && Agrees(s.RcxFromTypeInfo, s, 0.4) && Ratio(s.RaxUsedAfter, s) >= 0.8 && Ratio(s.RdxFromTypeInfo, s) < 0.1)
@@ -174,6 +196,100 @@ public sealed class RuntimeHelperMap
         return ins.Count <= 60 && ins.Any(i => i.Mnemonic == Iced.Intel.Mnemonic.Movzx && i.Op1Kind == Iced.Intel.OpKind.Memory && (long)i.MemoryDisplacement64 == ifaceCountOff);
     }
 
+    /// <summary>
+    /// The out-of-line array-store covariance check: null-test the value, read <c>arr->klass->element_class</c>, call the
+    /// cast helper and trap through an exception factory when it returns null. It writes nothing, so eliding it leaves the
+    /// <c>stelem.ref</c> - which performs the same check - as the only observable behavior.
+    /// </summary>
+    private static bool IsArrayStoreCheck(X64Disassembler disasm, ulong va, int elementClassOffset)
+    {
+        var fn = disasm.Disassemble(va, 0x100).Instructions;
+        if (fn.Count is < 6 or > 30) return false;
+        var testsValueForNull = false;
+        var readsElementClass = false;
+        var callsCastHelper = false;
+        var returns = false;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) break;
+            if (ins.Mnemonic is Iced.Intel.Mnemonic.Ret or Iced.Intel.Mnemonic.Retf) returns = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Test && ins.Op0Kind == Iced.Intel.OpKind.Register
+                && ins.Op1Kind == Iced.Intel.OpKind.Register && ins.Op0Register == ins.Op1Register
+                && ins.Op0Register is Iced.Intel.Register.RDX or Iced.Intel.Register.EDX)
+                testsValueForNull = true;
+            if (ins.Op1Kind == Iced.Intel.OpKind.Memory && ins.MemoryIndex == Iced.Intel.Register.None
+                && (long)ins.MemoryDisplacement64 == elementClassOffset && elementClassOffset != 0)
+                readsElementClass = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Call) callsCastHelper = true;
+        }
+        return returns && testsValueForNull && readsElementClass && callsCastHelper;
+    }
+
+    /// <summary>
+    /// The type-test helper that returns the object itself or null: it null-tests the first argument, reads
+    /// <c>[object]</c> for the object's class, calls the assignability routine, and has at least one path that returns
+    /// zero. Throwing variants call a raise helper instead, so requiring a zeroed return path keeps them out.
+    /// </summary>
+    private static bool IsInstHelper(X64Disassembler disasm, ulong va)
+    {
+        var fn = disasm.Disassemble(va, 0x400).Instructions;
+        // The call target is often a `jmp` thunk: the shape lives in the implementation it points at.
+        for (var hop = 0; hop < 4 && fn.Count > 0 && fn.Count <= 2
+             && fn[0].Mnemonic == Iced.Intel.Mnemonic.Jmp && fn[0].NearBranchTarget != 0; hop++)
+            fn = disasm.Disassemble(fn[0].NearBranchTarget, 0x400).Instructions;
+        if (fn.Count is < 12 or > 240) return false;
+        var testsObject = false;
+        var readsObjectClass = false;
+        var callsAssignability = false;
+        var returnsNull = false;
+        var returnsObject = false;
+        var rets = 0;
+        for (var i = 0; i < fn.Count; i++)
+        {
+            var ins = fn[i];
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) break;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Test && i + 1 < fn.Count
+                && ins.Op0Kind == Iced.Intel.OpKind.Register && ins.Op0Register == Iced.Intel.Register.RCX
+                && ins.Op1Kind == Iced.Intel.OpKind.Register && ins.Op1Register == Iced.Intel.Register.RCX)
+                testsObject = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Mov && ins.Op1Kind == Iced.Intel.OpKind.Memory
+                && ins.MemoryIndex == Iced.Intel.Register.None && ins.MemoryDisplacement64 == 0
+                && ins.MemoryBase == Iced.Intel.Register.RCX)
+                readsObjectClass = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Call) callsAssignability = true;
+            // xor eax,eax is the "not assignable → null" path; the compiler may still restore callee-saved
+            // registers between it and the ret.
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Xor && ins.Op0Kind == Iced.Intel.OpKind.Register
+                && ins.Op0Register == Iced.Intel.Register.EAX && ins.Op1Register == Iced.Intel.Register.EAX)
+                returnsNull = true;
+            if (ins.Mnemonic is Iced.Intel.Mnemonic.Ret or Iced.Intel.Mnemonic.Retf) rets++;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Mov && ins.Op0Kind == Iced.Intel.OpKind.Register
+                && ins.Op0Register == Iced.Intel.Register.RAX && ins.Op1Kind == Iced.Intel.OpKind.Register
+                && ins.Op1Register is Iced.Intel.Register.RCX or Iced.Intel.Register.RBX)
+                returnsObject = true;
+        }
+        return testsObject && readsObjectClass && callsAssignability && returnsNull && returnsObject && rets >= 2;
+    }
+
+    /// <summary>
+    /// <c>__chkstk</c>-style stack probe: it walks the guard pages down from the TEB stack limit before a dynamic stack
+    /// allocation, so it has no CIL and cannot fail. The <c>gs:[10]</c> read is MSVC's stack-limit access on Win64.
+    /// </summary>
+    private static bool IsStackProbe(X64Disassembler disasm, ulong va)
+    {
+        var fn = disasm.Disassemble(va, 0x80).Instructions;
+        if (fn.Count is < 6 or > 40) return false;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) break;
+            if (ins.SegmentPrefix == Iced.Intel.Register.GS
+                && (ins.Op0Kind == Iced.Intel.OpKind.Memory || ins.Op1Kind == Iced.Intel.OpKind.Memory)
+                && (long)ins.MemoryDisplacement64 == 0x10)
+                return true;
+        }
+        return false;
+    }
+
     private static bool IsArrayElementStore(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset)
     {
         var fn = disasm.Disassemble(va, 0x100).Instructions;
@@ -195,6 +311,61 @@ public sealed class RuntimeHelperMap
                 hasRet8 = true;
         }
         return hasBounds && hasStore && hasRet8;
+    }
+
+    /// <summary>
+    /// SysV shape of the reference array-store helper: <c>arr[index] = value</c> in (rcx, edx, r8), bounds-checked
+    /// against <c>[rcx+len]</c>, the element address formed with <c>lea base,[rcx+index*8]</c> and the write barrier
+    /// reached by a tail jump. CIL's <c>stelem</c> performs the same store and barrier, so the call has no CIL of its own.
+    /// </summary>
+    private static bool IsArrayElementStoreSysV(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset)
+    {
+        var fn = disasm.Disassemble(va, 0x100).Instructions;
+        if (fn.Count is < 6 or > 32) return false;
+        var indexReg = Iced.Intel.Register.None;
+        var leaReg = Iced.Intel.Register.None;
+        var hasBounds = false;
+        var hasStore = false;
+        var hasBarrierTail = false;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) return false;
+            if (!hasBounds)
+            {
+                if (ins.Mnemonic == Iced.Intel.Mnemonic.Cmp
+                    && ins.Op0Kind == Iced.Intel.OpKind.Register && ins.Op1Kind == Iced.Intel.OpKind.Memory
+                    && ins.MemoryBase.GetFullRegister() == Iced.Intel.Register.RCX
+                    && ins.MemoryIndex == Iced.Intel.Register.None
+                    && (long)ins.MemoryDisplacement64 == arrayLenOffset)
+                {
+                    indexReg = ins.Op0Register.GetFullRegister();
+                    hasBounds = true;
+                }
+                continue;
+            }
+            if (leaReg == Iced.Intel.Register.None)
+            {
+                if (ins.Mnemonic == Iced.Intel.Mnemonic.Lea
+                    && ins.Op0Kind == Iced.Intel.OpKind.Register
+                    && ins.MemoryBase.GetFullRegister() == Iced.Intel.Register.RCX
+                    && ins.MemoryIndex.GetFullRegister() == indexReg
+                    && ins.MemoryIndexScale == 8)
+                    leaReg = ins.Op0Register.GetFullRegister();
+                continue;
+            }
+            if (!hasStore && ins.Mnemonic == Iced.Intel.Mnemonic.Mov
+                && ins.Op0Kind == Iced.Intel.OpKind.Memory && ins.Op1Kind == Iced.Intel.OpKind.Register
+                && ins.Op1Register.GetFullRegister() == Iced.Intel.Register.R8
+                && ins.MemoryBase.GetFullRegister() == leaReg && ins.MemoryIndex == Iced.Intel.Register.None
+                && ((long)ins.MemoryDisplacement64 == 0 || (long)ins.MemoryDisplacement64 == arrayDataOffset))
+                hasStore = true;
+            if (ins.FlowControl == Iced.Intel.FlowControl.UnconditionalBranch)
+            {
+                hasBarrierTail = true;
+                break;
+            }
+        }
+        return hasBounds && hasStore && hasBarrierTail;
     }
 
     private static bool IsVirtSlotCall(X64Disassembler disasm, ulong va, int vtableOffset)
@@ -241,6 +412,30 @@ public sealed class RuntimeHelperMap
                 hasIndirectCall = true;
         }
         return hasIfaceCount && hasSlotArg && hasIndirectCall;
+    }
+
+    /// <summary>
+    /// Interface invoker that dispatches to the method itself: it walks the interface table (<c>[klass+interfaces_count]</c>),
+    /// moves <c>this</c>/<c>MethodInfo*</c> into place and tail-jumps, so the body has an indirect branch and no return.
+    /// </summary>
+    private static bool IsIfaceTailDispatch(X64Disassembler disasm, ulong va, int ifaceCountOffset)
+    {
+        var fn = disasm.Disassemble(va, 0x180).Instructions;
+        if (fn.Count is < 10 or > 60) return false;
+        var hasIfaceCount = false;
+        var hasTailBranch = false;
+        var hasCall = false;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) break;
+            if (ins.Mnemonic is Iced.Intel.Mnemonic.Ret or Iced.Intel.Mnemonic.Retf) return false;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Movzx && ins.Op1Kind == Iced.Intel.OpKind.Memory
+                && ins.MemoryIndex == Iced.Intel.Register.None && (long)ins.MemoryDisplacement64 == ifaceCountOffset)
+                hasIfaceCount = true;
+            if (ins.FlowControl == Iced.Intel.FlowControl.IndirectBranch) hasTailBranch = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Call) hasCall = true;
+        }
+        return hasIfaceCount && hasTailBranch && hasCall;
     }
 
     private static bool IsArrayElementAddress(X64Disassembler disasm, ulong va, int arrayLenOffset)

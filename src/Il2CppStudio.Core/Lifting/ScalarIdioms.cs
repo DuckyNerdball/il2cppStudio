@@ -35,11 +35,30 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 return TryDivide(ins);
             case Mnemonic.Unpcklps when ins.Op0Kind == OpKind.Register:
                 writer.Write(ctx, ins, new PackedFloatsExpr(Lane0(ops.Read(ins, 0)), Lane0(ops.Read(ins, 1)), f.Single)); return true;
+            case Mnemonic.Movss when ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                                     && regs.Get(ins.Op0Register) is PackedFloat4Expr held:
+                // Register-to-register movss only writes lane 0: a 16-byte value with one field replaced keeps the rest.
+                regs.Set(ins.Op0Register, new PackedFloat4Expr(ops.Read(ins, 1), held.Lane1, held.Lane2, held.Lane3, f.Single));
+                return true;
             case Mnemonic.Shufps or Mnemonic.Vshufps when ins.OpCount >= 3:
             {
                 var imm = (int)ins.GetImmediate(ins.OpCount - 1);
                 var a = ops.Read(ins, ins.OpCount == 4 ? 1 : 0);
                 var b = ops.Read(ins, ins.OpCount == 4 ? 2 : 1);
+                // A 16-byte value permuted as a whole — `movups x,[f]; shufps; movss; shufps; movups [f],x` around one
+                // edited field — is a struct rebuild. Keep all four lanes so the store writes each field back.
+                if (a is PackedFloat4Expr || (a.Kind == ValueKind.Struct && a.Type is not null))
+                {
+                    var q0 = SelectLane(a, imm & 3);
+                    var q1 = SelectLane(a, (imm >> 2) & 3);
+                    var q2 = SelectLane(b, (imm >> 4) & 3);
+                    var q3 = SelectLane(b, (imm >> 6) & 3);
+                    if (q0 is not null && q1 is not null && q2 is not null && q3 is not null)
+                    {
+                        writer.Write(ctx, ins, new PackedFloat4Expr(q0, q1, q2, q3, f.Single));
+                        return true;
+                    }
+                }
                 var l0 = SelectLane(a, imm & 3);
                 var l1 = SelectLane(a, (imm >> 2) & 3);
                 if (l0 is not null && l1 is not null)
@@ -174,10 +193,16 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
 
     private static Expr Lane0(Expr e) => e is PackedFloatsExpr p ? p.Lane0 : e is VectorConstExpr vc && vc.Lanes.Count > 0 ? vc.Lane(0) : e;
 
-    private Expr? SelectLane(Expr e, int lane) => lane switch
+    private Expr? SelectLane(Expr e, int lane)
     {
-        0 => e is StructChunkExpr ch0 && ch0.Size >= 4 ? ResolveFieldAt(ch0.Source, ch0.Offset, 4) ?? Lane0(e) : Lane0(e),
-        1 => Split2(e).Item2,
+        // A value that is already a four-lane pack addresses its lanes directly.
+        if (e is PackedFloat4Expr packed)
+            return lane switch { 0 => packed.Lane0, 1 => packed.Lane1, 2 => packed.Lane2, 3 => packed.Lane3, _ => null };
+        return lane switch
+        {
+        0 => e is StructChunkExpr ch0 && ch0.Size >= 4 ? ResolveFieldAt(ch0.Source, ch0.Offset, 4) ?? Lane0(e)
+            : StructFieldAt(e, 0) ?? Lane0(e),
+        1 => StructFieldAt(e, 4) ?? Split2(e).Item2,
         2 or 3 => e switch
         {
             VectorConstExpr vc when lane < vc.Lanes.Count => vc.Lane(lane),
@@ -186,7 +211,8 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
             _ => null,
         },
         _ => null,
-    };
+        };
+    }
 
     private Expr? ResolveFieldAt(Expr structValue, int offset, int desiredSize)
     {
@@ -194,6 +220,12 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
         var td = mem.TypeDefOf(structValue.Type);
         return td >= 0 ? mem.StructField(structValue, td, offset, desiredSize: desiredSize) : null;
     }
+
+    /// <summary>The float field at <paramref name="offset"/> of a 16-byte value, when it is a struct with such a field.</summary>
+    private Expr? StructFieldAt(Expr e, int offset) =>
+        e is { Kind: ValueKind.Struct, Type: not null } && offset + 4 <= mem.ValueSize(e.Type)
+            ? ResolveFieldAt(e, offset, 4)
+            : null;
 
     private (Expr?, Expr?) Split2(Expr e) => e switch
     {

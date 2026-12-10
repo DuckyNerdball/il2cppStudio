@@ -27,7 +27,8 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         Handled++;
         switch (kind)
         {
-            case RuntimeHelperKind.WriteBarrier or RuntimeHelperKind.MetadataInit or RuntimeHelperKind.ClassInit or RuntimeHelperKind.ScopeCleanup:
+            case RuntimeHelperKind.WriteBarrier or RuntimeHelperKind.MetadataInit or RuntimeHelperKind.ClassInit
+                 or RuntimeHelperKind.ScopeCleanup or RuntimeHelperKind.ArrayStoreCheck:
                 regs.ClobberVolatiles(CallEmitter.Volatile);
                 // Some init helpers return the initialized metadata (lea rcx,[usage]; call; mov rcx,rax): RAX = that value.
                 if (kind is RuntimeHelperKind.MetadataInit or RuntimeHelperKind.ClassInit && rcx is MarkerExpr or StringExpr) regs.Set(Register.RAX, rcx);
@@ -39,18 +40,25 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.Set(Register.RAX, Expr.KindOf(elemArr.BaseType) == ValueKind.Struct ? new AddressExpr(elemExpr) : elemExpr);
                 return HelperOutcome.Handled;
             }
-            case RuntimeHelperKind.ArrayElementStore when ArgumentLocations.Abi == NativeAbi.Win32:
+            case RuntimeHelperKind.ArrayElementStore:
             {
                 var arrExpr = regs.Get(Register.RCX);
                 var idxExpr = regs.GetSlot(regs.SlotKey(0));
                 var valExpr = regs.GetSlot(regs.SlotKey(4));
-                if (arrExpr.Type is SzArrayTypeSignature storeArr && idxExpr is not null && valExpr is not null)
+                if (ArgumentLocations.Abi != NativeAbi.Win32)
+                {
+                    // SysV passes the store in registers: arr in rcx, index in rdx, value in r8.
+                    arrExpr = ArgumentLocations.ReadHelperArg(regs, 0);
+                    idxExpr = ArgumentLocations.ReadHelperArg(regs, 1);
+                    valExpr = ArgumentLocations.ReadHelperArg(regs, 2);
+                }
+                if (arrExpr?.Type is SzArrayTypeSignature storeArr && idxExpr is not null && valExpr is not null)
                 {
                     arrExpr.Emit(ctx);
                     Expr.EmitAs(ctx, idxExpr, module.CorLibTypeFactory.Int32);
                     Expr.EmitAs(ctx, valExpr, storeArr.BaseType);
                     ctx.IL.Add(CilOpCodes.Stelem, storeArr.BaseType.ToTypeDefOrRef());
-                    regs.RspDelta -= 8;
+                    if (ArgumentLocations.Abi == NativeAbi.Win32) regs.RspDelta -= 8;
                     regs.ClobberVolatiles(CallEmitter.Volatile);
                     return HelperOutcome.Handled;
                 }
@@ -147,6 +155,12 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 ctx.IL.Add(resultNullTested ? CilOpCodes.Isinst : CilOpCodes.Castclass, Expr.TypeToken(t));
                 if (t is GenericParameterSignature)
                     ctx.IL.Add(CilOpCodes.Unbox_Any, Expr.TypeToken(t));
+                return Result(ctx, t);
+            case RuntimeHelperKind.IsInst when TypeOf(rdx) is { } t && Expr.KindOf(t) == ValueKind.Ref && t is not GenericParameterSignature:
+                // Returns the object itself or null, so the CIL instruction is isinst - emitting castclass here would
+                // throw where the program returns null and continue as if the check had passed.
+                CompareExpr.EmitOperand(ctx, rcx, ValueKind.Ref);
+                ctx.IL.Add(CilOpCodes.Isinst, Expr.TypeToken(t));
                 return Result(ctx, t);
             case RuntimeHelperKind.InterfaceLookup when rdx is MarkerExpr { Marker: MarkerKind.TypeInfo } iface:
                 var slot = ArgumentLocations.ReadHelperArg(regs, 2) is ConstExpr c ? (int)c.Value : 0;

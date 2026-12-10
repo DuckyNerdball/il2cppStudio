@@ -20,6 +20,23 @@ public static class InlinedCallReconstructor
 {
     private const int MaxOutliningPasses = 3;
 
+    /// <summary>
+    /// Upper bound on template-matching attempts for one caller body. Matching is quadratic in
+    /// (templates x statements), and a method that inlined a whole subsystem can reference thousands of
+    /// templates from the types it touches, so an unbounded sweep spends minutes per method on attempts that
+    /// fail on their last statement. Attempts are spent in priority order — deepest blocks first, then
+    /// templates sorted by specificity — so the cheap, high-confidence rewrites still happen and only the
+    /// hopeless tail of a pathological method is skipped.
+    /// </summary>
+    private const int MaxMatchAttemptsPerBody = 25_000;
+
+    /// <summary>Remaining matching attempts for one caller body; see <see cref="MaxMatchAttemptsPerBody"/>.</summary>
+    private sealed class MatchBudget(int remaining)
+    {
+        private int _remaining = remaining;
+        public bool Spend() => --_remaining >= 0;
+    }
+
     public static bool Apply(
         SyntaxTree tree,
         IInlinedCallTemplateProvider? provider = null,
@@ -204,13 +221,14 @@ public static class InlinedCallReconstructor
                     CollectDeclaredMemberNames(ownerTd, ownerDef),
                     CollectLocalNames(body, callerParamNames));
 
+                var budget = new MatchBudget(MaxMatchAttemptsPerBody);
                 for (var pass = 0; pass < MaxOutliningPasses; pass++)
                 {
                     var passChanged = false;
                     if (exprTemplates.Count > 0)
-                        passChanged |= OutlineExpressions(body, exprTemplates, callerInfo);
+                        passChanged |= OutlineExpressions(body, exprTemplates, callerInfo, budget);
                     if (stmtTemplates.Count > 0)
-                        passChanged |= OutlineStatements(body, stmtTemplates, callerInfo);
+                        passChanged |= OutlineStatements(body, stmtTemplates, callerInfo, budget);
 
                     if (!passChanged) break;
                     roundChanged = true;
@@ -261,17 +279,18 @@ public static class InlinedCallReconstructor
 
     // ------------------------------------------------------------------ expression outlining
 
-    private static bool OutlineExpressions(BlockStatement body, List<CalleeTemplate> templates, CallerContext caller)
+    private static bool OutlineExpressions(BlockStatement body, List<CalleeTemplate> templates, CallerContext caller, MatchBudget budget)
     {
         var baseAliases = BuildBlockAliasMap(body, caller);
-        return OutlineExpressionsInBlock(body, templates, caller, baseAliases);
+        return OutlineExpressionsInBlock(body, templates, caller, baseAliases, budget);
     }
 
     private static bool OutlineExpressionsInBlock(
         BlockStatement block,
         List<CalleeTemplate> templates,
         CallerContext caller,
-        Dictionary<string, Expression> baseAliases)
+        Dictionary<string, Expression> baseAliases,
+        MatchBudget budget)
     {
         var changed = false;
         var liveAliases = new Dictionary<string, Expression>(baseAliases, StringComparer.Ordinal);
@@ -281,15 +300,15 @@ public static class InlinedCallReconstructor
             if (stmt.Parent is null) continue;
 
             // Outlining step A: run De Morgan / logic chain matching FIRST on expressions directly owned by `stmt`.
-            changed |= OutlineChainsInStatement(stmt, templates, caller, liveAliases);
+            changed |= OutlineChainsInStatement(stmt, templates, caller, liveAliases, budget);
 
             // Outlining step B: direct expression replacement on `stmt`'s expressions.
-            var directChanged = OutlineDirectExprsInStatement(stmt, templates, caller, liveAliases);
+            var directChanged = OutlineDirectExprsInStatement(stmt, templates, caller, liveAliases, budget);
             if (directChanged)
             {
                 changed = true;
                 // Re-run chain matching in case an inner expression simplified into `GetActionKey(...)` for `GetActionKeyDown`.
-                changed |= OutlineChainsInStatement(stmt, templates, caller, liveAliases);
+                changed |= OutlineChainsInStatement(stmt, templates, caller, liveAliases, budget);
             }
 
             // Recurse into nested blocks/branches with scoped alias copies.
@@ -298,7 +317,7 @@ public static class InlinedCallReconstructor
                 var childBase = new Dictionary<string, Expression>(liveAliases, StringComparer.Ordinal);
                 foreach (var kv in BuildBlockAliasMap(childBlock, caller))
                     childBase[kv.Key] = kv.Value;
-                changed |= OutlineExpressionsInBlock(childBlock, templates, caller, childBase);
+                changed |= OutlineExpressionsInBlock(childBlock, templates, caller, childBase, budget);
             }
 
             // Maintain live per-statement alias map (handles reassigned temporaries like `inputManager = Singleton<InputManager>.Instance;`).
@@ -312,7 +331,8 @@ public static class InlinedCallReconstructor
         Statement stmt,
         List<CalleeTemplate> templates,
         CallerContext caller,
-        Dictionary<string, Expression> aliases)
+        Dictionary<string, Expression> aliases,
+        MatchBudget budget)
     {
         var changed = false;
         foreach (var root in GetDirectOwnedExprRoots(stmt))
@@ -329,6 +349,7 @@ public static class InlinedCallReconstructor
 
                 foreach (var tmpl in templates)
                 {
+                    if (!budget.Spend()) return changed;
                     if (IsSameCallee(tmpl, caller) || tmpl.PureReturnExpression is null) continue;
                     var bindings = new MatchBindings();
                     Expression? receiver = null;
@@ -339,10 +360,17 @@ public static class InlinedCallReconstructor
                         continue;
                     if (!ValidateArgumentBindings(tmpl, tmpl.PureReturnExpression, bindings))
                         continue;
+                    // Outlining must not change the static type of the expression. IL2CPP inlines a whole
+                    // getter chain, so a call site written against the concrete type keeps that type in its
+                    // locals (e.g. `SelectButton[] buttons = FieldButton;` where `FieldButton` is declared
+                    // `IButton[]`): rebuilding the outer, wider call there yields code that no longer compiles.
+                    if (!HasCompatibleResultType(tmpl, node))
+                        continue;
 
                     var rep = BuildCallOrPropertyExpr(tmpl, caller, receiver, receiverIsExplicitThis, bindings);
                     if (rep is null) continue;
-                    node.ReplaceWith(rep);
+                    ReplaceMatchedNode(node, rep);
+                    if (!string.IsNullOrEmpty(tmpl.ReturnTypeFullName)) OutlinedType.AddOrUpdate(rep, tmpl.ReturnTypeFullName);
                     changed = true;
                     break;
                 }
@@ -351,11 +379,24 @@ public static class InlinedCallReconstructor
         return changed;
     }
 
+    /// <summary>
+    /// Replaces the expression a template matched, keeping an argument's name. <see cref="MatchExpr"/> looks through
+    /// a <c>name:</c> wrapper (its value is what the inlined body produced), but replacing the wrapper itself would
+    /// drop the parameter name and leave a named argument ahead of an unnamed one (CS8323) — the name is what makes
+    /// the call legal when the callee's parameters are not in call order.
+    /// </summary>
+    private static void ReplaceMatchedNode(Expression node, Expression replacement)
+    {
+        if (node is NamedArgumentExpression named) named.Expression = replacement;
+        else node.ReplaceWith(replacement);
+    }
+
     private static bool OutlineChainsInStatement(
         Statement stmt,
         List<CalleeTemplate> templates,
         CallerContext caller,
-        Dictionary<string, Expression> aliases)
+        Dictionary<string, Expression> aliases,
+        MatchBudget budget)
     {
         var changed = false;
         foreach (var root in GetDirectOwnedExprRoots(stmt))
@@ -385,6 +426,7 @@ public static class InlinedCallReconstructor
                     {
                         foreach (var tmpl in templates)
                         {
+                            if (!budget.Spend()) return changed;
                             if (IsSameCallee(tmpl, caller) || tmpl.PureReturnExpression is not BinaryOperatorExpression tBin)
                                 continue;
 
@@ -666,7 +708,7 @@ public static class InlinedCallReconstructor
 
     // ------------------------------------------------------------------ statement-sequence outlining
 
-    private static bool OutlineStatements(BlockStatement body, List<CalleeTemplate> templates, CallerContext caller)
+    private static bool OutlineStatements(BlockStatement body, List<CalleeTemplate> templates, CallerContext caller, MatchBudget budget)
     {
         var changed = false;
         // Collect deepest blocks first (bottom-up outlining).
@@ -707,6 +749,7 @@ public static class InlinedCallReconstructor
 
                     for (var i = 0; i < stmts.Count; i++)
                     {
+                        if (!budget.Spend()) return changed;
                         if (TryMatchStatementRun(block, stmts, i, tmpl, caller, aliases, out var endIdx, out var callStmt, out var preservedDecls))
                         {
                             foreach (var decl in preservedDecls)
@@ -822,9 +865,11 @@ public static class InlinedCallReconstructor
             if (cIdx >= stmts.Count) return false;
 
             // Skip hoisted `T v = default(T);` or uninitialized `T v;` declarations encountered inside the run cleanly (preserve if used after the run).
+            // A hoisted `T v;` / `T v = default(T);` at the start of a run is not part of the callee: ILSpy lifts locals
+            // to the caller's body. It must stay out of the removed range whenever something after the run reads it,
+            // even when the template's own first statement is a declaration (the callee's local of the same shape).
             if (stmts[cIdx] is VariableDeclarationStatement { Variables.Count: 1 } defaultDecl
-                && defaultDecl.Variables.Single() is { Initializer: DefaultValueExpression } or { Initializer.IsNull: true }
-                && tStmts[tIdx] is not VariableDeclarationStatement)
+                && defaultDecl.Variables.Single() is { Initializer: DefaultValueExpression } or { Initializer.IsNull: true })
             {
                 candidatePreservedDecls.Add(defaultDecl);
                 cIdx++;
@@ -968,6 +1013,24 @@ public static class InlinedCallReconstructor
         {
             if (HasReadAfter(stmts, lastIdx + 1, hoistedName))
                 return false;
+        }
+
+        // A caller declaration consumed by the run is the only declaration of that name in this scope. The IL2CPP
+        // compiler allocates the inlined callee's locals in the caller's frame and later callers reuse those slots,
+        // so a statement after the run can still name the local (read or written). Outlining would delete its
+        // declaration and leave a use of an undeclared name behind (CS0103), so the inlined body is kept instead.
+        for (var k = startIdx; k <= lastIdx; k++)
+        {
+            if (stmts[k] is not VariableDeclarationStatement { Variables.Count: 1 } consumed) continue;
+            if (candidatePreservedDecls.Contains(consumed)) continue;
+            var consumedName = consumed.Variables.Single().Name;
+            if (hoistedMatchedLocals.Contains(consumedName)) continue;
+            for (var u = lastIdx + 1; u < stmts.Count; u++)
+            {
+                if (AstWalk.HasAny(stmts[u], n => n is IdentifierExpression id && id.Identifier == consumedName
+                    && !(id.Parent is MemberReferenceExpression mr && mr.MemberName == consumedName && mr.Target != id)))
+                    return false;
+            }
         }
 
         if (!CheckAccessibilityAndThreshold(tmpl, caller, receiver, recvThis, isExpr: false))
@@ -1658,7 +1721,7 @@ public static class InlinedCallReconstructor
         }
 
         var t = argExpr.Annotation<ResolveResult>()?.Type;
-        if (t is null)
+        if (t is null || t.Kind == TypeKind.Unknown)
         {
             if (argExpr is PrimitiveExpression pe)
             {
@@ -1674,8 +1737,12 @@ public static class InlinedCallReconstructor
             }
             if (argExpr is UnaryOperatorExpression { Operator: UnaryOperatorType.Minus or UnaryOperatorType.Plus, Expression: PrimitiveExpression })
                 return param.TypeFullName is "System.Single" or "System.Double" or "System.Int32" or "System.Int64";
-            return true;
+            // A narrowing conversion cannot be inferred just from the shape of an expression that lost its type.
+            return param.TypeFullName is not ("System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16");
         }
+
+        if (param.GenericTypeName is { } genericType && !t.IsKnownType(KnownTypeCode.Object))
+            return t.Kind == TypeKind.Null || t.GetAllBaseTypes().Any(type => type.ReflectionName == genericType);
 
         if (string.Equals(t.FullName, param.TypeFullName, StringComparison.Ordinal))
             return true;
@@ -1827,6 +1894,62 @@ public static class InlinedCallReconstructor
         return expr is null ? null : new ExpressionStatement(expr);
     }
 
+    /// <summary>
+    /// True when replacing <paramref name="node"/> with a call to <paramref name="tmpl"/> keeps its static type,
+    /// or when either type cannot be determined from the tree.
+    /// </summary>
+    private static bool HasCompatibleResultType(CalleeTemplate tmpl, Expression node)
+    {
+        var returnType = tmpl.ReturnTypeFullName;
+        if (string.IsNullOrEmpty(returnType) || tmpl.IsVoid) return true;
+        var nodeType = ExpressionTypeFullName(node);
+        if (node.Parent is ReturnStatement { Parent.Parent: MethodDeclaration method }
+            && method.GetSymbol() is IMethod { ReturnType: { } expected }
+            && expected.IsReferenceType == false && expected.Kind != TypeKind.TypeParameter
+            && expected.FullName != returnType)
+            return false;
+        return nodeType is null || string.Equals(nodeType, returnType, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Static type of an expression for the purposes of <see cref="HasCompatibleResultType"/>: the type recorded when
+    /// this same expression was outlined by an earlier pass, else whatever the decompiler's symbols know.
+    /// </summary>
+    private static string? ExpressionTypeFullName(Expression expr)
+    {
+        if (OutlinedType.TryGetValue(expr, out var recorded)) return recorded;
+        try
+        {
+            // A member access whose own symbol is missing (the decompiler does not resolve every cross-type
+            // access) can still be typed through its receiver's symbol.
+            if (expr is MemberReferenceExpression mre && mre.Target.GetSymbol() is { } receiverSymbol)
+            {
+                var receiverType = receiverSymbol switch
+                {
+                    IMember { ReturnType: { } rt } => rt,
+                    IVariable { Type: { } vt } => vt,
+                    _ => null,
+                };
+                if (receiverType is not null
+                    && (receiverType.GetDefinition()?.GetMembers(m => m.Name == mre.MemberName).FirstOrDefault() ?? receiverType.GetMembers(m => m.Name == mre.MemberName).FirstOrDefault()) is { } member)
+                    return member.ReturnType.FullName;
+            }
+            if (expr.GetSymbol() is IMember m) return m.ReturnType.FullName;
+            if (expr.GetSymbol() is IVariable variable) return variable.Type.FullName;
+            if (expr.Annotation<TypeResolveResult>() is { } tr) return tr.Type.FullName;
+            if (expr.Annotation<MemberResolveResult>() is { } mr) return mr.Member.ReturnType.FullName;
+            if (expr.Annotation<ConversionResolveResult>() is { } cr) return cr.Type.FullName;
+        }
+        catch (InvalidOperationException)
+        {
+            // Symbol resolution is best-effort in a tree that transforms have already edited.
+        }
+        return null;
+    }
+
+    /// <summary>Type each outlined expression was left with, so a later pass cannot widen it (see the guard above).</summary>
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<AstNode, string> OutlinedType = new();
+
     private static Expression? BuildCallOrPropertyExpr(
         CalleeTemplate tmpl,
         CallerContext caller,
@@ -1841,8 +1964,8 @@ public static class InlinedCallReconstructor
         }
         else if (recvThis || receiver is ThisReferenceExpression)
         {
-            target = tmpl.IsPropertyGetter
-                ? new IdentifierExpression(tmpl.Name)
+            target = caller.CallerLocalAndParamNames.Contains(tmpl.Name)
+                ? new MemberReferenceExpression(new ThisReferenceExpression(), tmpl.Name)
                 : new IdentifierExpression(tmpl.Name);
         }
         else if (receiver is not null)
@@ -1863,7 +1986,7 @@ public static class InlinedCallReconstructor
             var p = tmpl.Parameters[i];
             if (tmpl.FixedArgs is not null && tmpl.FixedArgs.TryGetValue(p.Index, out var fixedVal))
             {
-                args[i] = (Expression)fixedVal.Clone();
+                args[i] = FormatArgExpression(p, fixedVal);
                 continue;
             }
             if (!bindings.Args.TryGetValue(p.Index, out var arg))
@@ -1882,9 +2005,12 @@ public static class InlinedCallReconstructor
         if (param.IsEnum && TryGetIntConstant(clone, out var enumVal))
         {
             if (param.EnumNames is not null && param.EnumNames.TryGetValue(enumVal, out var memberName))
-                return new MemberReferenceExpression(new IdentifierExpression(param.ShortTypeName), memberName);
-            return new CastExpression(ParseAstType(param.ShortTypeName), new PrimitiveExpression((int)enumVal));
+                return new MemberReferenceExpression(EnumTypeExpression(param), memberName);
+            return new CastExpression(ParseAstType(QualifiedTypeName(param)), new PrimitiveExpression((int)enumVal));
         }
+        if (param.IsEnum && (param.IsNestedEnum || param.TypeFullName.Contains('/'))
+            && clone is MemberReferenceExpression member && TryGetEnumConstantName(param, member, out var name))
+            return new MemberReferenceExpression(EnumTypeExpression(param), name);
         return clone;
     }
 
@@ -2223,6 +2349,22 @@ public static class InlinedCallReconstructor
         }
         return string.Join('.', stack);
     }
+
+    /// <summary>
+    /// How the call site must spell a parameter's enum type. A nested enum is reachable only through the chain that
+    /// declares it — `Event2D_Controller.CgEffectParam.Type`, never `Type` — and the reconstructed call has no other
+    /// source for that chain, so the metadata full name (which separates nesting with `/`) is used when one is nested.
+    /// A top-level enum keeps its short name, which is what every non-nested call site already binds to.
+    /// </summary>
+    internal static string QualifiedTypeName(TemplateParam param) =>
+        param.IsNestedEnum || param.TypeFullName.Contains('/')
+            ? param.TypeFullName.Replace('/', '.').Replace('+', '.')
+            : param.ShortTypeName;
+
+    private static Expression EnumTypeExpression(TemplateParam param) =>
+        param.IsNestedEnum || param.TypeFullName.Contains('/')
+            ? new TypeReferenceExpression(ParseAstType(QualifiedTypeName(param)))
+            : new IdentifierExpression(param.ShortTypeName);
 
     private static AstType ParseAstType(string fullName)
     {

@@ -56,6 +56,8 @@ public static class ProjectFileWriter
                 public static void Stmt(string instruction) => throw new System.NotSupportedException(instruction);
                 public static long CallNative(string function, long a0, long a1, long a2, long a3) => throw new System.NotSupportedException(function);
                 public static T Reinterpret<T>(object value) => throw new System.NotSupportedException("reinterpret");
+                public static ref T AsRef<T>(object value) => throw new System.NotSupportedException("reinterpret");
+                public static unsafe T* AsPointer<T>(object value) => throw new System.NotSupportedException("reinterpret");
             }
         }
         """;

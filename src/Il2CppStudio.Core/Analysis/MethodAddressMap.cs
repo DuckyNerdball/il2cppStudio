@@ -18,6 +18,7 @@ public sealed record NativeSymbol(ulong Va, int MethodIndex, int MethodSpecIndex
 public sealed class MethodAddressMap
 {
     private readonly ulong[] _methodVa;              // by method index
+    private readonly ulong[] _methodSpecVa;
     private readonly (ulong Va, int SpecIndex)[] _genericDonors;
     private readonly int[] _genericDonorRank;
     private readonly Dictionary<ulong, NativeSymbol> _byVa = [];
@@ -36,6 +37,7 @@ public sealed class MethodAddressMap
         _imageBase = reg.Reader.ImageBase;
         _functions = [.. functions];
         _methodVa = new ulong[md.Methods.Length];
+        _methodSpecVa = new ulong[reg.MethodSpecs.Count];
         _genericDonors = new (ulong, int)[md.Methods.Length];
         _genericDonorRank = new int[md.Methods.Length];
         Array.Fill(_genericDonorRank, int.MaxValue);
@@ -112,6 +114,7 @@ public sealed class MethodAddressMap
                 if (va == 0) continue;
             }
             generic++;
+            _methodSpecVa[g.GenericMethodIndex] = va;
             if (_methodVa[spec.MethodDefinitionIndex] == 0 && (md.Methods[spec.MethodDefinitionIndex].Flags & 0x0400) == 0)
             {
                 var rank = RankGenericDonor(md, model, reg, spec);
@@ -184,15 +187,16 @@ public sealed class MethodAddressMap
         var allRef = true;
         foreach (var t in typeArgs)
         {
+            var typeDefIndex = reg.TypeDefIndexOf(t);
             var isShared = t.Type == Il2CppTypeEnum.Object
                 || (t.Type is Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType
-                    && (uint)t.KlassIndex < (uint)model.Types.Count
-                    && model.Types[t.KlassIndex].Namespace == "Unity.IL2CPP.Metadata"
-                    && model.Types[t.KlassIndex].Name == "__Il2CppFullySharedGenericType");
+                    && (uint)typeDefIndex < (uint)model.Types.Count
+                    && model.Types[typeDefIndex].Namespace == "Unity.IL2CPP.Metadata"
+                    && model.Types[typeDefIndex].Name == "__Il2CppFullySharedGenericType");
             if (!isShared) allShared = false;
 
             var isRef = isShared || t.Type is Il2CppTypeEnum.Object or Il2CppTypeEnum.String or Il2CppTypeEnum.SzArray or Il2CppTypeEnum.Array
-                || (t.Type == Il2CppTypeEnum.Class && ((uint)t.KlassIndex >= (uint)md.TypeDefinitions.Length || !md.TypeDefinitions[t.KlassIndex].IsValueType))
+                || (t.Type == Il2CppTypeEnum.Class && ((uint)typeDefIndex >= (uint)md.TypeDefinitions.Length || !md.TypeDefinitions[typeDefIndex].IsValueType))
                 || (t.Type == Il2CppTypeEnum.GenericInst && IsRefGenericInst(reg, t));
             if (!isRef) allRef = false;
         }
@@ -237,6 +241,9 @@ public sealed class MethodAddressMap
     }
 
     public ulong GetMethodRva(int methodIndex) => GetMethodVa(methodIndex) is var va and > 0 ? va - _imageBase : 0;
+
+    internal ulong GetMethodSpecVa(int specIndex) =>
+        (uint)specIndex < (uint)_methodSpecVa.Length ? _methodSpecVa[specIndex] : 0;
 
     public NativeSymbol? SymbolAt(ulong va) => _byVa.GetValueOrDefault(va);
 
@@ -417,7 +424,7 @@ public sealed class MethodAddressMap
 
         if (t.Type is Il2CppTypeEnum.Var or Il2CppTypeEnum.MVar)
         {
-            var gpi = t.GenericParameterIndex;
+            var gpi = reg.GenericParameterIndexOf(t);
             var outer = t.Type == Il2CppTypeEnum.Var ? classArgs : methodArgs;
             if (outer is not null && (uint)gpi < (uint)md.GenericParameters.Length)
             {
@@ -436,7 +443,7 @@ public sealed class MethodAddressMap
             case Il2CppTypeEnum.R8: return ('d', null, false);
             case Il2CppTypeEnum.Enum: return ('i', null, false);
             case Il2CppTypeEnum.ValueType:
-                return ClassifyValueType(md, model, reg, t.KlassIndex, instArgs: null, classArgs, methodArgs, isReturn, depth + 1);
+                return ClassifyValueType(md, model, reg, reg.TypeDefIndexOf(t), instArgs: null, classArgs, methodArgs, isReturn, depth + 1);
             case Il2CppTypeEnum.GenericInst:
             {
                 var gc = reg.ReadGenericClass(t.Data);
@@ -444,7 +451,7 @@ public sealed class MethodAddressMap
                 if (defType.Type == Il2CppTypeEnum.ValueType)
                 {
                     var instArgs = gc.ClassInstVa != 0 ? reg.ReadGenericInst(gc.ClassInstVa).TypeArgVas : null;
-                    return ClassifyValueType(md, model, reg, defType.KlassIndex, instArgs, classArgs, methodArgs, isReturn, depth + 1);
+                    return ClassifyValueType(md, model, reg, reg.TypeDefIndexOf(defType), instArgs, classArgs, methodArgs, isReturn, depth + 1);
                 }
                 return ('i', null, false);
             }
@@ -513,7 +520,7 @@ public sealed class MethodAddressMap
             if (t.Type is Il2CppTypeEnum.Var or Il2CppTypeEnum.MVar)
             {
                 var outer = t.Type == Il2CppTypeEnum.Var ? outerClassArgs : outerMethodArgs;
-                var gpi = t.GenericParameterIndex;
+                var gpi = reg.GenericParameterIndexOf(t);
                 if (outer is not null && (uint)gpi < (uint)md.GenericParameters.Length)
                 {
                     var num = md.GenericParameters[gpi].Num;

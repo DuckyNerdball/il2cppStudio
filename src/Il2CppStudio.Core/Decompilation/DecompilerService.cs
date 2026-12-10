@@ -65,6 +65,7 @@ public sealed class DecompilerService : IDisposable
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MetadataFile, Dictionary<string, TypeDefinitionHandle>> TypeHandleCache = new();
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], HashSet<uint>> _crossTypeTokens = new();
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], HashSet<string>> _crossTypeNestedTypes = new();
     private readonly ConcurrentDictionary<int, Lock> _stubImageGates = new();
 
     private EntityMapper? Mapper()
@@ -78,11 +79,37 @@ public sealed class DecompilerService : IDisposable
     /// <summary>Cross-type private accesses of the current stub image (recomputed when lifting rebuilds the image).</summary>
     private HashSet<uint> CrossTypeTokens(byte[] image) => _crossTypeTokens.GetValue(image, CrossTypeAccessScanner.Scan);
 
+    /// <summary>
+    /// Type system used by AST transforms for metadata lookups. It is built on its own module over the same stub bytes:
+    /// the export decompiles types in parallel through a shared type system, and resolving members through that shared
+    /// instance while other threads decompile corrupts their generic substitutions.
+    /// </summary>
+    private static int _stageSeq;
+
+    /// <summary>TEMPORARY diagnostic: dump the tree after each transform when IL2CPPSTUDIO_DUMP_STAGES is a directory.</summary>
+    private static void DumpStage(ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree, string name)
+    {
+        var dir = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_DUMP_STAGES");
+        if (string.IsNullOrEmpty(dir)) return;
+        var w = new StringWriter();
+        tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });
+        tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(
+            new ICSharpCode.Decompiler.CSharp.OutputVisitor.TextWriterTokenWriter(w), SharedFormattingOptions));
+        Directory.CreateDirectory(dir);
+        var seq = Interlocked.Increment(ref _stageSeq);
+        File.WriteAllText(Path.Combine(dir, $"{seq:D3}-{name}.cs"), w.ToString());
+    }
+
+    /// <summary>Compiler-generated nested types (state machines) that other types reference by name.</summary>
+    private HashSet<string> CrossTypeNestedTypes(byte[] image) =>
+        _crossTypeNestedTypes.GetValue(image, CrossTypeAccessScanner.ScanCrossTypeNestedTypes);
+
     /// <summary>Annotates (stub output only), prints and scrubs a syntax tree.</summary>
     private string Finish(ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree, int image, bool annotate,
         Func<ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree, ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree?>? select = null,
         HashSet<uint>? crossTypeTokens = null, bool? noAstTransforms = null,
-        Transforms.IInlinedCallTemplateProvider? templateProvider = null, string? declaringTypeFullName = null)
+        Transforms.IInlinedCallTemplateProvider? templateProvider = null, string? declaringTypeFullName = null,
+        ICompilation? compilation = null)
     {
         var tAnn = ExportProfiler.Start();
         if (annotate && Annotations is { } a && Mapper() is { } mapper) new AstAnnotator(a, mapper).Annotate(tree);
@@ -93,18 +120,20 @@ public sealed class DecompilerService : IDisposable
         var flags = annotate ? Transforms.AstWalk.ScanFlags(tree) : default;
         if (annotate && flags.HasBodies && !skipAstTransforms)
         {
-            ApplyCoreAndLoopTransforms(tree, image, in flags);
+            Transforms.CallBindingRepair.RestoreByRefValueConversions(tree);
+            ApplyCoreAndLoopTransforms(tree, image, in flags, compilation: compilation);
+            DumpStage(tree, "core-loop");
             flags = Transforms.AstWalk.ScanFlags(tree);
         }
         var tHyg = ExportProfiler.Start();
         if (annotate)
         {
-            var tSub = ExportProfiler.Start();
+            var             tSub = ExportProfiler.Start();
             Transforms.InheritedStaticSimplifier.Apply(tree);
             ExportProfiler.RecordHygInheritedStatic(tSub);
 
             tSub = ExportProfiler.Start();
-            Transforms.ExplicitImplementationFixer.Apply(tree, in flags);
+            Transforms.ExplicitInterfaces.ExplicitImplementationFixer.Apply(tree, in flags, compilation);
             ExportProfiler.RecordHygExplicitImpl(tSub);
 
             tSub = ExportProfiler.Start();
@@ -123,10 +152,12 @@ public sealed class DecompilerService : IDisposable
                     flags = Transforms.AstWalk.ScanFlags(tree);
                 }
             }
+            DumpStage(tree, "getter-inline");
             ExportProfiler.RecordHygGetter(tSub);
 
             tSub = ExportProfiler.Start();
             Transforms.CompileHygiene.Apply(tree, in flags);
+            DumpStage(tree, "hygiene");
             ExportProfiler.RecordHygCore(tSub);
 
             tSub = ExportProfiler.Start();
@@ -134,28 +165,69 @@ public sealed class DecompilerService : IDisposable
             {
                 var tokens = crossTypeTokens ?? (CachedStubBytes(image) is { } stubBytes ? CrossTypeTokens(stubBytes) : null);
                 if (tokens is not null) Transforms.AccessRelaxer.Apply(tree, tokens, in flags);
+                Transforms.SignatureAccessibility.Apply(tree);
             }
             ExportProfiler.RecordHygAccessRelax(tSub);
 
+            // After AccessRelaxer (which can narrow accessors of a public property): an implicit interface
+            // implementation must be public, and a non-public one costs CS0737 - a declaration-phase error that
+            // stops Roslyn before it binds any body, hiding every body error behind it.
             tSub = ExportProfiler.Start();
-            Transforms.CompileFixups.Apply(tree, in flags);
+            Transforms.InterfaceImplementationWidener.Apply(tree);
+            ExportProfiler.RecordHygAccessRelax(tSub);
+
+            tSub = ExportProfiler.Start();
+            Transforms.IndirectInterfaceCallRecovery.Apply(tree);
+            Transforms.CallBindingRepair.Apply(tree);
+            Transforms.CompileFixups.Apply(tree, in flags, IsVisibleInReference);
+            // A `value:` label can only come from a property setter the lifter resolved the call through (CS1739).
+            Transforms.CompileFixups.DropUnmatchedArgumentLabels(tree);
+            Transforms.SharedGenericRecovery.Apply(tree);
+            Transforms.LocalTypeNarrowing.Apply(tree);
+            Transforms.NestedTypeQualification.Apply(tree);
+            Transforms.StructLambdaThisCopier.Apply(tree);
             Transforms.NullGuardCleaner.CleanNullComparisonCasts(tree);
+            DumpStage(tree, "fixups");
             ExportProfiler.RecordHygFixups(tSub);
 
             tSub = ExportProfiler.Start();
             Transforms.DefiniteAssignment.Apply(tree, in flags);
+            Transforms.StructPropertyStoreHoister.Apply(tree);
             Transforms.LocalDeclarationCleaner.Apply(tree);
+            DumpStage(tree, "defassign");
             ExportProfiler.RecordHygDefAssign(tSub);
 
             tSub = ExportProfiler.Start();
             Transforms.IdentifierEscaper.Apply(tree);   // last: earlier passes match compiler-generated names
+            Transforms.LocalNameCollisionRepair.Apply(tree);
+            Transforms.ReturnPathRepair.Apply(tree);
             Transforms.CompileHygiene.PruneUnusedNativeUsing(tree);
+            DumpStage(tree, "escape");
             ExportProfiler.RecordHygEscape(tSub);
         }
         ExportProfiler.RecordFinishHygiene(tHyg);
 
         var tPrint = ExportProfiler.Start();
         if (select is not null) tree = select(tree) ?? tree;
+        // Last of all, on the node that is about to be printed: the coroutine and loop passes synthesize `default(T)`
+        // initializers, and `select` re-roots the tree for the single-member view.
+        Transforms.DefaultValueLiterals.Apply(tree);
+        Transforms.AnonymousMethodToLambda.Apply(tree);
+        // Declaration-level, so it has to follow the coroutine passes that synthesize the display classes which read
+        // these members through the concrete type.
+        Transforms.ExplicitInterfaceFlattening.Apply(tree);
+        Transforms.NonAssignableStoreDropper.Apply(tree);
+        DumpStage(tree, "late");
+        // After the drops above: both work on the statements that survived to the printed form.
+        Transforms.LocalNameCollisionRepair.DropParameterShadowingDeclarations(tree);
+        DumpStage(tree, "shadow-drop");
+        // Reads can precede the declaration the lift placed at the first store; hoisting is the last word on layout.
+        Transforms.LocalHoistRepair.Apply(tree);
+        // Inlining a write-once temp is not valid where it read: a by-ref argument handed the literal back (`ref 0f`),
+        // so the temp is materialized again on the tree that is about to be printed.
+        Transforms.CompileFixups.MaterializeRefArguments(tree);
+        Transforms.CompileFixups.DropHiddenStateMachineCalls(tree);
+        DumpStage(tree, "hoist");
         var writer = new StringWriter();
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(
@@ -165,20 +237,24 @@ public sealed class DecompilerService : IDisposable
         return scrubbed;
     }
 
+
     private void ApplyCoreAndLoopTransforms(
         ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree,
         int image,
         in Transforms.TreeFlags flags,
-        bool recordErrorLog = true)
+        bool recordErrorLog = true,
+        ICompilation? compilation = null)
     {
         var tCore = ExportProfiler.Start();
         Transforms.ElseIfFlattener.Apply(tree);
         Transforms.SelfAliasAndTailSink.Apply(tree);
+        var referencedStateMachines = CachedStubBytes(image) is { } stubForMachines ? CrossTypeNestedTypes(stubForMachines) : null;
         Coroutines.CoroutineTransform.Apply(tree, in flags, (type, reason) =>
         {
             if (recordErrorLog)
                 ErrorLog.Add(_stubs.ImageName(image), "CoroutineNotReconstructed", type, null, reason, "State machine class kept as decompiled.");
-        });
+        }, referencedStateMachines);
+        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_LITERAL_FOLD") != "1") Transforms.LiteralComparisonFolder.Apply(tree);
         Transforms.EmptyIfRemover.Apply(tree);
         Transforms.NullGuardCleaner.Apply(tree);
         Transforms.IdenticalBranchFolder.Apply(tree);
@@ -386,9 +462,9 @@ public sealed class DecompilerService : IDisposable
     private readonly ConcurrentDictionary<int, (int LiftedCount, byte[]? Bytes)> _stubBytes = new();
 
     /// <summary>
-    /// Stub bytes per image, re-serialized only when more methods were lifted. Serializing costs ~0.3 s for
-    /// Assembly-CSharp and used to run once per decompiled type; the stable array also lets the cross-type access scan
-    /// (keyed by array identity) run once instead of per type.
+    /// Stub bytes per image, re-serialized only when more methods were lifted (serializing a large assembly costs a
+    /// fraction of a second). The bytes are stable between those points, so the cross-type access scan, which is keyed
+    /// by array identity, runs once rather than per type.
     /// </summary>
     private byte[]? CachedStubBytes(int imageIndex)
     {
@@ -513,7 +589,7 @@ public sealed class DecompilerService : IDisposable
                 var tNat = ExportProfiler.Start();
                 var syntax = decompiler.DecompileType(new FullTypeName(t.FullName));
                 ExportProfiler.RecordIlspyNative(tNat);
-                return Finish(syntax, imageIndex, annotate: true, crossTypeTokens: crossTypeTokens, noAstTransforms: noAstTransforms, templateProvider: templateProvider, declaringTypeFullName: t.FullName);
+                return Finish(syntax, imageIndex, annotate: true, crossTypeTokens: crossTypeTokens, noAstTransforms: noAstTransforms, templateProvider: templateProvider, declaringTypeFullName: t.FullName, compilation: decompiler.TypeSystem);
             }, t.FullName);
         }
 
@@ -925,6 +1001,61 @@ public sealed class DecompilerService : IDisposable
 
     private CSharpDecompiler NewDecompiler(int imageIndex, MetadataFile file, bool isPristine, CancellationToken ct = default) =>
         new(GetOrCreateTypeSystem(imageIndex, file, isPristine), isPristine ? CreateBclSettings() : CreateSettings()) { CancellationToken = ct };
+
+    /// <summary>
+    /// Directory of the publicized reference copies the exported project compiles against (see
+    /// <see cref="Workspace.ProjectReferences"/>). A member that the stub reports as inaccessible is checked against
+    /// the copy the compiler actually sees: publicizing (and the project's reference set) is what decides whether the
+    /// lifted call binds or has to become a native call.
+    /// </summary>
+    public string? ReferenceDirectory { get; set; }
+
+    private readonly ConcurrentDictionary<string, Dictionary<string, AsmResolver.DotNet.TypeDefinition>?> _referenceTypes = new(StringComparer.OrdinalIgnoreCase);
+
+    private Dictionary<string, AsmResolver.DotNet.TypeDefinition>? LoadReferenceTypes(int imageIndex)
+    {
+        if (ReferenceDirectory is not { } dir) return null;
+        var imageName = _stubs.ImageName(imageIndex);
+        return _referenceTypes.GetOrAdd(imageName, name =>
+        {
+            var path = Path.Combine(dir, name);
+            if (!File.Exists(path)) return null;
+            try
+            {
+                var module = AsmResolver.DotNet.ModuleDefinition.FromFile(path);
+                var map = new Dictionary<string, AsmResolver.DotNet.TypeDefinition>(StringComparer.Ordinal);
+                foreach (var type in module.GetAllTypes())
+                    if (type.FullName is { } full) map.TryAdd(full, type);
+                return map;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException) { return null; }
+        });
+    }
+
+    /// <summary>
+    /// True when the compiled project can call this member directly: the publicized reference copy declares the same
+    /// declaring type with a public member of that name. Such a call is exactly what the original source had, so it must
+    /// stay a call instead of becoming <c>CallNative("inaccessible:…")</c>.
+    /// </summary>
+    public bool IsVisibleInReference(IMember member)
+    {
+        if (member.DeclaringTypeDefinition is not { } decl || member.ParentModule?.AssemblyName is not { } assemblyName) return false;
+        var image = _stubs.FindImage(assemblyName);
+        if (image < 0 || LoadReferenceTypes(image) is not { } types) return false;
+        if (!types.TryGetValue(AsmResolverName(decl), out var type)) return false;
+        foreach (var m in type.Methods)
+            if (m.Name == member.Name && (m.Attributes & AsmResolver.PE.DotNet.Metadata.Tables.MethodAttributes.MemberAccessMask)
+                    == AsmResolver.PE.DotNet.Metadata.Tables.MethodAttributes.Public) return true;
+        foreach (var f in type.Fields)
+            if (f.Name == member.Name && (f.Attributes & AsmResolver.PE.DotNet.Metadata.Tables.FieldAttributes.FieldAccessMask)
+                    == AsmResolver.PE.DotNet.Metadata.Tables.FieldAttributes.Public) return true;
+        return false;
+    }
+
+    /// <summary>Nested type name in AsmResolver's form (<c>Ns.Outer/Inner</c>), matching <c>TypeDefinition.FullName</c>.</summary>
+    private static string AsmResolverName(ITypeDefinition type) => type.DeclaringTypeDefinition is { } outer
+        ? AsmResolverName(outer) + "/" + type.Name
+        : type.Namespace.Length == 0 ? type.Name : type.Namespace + "." + type.Name;
 
     private (ReflectionDisassembler, StringWriter) NewDisassembler(MetadataFile file, CancellationToken ct = default)
     {

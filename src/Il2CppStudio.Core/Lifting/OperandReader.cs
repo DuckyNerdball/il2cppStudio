@@ -24,11 +24,20 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 {
                     var width = r.GetSize();
                     var inner = v is ConvExpr ce ? ce.Operand : v;
-                    if (inner.Kind == ValueKind.Struct && inner.Type is not null
-                        && mem.TypeDefOf(inner.Type) is var std and >= 0
-                        && mem.StructField(inner, std, 0, desiredSize: width) is { Type: not null } f0
-                        && mem.ValueSize(f0.Type) == width)
-                        return f0;
+                    // A struct returned in a register is tracked as the address of the buffer it was stored in; its
+                    // sub-registers hold the value's bytes, never the pointer.
+                    if (inner is AddressExpr { Target: { Kind: ValueKind.Struct } addrTarget })
+                        inner = addrTarget;
+                    if (inner.Kind == ValueKind.Struct && inner.Type is not null && mem.TypeDefOf(inner.Type) is var std and >= 0)
+                    {
+                        if (mem.StructField(inner, std, 0, desiredSize: width) is { Type: not null } f0
+                            && mem.ValueSize(f0.Type) == width)
+                            return f0;
+                        // Wider than the field at offset 0 (a 16-bit read of a Nullable<bool>, say): the raw bits of the
+                        // value. C# has no struct-to-integer conversion, so reinterpret the value the way any other
+                        // struct-to-integer conversion is lifted instead of letting the caller shift an lvalue address.
+                        return new ConvExpr(inner, corlib.Int32);
+                    }
                 }
                 return v;
             }
@@ -60,9 +69,10 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             return ReadGlobal(ArgumentLocations.PointerSize == 4 ? ins.MemoryDisplacement32 : ins.MemoryDisplacement64, ins.MemorySize);
         var disp = unchecked((long)ins.MemoryDisplacement64);
         if (ArgumentLocations.PointerSize == 4 && disp > int.MaxValue) disp = unchecked((int)ins.MemoryDisplacement32);
-        if (ins.MemoryBase is Register.RSP or Register.ESP && ins.MemoryIndex == Register.None) return ReadStack(regs.SlotKey(disp), size);
+        var scalarFloat = ins.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd;
+        if (ins.MemoryBase is Register.RSP or Register.ESP && ins.MemoryIndex == Register.None) return ReadStack(regs.SlotKey(disp), size, scalarFloat);
         var baseExpr = regs.Get(ins.MemoryBase);
-        if (baseExpr is StackAddrPlaceholder p && ins.MemoryIndex == Register.None) return ReadStack(p.Key + disp, size);
+        if (baseExpr is StackAddrPlaceholder p && ins.MemoryIndex == Register.None) return ReadStack(p.Key + disp, size, scalarFloat);
         var index = ins.MemoryIndex == Register.None ? null : regs.Get(ins.MemoryIndex);
         if (index is null && disp == 0 && _gotValues.Contains(baseExpr)) return baseExpr;   // [GOT value] = the metadata item
         if (index is null && disp == 0 && _slotUsage.TryGetValue(baseExpr, out var slotUsage)) return UsageValue(slotUsage);   // lea r,[usage]; mov x,[r]
@@ -76,7 +86,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
     }
 
     /// <summary>Scalar slot value, field of a struct-typed slot, or an opaque stack read.</summary>
-    public Expr ReadStack(long key, int size)
+    public Expr ReadStack(long key, int size, bool scalarFloat = false)
     {
         if (slots.TryFind(key, out var local, out var offset))
         {
@@ -91,6 +101,12 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         }
         if (regs.GetSlot(key) is { } direct)
         {
+            if (scalarFloat && direct is { Kind: ValueKind.Struct, Type: { } structType }
+                && size < mem.ValueSize(structType)
+                && mem.TypeDefOf(structType) is var typeDef and >= 0
+                && mem.StructField(direct, typeDef, 0, desiredSize: size) is { Type: { } fieldType } first
+                && mem.ValueSize(fieldType) == size && first.Kind == (size == 4 ? ValueKind.R4 : ValueKind.R8))
+                return first;
             if (PackedFloatHelpers.TryLoadPackedFloatFromSlots(regs.SlotsRaw, key, size, corlib.Single) is { } packedFloat)
                 return packedFloat;
             if (size == 8 && regs.GetSlot(key + 4) is { } hi && direct.Kind == ValueKind.I4 && hi.Kind == ValueKind.I4)
