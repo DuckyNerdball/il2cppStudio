@@ -142,14 +142,29 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 if (b.IsPadding || inlineJoinBlocks.Contains(b)) continue;   // unreachable padding or inlined into every predecessor
                 b.Label.Instruction = body.Instructions.Add(CilOpCodes.Nop);
                 regs.EnterBlock(b, isEntry: n == 0);
-                if (knownZeroOnEntry.TryGetValue(b, out var zr) && regs.TryGet(zr, out var cur) && cur.Kind is ValueKind.I4 or ValueKind.I8)
-                    regs.Set(zr, new ConstExpr(0, cur.Kind));
+                if (knownZeroOnEntry.TryGetValue(b, out var zr) && regs.TryGet(zr, out var cur))
+                {
+                    if (cur.Kind is ValueKind.I4 or ValueKind.I8)
+                        regs.Set(zr, new ConstExpr(0, cur.Kind));
+                    else if (cur.Kind == ValueKind.Ref && returnReg == Register.RAX && zr.IsGPR64()
+                        && zr.GetFullRegister() == returnReg && Expr.KindOf(shape.ReturnType) is ValueKind.I4 or ValueKind.I8
+                        && graph.LastLive(b) == b.Start && graph.Instructions[b.Start] is { FlowControl: FlowControl.UnconditionalBranch } jump
+                        && graph.BlockAt(jump.NearBranchTarget) is { } epilogue && !epilogue.Def.Contains(returnReg)
+                        && graph.LastLive(epilogue) is >= 0 and var lastIndex
+                        && graph.Instructions[lastIndex].FlowControl == FlowControl.Return)
+                        regs.Set(zr, new ConstExpr(0, ValueKind.I8));
+                }
                 if (n == 0) entry.Initialize();
                 if (b.IsTrap) { body.Instructions.Add(CilOpCodes.Ldnull); body.Instructions.Add(CilOpCodes.Throw); continue; }
                 blocks.Lift(ctx, b, n + 1 < graph.Blocks.Count ? graph.Blocks[n + 1] : null);
             }
             var last = body.Instructions[^1].OpCode.Code;
-            if (last is not (CilCode.Ret or CilCode.Throw or CilCode.Br)) returns.EmitDefault(ctx);
+            if (last is not (CilCode.Ret or CilCode.Throw or CilCode.Br))
+            {
+                sink.Debug(DiagnosticCategory.Lifting, DiagnosticCodes.UnliftedReturn,
+                    "Control reaches the end of the lifted body. A default return was emitted.", loc(va));
+                returns.EmitDefault(ctx);
+            }
 
             ConstantArithmeticFolder.Apply(body);
             body.Instructions.OptimizeMacros();
@@ -250,6 +265,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         }
         if (helpers is not null)
         {
+            if (helpers.InterfaceTailArity(target) is >= 0 and var arity)
+                return arity == 0 ? [Register.RCX, Register.RDX, Register.R8] : [Register.RCX, Register.RDX, Register.R8, Register.R9];
             switch (helpers.KindOf(target))
             {
                 case Runtime.RuntimeHelperKind.MetadataInit or Runtime.RuntimeHelperKind.ClassInit or Runtime.RuntimeHelperKind.ObjectNew
@@ -260,7 +277,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     or Runtime.RuntimeHelperKind.Box or Runtime.RuntimeHelperKind.Cast
                     or Runtime.RuntimeHelperKind.ArrayElementAddress:
                     return [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1)];
-                case Runtime.RuntimeHelperKind.Unbox or Runtime.RuntimeHelperKind.InterfaceLookup or Runtime.RuntimeHelperKind.ArrayElementCopy:
+                case Runtime.RuntimeHelperKind.Unbox or Runtime.RuntimeHelperKind.InterfaceLookup or Runtime.RuntimeHelperKind.ArrayElementCopy
+                    or Runtime.RuntimeHelperKind.ReferenceCompareExchange:
                     return [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2)];
                 case Runtime.RuntimeHelperKind.ArrayElementStore:
                     return abi == NativeAbi.Win32 ? [Register.RCX] : [ArgumentLocations.IntArg(0), ArgumentLocations.IntArg(1), ArgumentLocations.IntArg(2)];
@@ -309,7 +327,10 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         {
             var b = graph.Blocks[i];
             if (b.IsTrap || b.IsPadding || b.Predecessors.Count < 2) continue;
-            if (b.Successors.Contains(b) || jumpTableTargets.Contains(b.Va)) continue;
+            if (b.Successors.Contains(b) || jumpTableTargets.Contains(b.Va) || graph.HasIncomingStoresToSameScalarSlot(b)) continue;
+            // A join with separately computed floating-point values needs one shared continuation and its phi
+            // stores. Duplicating it would save only the first copy's downstream stack state.
+            if (b.LiveIn.Any(r => r.IsXMM() && b.Predecessors.Count(p => p.Def.Contains(r)) > 1)) continue;
 
             var hasEntryObjectNew = false;
             for (var k = b.Start; k < b.End; k++)

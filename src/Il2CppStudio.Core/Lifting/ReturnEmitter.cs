@@ -7,6 +7,8 @@ namespace Il2CppStudio.Core.Lifting;
 /// <summary>Emits the CIL return for a native <c>ret</c>: RAX / XMM0 / the hidden return-buffer local, or void.</summary>
 public sealed class ReturnEmitter(MethodShape shape, RegisterTracker regs, EntryState entry, MemoryResolver? mem = null)
 {
+    internal ValueKind? ScalarFloatKind => MethodShape.IsFloat(shape.ReturnType) ? Expr.KindOf(shape.ReturnType) : null;
+
     public void Emit(EmitContext ctx)
     {
         var type = shape.ReturnType;
@@ -65,6 +67,8 @@ public sealed class ReturnEmitter(MethodShape shape, RegisterTracker regs, Entry
     /// <summary>Safety net when control can fall off the end: return a default value.</summary>
     public void EmitDefault(EmitContext ctx)
     {
+        ctx.IL.Add(CilOpCodes.Ldstr, "unlifted-body: control reaches the end of the lifted body");
+        ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
         var type = shape.ReturnType;
         switch (Expr.KindOf(type))
         {

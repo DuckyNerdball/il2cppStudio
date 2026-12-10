@@ -58,6 +58,8 @@ public enum RuntimeHelperKind
     /// Only validates and may throw; the CIL <c>stelem.ref</c> performs the same check, so it carries no CIL of its own.
     /// </summary>
     ArrayStoreCheck,
+    /// <summary>Atomic reference compare-and-exchange followed by the IL2CPP GC write barrier.</summary>
+    ReferenceCompareExchange,
 }
 
 /// <summary>Classification of one helper address with the evidence used (logged for verification).</summary>

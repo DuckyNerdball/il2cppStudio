@@ -155,6 +155,11 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                     writer.Write(ctx, ins, new MathCallExpr("Abs", f.Single, src));
                 return true;
             }
+            case Mnemonic.Andps or Mnemonic.Andpd
+                when TryStaticMemAddr(ins, out var doubleAbsAddr) && reader.ReadU64(doubleAbsAddr) == 0x7FFF_FFFF_FFFF_FFFF
+                    && ops.Read(ins, 0) is { Kind: ValueKind.R8 } scalar:
+                writer.Write(ctx, ins, new MathCallExpr("Abs", f.Double, scalar));
+                return true;
             case Mnemonic.Xorps or Mnemonic.Xorpd when !(ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register)
                                                        && IsFloatSignMask(ins):
             {

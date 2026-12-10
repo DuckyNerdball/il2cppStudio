@@ -65,6 +65,9 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 Handled--;
                 return HelperOutcome.NotHandled;
             }
+            case RuntimeHelperKind.ReferenceCompareExchange when TryCompareExchange(ctx, rcx, rdx,
+                ArgumentLocations.ReadHelperArg(regs, 2)) is { } exchangedType:
+                return Result(ctx, exchangedType);
             case RuntimeHelperKind.MemZero:
             {
                 var sz = ArgumentLocations.ReadHelperArg(regs, 2) is ConstExpr { Value: > 0 and var n } ? (int)n : 0;
@@ -190,6 +193,34 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         regs.Set(Register.RAX, new LocalExpr(local));
         return HelperOutcome.Handled;
     }
+
+    private TypeSignature? TryCompareExchange(EmitContext ctx, Expr address, Expr value, Expr comparand)
+    {
+        var type = address switch
+        {
+            AddressExpr { Target: LocalExpr or ArgExpr or FieldExpr or StaticFieldExpr or ArrayElementExpr } a => a.Target.Type,
+            _ => address.Type,
+        };
+        if (type is ByReferenceTypeSignature reference) type = reference.BaseType;
+        if (type is null or GenericParameterSignature || Expr.KindOf(type) != ValueKind.Ref
+            || address is not AddressExpr && address.Type is not ByReferenceTypeSignature
+            || !CanPassReference(value) || !CanPassReference(comparand))
+            return null;
+
+        var interlocked = new TypeReference(module, module.CorLibTypeFactory.CorLibScope, "System.Threading", "Interlocked");
+        var parameter = new GenericParameterSignature(GenericParameterType.Method, 0);
+        var signature = MethodSignature.CreateStatic(parameter, 1, [new ByReferenceTypeSignature(parameter), parameter, parameter]);
+        var method = new MemberReference(interlocked, "CompareExchange", signature);
+        address.Emit(ctx);
+        Expr.EmitAs(ctx, value, type);
+        Expr.EmitAs(ctx, comparand, type);
+        ctx.IL.Add(CilOpCodes.Call, new MethodSpecification(method, new GenericInstanceMethodSignature([type])));
+        return type;
+    }
+
+    private static bool CanPassReference(Expr expr) =>
+        expr is ConstExpr { Value: 0 }
+        || expr is not (MarkerExpr or NativeExpr) && expr.Type is not ByReferenceTypeSignature && expr.Kind == ValueKind.Ref;
 
     /// <summary>Exact type of a TypeInfo marker, from its runtime-metadata usage (Il2CppType index).</summary>
     private TypeSignature? TypeOf(Expr e) =>

@@ -204,6 +204,12 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             Write(ctx, ins, LastResult = pi.Hi);
             return true;
         }
+        if (op == CilOpCodes.Shr_Un && ins.Op0Register.IsGPR64() && right is ConstExpr { Value: 32 }
+            && ops.ReadNullableHighWord(left) is { } payload)
+        {
+            Write(ctx, ins, LastResult = payload);
+            return true;
+        }
         if (op == CilOpCodes.Add && right is ConstExpr { Value: > 0 and var disp })
         {
             if (ops.TryFieldAddress(left, disp) is { } addr)

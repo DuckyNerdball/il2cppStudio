@@ -2,8 +2,10 @@ using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
+using Iced.Intel;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Lifting;
+using Il2CppStudio.Core.Lifting.Runtime;
 using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Tests;
@@ -110,6 +112,87 @@ public sealed class SharedIrPassesTests
         var zFloat = Assert.IsType<FloatExpr>(JoinPhiHelpers.ZeroBranchFact(new FloatExpr(2f, true), isZeroBranch: true));
         Assert.Equal(0d, zFloat.Value);
         Assert.Null(JoinPhiHelpers.ZeroBranchFact(new ConstExpr(5, ValueKind.I4), isZeroBranch: false));
+    }
+
+    [Fact]
+    public void Win64StackJoin_PreservesScalarStoresOnBothPaths()
+    {
+        var module = CreateScratchModule(out _, out _, out _);
+        var body = new CilMethodBody();
+        var context = new EmitContext(body.Instructions, module, null!);
+        var regs = new RegisterTracker(body, module.CorLibTypeFactory);
+        var zero = new NativeBlock();
+        var nonzero = new NativeBlock();
+        var join = new NativeBlock();
+        join.Predecessors.AddRange([zero, nonzero]);
+        zero.Successors.Add(join);
+        nonzero.Successors.Add(join);
+        const long Slot = 0x10;
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var zeroAnchor = body.Instructions.Add(CilOpCodes.Nop);
+            regs.SetSlot(Slot, new ConstExpr(0, ValueKind.I4));
+            regs.SpillLiveOut(context, zero);
+            var nonzeroAnchor = body.Instructions.Add(CilOpCodes.Nop);
+            regs.SetSlot(Slot, new ConstExpr(7, ValueKind.I4));
+            regs.SpillLiveOut(context, nonzero);
+
+            regs.EnterBlock(join, isEntry: false);
+
+            var merged = Assert.IsType<LocalExpr>(regs.GetSlot(Slot));
+            Assert.Same(zeroAnchor, body.Instructions[0]);
+            Assert.Equal(0, body.Instructions[1].Operand);
+            Assert.Same(merged.Local, body.Instructions[2].Operand);
+            Assert.Same(nonzeroAnchor, body.Instructions[3]);
+            Assert.Equal(7, body.Instructions[4].Operand);
+            Assert.Same(merged.Local, body.Instructions[5].Operand);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData("498BE9", "4C8B4008", "488BD5", 1)]
+    [InlineData("0F1F00", "488B5008", "4C8B00", 0)]
+    [InlineData("498BEA", "4C8B4008", "488BD5", -1)]
+    public void Win64InterfaceTail_RequiresTheForwardedArgumentToComeFromR9(
+        string captureArgument, string loadMethodInfo, string bindArgument, int expectedArity)
+    {
+        var code = Convert.FromHexString(
+            captureArgument
+            + "450FB7982E010000" // movzx r11d, word ptr [r8+12Eh]
+            + "4D8B90B0000000"   // mov r10, [r8+0B0h]
+            + "48C1E004"         // shl rax, 4
+            + "480538010000"     // add rax, 138h
+            + "E800000000"       // call slow lookup
+            + loadMethodInfo
+            + bindArgument
+            + "488BCF"           // mov rcx, rdi
+            + "48FF20");         // jmp [rax]
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var instruction);
+            instructions.Add(instruction);
+        }
+
+        Assert.Equal(expectedArity, RuntimeHelperMap.ProveInterfaceTailArity(instructions, 0x12E, 0x138));
+    }
+
+    [Theory]
+    [InlineData("F0480FB111", true)]
+    [InlineData("90480FB111", false)]
+    [InlineData("F0480FB112", false)]
+    public void ReferenceCompareExchange_RequiresAtomicStoreToTheFirstArgument(string exchange, bool matches)
+    {
+        var code = Convert.FromHexString("40534883EC20498BD8498BC0" + exchange + "480F45D8E8E6FFFFFF488BC34883C4205BC3");
+
+        Assert.Equal(matches ? 0x1000UL : (ulong?)null, RuntimeHelperMap.ReferenceCompareExchangeBarrier(code, 0x1000));
     }
 
     [Fact]

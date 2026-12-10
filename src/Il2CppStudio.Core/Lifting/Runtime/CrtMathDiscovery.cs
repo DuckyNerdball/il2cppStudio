@@ -99,6 +99,13 @@ public static class CrtMathDiscovery
             }
             var subFn = disasm.Disassemble(targetVa, 0x180);
             var isWin32 = reader.PointerSize == 4;
+            if (!isWin32 && subFn.Instructions.Any(x => x.Mnemonic == Mnemonic.Sqrtss)
+                && subFn.Instructions.Any(x => x.Mnemonic == Mnemonic.Lea && x.IsIPRelativeMemoryOperand
+                    && reader.ReadCString(x.IPRelativeMemoryAddress, 6) == "sqrtf"))
+            {
+                map.ExportNames.TryAdd(otherVa, "sqrtf");
+                continue;
+            }
             if (isWin32 && TryMatchWin32Dtol3(subFn.Instructions))
             {
                 map.ExportNames.TryAdd(otherVa, "__dtol3");

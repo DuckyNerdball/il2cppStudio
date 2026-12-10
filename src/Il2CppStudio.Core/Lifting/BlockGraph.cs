@@ -98,11 +98,17 @@ public sealed class BlockGraph
         for (var i = 0; i + 1 < Instructions.Count; i++)
         {
             var c = Instructions[i];
-            if (c.Mnemonic != Mnemonic.Cmp || c.MemorySize != MemorySize.UInt8
-                || c.Op1Kind != OpKind.Immediate8 || c.Immediate8 != 0)
+            if (c.Mnemonic != Mnemonic.Cmp || c.MemorySize != MemorySize.UInt8 || c.Op0Kind != OpKind.Memory)
                 continue;
             var flag = DirectGlobalAddr(c);
             if (flag == 0) continue;
+            if (c.Op1Kind == OpKind.Register && c.Op1Register.IsGPR8())
+            {
+                if (TryElideRegisterMetadataGuard(reg, i, flag))
+                    ElidedGuards++;
+                continue;
+            }
+            if (c.Op1Kind != OpKind.Immediate8 || c.Immediate8 != 0) continue;
             for (var j = i + 1; j < Math.Min(Instructions.Count, i + 64); j++)
             {
                 var s = Instructions[j];
@@ -125,6 +131,29 @@ public sealed class BlockGraph
                 break;
             }
         }
+    }
+
+    private bool TryElideRegisterMetadataGuard(Il2CppRegistration reg, int start, ulong flag)
+    {
+        var branch = Instructions[start + 1];
+        if (branch.Mnemonic != Mnemonic.Jne || !_indexOfVa.TryGetValue(branch.NearBranchTarget, out var end)
+            || end < start + 5)
+            return false;
+        var store = Instructions[end - 1];
+        if (store.Mnemonic != Mnemonic.Mov || store.Op0Kind != OpKind.Memory || store.MemorySize != MemorySize.UInt8
+            || DirectGlobalAddr(store) != flag || store.Op1Kind != OpKind.Immediate8 || store.Immediate8 != 1)
+            return false;
+
+        for (var i = start + 2; i < end - 1; i += 2)
+        {
+            var load = Instructions[i];
+            if (i + 1 >= end - 1 || load.Mnemonic != Mnemonic.Lea || load.Op0Kind != OpKind.Register
+                || load.Op0Register != ArgumentLocations.FirstIntRegister || !reg.MetadataUsages.ContainsKey(DirectGlobalAddr(load))
+                || CallKind(Instructions[i + 1]) != Runtime.RuntimeHelperKind.MetadataInit)
+                return false;
+        }
+        for (var i = start; i < end; i++) Elided.Add(i);
+        return true;
     }
 
     /// <summary>
@@ -535,6 +564,27 @@ public sealed class BlockGraph
     {
         for (var i = b.End - 1; i >= b.Start; i--) if (!Elided.Contains(i)) return i;
         return -1;
+    }
+
+    internal bool HasIncomingStoresToSameScalarSlot(NativeBlock block)
+    {
+        if (ArgumentLocations.PointerSize != 8) return false;
+        var stores = new HashSet<(Register Base, ulong Offset)>();
+        foreach (var predecessor in block.Predecessors)
+        {
+            var i = LastLive(predecessor);
+            if (i < 0) continue;
+            if (Instructions[i].FlowControl == FlowControl.UnconditionalBranch)
+                do { i--; } while (i >= predecessor.Start && Elided.Contains(i));
+            if (i < predecessor.Start) continue;
+            var store = Instructions[i];
+            if (store.Mnemonic == Mnemonic.Mov && store.Op0Kind == OpKind.Memory
+                && store.MemoryBase is Register.RSP or Register.RBP && store.MemoryIndex == Register.None
+                && store.Op1Kind == OpKind.Register && store.Op1Register.IsGPR32()
+                && !stores.Add((store.MemoryBase, store.MemoryDisplacement64)))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>Trap = the block's only real work is a call (with optional arg push) followed by int3 padding.</summary>

@@ -196,6 +196,8 @@ public sealed class MemoryResolver
     /// </summary>
     private IFieldDescriptor? FieldRefForLoadedBase(ResolvedField f, TypeSignature? ownerSig)
     {
+        if (ownerSig is GenericInstanceTypeSignature generic && HasConcreteFieldLayout(generic))
+            return FieldRef(f, ownerSig);
         if (_md.Version.Major < 21) return FieldRef(f, ownerSig);
         var field = FieldRef(f);
         if (field?.Signature is FieldSignature signature && ContainsGenericTypeParam(signature.FieldType)
@@ -330,8 +332,11 @@ public sealed class MemoryResolver
     public IReadOnlyList<ResolvedField> FieldsOf(int typeDef, TypeSignature? ownerSig)
     {
         var baseFields = FieldsOf(typeDef);
-        if (ownerSig is not GenericInstanceTypeSignature)
+        if (ownerSig is not GenericInstanceTypeSignature generic)
             return baseFields;
+        // These generic types lay out their concrete fields in declaration order. The open
+        // definition may instead report offsets for pointer-sized shared payloads.
+        var closedLayout = HasConcreteFieldLayout(generic);
         var totalInstanceFields = 0;
         var countSeen = new HashSet<int>();
         var countCur = typeDef;
@@ -347,13 +352,14 @@ public sealed class MemoryResolver
             if (cdef.ParentIndex < 0 || !_reg.TryGetType(cdef.ParentIndex, out var cparent)) break;
             countCur = _names.ResolveTypeDefIndex(cparent);
         }
-        if (baseFields.Where(f => !f.IsStatic).Select(f => f.Offset).Distinct().Count() >= totalInstanceFields)
+        if (!closedLayout && baseFields.Where(f => !f.IsStatic).Select(f => f.Offset).Distinct().Count() >= totalInstanceFields)
             return baseFields;
         var cacheKey = (typeDef, ownerSig.FullName);
         if (_genericFieldsCache.TryGetValue(cacheKey, out var cached)) return cached;
         var knownOffsets = new Dictionary<int, int>();
         foreach (var f in baseFields)
-            if (!f.IsStatic) knownOffsets[f.FieldIndex] = f.Offset;
+            if (!f.IsStatic && (!closedLayout || f.DeclaringTypeDef != typeDef))
+                knownOffsets[f.FieldIndex] = f.Offset;
 
         var list = new List<ResolvedField>();
         var seen = new HashSet<int>();
@@ -426,10 +432,23 @@ public sealed class MemoryResolver
     private bool IsEnumType(TypeSignature sig) =>
         TypeDefOf(sig) is var td and >= 0 && (uint)td < (uint)_md.TypeDefinitions.Length && _md.TypeDefinitions[td].IsEnum;
 
-    public ResolvedField? FindInstanceField(int typeDef, long offset)
+    private static bool HasConcreteFieldLayout(GenericInstanceTypeSignature type) =>
+        type.GenericType.FullName == "System.Nullable`1"
+        || !type.TypeArguments.Any(ContainsGenericTypeParam)
+        && (type.GenericType.FullName == "System.Collections.Generic.KeyValuePair`2"
+            || type.GenericType.Name?.Value.StartsWith("<>f__AnonymousType", StringComparison.Ordinal) == true);
+
+    private IReadOnlyList<ResolvedField> InstanceFields(int typeDef, TypeSignature? owner) =>
+        owner is GenericInstanceTypeSignature generic && HasConcreteFieldLayout(generic)
+            ? FieldsOf(typeDef, generic)
+            : FieldsOf(typeDef);
+
+    public ResolvedField? FindInstanceField(int typeDef, long offset) => FindInstanceField(typeDef, offset, null);
+
+    private ResolvedField? FindInstanceField(int typeDef, long offset, TypeSignature? owner)
     {
         if ((uint)typeDef < (uint)_md.TypeDefinitions.Length && _md.TypeDefinitions[typeDef].IsEnum) return null;
-        return FieldsOf(typeDef).Where(f => !f.IsStatic && f.Offset == offset).Cast<ResolvedField?>().FirstOrDefault();
+        return InstanceFields(typeDef, owner).Where(f => !f.IsStatic && f.Offset == offset).Cast<ResolvedField?>().FirstOrDefault();
     }
 
     public ResolvedField? FindStaticField(int typeDef, long offset, TypeSignature? ownerSig = null)
@@ -562,9 +581,9 @@ public sealed class MemoryResolver
         if (baseExpr.Kind != ValueKind.Ref || baseExpr.Type is null) return null;
         var td = TypeDefOf(baseExpr.Type);
         if (td < 0) return null;
-        if (FindInstanceField(td, disp) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
+        if (FindInstanceField(td, disp, baseExpr.Type) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
             return new AddressExpr(new FieldExpr(baseExpr, fr, FieldType(f, baseExpr.Type)));
-        if (FindContainingInstance(td, disp) is { } of && FieldRef(of) is { } ofr)
+        if (FindContainingInstance(td, disp, baseExpr.Type) is { } of && FieldRefForLoadedBase(of, baseExpr.Type) is { } ofr)
         {
             var oft = FieldType(of, baseExpr.Type);
             var outer = new FieldExpr(baseExpr, ofr, oft);
@@ -581,10 +600,12 @@ public sealed class MemoryResolver
             var td = TypeDefOf(fe.Instance.Type);
             if (td >= 0)
             {
-                foreach (var f in FieldsOf(td))
+                foreach (var f in InstanceFields(td, fe.Instance.Type))
                 {
                     if (!f.IsStatic && FieldRef(f) is { } fr && string.Equals(fr.Name, fe.Field.Name, StringComparison.Ordinal)
-                        && SignatureComparer.Default.Equals(fr.DeclaringType, fe.Field.DeclaringType))
+                        && (SignatureComparer.Default.Equals(fr.DeclaringType, fe.Field.DeclaringType)
+                            || fe.Instance.Type is GenericInstanceTypeSignature generic && HasConcreteFieldLayout(generic)
+                            && SignatureComparer.Default.Equals(FieldRef(f, generic)?.DeclaringType, fe.Field.DeclaringType)))
                     {
                         var feSize = fe.Type is not null ? ValueSize(fe.Type) : ValueSize(FieldType(f, fe.Instance.Type));
                         if (disp > 0 && (feSize <= 0 || disp < feSize))
@@ -782,8 +803,8 @@ public sealed class MemoryResolver
         var td = TypeDefOf(type);
         if (td >= 0 && index is not null && scale > 0 && IsBoolSelectIndex(index))
         {
-            if (FindInstanceField(td, disp) is { } f0 && FieldRef(f0, type) is { } fr0
-                && FindInstanceField(td, disp + scale) is { } f1 && FieldRef(f1, type) is { } fr1)
+            if (FindInstanceField(td, disp, type) is { } f0 && FieldRef(f0, type) is { } fr0
+                && FindInstanceField(td, disp + scale, type) is { } f1 && FieldRef(f1, type) is { } fr1)
             {
                 var ft0 = FieldType(f0, type);
                 var ft1 = FieldType(f1, type);
@@ -792,13 +813,13 @@ public sealed class MemoryResolver
             }
         }
         if (td < 0 || index is not null) return null;
-        if (FindInstanceField(td, disp) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
+        if (FindInstanceField(td, disp, type) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
         {
             var ft = FieldType(f, type);
             var fe = new FieldExpr(baseExpr, fr, ft);
             return size < ValueSize(ft) && Expr.KindOf(ft) == ValueKind.Struct ? StructFieldOrChunk(fe, ft, 0, size) : fe;
         }
-        if (FindContainingInstance(td, disp) is { } of && FieldRef(of) is { } ofr2)
+        if (FindContainingInstance(td, disp, type) is { } of && FieldRefForLoadedBase(of, type) is { } ofr2)
         {
             var oft = FieldType(of, type);
             return StructFieldOrChunk(new FieldExpr(baseExpr, ofr2, oft), oft, (int)(disp - of.Offset), size);
@@ -881,8 +902,9 @@ public sealed class MemoryResolver
         }
     }
 
-    private ResolvedField? FindContainingInstance(int td, long disp) =>
-        FieldsOf(td).Where(f => !f.IsStatic && disp > f.Offset).Select(f => (f, t: _stubs.ToSig(_module, f.TypeIndex)))
+    private ResolvedField? FindContainingInstance(int td, long disp, TypeSignature? owner) =>
+        InstanceFields(td, owner).Where(f => !f.IsStatic && disp > f.Offset).Select(f => (f, t: FieldType(f,
+            owner is GenericInstanceTypeSignature g && HasConcreteFieldLayout(g) ? owner : null)))
             .Where(x => Expr.KindOf(x.t) == ValueKind.Struct && disp < x.f.Offset + ValueSize(x.t)).Select(x => (ResolvedField?)x.f).FirstOrDefault();
 
     private static bool IsBoolSelectIndex(Expr e) => e switch
@@ -1138,12 +1160,12 @@ public sealed class MemoryResolver
         var td = TypeDefOf(baseExpr.Type);
         if (td < 0 || index is not null) return false;
         if (size == 16 && value is Const128Expr c128Obj
-            && FindInstanceField(td, disp) is not null && FindInstanceField(td, disp + 8) is not null)
+            && FindInstanceField(td, disp, baseExpr.Type) is not null && FindInstanceField(td, disp + 8, baseExpr.Type) is not null)
         {
             return Store(ctx, baseExpr, null, 1, disp, 8, new ConstExpr(unchecked((long)c128Obj.Lo), ValueKind.I8))
                 && Store(ctx, baseExpr, null, 1, disp + 8, 8, new ConstExpr(unchecked((long)c128Obj.Hi), ValueKind.I8));
         }
-        if (FindInstanceField(td, disp) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
+        if (FindInstanceField(td, disp, baseExpr.Type) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
         {
             var ft = FieldType(f, baseExpr.Type);
             if (size is 2 or 4 or 8 && ValueSize(ft) < size
@@ -1159,7 +1181,7 @@ public sealed class MemoryResolver
             NotifyStored(value, feObj);
             return true;
         }
-        if (FindContainingInstance(td, disp) is { } of && FieldRef(of) is { } ofr2)
+        if (FindContainingInstance(td, disp, baseExpr.Type) is { } of && FieldRefForLoadedBase(of, baseExpr.Type) is { } ofr2)
             return Store(ctx, new AddressExpr(new FieldExpr(baseExpr, ofr2, FieldType(of, baseExpr.Type))), null, 1, disp - of.Offset, size, value);
         return false;
     }
@@ -1170,7 +1192,7 @@ public sealed class MemoryResolver
         var hasConst = TryExtract64BitConstant(value, out var rawBits);
         if (!hasConst && value.Kind is not (ValueKind.I4 or ValueKind.I8))
             return false;
-        var subFields = FieldsOf(td)
+        var subFields = InstanceFields(td, ownerType)
             .Where(f => !f.IsStatic && f.Offset >= disp && f.Offset < disp + size)
             .OrderBy(f => f.Offset)
             .ToList();
@@ -1181,7 +1203,7 @@ public sealed class MemoryResolver
         var prevEnd = disp;
         foreach (var sf in subFields)
         {
-            if (sf.Offset < prevEnd || FieldRef(sf) is not { } sfr)
+            if (sf.Offset < prevEnd || FieldRefForLoadedBase(sf, ownerType) is not { } sfr)
                 return false;
             var sft = FieldType(sf, ownerType);
             var sk = Expr.KindOf(sft);
@@ -1230,7 +1252,7 @@ public sealed class MemoryResolver
             if (isStructAddr) new AddressExpr(fe.Instance).Emit(ctx);
             else owner.Emit(ctx);
             Expr.EmitAs(ctx, partExpr, sft);
-            ctx.IL.Add(CilOpCodes.Stfld, fr);
+            ctx.IL.Add(CilOpCodes.Stfld, fe.Field);
             NotifyStored(partExpr, fe);
         }
         return true;

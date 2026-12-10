@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Diagnostics;
@@ -16,6 +17,7 @@ public enum Win32MathAbi { StackToSt0, XmmToXmm, X87ToSt0, XmmToInt64 }
 public sealed class RuntimeHelperMap
 {
     private readonly Dictionary<ulong, RuntimeHelperInfo> _byVa = [];
+    private readonly Dictionary<ulong, int> _interfaceTailArities = [];
     public IReadOnlyCollection<RuntimeHelperInfo> Helpers => _byVa.Values;
 
     /// <summary>Raw call-site statistics of every non-metadata call target (for diagnostics).</summary>
@@ -25,6 +27,8 @@ public sealed class RuntimeHelperMap
     public IcfCrossCallerProfile IcfProfile { get; private set; } = new();
 
     public RuntimeHelperKind KindOf(ulong va) => _byVa.TryGetValue(va, out var h) ? h.Kind : RuntimeHelperKind.Unknown;
+
+    internal int InterfaceTailArity(ulong va) => _interfaceTailArities.GetValueOrDefault(va, -1);
 
     /// <summary>Call targets that are exported il2cpp_* API functions, by name (used to label native calls).</summary>
     public Dictionary<ulong, string> ExportNames { get; } = [];
@@ -57,6 +61,11 @@ public sealed class RuntimeHelperMap
             var impl = RuntimeHelperAnchors.ResolveImplementation(reader, va);
             if (anchors.TryGetValue(impl, out var a) || anchors.TryGetValue(va, out a))
                 map.Add(va, a.Kind, $"thunk chain reaches {a.Api} (impl 0x{impl - reader.ImageBase:X})", s.Sites);
+            else if (abi == NativeAbi.Win64 && ReferenceCompareExchangeBarrier(reader.SliceMemory(impl, 0x23).Span, impl) is { } barrier
+                     && anchors.TryGetValue(RuntimeHelperAnchors.ResolveImplementation(reader, barrier), out var barrierAnchor)
+                     && barrierAnchor.Kind == RuntimeHelperKind.WriteBarrier)
+                map.Add(va, RuntimeHelperKind.ReferenceCompareExchange,
+                    "locked compare-exchange on [rcx] with comparand from r8, followed by the anchored GC write barrier", s.Sites);
             else if (s.Sites >= 2 && IsStackProbe(disasm, va))
                 map.Add(va, RuntimeHelperKind.ScopeCleanup, "reads the TEB stack limit (gs:[10]) to probe guard pages before a dynamic stack allocation", s.Sites);
             else if (s.Sites >= 2 && Ratio(s.RaxUsedAfter, s) < 0.1 && IsArrayStoreCheck(disasm, va, elementClassOff))
@@ -119,6 +128,19 @@ public sealed class RuntimeHelperMap
             if (!map._byVa.ContainsKey(slowVa))
                 map.Add(slowVa, RuntimeHelperKind.InterfaceLookup, "slow-path lookup called by InterfaceSlotCall invoker", stats.GetValueOrDefault(slowVa)?.Sites ?? 0);
 
+        if (abi == NativeAbi.Win64)
+        {
+            foreach (var (va, s) in stats)
+            {
+                if (map.KindOf(va) is not (RuntimeHelperKind.IfaceSlotTailCall or RuntimeHelperKind.Cast)
+                    || !Agrees(s.RdxFromTypeInfo, s, 0.5))
+                    continue;
+                var instructions = disasm.Disassemble(va, 0x180).Instructions;
+                if (ProveInterfaceTailArity(instructions, ifaceCountOff, vtableOff) is >= 0 and var arity)
+                    map._interfaceTailArities.Add(va, arity);
+            }
+        }
+
         // Exception factories: result feeds a Raise call at most sites.
         foreach (var (va, s) in stats)
         {
@@ -137,6 +159,18 @@ public sealed class RuntimeHelperMap
     }
 
     private void Add(ulong va, RuntimeHelperKind kind, string evidence, int sites) => _byVa[va] = new RuntimeHelperInfo(va, kind, evidence, sites);
+
+    internal static ulong? ReferenceCompareExchangeBarrier(ReadOnlySpan<byte> code, ulong va)
+    {
+        // Save R8, seed RAX, execute lock cmpxchg [RCX],RDX, and keep the observed value across the barrier call.
+        ReadOnlySpan<byte> before = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x49, 0x8B, 0xD8, 0x49, 0x8B, 0xC0,
+            0xF0, 0x48, 0x0F, 0xB1, 0x11, 0x48, 0x0F, 0x45, 0xD8, 0xE8];
+        ReadOnlySpan<byte> after = [0x48, 0x8B, 0xC3, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3];
+        var callEnd = before.Length + sizeof(int);
+        if (code.Length < callEnd + after.Length || !code.StartsWith(before) || !code[callEnd..].StartsWith(after))
+            return null;
+        return unchecked(va + (ulong)callEnd + (ulong)BinaryPrimitives.ReadInt32LittleEndian(code[before.Length..]));
+    }
 
     /// <summary>Loose threshold only with enough evidence (= 10 sites); small samples need 80 % agreement.</summary>
     private static bool Agrees(int n, CallSiteStats s, double loose) => s.Sites >= 2 && Ratio(n, s) >= (s.Sites >= 10 ? loose : 0.8);
@@ -437,6 +471,61 @@ public sealed class RuntimeHelperMap
         }
         return hasIfaceCount && hasTailBranch && hasCall;
     }
+
+    internal static int ProveInterfaceTailArity(IReadOnlyList<Instruction> instructions, int countOffset, int vtableOffset)
+    {
+        var body = instructions.TakeWhile(ins => ins.Mnemonic != Mnemonic.Int3).ToArray();
+        if (body.Length is < 10 or > 60 || body.Any(ins => ins.FlowControl == FlowControl.Return)
+            || !body.Any(ins => ins.Mnemonic == Mnemonic.Movzx && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryIndex == Register.None && (long)ins.MemoryDisplacement64 == countOffset)
+            || !body.Any(ins => ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory
+                && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0xB0)
+            || !body.Any(ins => ins.Mnemonic == Mnemonic.Add && ins.Op1Kind is OpKind.Immediate32 or OpKind.Immediate32to64
+                && (long)ins.GetImmediate(1) == vtableOffset)
+            || !body.Any(ins => ins.Mnemonic == Mnemonic.Shl && ins.Op1Kind == OpKind.Immediate8 && ins.Immediate8 == 4)
+            || !body.Any(ins => ins.FlowControl == FlowControl.Call))
+            return -1;
+
+        var tail = Array.FindIndex(body, ins => ins.FlowControl == FlowControl.IndirectBranch);
+        if (tail < 2 || body.Skip(tail + 1).Any(ins => ins.FlowControl == FlowControl.IndirectBranch))
+            return -1;
+
+        var factory = new InstructionInfoFactory();
+        bool Writes(Instruction ins, Register register)
+        {
+            foreach (var use in factory.GetInfo(ins).GetUsedRegisters())
+                if (use.Register.GetFullRegister() == register
+                    && use.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                    return true;
+            return false;
+        }
+
+        var lastRdx = Array.FindLastIndex(body, tail - 1, ins => Writes(ins, Register.RDX));
+        if (lastRdx < 1 || body[lastRdx] is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op0Register: Register.RDX }
+            || body.Take(lastRdx).Any(ins => ins.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+                && ins.NearBranchTarget > body[lastRdx].IP && ins.NearBranchTarget <= body[tail].IP))
+            return -1;
+
+        // The helper installs MethodInfo in the argument register after the last forwarded value.
+        // A nullary helper puts it directly in RDX. A one-argument helper moves it to R8.
+        if (IsMethodInfoLoad(body[lastRdx], Register.RDX)) return 0;
+        var lastR8 = Array.FindLastIndex(body, tail - 1, ins => Writes(ins, Register.R8));
+        if (lastR8 < 0 || !IsMethodInfoLoad(body[lastR8], Register.R8)
+            || body[lastRdx] is not { Op1Kind: OpKind.Register, Op1Register: var saved }
+            || saved is not (Register.RBX or Register.RBP or Register.RDI or Register.RSI or >= Register.R12 and <= Register.R15))
+            return -1;
+
+        var capture = Array.FindLastIndex(body, lastRdx - 1, ins => Writes(ins, saved));
+        return capture >= 0
+            && body[capture] is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op0Register: var dst,
+                Op1Kind: OpKind.Register, Op1Register: Register.R9 } && dst == saved
+            && !body.Take(capture).Any(ins => ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || Writes(ins, Register.R9))
+            ? 1 : -1;
+    }
+
+    private static bool IsMethodInfoLoad(in Instruction ins, Register dest) =>
+        ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
+            MemoryBase: Register.RAX, MemoryIndex: Register.None, MemoryDisplacement64: 8 } && ins.Op0Register == dest;
 
     private static bool IsArrayElementAddress(X64Disassembler disasm, ulong va, int arrayLenOffset)
     {

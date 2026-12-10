@@ -531,7 +531,10 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 continue;
             }
 
-            if (ArgumentLocations.Abi != NativeAbi.Win32)
+            // On x64, restrict differing stack values to scalar slots with all incoming states present.
+            if (ArgumentLocations.Abi != NativeAbi.Win32
+                && (!allDone || first.Kind is not (ValueKind.I4 or ValueKind.R4 or ValueKind.R8)
+                    || vals.Any(v => v.Kind != first.Kind)))
                 continue;
 
             if (vals.All(v => v is PackedFloatsExpr))
@@ -634,6 +637,27 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         unified = null!;
         var allRecs = predSpills.SelectMany(x => x.Records!).ToList();
         var distinctLocals = allRecs.Select(rec => rec.Local).Distinct().ToList();
+
+        // A cleared register is the default value of a packed nullable. Keep the aggregate so a later
+        // high-half read still sees its payload.
+        if (distinctLocals.Where(l => l.VariableType is GenericInstanceTypeSignature g
+                && g.GenericType.FullName == "System.Nullable`1").ToList() is [var nullable]
+            && allRecs.All(rec => rec.Local == nullable || rec.Value is ConstExpr { Value: 0 }))
+        {
+            unified = NewLocal(nullable.VariableType);
+            foreach (var rec in allRecs)
+            {
+                if (rec.Local == nullable)
+                    InsertAfter(rec.Instructions, rec.Stloc ?? rec.Anchor,
+                        new CilInstruction(CilOpCodes.Ldloc, nullable),
+                        new CilInstruction(CilOpCodes.Stloc, unified));
+                else
+                    InsertAfter(rec.Instructions, rec.Stloc ?? rec.Anchor,
+                        new CilInstruction(CilOpCodes.Ldloca, unified),
+                        new CilInstruction(CilOpCodes.Initobj, Expr.TypeToken(unified.VariableType)));
+            }
+            return true;
+        }
 
         // Rule A: All ValueKind.I4 locals (enum/bool/int32 mismatches across branches).
         if (distinctLocals.All(l => Expr.KindOf(l.VariableType) == ValueKind.I4))

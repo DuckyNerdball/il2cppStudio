@@ -1,3 +1,5 @@
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
@@ -36,7 +38,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
 
     /// <summary>Emits the call. Returns true when the call never returns (throw), terminating the block.</summary>
     public bool Handle(EmitContext ctx, in Instruction ins, Func<Register, long, Expr?> memoryBase, bool resultNullTested = false,
-        bool? returnValueUsed = null, ValueKind? expectedReturnKind = null)
+        bool? returnValueUsed = null, ValueKind? expectedReturnKind = null, ValueKind? tailFloatKind = null)
     {
         if (ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16)
         {
@@ -47,7 +49,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 var candidates = sym.Map.CandidatesAt(target);
                 // Generic bodies can fold across declaring types. The address map retains only one display symbol
                 // for those bodies, but the hidden MethodInfo argument identifies the exact managed instantiation.
-                for (var pos = 0; pos <= 3 && (candidates.Count > 1 || primary.MethodSpecIndex >= 0); pos++)
+                for (var pos = 0; pos <= 3; pos++)
                 {
                     if (!ArgumentLocations.TryReadHelperArg(regs, pos, out var arg)
                         || arg is not MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { Kind: Registration.MetadataUsageKind.MethodRef } usage }
@@ -56,12 +58,14 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                     var methodIndex = sym.Registration.MethodSpecs[usage.Index].MethodDefinitionIndex;
                     if ((uint)methodIndex >= (uint)sym.Metadata.Methods.Length)
                         continue;
+                    var exactBody = sym.Map.GetMethodSpecVa(usage.Index) == target;
                     var existingCandidate = candidates.Count > 1 && candidates.Any(c => c.MethodIndex == methodIndex);
-                    if (!existingCandidate && (primary.MethodSpecIndex == usage.Index
+                    if (!exactBody && !existingCandidate && (primary.MethodSpecIndex < 0
                         || !MatchesGenericBody(methodIndex, usage.Index, target))) continue;
                     var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module, methodIndex, usage.Index);
                     if (pos == shape.FirstParameterPosition + shape.Parameters.Count
-                        && (existingCandidate || HasCompatibleReceiver(shape))
+                        && (existingCandidate || HasCompatibleReceiver(shape)
+                            || exactBody && ArgumentLocations.ReadHelperArg(regs, shape.ThisPosition) is StackAddrPlaceholder)
                         && emitter.Emit(ctx, methodIndex, usage.Index, null)) return false;
                 }
                 var recv = ArgumentLocations.Abi == NativeAbi.Win32 ? emitter.Win32ThisCandidate() : regs.Get(ArgumentLocations.IntArg(0));
@@ -78,7 +82,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                     context: icfCtx);
                 if (emitter.Emit(ctx, s.MethodIndex, s.MethodSpecIndex, null)) return false;
             }
-            return HandleUnknown(ctx, target, ins.IP, resultNullTested);
+            return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind);
         }
 
         if (ins.Op0Kind == OpKind.Memory && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None)
@@ -145,7 +149,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         if (InlinedImport?.Invoke(ins.IP) is >= 0 and var importMethod && emitter.Emit(ctx, importMethod, -1, null))
             return false;
 
-        EmitNative(ctx, $"indirect@{ins.IP - sym.Registration.Reader.ImageBase:X}");
+        EmitNative(ctx, $"indirect@{ins.IP - sym.Registration.Reader.ImageBase:X}", tailFloatKind);
         return false;
     }
 
@@ -179,8 +183,10 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         return impl != target && sym.Map.SymbolAt(impl) is not null ? impl : target;
     }
 
-    private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested)
+    private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested, ValueKind? tailFloatKind)
     {
+        if (helperMap?.InterfaceTailArity(target) is >= 0 and var arity && TryEmitInterfaceTailCall(ctx, arity))
+            return false;
         if (helperMap is not null
             && helperMap.KindOf(target) is Runtime.RuntimeHelperKind.IfaceSlotTailCall or Runtime.RuntimeHelperKind.VirtSlotCall
                 or Runtime.RuntimeHelperKind.IfaceSlotCall)
@@ -302,12 +308,56 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         }
         name ??= $"sub_{target - sym.Registration.Reader.ImageBase:X}";
         Report(DiagnosticCodes.UnresolvedCall, $"Call to {name} (no metadata method; runtime helper or inlined-function thunk).", ip);
-        EmitNative(ctx, name);
+        EmitNative(ctx, name, tailFloatKind);
         return false;
     }
 
-    /// <summary>long CallNative(name, a0, a1, a2, a3) → RAX.</summary>
-    private void EmitNative(EmitContext ctx, string name)
+    private bool TryEmitInterfaceTailCall(EmitContext ctx, int arity)
+    {
+        if (ArgumentLocations.ReadHelperArg(regs, 0) is not ConstExpr { Value: >= 0 and <= ushort.MaxValue and var slot }
+            || ArgumentLocations.ReadHelperArg(regs, 1) is not MarkerExpr { Marker: MarkerKind.TypeInfo } iface
+            || (uint)iface.Index >= (uint)sym.Metadata.TypeDefinitions.Length
+            || (sym.Metadata.TypeDefinitions[iface.Index].Flags & (uint)System.Reflection.TypeAttributes.Interface) == 0)
+            return false;
+
+        var receiver = ArgumentLocations.ReadHelperArg(regs, 2);
+        if (receiver.Kind != ValueKind.Ref || receiver is NativeExpr
+            || VTableResolver.Resolve(sym.Metadata, iface.Index, (int)slot, sym.Registration, sym.Names) is not
+                { MethodIndex: >= 0 and var methodIndex, SpecIndex: < 0 })
+            return false;
+        var method = sym.Metadata.Methods[methodIndex];
+        if (method.DeclaringType != iface.Index || method.GenericContainerIndex >= 0 || method.ParameterCount != arity)
+            return false;
+        var interfaceType = iface.Usage is { Kind: Registration.MetadataUsageKind.TypeInfo } usage
+            ? emitter.Stubs.ToSig(emitter.Module, usage.Index) as GenericInstanceTypeSignature
+            : null;
+        if (sym.Metadata.TypeDefinitions[iface.Index].GenericContainerIndex >= 0
+            && (interfaceType is null || emitter.Mem.TypeDefOf(interfaceType) != iface.Index
+                || interfaceType.TypeArguments.Any(t => t is GenericParameterSignature)))
+            return false;
+
+        var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+            methodIndex, -1, classArgsOverride: interfaceType?.TypeArguments.ToArray());
+        if (shape.IsStatic || shape.HasReturnBuffer || shape.ReturnType is ByReferenceTypeSignature or GenericParameterSignature)
+            return false;
+        if (arity == 0) return emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, null);
+
+        if (shape.ReturnType.ElementType != AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Void
+            || shape.Parameters[0] is ByReferenceTypeSignature or GenericParameterSignature
+            || !ArgumentLocations.TryReadHelperArg(regs, 3, out var value) || value is MarkerExpr or NativeExpr)
+            return false;
+        var kind = Expr.KindOf(shape.Parameters[0]);
+        var matchesArgument = kind switch
+        {
+            ValueKind.Ref => value.Kind == ValueKind.Ref || value is ConstExpr { Value: 0 },
+            ValueKind.I4 or ValueKind.I8 => value.Kind is ValueKind.I4 or ValueKind.I8,
+            _ => false,
+        };
+        return matchesArgument && emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, value);
+    }
+
+    /// <summary>Records the unresolved call and preserves its observed return class.</summary>
+    private void EmitNative(EmitContext ctx, string name, ValueKind? tailFloatKind)
     {
         ctx.IL.Add(CilOpCodes.Ldstr, name);
         for (var i = 0; i < 4; i++)
@@ -329,9 +379,17 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         }
         ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.CallNative);
         regs.ClobberVolatiles(CallEmitter.Volatile);
-        var result = regs.NewLocal(ctx.Module.CorLibTypeFactory.Int64);
+        var f = ctx.Module.CorLibTypeFactory;
+        var resultType = tailFloatKind switch { ValueKind.R4 => f.Single, ValueKind.R8 => f.Double, _ => f.Int64 };
+        if (tailFloatKind is not null)
+        {
+            ctx.IL.Add(CilOpCodes.Box, Expr.TypeToken(f.Int64));
+            ctx.IL.Add(CilOpCodes.Call, new MethodSpecification(ctx.Intrinsics.Reinterpret, new GenericInstanceMethodSignature([resultType])));
+        }
+        var result = regs.NewLocal(resultType);
         ctx.IL.Add(CilOpCodes.Stloc, result);
-        regs.Set(Register.RAX, new LocalExpr(result));
+        var resultRegister = tailFloatKind is null ? Register.RAX : ArgumentLocations.Abi == NativeAbi.Win32 ? Register.ST0 : Register.XMM0;
+        regs.Set(resultRegister, new LocalExpr(result));
     }
 
     private void Report(string code, string message, ulong ip)

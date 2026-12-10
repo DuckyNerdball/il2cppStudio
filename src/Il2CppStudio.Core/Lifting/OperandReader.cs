@@ -1,4 +1,6 @@
+using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Registration;
@@ -177,6 +179,33 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
     }
 
     public Expr? TryFieldAddress(Expr baseExpr, long disp) => mem.ResolveFieldAddress(baseExpr, disp);
+
+    internal Expr? ReadNullableHighWord(Expr value)
+    {
+        if (value is not (LocalExpr or ArgExpr)
+            || value.Type is not GenericInstanceTypeSignature { TypeArguments: [var payload] } type
+            || type.GenericType.FullName != "System.Nullable`1"
+            || Expr.KindOf(payload) != ValueKind.I4 || mem.ValueSize(type) != 8 || mem.ValueSize(payload) != 4
+            || mem.StructField(value, mem.TypeDefOf(type), 4, desiredSize: 4) is not FieldExpr { Field.Name.Value: "value" })
+            return null;
+
+        var method = new MemberReference(new TypeSpecification(type), "GetValueOrDefault",
+            MethodSignature.CreateInstance(new GenericParameterSignature(GenericParameterType.Type, 0)));
+        return new NullableHighWordExpr(value, method, corlib.UInt64);
+    }
+
+    private sealed class NullableHighWordExpr(Expr value, MemberReference method, TypeSignature type) : Expr
+    {
+        public override TypeSignature Type => type;
+        public override ValueKind Kind => KindOf(type);
+
+        public override void Emit(EmitContext ctx)
+        {
+            new AddressExpr(value).Emit(ctx);
+            ctx.IL.Add(CilOpCodes.Call, method);
+            ctx.IL.Add(CilOpCodes.Conv_U8);
+        }
+    }
 
     public Expr? TryOffsetArrayElement(AddressExpr addr, long disp) => mem.TryOffsetArrayElement(addr, disp);
 
