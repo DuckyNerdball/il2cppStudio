@@ -75,7 +75,13 @@ public abstract class Expr
         if (e is AddressExpr ae && target is not ByReferenceTypeSignature && tk != ValueKind.Native)
             e = ae.Target;
         var sk = e.Kind;
-        if (e is ConstExpr { Value: 0 } && tk == ValueKind.Ref)
+        // A zero reached through XMM (`xorps` + `movsd [mem], xmm0`) arrives as a float zero, not as the
+        // integer constant the shortcut below was written for: boxed and reinterpreted, a reference field
+        // such as a reference field on a builder struct printed as `Reinterpret<…>(0f)` instead of `null`.
+        // Bit-exactness matters: -0f has a set sign bit and is not a null pointer.
+        var isZero = e is ConstExpr { Value: 0 }
+            || e is FloatExpr { Value: var fv } && BitConverter.DoubleToInt64Bits(fv) == 0;
+        if (isZero && tk == ValueKind.Ref)
         {
             ctx.IL.Add(CilOpCodes.Ldnull);
             if (target is GenericParameterSignature)

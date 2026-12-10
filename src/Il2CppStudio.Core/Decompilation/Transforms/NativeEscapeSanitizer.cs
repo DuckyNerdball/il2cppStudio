@@ -85,7 +85,7 @@ internal static class NativeEscapeSanitizer
                 p.ReplaceWith(rep);
                 continue;
             }
-            var rep2 = new MemberReferenceExpression(new DefaultValueExpression(StripOnePointer(ct)), p.MemberName);
+            var rep2 = new MemberReferenceExpression(MakeReinterpret(StripOnePointer(ct), cast.Expression.Detach()), p.MemberName);
             foreach (var ta in p.TypeArguments.ToList()) rep2.TypeArguments.Add(ta.Detach());
             p.ReplaceWith(rep2);
         }
@@ -100,7 +100,10 @@ internal static class NativeEscapeSanitizer
                 else es.Remove();
                 continue;
             }
-            u.ReplaceWith(new DefaultValueExpression(StripOnePointer(ct)));
+            if (IsMemberTarget(u))
+                u.ReplaceWith(MakeReinterpret(StripOnePointer(ct), cast.Expression.Detach()));
+            else
+                u.ReplaceWith(new DefaultValueExpression(StripOnePointer(ct)));
         }
     }
 
@@ -130,12 +133,24 @@ internal static class NativeEscapeSanitizer
             // zero or a `default(T)` the program never produced.
             var reinterp = ReinterpretOf(anchor);
             if (IsCallNativeArgument(anchor) || (reinterp is not null && IsCallNativeArgument(reinterp))) continue;
+            // A reinterpretation in receiver position stays visible as `Reinterpret<T>(Asm("…"))`: `default(T)`
+            // there reads as a deliberate default local the program never produced, and erases which native
+            // value the member access actually went through. The same shape in a value position still collapses.
+            var enclosing = EnclosingReinterpret(inv);
+            if (enclosing is not null && IsMemberTarget(enclosing)) continue;
             if (anchor.Ancestors.OfType<ReturnStatement>().FirstOrDefault() is { Parent: BlockStatement body } ret)
                 body.InsertChildBefore(ret, new Comment(" Il2CppStudio: unrecovered native return value."), Roles.Comment);
             if (anchor.Parent is CastExpression cast)
             {
                 if (cast.Type is not ComposedType { PointerRank: > 0 })
-                    cast.ReplaceWith(new DefaultValueExpression(cast.Type.Clone()));
+                {
+                    // `(T)Asm("…")` cannot be a receiver (a long does not cast to a managed T), so the member
+                    // target keeps the reinterpretation spelling instead of collapsing to `default(T)`.
+                    if (IsMemberTarget(cast))
+                        cast.ReplaceWith(MakeReinterpret(cast.Type.Clone(), inv.Detach()));
+                    else
+                        cast.ReplaceWith(new DefaultValueExpression(cast.Type.Clone()));
+                }
                 else
                     inv.ReplaceWith(new PrimitiveExpression(0L));
                 continue;
@@ -152,6 +167,36 @@ internal static class NativeEscapeSanitizer
     /// <summary>The <c>Reinterpret</c> invocation wrapping <paramref name="anchor"/>, when there is one.</summary>
     private static InvocationExpression? ReinterpretOf(AstNode anchor) =>
         anchor.Parent is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } } outer ? outer : null;
+
+    /// <summary>True when <paramref name="e"/> (through parentheses) is the target of a member access.</summary>
+    private static bool IsMemberTarget(Expression e)
+    {
+        AstNode node = e;
+        while (node.Parent is ParenthesizedExpression) node = node.Parent;
+        return node.Parent is MemberReferenceExpression;
+    }
+
+    /// <summary>
+    /// The <c>Reinterpret</c> invocation whose argument contains <paramref name="e"/> through casts and
+    /// parentheses (a register read reaches the helper as <c>Reinterpret&lt;T&gt;((int)Asm(…))</c>), when there is one.
+    /// </summary>
+    private static InvocationExpression? EnclosingReinterpret(Expression e)
+    {
+        AstNode node = e;
+        while (node.Parent is ParenthesizedExpression or CastExpression) node = node.Parent;
+        return node.Parent is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } } outer
+            ? outer : null;
+    }
+
+    /// <summary><c>NativeIntrinsics.Reinterpret&lt;T&gt;(arg)</c> spelled the way the delegate repair builds it.</summary>
+    private static InvocationExpression MakeReinterpret(AstType type, Expression arg)
+    {
+        var inv = new InvocationExpression(new MemberReferenceExpression(
+            new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
+            "Reinterpret", type));
+        inv.Arguments.Add(arg);
+        return inv;
+    }
 
     /// <summary>True when the node is an argument of a <c>NativeIntrinsics.CallNative</c> call.</summary>
     private static bool IsCallNativeArgument(AstNode anchor) =>
@@ -224,6 +269,9 @@ internal static class NativeEscapeSanitizer
                     && outerCall.Target is MemberReferenceExpression { MemberName: "Reinterpret" } mre
                     && mre.TypeArguments.Count == 1 && IsNativeIntrinsicsTarget(mre.Target))
                 {
+                    // A read in receiver position keeps the spilled form (and its Asm provenance) rather than
+                    // collapsing to `default(T)`; aborting the collapse leaves the declaration in place.
+                    if (IsMemberTarget(outerCall)) { valid = false; break; }
                     readsToReplace.Add((outerCall, mre.TypeArguments.First()));
                     continue;
                 }

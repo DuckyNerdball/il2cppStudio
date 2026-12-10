@@ -196,6 +196,7 @@ public static class CompileFixups
         MaterializeRefArguments(tree);
         UnwrapReinterpretBool(tree);
         ReinterpretFixups.FoldEnums(tree);
+        ReinterpretFixups.FoldZeroes(tree);
         StripRedundantZeroFieldStores(tree);
         HoistRefAssignTargetLocals(tree);
         StripImmutableKeyValuePairFieldStores(tree);
