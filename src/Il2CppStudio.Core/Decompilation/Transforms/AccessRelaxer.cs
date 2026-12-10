@@ -42,6 +42,8 @@ public static class AccessRelaxer
             if (decl is DestructorDeclaration || decl is ConstructorDeclaration cd && cd.Modifiers.HasFlag(Modifiers.Static)) continue;
             var symbol = decl.GetSymbol();
             if (symbol is not IEntity entity) continue;
+            // Explicit interface implementations take no access modifier at all (CS0106).
+            if (entity is IMember { IsExplicitInterfaceImplementation: true } || HasExplicitInterface(decl)) continue;
             var token = (uint)MetadataTokens.GetToken(entity.MetadataToken);
             var inTokens = tokens.Contains(token);
 
@@ -64,6 +66,12 @@ public static class AccessRelaxer
 
             if (decl.Modifiers.HasFlag(Modifiers.Public)) continue;
 
+            // An expression-bodied property (`protected virtual T P => v;`) has no accessor declaration in the tree,
+            // so the Accessor branch above never sees its getter token. Treat an inlined accessor as a direct hit on
+            // the property, otherwise the base stays `protected` while every override widens to `protected internal`
+            // (CS0507) because the override side already matches through bmPropTokens.
+            var accessorUsed = entity is IProperty accessorProp && bmPropTokens(accessorProp, tokens);
+
             var isOverride = decl.Modifiers.HasFlag(Modifiers.Override);
             var baseProtectedWidened = false;
             if (isOverride)
@@ -78,7 +86,7 @@ public static class AccessRelaxer
                             && bmPropTokens(bp, tokens));
                 if (!baseProtectedWidened) continue;
             }
-            else if (!inTokens && !(decl is MethodDeclaration md3 && md3.Modifiers.HasFlag(Modifiers.Protected)
+            else if (!inTokens && !accessorUsed && !(decl is MethodDeclaration md3 && md3.Modifiers.HasFlag(Modifiers.Protected)
                 && widenedProtectedMethodNames.Contains(md3.Name)))
             {
                 continue;
@@ -90,15 +98,29 @@ public static class AccessRelaxer
                 && InheritanceHelper.GetBaseMembers(em, includeImplementedInterfaces: false).Any(bm => bm.ParentModule != em.ParentModule))
                 continue;
 
-            var wasProtected = decl.Modifiers.HasFlag(Modifiers.Protected);
-            decl.Modifiers = (decl.Modifiers & ~Access) | (wasProtected ? Modifiers.Protected | Modifiers.Internal : Modifiers.Internal);
+            // Only a virtual/abstract member has to keep `protected` (an override elsewhere must match it). For the rest
+            // `internal` already reaches every user in the assembly and cannot outrank an internal signature type (CS0051).
+            var declaredProtected = decl.Modifiers.HasFlag(Modifiers.Protected);
+            var keepProtected = declaredProtected
+                && (decl.Modifiers.HasFlag(Modifiers.Virtual) || decl.Modifiers.HasFlag(Modifiers.Abstract)
+                    || decl.Modifiers.HasFlag(Modifiers.Override));
+            decl.Modifiers = (decl.Modifiers & ~Access) | (keepProtected ? Modifiers.Protected | Modifiers.Internal : Modifiers.Internal);
             if (!isOverride && inTokens)
             {
-                var comment = new Comment($" Il2CppStudio: declared {(wasProtected ? "protected" : "private")}; widened because native code inlined into other types accesses it.");
+                var comment = new Comment($" Il2CppStudio: declared {(declaredProtected ? "protected" : "private")}; widened because native code inlined into other types accesses it.");
                 decl.Parent?.InsertChildBefore(decl, comment, Roles.Comment);
             }
         }
     }
+
+    private static bool HasExplicitInterface(EntityDeclaration decl) => decl switch
+    {
+        MethodDeclaration m => !m.PrivateImplementationType.IsNull,
+        PropertyDeclaration p => !p.PrivateImplementationType.IsNull,
+        IndexerDeclaration i => !i.PrivateImplementationType.IsNull,
+        Accessor a => a.Parent is EntityDeclaration parent && HasExplicitInterface(parent),
+        _ => false,
+    };
 
     private static bool bmPropTokens(IMember bp, IReadOnlySet<uint> tokens) =>
         bp is IProperty p && ((p.Getter is { } g && tokens.Contains((uint)MetadataTokens.GetToken(g.MetadataToken)))
@@ -136,8 +158,9 @@ public static class AccessRelaxer
         AstWalk.Visit<EntityDeclaration>(tree, ed =>
         {
             members.Add(ed);
+            // Protected nested types matter too: widening a field/member to internal exposes them (CS0052).
             if (ed is TypeDeclaration or DelegateDeclaration && ed.Parent is TypeDeclaration
-                && (ed.Modifiers & Access) is Modifiers.Private or Modifiers.None)
+                && (ed.Modifiers & Access) is Modifiers.Private or Modifiers.None or Modifiers.Protected)
                 nestedPrivateDecls.Add(ed);
         });
         if (nestedPrivateDecls.Count == 0) return;

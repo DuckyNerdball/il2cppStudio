@@ -13,6 +13,12 @@ internal sealed class TypeSystemCache
 {
     private static readonly ConditionalWeakTable<ICompilation, TypeSystemCache> ByCompilation = new();
 
+    /// <summary>A member lookup that goes through the per-compilation cache when the type has a module.</summary>
+    internal static bool TypeHasMember(IType type, string name) =>
+        type.GetDefinition()?.ParentModule?.Compilation is { } comp
+            ? For(comp).HasMember(type, name)
+            : type.GetMembers(mem => mem.Name == name).Any();
+
     private readonly Dictionary<(string Name, int Arity), HashSet<string>> _namespacesByTopLevelType;
     private readonly ConcurrentDictionary<IType, MemberCacheEntry> _membersByType = new();
 

@@ -20,6 +20,9 @@ public static class RuntimeHelperAnchors
         ["il2cpp_runtime_class_init"] = RuntimeHelperKind.ClassInit,
         ["il2cpp_raise_exception"] = RuntimeHelperKind.Raise,
         ["il2cpp_object_unbox"] = RuntimeHelperKind.Unbox,
+        ["il2cpp_gc_wbarrier_set_field"] = RuntimeHelperKind.WriteBarrier,
+        // Releases the attribute blob it was handed; nothing in CIL corresponds to it (and no caller can observe the free).
+        ["il2cpp_custom_attrs_free"] = RuntimeHelperKind.ScopeCleanup,
     };
 
     /// <summary>Maps internal implementation VAs (and the export VAs themselves) to helper kinds.</summary>
@@ -39,6 +42,10 @@ public static class RuntimeHelperAnchors
     /// <summary>
     /// Follows <c>jmp rel</c> chains, and a leading <c>[sub rsp,N] [mov/xor …] call X</c> thunk prologue, to the
     /// function doing the real work. Stops after a few hops or at anything that is not a thunk.
+    /// Prologue instructions may include stack-slot initialisation (<c>mov [rsp+d], imm/reg</c>, <c>lea reg,[rsp+d]</c>):
+    /// MSVC emits <c>sub rsp,38h; mov [rsp+20h],-2; call impl</c> in the il2cpp_object_new export stub, and
+    /// <c>mov [rcx],rdx; jmp impl</c> in the write-barrier store wrapper. Without tolerating those, the export stub
+    /// never links to the codegen helper that actually performs the allocation or marking.
     /// </summary>
     public static ulong ResolveImplementation(VirtualReader reader, ulong va, int maxHops = 4)
     {
@@ -71,6 +78,10 @@ public static class RuntimeHelperAnchors
                 case Mnemonic.Mov or Mnemonic.Xor when ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register:
                 case Mnemonic.Mov when is32 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
                                        && ins.MemoryBase is Register.EBP or Register.ESP && ins.MemoryIndex == Register.None:
+                // Single store (stack-slot init, or the write a wrapper performs before jumping to its impl)
+                // and address materialisation inside a thunk prologue.
+                case Mnemonic.Mov when ins.Op0Kind == OpKind.Memory && ins.MemoryIndex == Register.None:
+                case Mnemonic.Lea when ins.Op0Kind == OpKind.Register:
                     continue;
                 default:
                     return null;

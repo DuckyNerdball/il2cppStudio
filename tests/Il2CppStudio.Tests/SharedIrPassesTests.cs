@@ -35,6 +35,7 @@ public sealed class SharedIrPassesTests
             Stmt = dummyMethod,
             CallNative = dummyMethod,
             Reinterpret = dummyMethod,
+            AsRef = dummyMethod,
         };
 
         var body2 = new CilMethodBody();

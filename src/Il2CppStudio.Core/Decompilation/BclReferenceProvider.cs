@@ -5,9 +5,10 @@ namespace Il2CppStudio.Core.Decompilation;
 
 /// <summary>
 /// Locates pristine BCL assemblies used for "Substitute BCL (Clean/Fast)" mode. Search order:
-/// explicit directory → Unity install for the detected editor version (MonoBleedingEdge unityaot-win32, the
+/// explicit directory → Unity install for the detected editor version (MonoBleedingEdge unityaot-*, the
 /// exact class libraries IL2CPP compiles for the .NET Framework profile, then 4.7.1-api reference assemblies) →
-/// any installed Unity editor → the build backup's Managed folder → .NET Framework reference assemblies.
+/// any installed Unity editor (Unity Hub under Program Files, /Applications or ~/Unity) → the build backup's
+/// Managed folder → installed Mono reference assemblies (Linux/macOS) → .NET Framework reference assemblies.
 /// </summary>
 public sealed class BclReferenceProvider
 {
@@ -26,26 +27,52 @@ public sealed class BclReferenceProvider
         var dirs = new List<string>();
         if (explicitDirectory is not null) dirs.Add(explicitDirectory);
 
-        var hub = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Unity", "Hub", "Editor");
-        var versions = new List<string>();
-        if (unityVersion is not null) versions.Add(unityVersion.Split(' ')[0]);
-        if (Directory.Exists(hub))
-            versions.AddRange(Directory.EnumerateDirectories(hub).Select(Path.GetFileName).OfType<string>().OrderDescending());
-        foreach (var v in versions.Distinct())
-        {
-            var mono = Path.Combine(hub, v, "Editor", "Data", "MonoBleedingEdge", "lib", "mono");
-            dirs.Add(Path.Combine(mono, "unityaot-win32"));
-            dirs.Add(Path.Combine(mono, "4.7.1-api"));
-        }
+        string[] hubRoots = [.. HubRoots()];
+        string MonoDir(string hub, string version) => Path.Combine(hub, version, "Editor", "Data", "MonoBleedingEdge", "lib", "mono");
+        var aotProfile = OperatingSystem.IsWindows() ? "unityaot-win32" : OperatingSystem.IsMacOS() ? "unityaot-macos" : "unityaot-linux";
+
+        // The UnityAOT profile is the class library IL2CPP actually compiles against: it carries Mono/Unity
+        // additions (System.Linq.Expressions.Interpreter, System.Buffers, System.Threading.Tasks.Sources, ...)
+        // that the version-agnostic 4.7.1 reference assemblies lack, so prefer it for every installed editor.
+        // Editors are tried closest-first by version, then newest, so the closest BCL surface wins.
+        var exact = unityVersion?.Split(' ')[0];
+        if (exact is not null)
+            foreach (var hub in hubRoots)
+            {
+                dirs.Add(Path.Combine(MonoDir(hub, exact), aotProfile));
+                dirs.Add(Path.Combine(MonoDir(hub, exact), "4.7.1-api"));
+            }
+        foreach (var hub in hubRoots)
+            if (Directory.Exists(hub))
+                foreach (var version in OrderEditors(Directory.EnumerateDirectories(hub).Select(Path.GetFileName).OfType<string>(), exact))
+                    if (!string.Equals(version, exact, StringComparison.OrdinalIgnoreCase))
+                    {
+                        dirs.Add(Path.Combine(MonoDir(hub, version), aotProfile));
+                        dirs.Add(Path.Combine(MonoDir(hub, version), "4.7.1-api"));
+                    }
+
+        // Editors older than 2018 ship the Mono 2.0 / unity profile instead of MonoBleedingEdge.
         var preferLegacyMono = IsLegacyUnityVersion(unityVersion);
         if (preferLegacyMono)
-            AddLegacyMonoDirs(dirs, hub, versions);
+            AddLegacyMonoDirs(dirs, hubRoots, exact);
         if (backupManagedFolder is not null) dirs.Add(backupManagedFolder);
+        if (OperatingSystem.IsMacOS())
+        {
+            // Mono ships reference assemblies in its framework bundle; Unity Hub installs do too, but a Mono SDK
+            // from Homebrew/official installer is the usual source when no editor is installed.
+            dirs.Add("/Library/Frameworks/Mono.framework/Versions/Current/lib/mono/4.8-api");
+        }
+        else if (!OperatingSystem.IsWindows())
+        {
+            dirs.Add("/usr/lib/mono/4.8-api");
+            dirs.Add("/usr/lib/mono/4.7.1-api");
+            dirs.Add("/usr/local/lib/mono/4.8-api");
+        }
         var refAsm = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Reference Assemblies", "Microsoft", "Framework", ".NETFramework");
         dirs.Add(Path.Combine(refAsm, "v4.8"));
         dirs.Add(Path.Combine(refAsm, "v4.7.2"));
         if (!preferLegacyMono)
-            AddLegacyMonoDirs(dirs, hub, versions);
+            AddLegacyMonoDirs(dirs, hubRoots, exact);
 
         SearchDirectories = [.. dirs.Where(d => File.Exists(Path.Combine(d, "mscorlib.dll"))).Distinct(StringComparer.OrdinalIgnoreCase)];
         if (SearchDirectories.Count == 0)
@@ -64,14 +91,68 @@ public sealed class BclReferenceProvider
         return int.TryParse(unityVersion.AsSpan(0, dot), out var major) && major < 2018;
     }
 
-    private static void AddLegacyMonoDirs(List<string> dirs, string hub, List<string> versions)
+    /// <summary>Pre-2018 editors keep the class library in <c>Mono/lib/mono/{unity,2.0}</c>, not MonoBleedingEdge.</summary>
+    private static void AddLegacyMonoDirs(List<string> dirs, IEnumerable<string> hubRoots, string? exact)
     {
-        foreach (var v in versions.Distinct())
+        foreach (var hub in hubRoots)
         {
-            var legacyMono = Path.Combine(hub, v, "Editor", "Data", "Mono", "lib", "mono");
-            dirs.Add(Path.Combine(legacyMono, "unity"));
-            dirs.Add(Path.Combine(legacyMono, "2.0"));
+            if (!Directory.Exists(hub)) continue;
+            foreach (var v in OrderEditors(Directory.EnumerateDirectories(hub).Select(Path.GetFileName).OfType<string>(), exact))
+            {
+                var legacyMono = Path.Combine(hub, v, "Editor", "Data", "Mono", "lib", "mono");
+                dirs.Add(Path.Combine(legacyMono, "unity"));
+                dirs.Add(Path.Combine(legacyMono, "2.0"));
+            }
         }
+    }
+
+    /// <summary>Installed editor versions ordered by closeness to the build's version, then newest first.</summary>
+    private static IEnumerable<string> OrderEditors(IEnumerable<string> versions, string? target)
+    {
+        var targetVersion = ParseEditorVersion(target);
+        return targetVersion is null
+            ? versions.OrderDescending()
+            : versions.OrderBy(v => ParseEditorVersion(v) is { } x ? VersionDistance(x, targetVersion.Value) : long.MaxValue)
+                      .ThenByDescending(v => v, StringComparer.Ordinal);
+    }
+
+    private static (int Major, int Minor, int Patch)? ParseEditorVersion(string? version)
+    {
+        if (version is null) return null;
+        var parts = version.Split('.');
+        if (parts.Length < 2 || !int.TryParse(parts[0], out var major) || !int.TryParse(parts[1], out var minor)) return null;
+        var patch = 0;
+        if (parts.Length > 2)
+        {
+            var digits = new string(parts[2].TakeWhile(char.IsDigit).ToArray());
+            _ = int.TryParse(digits, out patch);
+        }
+        return (major, minor, patch);
+    }
+
+    private static long VersionDistance((int Major, int Minor, int Patch) a, (int Major, int Minor, int Patch) b) =>
+        Math.Abs(a.Major - b.Major) * 1_000_000L + Math.Abs(a.Minor - b.Minor) * 1_000L + Math.Abs(a.Patch - b.Patch);
+
+    /// <summary>Unity Hub editor roots for the current OS (installed editors live directly below them).</summary>
+    private static List<string> HubRoots()
+    {
+        var roots = new List<string>();
+        if (OperatingSystem.IsWindows())
+        {
+            roots.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Unity", "Hub", "Editor"));
+            return roots;
+        }
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (OperatingSystem.IsMacOS())
+        {
+            roots.Add("/Applications/Unity/Hub/Editor");
+            roots.Add(Path.Combine(home, "Applications", "Unity", "Hub", "Editor"));
+            return roots;
+        }
+        roots.Add(Path.Combine(home, "Unity", "Hub", "Editor"));
+        roots.Add("/opt/unity/hub/Editor");
+        roots.Add("/opt/Unity/Hub/Editor");
+        return roots;
     }
 
     public static bool IsBclAssembly(string assemblyName)

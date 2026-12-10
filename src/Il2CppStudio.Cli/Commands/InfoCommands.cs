@@ -160,13 +160,23 @@ internal static class InfoCommands
     public static Command Disasm(Option<bool> verbose, Option<bool> json)
     {
         var path = new Argument<string>("folder-path");
-        var type = new Option<string>("--type") { Required = true };
+        var type = new Option<string?>("--type") { Description = "Type to disassemble (required unless --rva is used)." };
         var method = new Option<string?>("--method");
-        var cmd = new Command("disasm", "Annotated x86-64 disassembly of a method (or all methods of a type).") { path, type, method };
+        var rva = new Option<string?>("--rva") { Description = "Disassemble code starting at this RVA instead of a method (runtime helpers have no metadata method)." };
+        var cmd = new Command("disasm", "Annotated x86-64 disassembly of a method, a type, or code at an RVA.") { path, type, method, rva };
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true);
-            if (!CliHost.TryResolve(ws, pr.GetValue(type)!, pr.GetValue(method), out var t, out var methods)) return 2;
+            if (pr.GetValue(rva) is { Length: > 0 } rvaText)
+            {
+                if (ws.Binary is null || !TryParseRva(rvaText, out var rvaValue)) { Console.Error.WriteLine($"Cannot parse RVA '{rvaText}'."); return 2; }
+                var va = ws.Binary.ImageBase + rvaValue;
+                Console.WriteLine($"; ===== RVA 0x{rvaValue:X}");
+                Console.WriteLine(ws.DisassembleVa(va) ?? "; no code at this RVA");
+                return 0;
+            }
+            if (pr.GetValue(type) is not { Length: > 0 } typeName) { Console.Error.WriteLine("Pass --type or --rva."); return 2; }
+            if (!CliHost.TryResolve(ws, typeName, pr.GetValue(method), out var t, out var methods)) return 2;
             foreach (var m in methods.Count > 0 ? methods : t.Methods)
             {
                 Console.WriteLine($"; ===== {t.FullName}::{m.DisplaySignature}  RVA 0x{ws.GetMethodRva(m):X}");
@@ -176,4 +186,8 @@ internal static class InfoCommands
         }));
         return cmd;
     }
+
+    private static bool TryParseRva(string text, out ulong rva) =>
+        ulong.TryParse(text.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? text[2..] : text,
+            System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out rva);
 }

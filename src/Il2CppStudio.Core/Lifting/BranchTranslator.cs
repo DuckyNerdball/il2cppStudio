@@ -26,6 +26,24 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
     }
 
     /// <summary>Updates flag state; returns true if the instruction was a pure compare (no other effect).</summary>
+    /// <summary>
+    /// Both operands of a compare can only be literals when the tracked value of the register operand is stale - a
+    /// <c>mov</c> the lifter did not follow, or a join whose predecessors disagreed - while the native code compares the
+    /// live register. Reading the register keeps the condition faithful (an unused constant never decides a branch).
+    /// </summary>
+    private static FlagState DistrustStaleConstant(in Instruction ins, FlagState flags)
+    {
+        if (flags.Left is not (ConstExpr or FloatExpr) || flags.Right is not (ConstExpr or FloatExpr)) return flags;
+        var left = flags.Left;
+        var right = flags.Right;
+        if (ins.OpCount > 0 && ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR())
+            left = new NativeExpr(ins.Op0Register.ToString().ToLowerInvariant());
+        else if (ins.OpCount > 1 && ins.Op1Kind == OpKind.Register && ins.Op1Register.IsGPR())
+            right = new NativeExpr(ins.Op1Register.ToString().ToLowerInvariant());
+        else return flags;
+        return flags with { Left = left, Right = right };
+    }
+
     public bool Observe(in Instruction ins)
     {
         switch (ins.Mnemonic)
@@ -36,7 +54,7 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
                         or OpKind.Immediate32 or OpKind.Immediate8to64 or OpKind.Immediate32to64 or OpKind.Immediate64
                     && ins.GetImmediate(1) == 0
                     ? ins.Op0Register : Register.None;
-                _flags = new(FlagSource.Compare, ops.Read(ins, 0), ops.Read(ins, 1));
+                _flags = DistrustStaleConstant(ins, new(FlagSource.Compare, ops.Read(ins, 0), ops.Read(ins, 1)));
                 return true;
             case Mnemonic.Test when ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.AH
                                     && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate16 or OpKind.Immediate32
@@ -48,7 +66,7 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
                 ZeroTestRegister = ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
                     && ins.Op0Register == ins.Op1Register && ins.Op0Register.IsGPR()
                     ? ins.Op0Register : Register.None;
-                _flags = new(FlagSource.Test, ops.Read(ins, 0), ops.Read(ins, 1));
+                _flags = DistrustStaleConstant(ins, new(FlagSource.Test, ops.Read(ins, 0), ops.Read(ins, 1)));
                 return true;
             case Mnemonic.Comiss or Mnemonic.Ucomiss or Mnemonic.Comisd or Mnemonic.Ucomisd:
                 ZeroTestRegister = Register.None;
@@ -83,7 +101,12 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
     public void NoteResult(Register destination = Register.None)
     {
         ZeroTestRegister = Register.None;
-        _flags = new(FlagSource.Result, arith.LastResult, null);
+        // The flags come from the value in <paramref name="destination"/>, so a literal result only means the lifter lost
+        // the register (a stale constant). Branching on the register keeps the condition true to the code instead of
+        // asserting a literal comparison the program never made.
+        _flags = arith.LastResult is ConstExpr or FloatExpr && destination.IsGPR()
+            ? new(FlagSource.Result, new NativeExpr(destination.ToString().ToLowerInvariant()), null)
+            : new(FlagSource.Result, arith.LastResult, null);
         _resultRegister = destination;
         if (destination is Register.RAX or Register.EAX or Register.AX or Register.AH)
             _ahFloatFlags = default;

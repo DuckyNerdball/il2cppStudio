@@ -107,7 +107,9 @@ public static class ExportService
             plans[i] = new AssemblyPlan(asm, dir, Path.Combine(dir, "csharp"), Path.Combine(dir, "il"), image, substituted, topLevel, lifted);
         }
 
-        var createdDirs = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        // Ordinal: file systems differ in case sensitivity, and namespaces that differ only by case do occur. On a
+        // case-insensitive file system a second create of the same directory is a harmless no-op.
+        var createdDirs = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
         void EnsureDir(string path)
         {
             if (createdDirs.TryAdd(path, 0))
@@ -133,18 +135,32 @@ public static class ExportService
             SingleReader = false,
             SingleWriter = false,
         });
+        // Dedicated threads, not pool work items: producers are Parallel.ForEach workers that block on the bounded
+        // channel when it is full, so a writer queued on the same pool can leave the export deadlocked (and a writer
+        // that throws must fail the channel instead of leaving every producer waiting forever).
         var writerTasks = new Task[4];
         for (var w = 0; w < writerTasks.Length; w++)
         {
-            writerTasks[w] = Task.Run(async () =>
+            writerTasks[w] = Task.Factory.StartNew(() =>
             {
-                await foreach (var (path, content) in writeChannel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+                try
                 {
-                    var tIo = ExportProfiler.Start();
-                    WriteUtf8Fast(path, content);
-                    ExportProfiler.RecordFileWrite(tIo);
+                    while (writeChannel.Reader.WaitToReadAsync(ct).AsTask().GetAwaiter().GetResult())
+                    {
+                        while (writeChannel.Reader.TryRead(out var item))
+                        {
+                            var tIo = ExportProfiler.Start();
+                            WriteUtf8Fast(item.Path, item.Content);
+                            ExportProfiler.RecordFileWrite(tIo);
+                        }
+                    }
                 }
-            }, CancellationToken.None);
+                catch (Exception ex)
+                {
+                    writeChannel.Writer.TryComplete(ex);
+                    throw;
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
 
         void EnqueueWrite(string path, string content)
@@ -193,6 +209,13 @@ public static class ExportService
                 }
             });
 
+            // Write the project's reference copies before decompiling: the decompiler resolves cross-assembly symbols from
+            // exactly these files, so a publicized reference member binds instead of collapsing into a native call.
+            var tRefsEarly = ExportProfiler.Start();
+            ProjectReferences.WarmAll(ws, plans.Where(p => p.Image >= 0 && !p.Substituted).Select(p => p.Asm), refsDir, sharedBcl, materializedRefs);
+            ws.Decompiler.ReferenceDirectory = refsDir;
+            ExportProfiler.RecordProjectRefs(tRefsEarly);
+
             var batchPlans = new List<AssemblyPlan>(plans.Length);
             var requests = new List<DecompilerService.BatchImageRequest>(plans.Length);
             foreach (var p in plans)
@@ -214,10 +237,6 @@ public static class ExportService
                 }, ct);
             }
 
-            // Pre-materialize the union of unique references once in parallel so csproj emission has zero lock contention.
-            var tRefsPre = ExportProfiler.Start();
-            ProjectReferences.WarmAll(ws, plans.Where(p => p.Image >= 0 && !p.Substituted).Select(p => p.Asm), refsDir, sharedBcl, materializedRefs);
-            ExportProfiler.RecordProjectRefs(tRefsPre);
 
             Parallel.ForEach(plans, parallelOpts, p =>
             {
@@ -362,7 +381,7 @@ public static class ExportService
         var ilDir = Path.Combine(dir, "il");
         if (image >= 0)
         {
-            var createdDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var createdDirs = new HashSet<string>(StringComparer.Ordinal);
             foreach (var type in topLevel)
             {
                 var nsDir = type.Namespace.Length == 0 ? "-" : WorkspaceSerializer.Sanitize(type.Namespace);

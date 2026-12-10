@@ -14,6 +14,11 @@ public enum RuntimeHelperKind
     Box,
     /// <summary>Castclass/IsInst family (object, Il2CppClass*) → <c>castclass</c> / <c>isinst</c>.</summary>
     Cast,
+    /// <summary>
+    /// Type test that <b>returns the object itself or null</b> (<c>obj is T ? obj : null</c>, including the
+    /// <c>System.Object</c> shortcut) → <c>isinst</c>, never <c>castclass</c>: failing must yield null, not throw.
+    /// </summary>
+    IsInst,
     /// <summary>il2cpp_codegen_raise_exception(Exception*, MethodInfo*) → <c>throw</c>.</summary>
     Raise,
     /// <summary>Creates a runtime exception (InvalidCast, IndexOutOfRange, …) that is raised immediately — implicit in CIL.</summary>
@@ -42,6 +47,17 @@ public enum RuntimeHelperKind
     VirtSlotCall,
     /// <summary>Out-of-line Win32 <c>InterfaceFuncInvoker/InterfaceActionInvoker(slot, iface, obj, …)</c> interface dispatch thunk.</summary>
     IfaceSlotCall,
+    /// <summary>
+    /// Interface invoker that <b>is</b> the dispatch: <c>(slot, iface, obj)</c>, scans the interface table and tail-jumps to
+    /// the implementation, so the call site never sees its own return. Args match an invoker; only 0-parameter members
+    /// can be re-emitted, because the tail jump passes the caller's registers through unchanged.
+    /// </summary>
+    IfaceSlotTailCall,
+    /// <summary>
+    /// Array-store covariance check <c>if (value != null &amp;&amp; !IsInst(value, arr-&gt;klass-&gt;element_class)) throw ArrayTypeMismatch</c>.
+    /// Only validates and may throw; the CIL <c>stelem.ref</c> performs the same check, so it carries no CIL of its own.
+    /// </summary>
+    ArrayStoreCheck,
 }
 
 /// <summary>Classification of one helper address with the evidence used (logged for verification).</summary>

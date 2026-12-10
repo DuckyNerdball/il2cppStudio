@@ -67,9 +67,10 @@ public sealed class DefaultValueReader
         value = null;
         if (dataIndex < 0 || !_reg.TryGetType(typeIndex, out var t)) return false;
         var kind = t.Type;
-        if (kind == Il2CppTypeEnum.ValueType && (uint)t.KlassIndex < (uint)_md.TypeDefinitions.Length)
+        var typeDefIndex = _reg.TypeDefIndexOf(t);
+        if (kind == Il2CppTypeEnum.ValueType && (uint)typeDefIndex < (uint)_md.TypeDefinitions.Length)
         {
-            var td = _md.TypeDefinitions[t.KlassIndex];
+            var td = _md.TypeDefinitions[typeDefIndex];
             if (td.IsEnum && td.FieldCount > 0)
             {
                 for (var f = 0; f < td.FieldCount; f++)

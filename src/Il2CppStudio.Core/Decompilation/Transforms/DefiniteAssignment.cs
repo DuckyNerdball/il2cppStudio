@@ -1,4 +1,5 @@
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Semantics;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
@@ -138,6 +139,27 @@ public static class DefiniteAssignment
         return new DirectionExpression(FieldDirection.Ref, new IndexerExpression(arrCreate, new PrimitiveExpression(0)));
     }
 
+    private static bool SameElementType(ComposedType refType, AstType targetType)
+    {
+        var element = refType.BaseType.Annotation<TypeResolveResult>()?.Type;
+        var target = targetType.Annotation<TypeResolveResult>()?.Type;
+        if (element is not null && target is not null)
+            return string.Equals(element.FullName, target.FullName, StringComparison.Ordinal);
+
+        return TypeKey(refType.BaseType) is { Length: > 0 } a && a == TypeKey(targetType);
+    }
+
+    private static string TypeKey(AstType? type) => type switch
+    {
+        PrimitiveType p => p.Keyword,
+        SimpleType s => s.Identifier,
+        MemberType m => TypeKey(m.Target) + "." + m.MemberName,
+        ComposedType c => TypeKey(c.BaseType) + new string('*', c.PointerRank)
+            + (c.HasNullableSpecifier ? "?" : "")
+            + string.Concat(c.ArraySpecifiers.Select(_ => "[]")),
+        _ => "",
+    };
+
     private static void BindDummyRefInitsToLocalTargets(List<BlockStatement> blocks)
     {
         foreach (var block in blocks)
@@ -179,6 +201,11 @@ public static class DefiniteAssignment
                     if (targetIdx < 0) continue;
 
                     var targetDecl = (VariableDeclarationStatement)stmts[targetIdx];
+
+                    // The chain's root local is only a stand-in for the real target. When its type is not the ref
+                    // local's element type, binding it would print `ref T x = ref other` (CS8173); keep the dummy ref.
+                    if (!SameElementType((ComposedType)refDecl.Type, targetDecl.Type)) continue;
+
                     if (targetIdx > refIdx)
                     {
                         targetDecl.Remove();

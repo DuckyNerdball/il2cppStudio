@@ -138,10 +138,29 @@ public sealed class MemoryResolver
     public TypeSignature FieldType(ResolvedField f, TypeSignature? ownerSig)
     {
         var t = _stubs.ToSig(_module, f.TypeIndex);
-        // Substitute class generic parameters when the owner is a closed generic instance.
-        if (ownerSig is GenericInstanceTypeSignature gi)
-            return SubstituteGenericType(t, gi);
-        return t;
+        if (!ContainsGenericTypeParam(t)) return t;
+
+        // A field belongs to its declaring class's generic scope. Inflate each parent from the
+        // receiver upwards, so Derived : Base<int> accesses Base<T>'s fields with T = int.
+        return DeclaringSignature(f.DeclaringTypeDef, ownerSig) is GenericInstanceTypeSignature instance
+            ? SubstituteGenericType(t, instance)
+            : t;
+    }
+
+    private TypeSignature? DeclaringSignature(int declaringDef, TypeSignature? ownerSig)
+    {
+        for (var depth = 0; depth < 32; depth++)
+        {
+            var ownerDef = TypeDefOf(ownerSig);
+            if (ownerDef == declaringDef) return ownerSig;
+            if ((uint)ownerDef >= (uint)_md.TypeDefinitions.Length
+                || _md.TypeDefinitions[ownerDef].ParentIndex < 0
+                || !_reg.TryGetType(_md.TypeDefinitions[ownerDef].ParentIndex, out var parent))
+                break;
+            var parentType = _stubs.ToSig(_module, parent);
+            ownerSig = ownerSig is GenericInstanceTypeSignature generic ? SubstituteGenericType(parentType, generic) : parentType;
+        }
+        return null;
     }
 
     private static TypeSignature SubstituteGenericType(TypeSignature t, GenericInstanceTypeSignature gi) => t switch
@@ -170,6 +189,23 @@ public sealed class MemoryResolver
     };
 
     public IFieldDescriptor? FieldRef(ResolvedField f) => _stubs.FieldRefFor(_module, f.FieldIndex, f.DeclaringTypeDef);
+
+    /// <summary>
+    /// An inherited generic field needs a member reference to its actual closed base. A reference to the open
+    /// definition loses the field type even if the lift used the correct instantiated type for the store.
+    /// </summary>
+    private IFieldDescriptor? FieldRefForLoadedBase(ResolvedField f, TypeSignature? ownerSig)
+    {
+        if (_md.Version.Major < 21) return FieldRef(f, ownerSig);
+        var field = FieldRef(f);
+        if (field?.Signature is FieldSignature signature && ContainsGenericTypeParam(signature.FieldType)
+            && TypeDefOf(ownerSig) != f.DeclaringTypeDef
+            && DeclaringSignature(f.DeclaringTypeDef, ownerSig) is GenericInstanceTypeSignature declaring)
+        {
+            return new MemberReference(new TypeSpecification(declaring), field.Name, signature);
+        }
+        return field;
+    }
 
     public IFieldDescriptor? FieldRef(ResolvedField f, TypeSignature? ownerSig)
     {
@@ -201,63 +237,93 @@ public sealed class MemoryResolver
         var current = typeDef;
         while ((uint)current < (uint)_md.TypeDefinitions.Length && seen.Add(current))
         {
+            var (declared, needsNaturalLayout) = DeclaredFields(current);
+            list.AddRange(needsNaturalLayout ? NaturalLayoutFields(current, declared) : declared);
             var def = _md.TypeDefinitions[current];
-            var curFields = new List<ResolvedField>(def.FieldCount);
-            var curInstanceCount = 0;
-            var needsNaturalLayout = false;
-            for (var k = 0; k < def.FieldCount; k++)
-            {
-                var fi = def.FieldStart + k;
-                var fd = _md.Fields[fi];
-                var isStatic = _reg.TryGetType(fd.TypeIndex, out var ft) && (ft.Attrs & 0x10) != 0;
-                var isLiteral = (ft.Attrs & 0x40) != 0;
-                if (isLiteral) continue;
-                var off = _reg.GetFieldOffset(current, k);
-                if (off < 0)
-                {
-                    if (!isStatic && def.GenericContainerIndex >= 0) needsNaturalLayout = true;
-                    continue;
-                }
-                if (!isStatic)
-                {
-                    curInstanceCount++;
-                    if (def.IsValueType) off -= ObjectHeaderSize;
-                    if (def.GenericContainerIndex >= 0 && off <= 0 && (!def.IsValueType || curInstanceCount > 1))
-                        needsNaturalLayout = true;
-                }
-                curFields.Add(new ResolvedField(fi, current, off, fd.TypeIndex, isStatic));
-            }
-            if (needsNaturalLayout)
-            {
-                // Open generic type definitions in v16-v20 may report 0/-1 in MetadataRegistration.FieldOffsets:
-                // synthesize natural-alignment layout matching the reference-shared donor.
-                foreach (var cf in curFields)
-                    if (cf.IsStatic) list.Add(cf);
-                var cursor = def.IsValueType ? 0 : ObjectHeaderSize;
-                for (var k = 0; k < def.FieldCount; k++)
-                {
-                    var fi = def.FieldStart + k;
-                    var fd = _md.Fields[fi];
-                    var isStatic = _reg.TryGetType(fd.TypeIndex, out var ft) && (ft.Attrs & 0x10) != 0;
-                    var isLiteral = (ft.Attrs & 0x40) != 0;
-                    if (isLiteral || isStatic) continue;
-                    var fType = _stubs.ToSig(_module, fd.TypeIndex);
-                    var align = FieldAlignment(fType);
-                    cursor = (cursor + align - 1) / align * align;
-                    var off = cursor;
-                    cursor += Math.Max(1, ValueSize(fType));
-                    list.Add(new ResolvedField(fi, current, off, fd.TypeIndex, false));
-                }
-            }
-            else
-            {
-                list.AddRange(curFields);
-            }
             if (def.ParentIndex < 0 || !_reg.TryGetType(def.ParentIndex, out var parent)) break;
             current = _names.ResolveTypeDefIndex(parent);
         }
         _fieldsCache[typeDef] = list;
         return list;
+    }
+
+    /// <summary>
+    /// Fields declared by one type, with reported instance offsets made absolute where they turn out to be relative to
+    /// the instance fields' start. The second value says the reported table describes no usable layout at all.
+    /// </summary>
+    private (List<ResolvedField> Fields, bool NeedsNaturalLayout) DeclaredFields(int typeDef)
+    {
+        var def = _md.TypeDefinitions[typeDef];
+        var fields = new List<ResolvedField>(def.FieldCount);
+        var needsNaturalLayout = false;
+        for (var k = 0; k < def.FieldCount; k++)
+        {
+            var fi = def.FieldStart + k;
+            var fd = _md.Fields[fi];
+            var isStatic = _reg.TryGetType(fd.TypeIndex, out var ft) && (ft.Attrs & 0x10) != 0;
+            var isLiteral = (ft.Attrs & 0x40) != 0;
+            if (isLiteral) continue;
+            var off = _reg.GetFieldOffset(typeDef, k);
+            if (off < 0)
+            {
+                // No reported offset at all: the only recourse is a synthesized layout for the whole type.
+                if (!isStatic) needsNaturalLayout = true;
+                continue;
+            }
+            if (!isStatic && def.IsValueType) off -= ObjectHeaderSize;
+            fields.Add(new ResolvedField(fi, typeDef, off, fd.TypeIndex, isStatic));
+        }
+        // An open generic definition can report an unusable table: zero for every instance field. Duplicate offsets
+        // cannot describe distinct slots.
+        var instanceOffsets = fields.Where(f => !f.IsStatic).Select(f => f.Offset).ToList();
+        if (instanceOffsets.Count > 1 && instanceOffsets.Distinct().Count() < instanceOffsets.Count)
+            needsNaturalLayout = true;
+        // A definition can also report offsets relative to the instance fields' start (0, 8, …) instead of absolutely
+        // (0x10, 0x18, …). No instance field lives in the object header, so a non-negative offset below it, with the
+        // rest in order, means the table is header-relative and the header has to be added.
+        var instance = fields.Where(f => !f.IsStatic).Select(f => f.Offset).ToList();
+        if (!needsNaturalLayout && !def.IsValueType && instance.Count > 0 && instance.Min() < ObjectHeaderSize
+            && instance.Min() >= 0
+            && fields.Where(f => !f.IsStatic && f.Offset >= 0).Select(f => f.Offset).SequenceEqual(
+                fields.Where(f => !f.IsStatic && f.Offset >= 0).Select(f => f.Offset).Distinct().Order()))
+        {
+            for (var i = 0; i < fields.Count; i++)
+                if (!fields[i].IsStatic && fields[i].Offset >= 0)
+                    fields[i] = fields[i] with { Offset = fields[i].Offset + ObjectHeaderSize };
+        }
+        return (fields, needsNaturalLayout);
+    }
+
+    /// <summary>
+    /// Natural-alignment layout for a type whose reported offsets are unusable: statics keep their data offsets and
+    /// instance fields are packed after the reported instance size of the base type.
+    /// </summary>
+    private List<ResolvedField> NaturalLayoutFields(int typeDef, List<ResolvedField> declared)
+    {
+        var def = _md.TypeDefinitions[typeDef];
+        var fields = declared.Where(f => f.IsStatic).ToList();
+        var cursor = def.IsValueType ? 0 : ObjectHeaderSize;
+        if (!def.IsValueType && def.ParentIndex >= 0 && _reg.TryGetType(def.ParentIndex, out var baseType))
+        {
+            // Reported instance sizes already include the header and inherited fields.
+            var baseTypeDef = _names.ResolveTypeDefIndex(baseType);
+            cursor = Math.Max(cursor, _reg.GetInstanceSize(baseTypeDef));
+        }
+        for (var k = 0; k < def.FieldCount; k++)
+        {
+            var fi = def.FieldStart + k;
+            var fd = _md.Fields[fi];
+            var isStatic = _reg.TryGetType(fd.TypeIndex, out var ft) && (ft.Attrs & 0x10) != 0;
+            var isLiteral = (ft.Attrs & 0x40) != 0;
+            if (isLiteral || isStatic) continue;
+            var fType = _stubs.ToSig(_module, fd.TypeIndex);
+            var align = FieldAlignment(fType);
+            cursor = (cursor + align - 1) / align * align;
+            var off = cursor;
+            cursor += Math.Max(1, ValueSize(fType));
+            fields.Add(new ResolvedField(fi, typeDef, off, fd.TypeIndex, false));
+        }
+        return fields;
     }
 
     /// <summary>Fields of a type, computing natural-alignment layout for closed generic instantiations whose open definition has unknown offsets.</summary>
@@ -285,6 +351,9 @@ public sealed class MemoryResolver
             return baseFields;
         var cacheKey = (typeDef, ownerSig.FullName);
         if (_genericFieldsCache.TryGetValue(cacheKey, out var cached)) return cached;
+        var knownOffsets = new Dictionary<int, int>();
+        foreach (var f in baseFields)
+            if (!f.IsStatic) knownOffsets[f.FieldIndex] = f.Offset;
 
         var list = new List<ResolvedField>();
         var seen = new HashSet<int>();
@@ -307,13 +376,10 @@ public sealed class MemoryResolver
                 var isLiteral = (ft.Attrs & 0x40) != 0;
                 if (isLiteral || isStatic) continue;
                 var fType = FieldType(new ResolvedField(fi, current, 0, fd.TypeIndex, false), ownerSig);
-                var off = _reg.GetFieldOffset(current, k);
-                var normOff = off >= 0 ? (def.IsValueType ? off - ObjectHeaderSize : off) : -1;
-                if (normOff >= 0 && (list.Count == 0 || normOff > 0))
-                {
-                    off = normOff;
-                }
-                else
+                // Reuse the normalized (header-adjusted) offset the definition already knew; only fields whose
+                // offset stayed unknown fall back to a synthesized natural-alignment slot.
+                var off = knownOffsets.TryGetValue(fi, out var knownOff) ? knownOff : -1;
+                if (off < 0)
                 {
                     var align = FieldAlignment(fType);
                     cursor = (cursor + align - 1) / align * align;
@@ -496,7 +562,7 @@ public sealed class MemoryResolver
         if (baseExpr.Kind != ValueKind.Ref || baseExpr.Type is null) return null;
         var td = TypeDefOf(baseExpr.Type);
         if (td < 0) return null;
-        if (FindInstanceField(td, disp) is { } f && FieldRef(f, baseExpr.Type) is { } fr)
+        if (FindInstanceField(td, disp) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
             return new AddressExpr(new FieldExpr(baseExpr, fr, FieldType(f, baseExpr.Type)));
         if (FindContainingInstance(td, disp) is { } of && FieldRef(of) is { } ofr)
         {
@@ -647,9 +713,9 @@ public sealed class MemoryResolver
                     }
                     return null;
                 }
-                case MarkerKind.Klass when disp == StaticFieldsOffset && index is null:
+                case MarkerKind.Klass when _md.Version.Major < 21 && disp == StaticFieldsOffset && index is null:
                     return new MarkerExpr(MarkerKind.StaticFields, m.Index, $"{_names.TypeDefName(m.Index, true)}.static_fields", usage: m.Usage);
-                case MarkerKind.Klass when disp == RgctxDataOffset && index is null && size == _ptr:
+                case MarkerKind.Klass when _md.Version.Major < 21 && disp == RgctxDataOffset && index is null && size == _ptr:
                     return new MarkerExpr(MarkerKind.RgctxData, m.Index, $"{_names.TypeDefName(m.Index, true)}.rgctx_data", usage: m.Usage);
                 case MarkerKind.Klass when index is null && disp == ElementClassOffset && size == _ptr:
                     // Il2CppClass::element_class - read by the array-store covariance check before stelem.ref.
@@ -726,7 +792,7 @@ public sealed class MemoryResolver
             }
         }
         if (td < 0 || index is not null) return null;
-        if (FindInstanceField(td, disp) is { } f && FieldRef(f, baseExpr.Type) is { } fr)
+        if (FindInstanceField(td, disp) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
         {
             var ft = FieldType(f, type);
             var fe = new FieldExpr(baseExpr, fr, ft);
@@ -1077,7 +1143,7 @@ public sealed class MemoryResolver
             return Store(ctx, baseExpr, null, 1, disp, 8, new ConstExpr(unchecked((long)c128Obj.Lo), ValueKind.I8))
                 && Store(ctx, baseExpr, null, 1, disp + 8, 8, new ConstExpr(unchecked((long)c128Obj.Hi), ValueKind.I8));
         }
-        if (FindInstanceField(td, disp) is { } f && FieldRef(f, baseExpr.Type) is { } fr)
+        if (FindInstanceField(td, disp) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
         {
             var ft = FieldType(f, baseExpr.Type);
             if (size is 2 or 4 or 8 && ValueSize(ft) < size

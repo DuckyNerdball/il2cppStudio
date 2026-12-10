@@ -36,6 +36,8 @@ public sealed class NativeIntrinsics
     public required MethodDefinition CallNative { get; init; }
     /// <summary>T Reinterpret&lt;T&gt;(object) — reinterpretation of a native value as a managed type.</summary>
     public required MethodDefinition Reinterpret { get; init; }
+    /// <summary>ref T AsRef&lt;T&gt;(object) — the same reinterpretation handed over as a managed reference.</summary>
+    public required MethodDefinition AsRef { get; init; }
 }
 
 /// <summary>
@@ -46,6 +48,10 @@ public sealed class NativeIntrinsics
 /// </summary>
 public sealed class StubAssemblyBuilder
 {
+    /// <summary>The ECMA standard public key blob: the only well-formed key a stub can carry without the original key material.</summary>
+    private static readonly byte[] EcmaPublicKey =
+        [0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
+
     private readonly GlobalMetadata _md;
     private readonly MetadataModel _model;
     private readonly Il2CppRegistration? _reg;
@@ -209,10 +215,15 @@ public sealed class StubAssemblyBuilder
         var corlib = MakeAssemblyRef(_md.Assemblies.FirstOrDefault(a => _md.GetString(a.NameIndex) == "mscorlib"), "mscorlib");
         var module = new ModuleDefinition(ImageName(imageIndex), corlib);
         var assembly = new AssemblyDefinition(asmName, new Version(Math.Max(0, asmDef.Major), Math.Max(0, asmDef.Minor), Math.Max(0, asmDef.Build), Math.Max(0, asmDef.Revision)));
+        // The Assembly table's PublicKey column must hold a complete key blob, but IL2CPP metadata only carries
+        // the 8-byte public key token. Writing that token there produced strong-named-looking stubs that every
+        // reader rejects (MSBuild: "Invalid assembly public key"), so generated projects could not build. Stubs
+        // are compile-time references only; carrying the ECMA standard key keeps the file valid for readers that
+        // insist on a well-formed blob without claiming the original (unrecoverable) signature.
         if (asmDef.PublicKeyToken != 0)
         {
-            assembly.PublicKey = BitConverter.GetBytes(asmDef.PublicKeyToken);
-            assembly.HasPublicKey = false;
+            assembly.PublicKey = EcmaPublicKey;
+            assembly.HasPublicKey = true;
         }
         assembly.Modules.Add(module);
         for (var r = 0; r < asmDef.ReferencedAssemblyCount; r++)
@@ -247,6 +258,18 @@ public sealed class StubAssemblyBuilder
 
         // Pass 2: base types, interfaces, members.
         for (var t = start; t < end; t++) PopulateType(module, t, attrTargets);
+        // Pass 2b: a struct that hosts another byref-like struct may be populated before its inner type is marked.
+        for (var changed = true; changed; )
+        {
+            changed = false;
+            for (var t = start; t < end; t++)
+            {
+                if (!_md.TypeDefinitions[t].IsValueType) continue;
+                var before = IsByRefLike(_typeDefs[t]!);
+                MarkByRefLike(module, _typeDefs[t]!);
+                if (!before && IsByRefLike(_typeDefs[t]!)) changed = true;
+            }
+        }
 
         var intrinsics = CreateIntrinsics(module);
         var stub = new StubModule { ImageIndex = imageIndex, AssemblyName = asmName, Module = module, Intrinsics = intrinsics };
@@ -317,6 +340,16 @@ public sealed class StubAssemblyBuilder
         if (def.IsValueType && _reg is not null && def.FieldCount == 0
             && _reg.GetValueTypeSize(t) is > 0 and var vtSize)
             td.ClassLayout = new ClassLayout(1, (uint)vtSize);
+        // Compiler-generated event backing fields share their event's name. A C# reference assembly that declares
+        // both is ambiguous at every use site (CS0229: 'Application.lowMemory' vs 'Application.lowMemory'), so the
+        // field is renamed while the event keeps its name and accessors.
+        HashSet<string>? eventNames = null;
+        for (var e = 0; e < def.EventCount; e++)
+        {
+            var eventDef = _md.Events[def.EventStart + e];
+            if (eventDef.NameIndex < 0) continue;
+            (eventNames ??= new HashSet<string>(StringComparer.Ordinal)).Add(_md.GetString(eventDef.NameIndex));
+        }
         for (var f = 0; f < def.FieldCount; f++)
         {
             var fi = def.FieldStart + f;
@@ -337,6 +370,9 @@ public sealed class StubAssemblyBuilder
             var cleanAttrs = rvaBytes is not null ? attrs : (attrs & ~FieldAttributes.HasFieldRva);
             if ((cleanAttrs & FieldAttributes.Literal) == 0) cleanAttrs &= ~FieldAttributes.InitOnly;
             var fieldName = _md.GetString(fd.NameIndex);
+            if (eventNames is not null && eventNames.Contains(fieldName)
+                && (attrs & FieldAttributes.FieldAccessMask) == FieldAttributes.Private)
+                fieldName += "_BackingField";
             var fieldSig = ToSig(module, fd.TypeIndex);
             if (def.IsEnum && fieldName == "value__" && fieldSig.ElementType == ElementType.Object)
                 fieldSig = module.CorLibTypeFactory.Int32;
@@ -356,6 +392,7 @@ public sealed class StubAssemblyBuilder
             td.Fields.Add(field);
         }
         if (missingExplicitOffset) td.Attributes &= ~TypeAttributes.ExplicitLayout;
+        if (def.IsValueType) MarkByRefLike(module, td);
 
         for (var m = 0; m < def.MethodCount; m++)
         {
@@ -380,6 +417,23 @@ public sealed class StubAssemblyBuilder
             var prop = new PropertyDefinition(_md.GetString(pd.NameIndex), (PropertyAttributes)pd.Attrs, sig);
             if (getter is not null) prop.Semantics.Add(new MethodSemantics(getter, MethodSemanticsAttributes.Getter));
             if (setter is not null) prop.Semantics.Add(new MethodSemantics(setter, MethodSemanticsAttributes.Setter));
+            // Attribute named arguments must be read-write properties; stripped auto-property getters otherwise
+            // make `[Attr(name = ...)]` fail with CS0617. The backing field still exists, so restore the getter.
+            if (getter is null && setter is not null && !setter.IsStatic
+                && td.BaseType is { Name.Value: "Attribute" }
+                && td.Fields.FirstOrDefault(f => f.Name == "<" + prop.Name!.Value + ">k__BackingField") is { } backing)
+            {
+                var synthesized = new MethodDefinition("get_" + prop.Name!.Value,
+                    MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName,
+                    MethodSignature.CreateInstance(prop.Signature!.ReturnType));
+                var body = new CilMethodBody();
+                body.Instructions.Add(CilOpCodes.Ldarg_0);
+                body.Instructions.Add(CilOpCodes.Ldfld, backing);
+                body.Instructions.Add(CilOpCodes.Ret);
+                synthesized.CilMethodBody = body;
+                td.Methods.Add(synthesized);
+                prop.Semantics.Insert(0, new MethodSemantics(synthesized, MethodSemanticsAttributes.Getter));
+            }
             td.Properties.Add(prop);
             if (pd.Token != 0) attrTargets.Add((pd.Token, prop));
             if (indexParams.Count > 0 && !addedDefaultMember && !prop.Name!.Value.Contains('.'))
@@ -422,6 +476,7 @@ public sealed class StubAssemblyBuilder
         if (synthesizedIndexer && !addedDefaultMember)
             AddDefaultMemberAttribute(module, td, "Item");
 
+
         for (var e = 0; e < def.EventCount; e++)
         {
             var ed = _md.Events[def.EventStart + e];
@@ -430,8 +485,11 @@ public sealed class StubAssemblyBuilder
             var ev = new EventDefinition(evName, 0, evType);
             if (ed.Add >= 0 && _methodDefs[def.MethodStart + ed.Add] is { } add) ev.Semantics.Add(new MethodSemantics(add, MethodSemanticsAttributes.AddOn));
             if (ed.Remove >= 0 && _methodDefs[def.MethodStart + ed.Remove] is { } rem) ev.Semantics.Add(new MethodSemantics(rem, MethodSemanticsAttributes.RemoveOn));
-            if (ev.Semantics.Count > 0 && (!td.Fields.Any(f => f.Name == evName) || ImplementsInterfaceEvent(def, evName)))
+            if (ev.Semantics.Count > 0)
             {
+                // Field-like events keep their compiler-generated backing field in metadata. Dropping the Event
+                // row in that case turned add_/remove_ into plain methods, so classes redeclaring the interface
+                // no longer implemented it (CS0535/CS0470). The decompiler recognizes the backing field itself.
                 td.Events.Add(ev);
                 if (ed.Token != 0) attrTargets.Add((ed.Token, ev));
             }
@@ -508,14 +566,23 @@ public sealed class StubAssemblyBuilder
         var isStatic = (attrs & MethodAttributes.Static) != 0;
         var ret = ToSig(module, md.ReturnType);
         var paramTypes = new List<TypeSignature>(md.ParameterCount);
-        for (var p = 0; p < md.ParameterCount; p++) paramTypes.Add(ToSig(module, _md.Parameters[md.ParameterStart + p].TypeIndex));
+        for (var p = 0; p < md.ParameterCount; p++)
+            paramTypes.Add(ConversionOperatorParam(md, p, ToSig(module, _md.Parameters[md.ParameterStart + p].TypeIndex)));
         var genericCount = (uint)md.GenericContainerIndex < (uint)_md.GenericContainers.Length ? _md.GenericContainers[md.GenericContainerIndex].TypeArgc : 0;
         var sig = isStatic ? MethodSignature.CreateStatic(ret, genericCount, paramTypes) : MethodSignature.CreateInstance(ret, genericCount, paramTypes);
         var method = new MethodDefinition(_md.GetString(md.NameIndex), attrs, sig)
         {
             ImplAttributes = (MethodImplAttributes)md.IFlags & ~(MethodImplAttributes.InternalCall | MethodImplAttributes.Runtime),
         };
-        AddGenericParameters(module, method.GenericParameters, md.GenericContainerIndex);
+        // C# inherits generic constraints for overrides and explicit interface implementations; repeating them
+        // on the reconstruction is CS0460, so only non-override methods keep metadata constraints.
+        var overrideLike = (md.Flags & 0x0040) != 0
+            && ((md.Flags & 0x0100) == 0 || _md.GetString(md.NameIndex).Contains('.'));
+        AddGenericParameters(module, method.GenericParameters, md.GenericContainerIndex, skipConstraints: overrideLike);
+        // Metadata may name two parameters alike (compiler-generated bodies often name both "_"), which is CS0100 in
+        // a method declaration. The name is what ILSpy prints for the matching ldarg, so deduplicating it here keeps
+        // the body consistent instead of renaming one side only.
+        var usedParamNames = new HashSet<string>(StringComparer.Ordinal);
         for (var p = 0; p < md.ParameterCount; p++)
         {
             var pi = md.ParameterStart + p;
@@ -523,7 +590,14 @@ public sealed class StubAssemblyBuilder
             var pattrs = _reg is not null && _reg.TryGetType(pd.TypeIndex, out var pt) ? (ParameterAttributes)pt.Attrs : 0;
             if (paramTypes[p] is ByReferenceTypeSignature)
                 pattrs &= ~(ParameterAttributes.HasDefault | ParameterAttributes.Optional);
-            var pdef = new ParameterDefinition((ushort)(p + 1), _md.GetString(pd.NameIndex), pattrs);
+            var pname = _md.GetString(pd.NameIndex);
+            if (string.IsNullOrEmpty(pname) || !usedParamNames.Add(pname))
+            {
+                var unique = "arg" + p;
+                for (var n = 2; !usedParamNames.Add(unique); n++) unique = "arg" + p + "_" + n;
+                pname = unique;
+            }
+            var pdef = new ParameterDefinition((ushort)(p + 1), pname, pattrs);
             if ((pattrs & ParameterAttributes.HasDefault) != 0 && _reg is not null)
             {
                 _defaults ??= new DefaultValueReader(_md, _reg);
@@ -542,10 +616,93 @@ public sealed class StubAssemblyBuilder
             method.ParameterDefinitions.Add(pdef);
             if (pd.Token != 0) attrTargets.Add((pd.Token, pdef));
         }
+        // Lambdas/locals lifted onto the outer type are public in metadata but take their private display class
+        // by reference; C# rejects such a signature as more accessible than its parameter (CS0051). They are only
+        // ever called from the same type (or its nested display class), so private is the accessible equivalent.
+        if ((method.Attributes & MethodAttributes.MemberAccessMask)
+                is MethodAttributes.Public or MethodAttributes.Family or MethodAttributes.Assembly or MethodAttributes.FamilyOrAssembly
+            && (ReferencesPrivateGeneratedType(sig.ReturnType) || sig.ParameterTypes.Any(ReferencesPrivateGeneratedType)))
+            method.Attributes = (method.Attributes & ~MethodAttributes.MemberAccessMask) | MethodAttributes.Private;
         if (md.Token != 0) attrTargets.Add((md.Token, method));
         if (!method.IsAbstract) SetPlaceholderBody(method);
         return method;
     }
+
+    /// <summary>True when the signature mentions a compiler-generated nested type that metadata keeps private.</summary>
+    private static bool ReferencesPrivateGeneratedType(TypeSignature sig) => sig switch
+    {
+        TypeDefOrRefSignature t => IsPrivateGenerated(t.Type),
+        GenericInstanceTypeSignature g when IsPrivateGenerated(g.GenericType) => true,
+        GenericInstanceTypeSignature g => g.TypeArguments.Any(ReferencesPrivateGeneratedType),
+        ByReferenceTypeSignature b => ReferencesPrivateGeneratedType(b.BaseType),
+        PointerTypeSignature p => ReferencesPrivateGeneratedType(p.BaseType),
+        SzArrayTypeSignature a => ReferencesPrivateGeneratedType(a.BaseType),
+        ArrayTypeSignature a => ReferencesPrivateGeneratedType(a.BaseType),
+        PinnedTypeSignature p => ReferencesPrivateGeneratedType(p.BaseType),
+        _ => false,
+    };
+
+    // Display classes are private in source; the definition or the reference created for it may be what the
+    // signature carries, so both forms are recognized by their generated name.
+    private static bool IsPrivateGenerated(ITypeDefOrRef type) => type switch
+    {
+        TypeDefinition td => IsGeneratedName(td.Name?.Value),
+        TypeReference tr => IsGeneratedName(tr.Name?.Value),
+        _ => false,
+    };
+
+    private static bool IsGeneratedName(string? name) =>
+        name is not null
+        && (name.StartsWith('<') || name.Contains("DisplayClass", StringComparison.Ordinal)
+            || name.StartsWith("__c", StringComparison.Ordinal) || name.StartsWith("__d__", StringComparison.Ordinal));
+
+    /// <summary>
+    /// Records that a method is a <c>[DllImport]</c> declaration rather than a managed body. IL2CPP compiled such a
+    /// method to a marshalling stub, and <see cref="Runtime.PInvokeImport"/> is the declaration it was compiled from:
+    /// an ImplMap row and no body is exactly what the C# compiler had emitted, so the decompiler prints the attribute
+    /// and an <c>extern</c> signature.
+    /// </summary>
+    public static void DefinePInvoke(ModuleDefinition module, MethodDefinition method, Runtime.PInvokeImport import)
+    {
+        var scope = module.ModuleReferences.FirstOrDefault(r => r.Name?.Value == import.Module)
+            ?? AddModuleReference(module, import.Module);
+        method.ImplementationMap = new ImplementationMap(scope, import.EntryPoint, ImportAttributes(import));
+        // The exact attribute set the C# compiler emits for `[DllImport] private static extern`: accessibility plus
+        // Static and HideBySig. Metadata can also mark such a method virtual or final, which no extern declaration may
+        // be, and the recovered import is proof that the source was a plain static declaration.
+        method.Attributes = (method.Attributes & MethodAttributes.MemberAccessMask)
+                            | MethodAttributes.Static
+                            | MethodAttributes.HideBySig
+                            | MethodAttributes.PInvokeImpl;
+        method.CilMethodBody = null;
+        // What the C# compiler sets for a DllImport: the full signature is preserved, the marshaler is not asked to
+        // transform the return value.
+        method.ImplAttributes = MethodImplAttributes.PreserveSig;
+    }
+
+    private static ModuleReference AddModuleReference(ModuleDefinition module, string name)
+    {
+        var reference = new ModuleReference(name);
+        module.ModuleReferences.Add(reference);
+        return reference;
+    }
+
+    private static ImplementationMapAttributes ImportAttributes(Runtime.PInvokeImport import) =>
+        (import.CallConvention switch
+        {
+            1 => ImplementationMapAttributes.CallConvCdecl,
+            2 => ImplementationMapAttributes.CallConvStdcall,
+            3 => ImplementationMapAttributes.CallConvThiscall,
+            4 => ImplementationMapAttributes.CallConvFastcall,
+            _ => ImplementationMapAttributes.CallConvWinapi,
+        })
+        | (import.CharSet switch
+        {
+            0 => ImplementationMapAttributes.CharSetAnsi,
+            1 => ImplementationMapAttributes.CharSetUnicode,
+            _ => 0,
+        })
+        | (import.ExactSpelling ? ImplementationMapAttributes.NoMangle : 0);
 
     /// <summary>Default body for methods that have not been lifted (or have no native code): <c>throw null;</c>.</summary>
     public static void SetPlaceholderBody(MethodDefinition method)
@@ -556,7 +713,7 @@ public sealed class StubAssemblyBuilder
         method.CilMethodBody = body;
     }
 
-    private void AddGenericParameters(ModuleDefinition module, IList<GenericParameter> target, int containerIndex)
+    private void AddGenericParameters(ModuleDefinition module, IList<GenericParameter> target, int containerIndex, bool skipConstraints = false)
     {
         if ((uint)containerIndex >= (uint)_md.GenericContainers.Length) return;
         var c = _md.GenericContainers[containerIndex];
@@ -564,7 +721,7 @@ public sealed class StubAssemblyBuilder
         {
             var gp = _md.GenericParameters[c.GenericParameterStart + i];
             var gparam = new GenericParameter(_md.GetString(gp.NameIndex), (GenericParameterAttributes)gp.Flags);
-            for (var ci = 0; ci < gp.ConstraintsCount; ci++)
+            for (var ci = 0; ci < gp.ConstraintsCount && !skipConstraints; ci++)
             {
                 var idx = gp.ConstraintsStart + ci;
                 if ((uint)idx < (uint)_md.GenericParameterConstraints.Length
@@ -585,6 +742,9 @@ public sealed class StubAssemblyBuilder
         "System.Runtime.CompilerServices.RefSafetyRulesAttribute",
         "System.Runtime.CompilerServices.IsReadOnlyAttribute",
         "System.Runtime.CompilerServices.IsByRefLikeAttribute",
+        // Compiler guard added to ref structs by newer compilers. Keeping it makes every use of the type fail
+        // (CS9041/CS0619) under the reference profiles the generated project targets, where it has no meaning.
+        "System.Runtime.CompilerServices.CompilerFeatureRequiredAttribute",
         "System.Runtime.CompilerServices.ExtensionAttribute",
         "System.Diagnostics.DebuggerHiddenAttribute",
         "System.Diagnostics.DebuggerBrowsableAttribute",
@@ -696,6 +856,42 @@ public sealed class StubAssemblyBuilder
         }
     }
 
+    /// <summary>
+    /// A struct whose fields include a <c>ref struct</c> (a span, or another such struct) is itself byref-like, and C#
+    /// rejects such a field in an ordinary struct (CS8345). IL2CPP builds strip the attribute that recorded this, so it
+    /// is re-derived from the fields a struct actually has; every consumer of the stub then sees a legal type.
+    /// </summary>
+    private void MarkByRefLike(ModuleDefinition module, TypeDefinition td)
+    {
+        if (IsByRefLike(td)) return;
+        if (!td.Fields.Any(f => IsByRefLikeType(f.Signature?.FieldType))) return;
+        var attrType = new TypeReference(module, module.CorLibTypeFactory.CorLibScope,
+            "System.Runtime.CompilerServices", "IsByRefLikeAttribute");
+        var ctor = new MemberReference(attrType, ".ctor", MethodSignature.CreateInstance(module.CorLibTypeFactory.Void));
+        td.CustomAttributes.Add(new CustomAttribute(ctor));
+    }
+
+    private static bool IsByRefLike(TypeDefinition td) =>
+        td.CustomAttributes.Any(a => a.Constructor?.DeclaringType?.Name == "IsByRefLikeAttribute");
+
+    /// <summary>Whether a signature denotes a type C# requires to live in a <c>ref struct</c>.</summary>
+    private static bool IsByRefLikeType(TypeSignature? sig) => sig switch
+    {
+        ByReferenceTypeSignature { BaseType: { } pointee } => IsByRefLikeType(pointee),
+        GenericInstanceTypeSignature gi => IsByRefLikeName(gi.GenericType),
+        TypeDefOrRefSignature { Type: ITypeDefOrRef tr } => IsByRefLikeName(tr),
+        _ => false,
+    };
+
+    private static bool IsByRefLikeName(ITypeDefOrRef tr)
+    {
+        var name = tr.Name?.ToString();
+        var ns = tr.Namespace?.ToString();
+        if (ns == "System" && name is "Span`1" or "ReadOnlySpan`1" or "ArgIterator" or "TypedReference" or "RuntimeArgumentHandle")
+            return true;
+        return tr is TypeDefinition def && IsByRefLike(def);
+    }
+
     private void AttachCustomAttributes(ModuleDefinition module, int imageIndex, List<(uint Token, IHasCustomAttribute Target)> targets)
     {
         if (targets.Count == 0) return;
@@ -717,6 +913,12 @@ public sealed class StubAssemblyBuilder
                     if ((uint)attrDeclTd >= (uint)_model.Types.Count) continue;
                     var attrTypeName = _model.Types[attrDeclTd].FullName;
                     if (SkippedAttributeTypes.Contains(attrTypeName)) continue;
+                    // Compiler-compat guard obsolete: newer compilers mark ref structs obsolete with this text so
+                    // older compilers reject them; keeping it makes any reconstructed use of the type an error.
+                    if (attrTypeName == "System.ObsoleteAttribute"
+                        && da.FixedArgs is [{ Value: string obsoleteMessage }, ..]
+                        && obsoleteMessage.Contains("embedded references are not supported", StringComparison.Ordinal))
+                        continue;
 
                     var allowMultiple = IsAttributeAllowMultiple(attrDeclTd);
                     if (!allowMultiple)
@@ -917,8 +1119,16 @@ public sealed class StubAssemblyBuilder
         reinterpret.ParameterDefinitions.Add(new ParameterDefinition(1, "value", 0));
         SetPlaceholderBody(reinterpret);
         type.Methods.Add(reinterpret);
+        // ref T AsRef<T>(object): the same reinterpretation, but handed over as a managed reference. A reference type
+        // argument is not expressible in C#, so a byref reinterpretation is emitted through this helper instead.
+        var asRef = new MethodDefinition("AsRef", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+            MethodSignature.CreateStatic(new ByReferenceTypeSignature(new GenericParameterSignature(GenericParameterType.Method, 0)), 1, [f.Object]));
+        asRef.GenericParameters.Add(new GenericParameter("T"));
+        asRef.ParameterDefinitions.Add(new ParameterDefinition(1, "value", 0));
+        SetPlaceholderBody(asRef);
+        type.Methods.Add(asRef);
         module.TopLevelTypes.Add(type);
-        return new NativeIntrinsics { Type = type, Asm = asm, Stmt = stmt, CallNative = call, Reinterpret = reinterpret };
+        return new NativeIntrinsics { Type = type, Asm = asm, Stmt = stmt, CallNative = call, Reinterpret = reinterpret, AsRef = asRef };
     }
 
     // ------------------------------------------------------------------ signatures
@@ -1024,9 +1234,10 @@ public sealed class StubAssemblyBuilder
             case Il2CppTypeEnum.TypedByRef: return f.TypedReference;
             case Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType:
             {
-                if ((uint)t.KlassIndex < (uint)_model.Types.Count)
+                var typeDefIndex = _reg.TypeDefIndexOf(t);
+                if ((uint)typeDefIndex < (uint)_model.Types.Count)
                 {
-                    var tm = _model.Types[t.KlassIndex];
+                    var tm = _model.Types[typeDefIndex];
                     if (tm.Namespace == "Unity.IL2CPP.Metadata" && tm.Name.StartsWith("__Il2Cpp", StringComparison.Ordinal))
                     {
                         return tm.Name switch
@@ -1043,12 +1254,13 @@ public sealed class StubAssemblyBuilder
                         };
                     }
                 }
-                var r = TypeRefFor(ctx, t.KlassIndex);
-                return r is null ? f.Object : new TypeDefOrRefSignature(r, IsValueType(t.KlassIndex));
+                var r = TypeRefFor(ctx, typeDefIndex);
+                return r is null ? f.Object : new TypeDefOrRefSignature(r, IsValueType(typeDefIndex));
             }
             case Il2CppTypeEnum.Var or Il2CppTypeEnum.MVar:
             {
-                var num = (uint)t.GenericParameterIndex < (uint)_md.GenericParameters.Length ? _md.GenericParameters[t.GenericParameterIndex].Num : 0;
+                var gp = _reg.GenericParameterIndexOf(t);
+                var num = (uint)gp < (uint)_md.GenericParameters.Length ? _md.GenericParameters[gp].Num : 0;
                 return new GenericParameterSignature(t.Type == Il2CppTypeEnum.Var ? GenericParameterType.Type : GenericParameterType.Method, num);
             }
             case Il2CppTypeEnum.SzArray:
@@ -1082,7 +1294,7 @@ public sealed class StubAssemblyBuilder
     public ITypeDefOrRef? ToTypeDefOrRef(ModuleDefinition ctx, int typeIndex)
     {
         if (_reg is null || !_reg.TryGetType(typeIndex, out var t)) return null;
-        if (t.Type is Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType) return TypeRefFor(ctx, t.KlassIndex);
+        if (t.Type is Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType) return TypeRefFor(ctx, _reg.TypeDefIndexOf(t));
         var sig = ToSig(ctx, t);
         return sig is CorLibTypeSignature c ? c.Type : new TypeSpecification(sig);
     }
@@ -1184,16 +1396,19 @@ public sealed class StubAssemblyBuilder
             IReadOnlyList<TypeSignature>? fallbackClassArgs = classInst is null ? FallbackGenericArgs(declDef.GenericContainerIndex) : null;
 
             IMethodDefOrRef baseMethod;
-            if (defModule == ctx && classInst is null && fallbackClassArgs is null) baseMethod = def;
+            if (classInst is not null && IsSelfInstantiation(md.DeclaringType, classInst)) classInst = null;
+            if (defModule == ctx && classInst is null) baseMethod = def;
             else
             {
+                // A call IL2CPP recorded without a generic instance still targets the member of the generic definition:
+                // the signature's !N parameters are then in scope of the declaring type (ECMA-335 II.9.8), so the reference
+                // must name the open type. Substituting a synthetic object instantiation instead would hand ILSpy a
+                // concrete overload that the arguments do not convert to.
                 IMemberRefParent parent;
                 var typeRef = TypeRefFor(ctx, md.DeclaringType)!;
                 if (classInst is not null)
                     parent = new TypeSpecification(new GenericInstanceTypeSignature(typeRef, IsValueType(md.DeclaringType),
                         classInst.TypeArgVas.Select(v => ToSig(ctx, _reg!.GetTypeAt(v)))));
-                else if (fallbackClassArgs is not null)
-                    parent = new TypeSpecification(new GenericInstanceTypeSignature(typeRef, IsValueType(md.DeclaringType), fallbackClassArgs));
                 else parent = (IMemberRefParent)typeRef;
                 baseMethod = new MemberReference(parent, def.Name, RebuildSignature(ctx, methodIndex));
             }
@@ -1210,6 +1425,43 @@ public sealed class StubAssemblyBuilder
         }
     }
 
+    /// <summary>
+    /// True when an instantiation only names the declaring type's own parameters, in order (<c>List&lt;!0&gt;</c> for
+    /// <c>List&lt;T&gt;</c>). IL2CPP records those where it shares one body between instantiations, and the instantiation
+    /// carries no information the receiver does not: written as a MemberReference parent it would be read in the
+    /// caller's scope (<c>!0</c> becomes the caller's first parameter), so the member is named through the open type
+    /// instead and the receiver's type does the substitution (ECMA-335 II.9.8).
+    /// </summary>
+    private bool IsSelfInstantiation(int declaringTypeDef, Il2CppGenericInstRecord inst)
+    {
+        if (_reg is null || (uint)declaringTypeDef >= (uint)_md.TypeDefinitions.Length) return false;
+        var container = _md.TypeDefinitions[declaringTypeDef].GenericContainerIndex;
+        if ((uint)container >= (uint)_md.GenericContainers.Length) return false;
+        var gc = _md.GenericContainers[container];
+        if (gc.TypeArgc <= 0 || gc.TypeArgc != inst.TypeArgVas.Count) return false;
+        for (var i = 0; i < gc.TypeArgc; i++)
+        {
+            var arg = _reg.GetTypeAt(inst.TypeArgVas[i]);
+            if (arg.Type is not (Il2CppTypeEnum.Var or Il2CppTypeEnum.MVar)) return false;
+            if (arg.GenericParameterIndex != gc.GenericParameterStart + i) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// C# conversion operators cannot declare a by-ref parameter, so a stub that keeps one is invisible to Roslyn and
+    /// every use of it is CS0030. IL2CPP records such operators taking the operand by reference, where the by-ref is
+    /// only the metadata shape of a value parameter; exposing it by value keeps the operator usable and agrees between
+    /// the definition and the cross-assembly member references built by <see cref="RebuildSignature"/>.
+    /// </summary>
+    private TypeSignature ConversionOperatorParam(Il2CppMethodDefinition md, int p, TypeSignature sig)
+    {
+        if (p != 0 || md.ParameterCount != 1 || (md.Flags & 0x10) == 0) return sig;
+        var name = _md.GetString(md.NameIndex);
+        if (name is not ("op_Implicit" or "op_Explicit")) return sig;
+        return sig is ByReferenceTypeSignature byRef ? byRef.BaseType : sig;
+    }
+
     private ModuleDefinition BuildModuleUnlocked(int image) => (_modules[image] = BuildModule(image)).Module;
 
     /// <summary>Method signature (with generic parameters unsubstituted) expressed in <paramref name="ctx"/>.</summary>
@@ -1217,7 +1469,7 @@ public sealed class StubAssemblyBuilder
     {
         var md = _md.Methods[methodIndex];
         var ret = ToSig(ctx, md.ReturnType);
-        var ps = Enumerable.Range(0, md.ParameterCount).Select(p => ToSig(ctx, _md.Parameters[md.ParameterStart + p].TypeIndex)).ToList();
+        var ps = Enumerable.Range(0, md.ParameterCount).Select(p => ConversionOperatorParam(md, p, ToSig(ctx, _md.Parameters[md.ParameterStart + p].TypeIndex))).ToList();
         var gc = (uint)md.GenericContainerIndex < (uint)_md.GenericContainers.Length ? _md.GenericContainers[md.GenericContainerIndex].TypeArgc : 0;
         return (md.Flags & 0x10) != 0 ? MethodSignature.CreateStatic(ret, gc, ps) : MethodSignature.CreateInstance(ret, gc, ps);
     }
@@ -1249,6 +1501,10 @@ public sealed class StubAssemblyBuilder
     public byte[]? Write(StubModule stub)
     {
         lock (stub)
+        // Serialization resolves assembly references, which builds other stub modules under _gate. AsmResolver
+        // takes its own runtime-context lock in the opposite order there, so concurrent serialize+build could
+        // deadlock; holding _gate makes building and serializing mutually exclusive.
+        lock (_gate)
         {
             var bag = new DiagnosticBag();
             try

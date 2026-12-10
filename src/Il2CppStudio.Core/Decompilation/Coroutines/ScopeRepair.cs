@@ -1,4 +1,6 @@
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.CSharp.Syntax.PatternMatching;
 
 namespace Il2CppStudio.Core.Decompilation.Coroutines;
 
@@ -13,6 +15,7 @@ internal static class ScopeRepair
 {
     public static void Run(BlockStatement body, IReadOnlyDictionary<string, AstType> known)
     {
+        SeparateConflictingDeclarations(body, known);
         foreach (var (name, type) in known)
         {
             var uses = body.Descendants.OfType<IdentifierExpression>().Where(i => i.Identifier == name).ToList();
@@ -25,6 +28,35 @@ internal static class ScopeRepair
             var hoisted = new VariableDeclarationStatement(declType, name, new DefaultValueExpression(declType.Clone()));
             if (body.Statements.FirstOrDefault() is { } first) body.Statements.InsertBefore(first, hoisted);
             else body.Statements.Add(hoisted);
+        }
+    }
+
+    private static void SeparateConflictingDeclarations(BlockStatement body, IReadOnlyDictionary<string, AstType> known)
+    {
+        var identifiers = body.Descendants.OfType<IdentifierExpression>().ToLookup(id => id.Identifier);
+        var declarations = body.Descendants.OfType<VariableDeclarationStatement>().ToList();
+        var taken = identifiers.Select(group => group.Key).Concat(declarations.SelectMany(d => d.Variables.Select(v => v.Name)))
+            .Concat(known.Keys).ToHashSet(StringComparer.Ordinal);
+        foreach (var declaration in declarations)
+        {
+            if (declaration.Parent is not BlockStatement) continue;
+            foreach (var local in declaration.Variables)
+            {
+                var name = local.Name;
+                if (!known.TryGetValue(name, out var type) || declaration.Type.IsMatch(type)
+                    || local.Annotation<ILVariableResolveResult>() is not { } binding)
+                    continue;
+
+                // Inlined lambdas and independent resume arms can bring their own local with the same spelling.
+                // Only rename uses of this IL variable before the name-based hoist groups the remaining locals.
+                var suffix = 2;
+                string fresh;
+                do { fresh = name + suffix++; } while (!taken.Add(fresh));
+                local.Name = fresh;
+                foreach (var id in identifiers[name])
+                    if (id.Annotation<ILVariableResolveResult>()?.Variable == binding.Variable)
+                        id.Identifier = fresh;
+            }
         }
     }
 

@@ -87,8 +87,10 @@ public sealed class BlockLifter(
                                 && dup.LiveIn.Any(r => r is not (Register.RSP or Register.RBP) && regs.TryGet(r, out var v) && !RegisterTracker.IsStorable(v)))))
                     {
                         var dupNext = graph.BlockAt(graph.Instructions[dup.End - 1].NextIP);
+                        var dupFirst = ctx.IL.Count;
                         if (!Lift(ctx, dup, dupNext, depth + 1) && dupNext is { IsTrap: false })
                             ctx.IL.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Br, dupNext.Label);
+                        AnchorInlinedLabel(ctx, dup, dupFirst);
                         return true;
                     }
                     regs.SpillLiveOut(ctx, block);
@@ -134,12 +136,25 @@ public sealed class BlockLifter(
         if (next is not null && !next.IsTrap && depth < 2 && inlineJoinBlocks is not null && inlineJoinBlocks.Contains(next))
         {
             var afterNext = graph.BlockAt(graph.Instructions[next.End - 1].NextIP);
+            var nextFirst = ctx.IL.Count;
             if (!Lift(ctx, next, afterNext, depth + 1) && afterNext is { IsTrap: false })
                 ctx.IL.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Br, afterNext.Label);
+            AnchorInlinedLabel(ctx, next, nextFirst);
             return true;
         }
         regs.SpillLiveOut(ctx, block);
         return false;
+    }
+
+    /// <summary>
+    /// Points an inlined join block's label at the copy just emitted. The block is skipped in the main loop, so its
+    /// label would otherwise dangle; edges from paths that did not inline it (e.g. a tail branch to the block after
+    /// an inlined predecessor) then reach the same code instead of a terminal throw.
+    /// </summary>
+    private static void AnchorInlinedLabel(EmitContext ctx, NativeBlock block, int firstInstruction)
+    {
+        if (block.Label.Instruction is null && ctx.IL.Count > firstInstruction)
+            block.Label.Instruction = ctx.IL[firstInstruction];
     }
 
     /// <summary>Inspects the next few instructions after a call to see whether its return register is consumed.</summary>

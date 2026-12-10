@@ -71,6 +71,12 @@ public static class ForeachRestorer
             if (body.Statements.LastOrDefault() is not ExpressionStatement stepStmt) continue;
             if (!IsLoopStep(stepStmt.Expression, loopVar.Name)) continue;
             if (UsedAfter(ws, loopVar.Name)) continue;
+            FoldStepTemps(body, stepStmt);
+            // A step that still reads a local declared inside the body cannot move into the for-iterator: the
+            // declaration would stay behind and the iterator would name a variable that is out of scope (CS0103),
+            // besides dropping the increment the loop needs to terminate.
+            if (StepReadsBodyLocal(body, stepStmt)) continue;
+            NormalizeIncrement(stepStmt);
 
             stepStmt.Remove();
             var forStmt = new ForStatement
@@ -82,6 +88,83 @@ public static class ForeachRestorer
             forStmt.Iterators.Add(stepStmt);
             ws.ReplaceWith(forStmt);
         }
+    }
+
+    /// <summary>
+    /// The compiler snapshot shape of an increment — <c>int t = i + 1; …; i = t;</c> — becomes <c>i = i + 1</c> so the step
+    /// carries its own value. Only when the temp is written once, read only by the step, and nothing in between can change
+    /// the value it was computed from.
+    /// </summary>
+    private static void FoldStepTemps(BlockStatement body, ExpressionStatement stepStmt)
+    {
+        if (stepStmt.Expression is not (AssignmentExpression or UnaryOperatorExpression)) return;
+        var stmts = body.Statements.ToList();
+        var stepIndex = stmts.IndexOf(stepStmt);
+        if (stepIndex <= 0) return;
+
+        foreach (var temp in stmts.Take(stepIndex).OfType<VariableDeclarationStatement>().SelectMany(d => d.Variables))
+        {
+            if (temp.Initializer.IsNull || !HasIdentifier(stepStmt.Expression, temp.Name)) continue;
+            // Moving the value into the iterator also moves when it is evaluated, which is only safe for a pure one.
+            if (AstWalk.HasAny(temp.Initializer, static n => n is InvocationExpression or ObjectCreateExpression or AssignmentExpression)) continue;
+            var decl = temp.Parent as VariableDeclarationStatement;
+            if (decl is null || decl.Variables.Count != 1) continue;
+            var uses = 0;
+            AstWalk.Visit<IdentifierExpression>(body, id =>
+            {
+                if (id.Identifier == temp.Name) uses++;
+            });
+            if (uses != 1) continue;   // the step is the only reader
+
+            // Folding moves the value's evaluation from the declaration to the step, so nothing in between may
+            // change an input of the initializer.
+            var inputs = new HashSet<string>(StringComparer.Ordinal);
+            AstWalk.Visit<IdentifierExpression>(temp.Initializer, id => inputs.Add(id.Identifier));
+            var declIndex = stmts.IndexOf(decl);
+            var blocked = false;
+            for (var i = declIndex + 1; i < stepIndex && !blocked; i++)
+                blocked = WritesAny(stmts[i], inputs);
+            if (blocked) continue;
+
+            var init = temp.Initializer.Detach();
+            foreach (var id in AstWalk.Collect<IdentifierExpression>(stepStmt.Expression, id => id.Identifier == temp.Name))
+                id.ReplaceWith(init.Clone());
+            decl.Remove();
+            return;
+        }
+    }
+
+    /// <summary><c>i = i + 1</c> / <c>i = i - 1</c> in a loop head is a post-increment.</summary>
+    private static void NormalizeIncrement(ExpressionStatement stepStmt)
+    {
+        if (stepStmt.Expression is not AssignmentExpression
+            {
+                Operator: AssignmentOperatorType.Assign,
+                Left: IdentifierExpression left,
+                Right: BinaryOperatorExpression { Left: IdentifierExpression stepId, Right: PrimitiveExpression { Value: 1 } } bin,
+            }) return;
+        if (stepId.Identifier != left.Identifier) return;
+        if (bin.Operator is not (BinaryOperatorType.Add or BinaryOperatorType.Subtract)) return;
+        stepStmt.Expression = new UnaryOperatorExpression(
+            bin.Operator == BinaryOperatorType.Add ? UnaryOperatorType.PostIncrement : UnaryOperatorType.PostDecrement,
+            new IdentifierExpression(left.Identifier));
+    }
+
+    private static bool WritesAny(Statement stmt, HashSet<string> names) => AstWalk.HasAny(stmt, n => n switch
+    {
+        AssignmentExpression { Left: IdentifierExpression l } => names.Contains(l.Identifier),
+        UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement, Expression: IdentifierExpression u }
+            => names.Contains(u.Identifier),
+        _ => false,
+    });
+
+    private static bool StepReadsBodyLocal(BlockStatement body, ExpressionStatement stepStmt)
+    {
+        var locals = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var decl in AstWalk.Collect<VariableDeclarationStatement>(body))
+            foreach (var v in decl.Variables) locals.Add(v.Name);
+        return locals.Count > 0
+            && AstWalk.HasAny(stepStmt.Expression, n => n is IdentifierExpression id && locals.Contains(id.Identifier));
     }
 
     private static bool HasIdentifier(AstNode root, string name) =>

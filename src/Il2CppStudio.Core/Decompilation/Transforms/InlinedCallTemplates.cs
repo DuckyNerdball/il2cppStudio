@@ -14,7 +14,9 @@ public sealed record TemplateParam(
     string ShortTypeName,
     bool IsBool,
     bool IsEnum,
-    IReadOnlyDictionary<long, string>? EnumNames);
+    IReadOnlyDictionary<long, string>? EnumNames,
+    string? GenericTypeName = null,
+    bool IsNestedEnum = false);
 
 /// <summary>
 /// Normalized AST template representing a small-to-medium method or property getter
@@ -825,7 +827,9 @@ public static class TemplateExtractor
                     }
                 }
             }
-            list.Add(new TemplateParam(idx, p.Name, typeFullName, shortName, isBool, isEnum, enumNames));
+            list.Add(new TemplateParam(idx, p.Name, typeFullName, shortName, isBool, isEnum, enumNames,
+                pType is { TypeArguments.Count: > 0 } ? pType.ReflectionName : null,
+                isEnum && pType?.DeclaringType is not null));
             idx++;
         }
         return list;

@@ -22,6 +22,13 @@ public static class RedundantCastRemover
             if (targetType.Kind == TypeKind.Interface || targetType.IsKnownType(KnownTypeCode.Object)) continue;
             if (!sourceType.GetAllBaseTypes().Any(b => b.Equals(targetType))) continue;
             if (!SafeParentForUpcastRemoval(cast)) continue;
+            var parent = cast.Parent is ParenthesizedExpression wrapped ? wrapped.Parent : cast.Parent;
+            if (parent is MemberReferenceExpression member && member.Parent is InvocationExpression invocation
+                && invocation.Annotation<InvocationResolveResult>()?.Member is IMethod method
+                && sourceType.GetMethods(m => m.Name == method.Name && !m.IsStatic && !m.IsOverride)
+                    .Any(m => !m.MemberDefinition.Equals(method.MemberDefinition)
+                        && m.Parameters.Select(p => p.Type).SequenceEqual(method.Parameters.Select(p => p.Type))))
+                continue;   // Task<T>.GetAwaiter hides Task.GetAwaiter with a different return type.
 
             var inner = cast.Expression.Detach();
             if (cast.Parent is ParenthesizedExpression paren && paren.Parent is MemberReferenceExpression or IndexerExpression)

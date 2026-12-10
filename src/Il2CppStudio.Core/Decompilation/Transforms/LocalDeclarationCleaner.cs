@@ -169,7 +169,10 @@ public static class LocalDeclarationCleaner
 
                     foreach (var es in deadAssignStmts)
                     {
-                        if (es.Parent is BlockStatement)
+                        // A for header holds statements, not a body: an empty block there is not valid C#
+                        // (`for (;; x = 1, { })`), so a dead initializer/iterator is dropped instead.
+                        if (es.Parent is BlockStatement
+                            || (es.Parent is ForStatement fs && (fs.Initializers.Contains(es) || fs.Iterators.Contains(es))))
                             es.Remove();
                         else
                             es.ReplaceWith(new BlockStatement());

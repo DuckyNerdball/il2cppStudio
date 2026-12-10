@@ -124,6 +124,14 @@ public sealed partial class Il2CppWorkspace
         var va = AddressMap.GetMethodVa(m.Index);
         if (va == 0 && AddressMap.TryGetGenericDonor(m.Index, out var donorVa, out _)) va = donorVa;
         if (va == 0) return null;
+        return DisassembleVa(va);
+    }
+
+    /// <summary>Disassembly of whatever code starts at <paramref name="va"/> - a method body or an unnamed
+    /// runtime helper reached only through a call target.</summary>
+    public string? DisassembleVa(ulong va)
+    {
+        if (AddressMap is null || va == 0) return null;
         if (Binary is Core.Binary.AsmJsBinaryImage asmJs && asmJs.TryGetFunctionSource(va, out var fnName, out var src))
             return $"// asm.js function {fnName}\n{src}";
         if (Disassembler is not null) return Disassembler.Format(Disassembler.Disassemble(va));

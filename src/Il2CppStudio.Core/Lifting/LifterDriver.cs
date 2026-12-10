@@ -23,6 +23,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     Runtime.RuntimeHelperMap? helpers = null, NativeAbi abi = NativeAbi.Win64) : IMethodLifter
 {
     private readonly Dictionary<string, int> _typeIndex = MemoryResolver.BuildTypeIndex(sym.Model);
+    private readonly Runtime.PInvokeStubIndex _pinvokeIndex = new(sym);
 
     public bool SupportsParallelLifting => true;
 
@@ -43,6 +44,21 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
         }
         if (method is null || va == 0 || method.IsAbstract) return new(methodIndex, false, 0, 0, 0, 0, 0, "no native code");
         var loc = (ulong ip) => new DiagnosticLocation { Rva = ip - sym.Registration.Reader.ImageBase, MethodName = sym.MethodName(methodIndex) };
+        // A [DllImport] method has no managed body: IL2CPP compiles it to a marshalling stub that caches the resolved
+        // function pointer, and the PInvokeArguments it builds are the declaration the source had. Recovering them
+        // replaces the lifted marshalling plumbing with the attribute itself, which is both the readable form and the
+        // only form in which the declaration is complete (entry point and calling convention are not in metadata).
+        // The declaration can only be static: a non-static method with the same shape is a wrapper the stub was
+        // inlined into, and it has managed work around the call that `extern` would delete.
+        if (donorSpec < 0 && method.IsStatic && method.GenericParameters.Count == 0
+            && Runtime.PInvokeStubReader.TryRead(sym.Registration.Reader, va, sym.Describe) is { } import)
+        {
+            StubAssemblyBuilder.DefinePInvoke(stub.Module, method, import);
+            stub.MarkLifted(methodIndex);
+            sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted,
+                $"P/Invoke declaration recovered: [DllImport(\"{import.Module}\", EntryPoint = \"{import.EntryPoint}\")]", loc(va));
+            return new(methodIndex, true, 0, 0, 0, 0, 0, null);
+        }
         try
         {
             var fn = disasm.Disassemble(va);
@@ -72,10 +88,28 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var binder = new StructBinder(regs, slots, mem);
             var emitter = new CallEmitter(md, sym.Registration, stubs, stub.Module, mem, regs, slots, binder) { CurrentTypeDef = md.Methods[methodIndex].DeclaringType };
             var helperEmitter = helpers is null ? null : new Runtime.RuntimeHelperEmitter(helpers, stubs, stub.Module, regs, binder, slots, mem);
+            Dictionary<ulong, int>? inlinedImports = null;
+            HashSet<ulong>? elidedResolvers = null;
+            Dictionary<ulong, int> InlinedMap()
+            {
+                if (inlinedImports is not null) return inlinedImports;
+                var map = InlinedImports(va, out var resolvers);
+                elidedResolvers = resolvers;
+                return inlinedImports = map;
+            }
             var calls = new CallDispatcher(sym, emitter, regs, sink, loc, helperEmitter, helpers)
             {
                 InConstructor = method.IsConstructor && !method.IsStatic,
                 CurrentMethodIndex = methodIndex,
+                InlinedImport = callVa => InlinedMap().GetValueOrDefault(callVa, -1),
+                // The resolver call comes *before* the native call it feeds, so the map has to be built here first:
+                // reaching the resolver is what proves this body has an inlined copy whose pointer is now unread.
+                ElidedCall = target =>
+                {
+                    if (target != _pinvokeIndex.ResolverVa()) return false;
+                    InlinedMap();
+                    return elidedResolvers?.Contains(target) == true;
+                },
             };
             var shape = MethodShape.Create(md, sym.Registration, stubs, mem, stub.Module, methodIndex, -1);
             var returnReg = Expr.KindOf(shape.ReturnType) == ValueKind.Void || shape.HasReturnBuffer
@@ -117,9 +151,23 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var last = body.Instructions[^1].OpCode.Code;
             if (last is not (CilCode.Ret or CilCode.Throw or CilCode.Br)) returns.EmitDefault(ctx);
 
+            ConstantArithmeticFolder.Apply(body);
             body.Instructions.OptimizeMacros();
             if (donorSpec >= 0)
-                GenericBodyReparameterizer.Apply(body, stub.Module, sym.Registration, stubs, donorSpec);
+                GenericBodyReparameterizer.Apply(body, stub.Module, sym.Registration, stubs, donorSpec, method);
+            else if (method.GenericParameters.Count > 0)
+                GenericBodyReparameterizer.ApplyShared(body, method.GenericParameters);   // shared body, own code pointer: still compiled against object
+            var repaired = LiftedBodyRepair.AnchorDanglingLabels(body);
+            if (repaired > 0)
+            {
+                // Anchoring appends code at the end of the body, which can push a
+                // short-form branch target out of range: widen all short branches.
+                body.Instructions.ExpandMacros();
+                var fixMsg = $"lifted body had {repaired} dangling branch target(s); anchored to throw";
+                sink.Warn(DiagnosticCategory.Lifting, DiagnosticCodes.LiftFailed, fixMsg, loc(va));
+                notes.Add(fixMsg);
+            }
+            LiftedBodyRepair.DropByRefConversionOperandAddresses(body);
             method.CilMethodBody = body;
             stub.MarkLifted(methodIndex);
             var result = new LiftResult(methodIndex, true, fn.Instructions.Count, body.Instructions.Count,
@@ -135,6 +183,28 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             sink.Warn(DiagnosticCategory.Lifting, DiagnosticCodes.LiftFailed, $"Lifting failed: {ex.Message}", loc(va), ex);
             return new(methodIndex, false, 0, 0, 0, 0, 0, ex.Message);
         }
+    }
+
+    /// <summary>
+    /// The P/Invoke declarations whose marshalling stub the compiler inlined into the body at <paramref name="va"/>,
+    /// keyed by the address of the native call that ends each inlined copy.
+    /// </summary>
+    private Dictionary<ulong, int> InlinedImports(ulong va, out HashSet<ulong> resolversToElide)
+    {
+        var map = new Dictionary<ulong, int>();
+        var resolvers = new HashSet<ulong>();
+        var complete = true;
+        foreach (var (resolverVa, callVa, import) in Runtime.PInvokeStubReader.FindInlined(sym.Registration.Reader, va, sym.Describe))
+        {
+            if (_pinvokeIndex.Find(import.Module, import.EntryPoint) is >= 0 and var method)
+            {
+                map[callVa] = method;
+                resolvers.Add(resolverVa);
+            }
+            else complete = false;   // that copy still calls through the pointer, so the resolver call is live
+        }
+        resolversToElide = complete ? resolvers : [];
+        return map;
     }
 
     private static Register[] AllCallArgs => ArgumentLocations.AllArgRegisters(ArgumentLocations.Abi);
@@ -224,6 +294,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     /// <summary>
     /// Small non-loop join blocks that consume a stack-allocated struct (<c>lea reg, [rsp/rbp+disp]</c>) filled
     /// independently in each predecessor branch: inlining them preserves pending struct stack slots across the join.
+    /// Blocks targeted by a conditional branch are never inlined: that edge is emitted as <c>brtrue label</c> and the
+    /// inlined copy leaves the label unanchored.
     /// </summary>
     private static HashSet<NativeBlock> ComputeInlineJoinBlocks(BlockGraph graph, Func<ulong, Runtime.RuntimeHelperKind>? helperKind)
     {
@@ -293,6 +365,22 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             }
             if (safePreds) result.Add(b);
         }
+
+        // A conditional branch that targets a join block emits `brtrue` to that block's label, but inlined blocks are
+        // skipped in the main loop and therefore never anchor it. Excluding every conditional-branch target keeps
+        // those edges anchored (the block is lifted normally and each predecessor branches to it).
+        var conditionalTargets = new HashSet<ulong>();
+        foreach (var b in graph.Blocks)
+        {
+            for (var k = b.Start; k < b.End; k++)
+            {
+                if (graph.Elided.Contains(k)) continue;
+                var ins = graph.Instructions[k];
+                if (ins.FlowControl == FlowControl.ConditionalBranch && ins.Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64)
+                    conditionalTargets.Add(ins.NearBranchTarget);
+            }
+        }
+        result.RemoveWhere(b => conditionalTargets.Contains(b.Va));
 
         // Prevent chained inlining of join blocks so depth stays bounded cleanly at 1.
         result.RemoveWhere(b => b.Predecessors.Any(result.Contains));

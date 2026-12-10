@@ -58,9 +58,9 @@ public sealed class TypeNameService(GlobalMetadata md, MetadataModel model, Il2C
         switch (t.Type)
         {
             case Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType:
-                return TypeDefName(t.KlassIndex, includeNamespace: false);
+                return TypeDefName(reg.TypeDefIndexOf(t), includeNamespace: false);
             case Il2CppTypeEnum.Var or Il2CppTypeEnum.MVar:
-                return GenericParameterName(t.GenericParameterIndex);
+                return GenericParameterName(reg.GenericParameterIndexOf(t));
             case Il2CppTypeEnum.SzArray:
                 return CSharpNameCore(reg.GetTypeAt(t.Data), depth + 1) + "[]";
             case Il2CppTypeEnum.Ptr:
@@ -101,7 +101,7 @@ public sealed class TypeNameService(GlobalMetadata md, MetadataModel model, Il2C
         if (reg is null) return -1;
         return t.Type switch
         {
-            Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType => t.KlassIndex,
+            Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType => reg.TypeDefIndexOf(t),
             Il2CppTypeEnum.GenericInst => ResolveTypeDefIndex(reg.GetTypeAt(reg.ReadGenericClass(t.Data).TypeVa)),
             _ => CorlibTypeDef(t.Type),
         };
@@ -163,13 +163,11 @@ public sealed class TypeNameService(GlobalMetadata md, MetadataModel model, Il2C
         switch (t.Type)
         {
             case Il2CppTypeEnum.Class:
-                return CppStructName(t.KlassIndex) + "*";
+                return CppStructName(reg.TypeDefIndexOf(t)) + "*";
             case Il2CppTypeEnum.ValueType:
-                return (uint)t.KlassIndex < (uint)model.Types.Count && model.Types[t.KlassIndex].Raw.IsEnum
-                    ? CppStructName(t.KlassIndex)
-                    : CppStructName(t.KlassIndex);
+                return CppStructName(reg.TypeDefIndexOf(t));
             case Il2CppTypeEnum.Var or Il2CppTypeEnum.MVar:
-                return "Il2CppFullySharedGenericAny /*" + GenericParameterName(t.GenericParameterIndex) + "*/";
+                return "Il2CppFullySharedGenericAny /*" + GenericParameterName(reg.GenericParameterIndexOf(t)) + "*/";
             case Il2CppTypeEnum.SzArray or Il2CppTypeEnum.Array:
                 return Mangle(CSharpNameCore(t, 0)) + "_t*";
             case Il2CppTypeEnum.Ptr:

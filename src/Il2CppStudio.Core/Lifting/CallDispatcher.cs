@@ -19,6 +19,18 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     /// <summary>True while lifting an instance constructor (calls on `this` then prefer base constructors under ICF).</summary>
     public bool InConstructor { get; init; }
 
+    /// <summary>
+    /// Maps the address of an indirect native call to the metadata method holding the <c>[DllImport]</c> declaration
+    /// whose marshalling stub was inlined there, or -1.
+    /// </summary>
+    public Func<ulong, int>? InlinedImport { get; init; }
+
+    /// <summary>
+    /// True for a callee whose only product is a pointer the caller no longer reads: the marshalling resolver of a
+    /// P/Invoke stub that was inlined into this body, whose native call is now the recovered declaration's call.
+    /// </summary>
+    public Func<ulong, bool>? ElidedCall { get; init; }
+
     /// <summary>Metadata index of the calling method currently being lifted, or -1.</summary>
     public int CurrentMethodIndex { get; init; } = -1;
 
@@ -28,35 +40,30 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     {
         if (ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16)
         {
-            var target = ins.NearBranchTarget;
-            if (sym.Map.SymbolAt(target) is not null)
+            var target = ResolveThunkChain(ins.NearBranchTarget);
+            if (ElidedCall?.Invoke(target) == true) { Elided++; return false; }
+            if (sym.Map.SymbolAt(target) is { } primary)
             {
                 var candidates = sym.Map.CandidatesAt(target);
-                NativeSymbol? exact = null;
-                var exactSpec = -1;
-                if (candidates.Count > 1)
+                // Generic bodies can fold across declaring types. The address map retains only one display symbol
+                // for those bodies, but the hidden MethodInfo argument identifies the exact managed instantiation.
+                for (var pos = 0; pos <= 3 && (candidates.Count > 1 || primary.MethodSpecIndex >= 0); pos++)
                 {
-                    for (var pos = 0; pos <= 3 && exact is null; pos++)
-                    {
-                        if (ArgumentLocations.TryReadHelperArg(regs, pos, out var arg)
-                            && arg is MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { Kind: Registration.MetadataUsageKind.MethodRef } u }
-                            && (uint)u.Index < (uint)sym.Registration.MethodSpecs.Count)
-                        {
-                            var specMethodIdx = sym.Registration.MethodSpecs[u.Index].MethodDefinitionIndex;
-                            var match = candidates.FirstOrDefault(c => c.MethodIndex == specMethodIdx);
-                            if (match is not null)
-                            {
-                                var sh = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module, match.MethodIndex, u.Index);
-                                if (pos == sh.FirstParameterPosition + sh.Parameters.Count)
-                                {
-                                    exact = match;
-                                    exactSpec = u.Index;
-                                }
-                            }
-                        }
-                    }
+                    if (!ArgumentLocations.TryReadHelperArg(regs, pos, out var arg)
+                        || arg is not MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { Kind: Registration.MetadataUsageKind.MethodRef } usage }
+                        || (uint)usage.Index >= (uint)sym.Registration.MethodSpecs.Count)
+                        continue;
+                    var methodIndex = sym.Registration.MethodSpecs[usage.Index].MethodDefinitionIndex;
+                    if ((uint)methodIndex >= (uint)sym.Metadata.Methods.Length)
+                        continue;
+                    var existingCandidate = candidates.Count > 1 && candidates.Any(c => c.MethodIndex == methodIndex);
+                    if (!existingCandidate && (primary.MethodSpecIndex == usage.Index
+                        || !MatchesGenericBody(methodIndex, usage.Index, target))) continue;
+                    var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module, methodIndex, usage.Index);
+                    if (pos == shape.FirstParameterPosition + shape.Parameters.Count
+                        && (existingCandidate || HasCompatibleReceiver(shape))
+                        && emitter.Emit(ctx, methodIndex, usage.Index, null)) return false;
                 }
-                if (exact is not null && emitter.Emit(ctx, exact.MethodIndex, exactSpec, null)) return false;
                 var recv = ArgumentLocations.Abi == NativeAbi.Win32 ? emitter.Win32ThisCandidate() : regs.Get(ArgumentLocations.IntArg(0));
                 var icfCtx = new IcfCallContext(
                     CallerTypeDef: emitter.CurrentTypeDef,
@@ -132,17 +139,74 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         }
         else Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through register {ins.Op0Register}.", ins.IP);
 
+        // Last chance before the native call: the address may be the marshalling stub of a P/Invoke declaration that
+        // the compiler inlined here. The reader proves the sequence (frame-built PInvokeArguments, the resolver call,
+        // the cached store and the native call) and the recovered declaration is then the call the source had.
+        if (InlinedImport?.Invoke(ins.IP) is >= 0 and var importMethod && emitter.Emit(ctx, importMethod, -1, null))
+            return false;
+
         EmitNative(ctx, $"indirect@{ins.IP - sym.Registration.Reader.ImageBase:X}");
         return false;
     }
 
+    private bool MatchesGenericBody(int methodIndex, int specIndex, ulong target)
+    {
+        var va = sym.Map.GetMethodSpecVa(specIndex);
+        if (va != 0) return va == target;
+        // Some closed instantiations have no function-table entry of their own. Verify that the method's
+        // registered shared body is at this address before treating the hidden argument as the call target.
+        return sym.Map.TryGetGenericDonor(methodIndex, out var sharedVa, out _) && sharedVa == target;
+    }
+
+    private bool HasCompatibleReceiver(MethodShape shape)
+    {
+        if (shape.IsStatic) return true;
+        var receiver = ArgumentLocations.ReadHelperArg(regs, shape.ThisPosition);
+        var receiverType = receiver is AddressExpr addr ? addr.Target.Type : receiver.Type;
+        var receiverDef = emitter.Mem.TypeDefOf(receiverType);
+        var declaringDef = sym.Metadata.Methods[shape.MethodIndex].DeclaringType;
+        return receiverDef == declaringDef || emitter.Mem.IsStrictDerivedFrom(receiverDef, declaringDef);
+    }
+
+    /// <summary>
+    /// A <c>jmp</c>-only thunk (adjustor thunk, ICF stub, generic-share wrapper) hides the real callee: the call target
+    /// itself has no metadata method, its implementation does. Resolve the chain before deciding the call is native.
+    /// </summary>
+    private ulong ResolveThunkChain(ulong target)
+    {
+        if (sym.Map.SymbolAt(target) is not null) return target;
+        var impl = Runtime.RuntimeHelperAnchors.ResolveImplementation(sym.Registration.Reader, target);
+        return impl != target && sym.Map.SymbolAt(impl) is not null ? impl : target;
+    }
+
     private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested)
     {
-        if (ArgumentLocations.Abi == NativeAbi.Win32 && helperMap is not null
-            && helperMap.KindOf(target) is Runtime.RuntimeHelperKind.VirtSlotCall or Runtime.RuntimeHelperKind.IfaceSlotCall)
+        if (helperMap is not null
+            && helperMap.KindOf(target) is Runtime.RuntimeHelperKind.IfaceSlotTailCall or Runtime.RuntimeHelperKind.VirtSlotCall
+                or Runtime.RuntimeHelperKind.IfaceSlotCall)
         {
             var hk = helperMap.KindOf(target);
-            if (ArgumentLocations.ReadHelperArg(regs, 0) is ConstExpr { Value: >= 0 and var slotLong })
+            if (hk == Runtime.RuntimeHelperKind.IfaceSlotTailCall)
+            {
+                // The helper tail-jumps to the implementation, so the caller's registers still hold the member's own
+                // arguments: only a 0-parameter member can be re-emitted without reading arguments that are not there.
+                if (ArgumentLocations.ReadHelperArg(regs, 0) is ConstExpr { Value: >= 0 and var tailSlotLong }
+                    && ArgumentLocations.ReadHelperArg(regs, 1) is MarkerExpr { Marker: MarkerKind.TypeInfo } tailIface
+                    && (uint)tailIface.Index < (uint)sym.Metadata.TypeDefinitions.Length)
+                {
+                    var tailDef = sym.Metadata.TypeDefinitions[tailIface.Index];
+                    var tailSlot = (int)tailSlotLong;
+                    // A literal receiver is a value the lifter lost (a null constant, typically): dispatching on it would
+                    // print a call on `default(T)` instead of the honest native call.
+                    var tailReceiver = ArgumentLocations.ReadHelperArg(regs, 2);
+                    if ((uint)tailSlot < (uint)tailDef.MethodCount
+                        && sym.Metadata.Methods[tailDef.MethodStart + tailSlot] is { ParameterCount: 0 }
+                        && tailReceiver is not (ConstExpr or FloatExpr)
+                        && emitter.Emit(ctx, tailDef.MethodStart + tailSlot, -1, tailReceiver)) return false;
+                }
+            }
+            if (ArgumentLocations.Abi == NativeAbi.Win32
+                && ArgumentLocations.ReadHelperArg(regs, 0) is ConstExpr { Value: >= 0 and var slotLong })
             {
                 var slot = (int)slotLong;
                 if (hk == Runtime.RuntimeHelperKind.VirtSlotCall)
@@ -248,8 +312,20 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         ctx.IL.Add(CilOpCodes.Ldstr, name);
         for (var i = 0; i < 4; i++)
         {
-            if (ArgumentLocations.TryReadHelperArg(regs, i, out var e) && !e.IsMarker) Expr.EmitAs(ctx, e, ctx.Module.CorLibTypeFactory.Int64);
-            else ctx.IL.Add(CilOpCodes.Ldc_I8, 0L);
+            if (!ArgumentLocations.TryReadHelperArg(regs, i, out var e))
+            {
+                ctx.IL.Add(CilOpCodes.Ldc_I8, 0L);
+                continue;
+            }
+            // A marker is a runtime metadata token (TypeInfo / MethodInfo / vtable entry …), not a value: pass its name
+            // through Asm so the token stays visible instead of collapsing into a `0L` that reads like a real zero.
+            if (e is MarkerExpr marker)
+            {
+                ctx.IL.Add(CilOpCodes.Ldstr, marker.Describe());
+                ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Asm);
+                continue;
+            }
+            Expr.EmitAs(ctx, e, ctx.Module.CorLibTypeFactory.Int64);
         }
         ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.CallNative);
         regs.ClobberVolatiles(CallEmitter.Volatile);

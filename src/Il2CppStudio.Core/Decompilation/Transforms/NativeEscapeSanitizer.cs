@@ -122,6 +122,11 @@ internal static class NativeEscapeSanitizer
             if (inv.Parent is null || !IsAsmCall(inv, out _)) continue;
             AstNode anchor = inv;
             while (anchor.Parent is ParenthesizedExpression paren) anchor = paren;
+            // A token passed to CallNative is already a `long`: keeping it costs nothing and keeps the metadata item
+            // (TypeInfo / MethodInfo / vtable entry) or the unmodelled instruction visible, instead of printing a
+            // zero or a `default(T)` the program never produced.
+            var reinterp = ReinterpretOf(anchor);
+            if (IsCallNativeArgument(anchor) || (reinterp is not null && IsCallNativeArgument(reinterp))) continue;
             if (anchor.Parent is CastExpression cast)
             {
                 if (cast.Type is not ComposedType { PointerRank: > 0 })
@@ -138,6 +143,14 @@ internal static class NativeEscapeSanitizer
             inv.ReplaceWith(new PrimitiveExpression(0L));
         }
     }
+
+    /// <summary>The <c>Reinterpret</c> invocation wrapping <paramref name="anchor"/>, when there is one.</summary>
+    private static InvocationExpression? ReinterpretOf(AstNode anchor) =>
+        anchor.Parent is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } } outer ? outer : null;
+
+    /// <summary>True when the node is an argument of a <c>NativeIntrinsics.CallNative</c> call.</summary>
+    private static bool IsCallNativeArgument(AstNode anchor) =>
+        anchor.Parent is InvocationExpression call && call.Target is MemberReferenceExpression { MemberName: "CallNative" };
 
     private static void CollapseSpilledAsmReinterprets(SyntaxTree tree)
     {

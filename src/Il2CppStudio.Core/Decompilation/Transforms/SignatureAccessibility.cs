@@ -1,0 +1,93 @@
+using ICSharpCode.Decompiler.CSharp.Syntax;
+
+namespace Il2CppStudio.Core.Decompilation.Transforms;
+
+/// <summary>
+/// A <c>public</c>/<c>protected</c> member whose signature names a nested type that is only <c>private</c> or
+/// <c>internal</c> is CS0050/CS0052 — the type is not visible where the member is. The same holds for the base type of
+/// a public nested type (CS0060). IL2CPP bodies reach such types through their declaring type, so the metadata often
+/// keeps them private even though a protected member exposes them; the declaration is widened to <c>public</c> (and
+/// its enclosing chain, which must be visible too).
+/// </summary>
+public static class SignatureAccessibility
+{
+    private const Modifiers Access = Modifiers.Private | Modifiers.Protected | Modifiers.Internal | Modifiers.Public;
+
+    public static void Apply(SyntaxTree tree)
+    {
+        var types = AstWalk.Collect<TypeDeclaration>(tree);
+        var nested = new Dictionary<string, List<TypeDeclaration>>(StringComparer.Ordinal);
+        foreach (var td in types)
+        {
+            if (td.Parent is not TypeDeclaration) continue;
+            if (!nested.TryGetValue(td.Name, out var list)) nested[td.Name] = list = [];
+            list.Add(td);
+        }
+        if (nested.Count == 0) return;
+
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        AstWalk.Visit<EntityDeclaration>(tree, decl =>
+        {
+            if (!IsExposed(decl.Modifiers & Access)) return;
+            var typeNodes = decl switch
+            {
+                MethodDeclaration m => new[] { m.ReturnType }.Concat(m.Parameters.Select(p => p.Type)),
+                ConstructorDeclaration c => c.Parameters.Select(p => p.Type),
+                PropertyDeclaration p => new[] { p.ReturnType },
+                IndexerDeclaration i => new[] { i.ReturnType },
+                FieldDeclaration f => new[] { f.ReturnType },
+                EventDeclaration e => new[] { e.ReturnType },
+                _ => Enumerable.Empty<AstType>(),
+            };
+            foreach (var typeNode in typeNodes)
+                if (typeNode is not null)
+                    AddSimpleTypes(typeNode, used);
+        });
+
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+
+            // A public type cannot derive from a less accessible one (CS0060); that base may itself become public here.
+            foreach (var td in types)
+            {
+                if (td.Parent is TypeDeclaration && !IsExposed(td.Modifiers & Access)) continue;
+                foreach (var bt in td.BaseTypes)
+                    changed |= AddSimpleTypes(bt, used);
+            }
+
+            foreach (var name in used.ToList())
+            {
+                if (!nested.TryGetValue(name, out var candidates)) continue;
+                foreach (var td in candidates)
+                {
+                    if ((td.Modifiers & Access) is Modifiers.Public) continue;
+                    // Compiler-generated helpers (__c, <...>c, _...d__) are not part of the API: promoting one to public
+                    // would expose the internal anonymous/closure types its members mention, which is CS0052 again.
+                    if (td.Name.StartsWith('_') || td.Name.StartsWith('<')) continue;
+                    td.Modifiers = (td.Modifiers & ~Access) | Modifiers.Public;
+                    changed = true;
+                    // A public nested type inside an invisible enclosing type is still invisible.
+                    for (var parent = td.Parent as TypeDeclaration; parent is not null && parent.Parent is TypeDeclaration; parent = parent.Parent as TypeDeclaration)
+                        if ((parent.Modifiers & Access) is not Modifiers.Public)
+                        {
+                            parent.Modifiers = (parent.Modifiers & ~Access) | Modifiers.Public;
+                            used.Add(parent.Name);
+                        }
+                }
+            }
+        }
+    }
+
+    /// <summary>Adds every simple type name under (and including) <paramref name="node"/>; true when a name was new.</summary>
+    private static bool AddSimpleTypes(AstNode node, HashSet<string> dest)
+    {
+        var changed = node is SimpleType root && dest.Add(root.Identifier);
+        AstWalk.Visit<SimpleType>(node, st => changed |= dest.Add(st.Identifier));
+        return changed;
+    }
+
+    private static bool IsExposed(Modifiers access) =>
+        access is Modifiers.Public or Modifiers.Protected or (Modifiers.Protected | Modifiers.Internal);
+}
