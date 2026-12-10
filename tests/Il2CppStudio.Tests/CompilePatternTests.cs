@@ -141,6 +141,32 @@ public sealed class CompilePatternTests
         Assert.Contains("Reinterpret<Vector3>(mode)", Render(tree));
     }
 
+    [Fact]
+    public void MemberOfANonGenericSystemTypeIsNotReplacedByZero()
+    {
+        // `System.Math.PI` is a public const, but the reference view the pattern pass sees can miss the member (it did
+        // for every Math.PI in the corpus). A non-generic receiver names its members literally, so a miss is not the
+        // unresolved instantiation this repair is for - rewriting it zeroed every camera angle and MoonSharp constant.
+        var pi = new MemberReferenceExpression(new IdentifierExpression("Math"), "PI");
+        pi.Target.AddAnnotation(new ICSharpCode.Decompiler.Semantics.ResolveResult(new ClassStub("Math", "System")));
+        var cast = new CastExpression(new PrimitiveType("float"), pi);
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("angle"), AssignmentOperatorType.Assign, cast)));
+        AddLocal(tree, new PrimitiveType("float"), "angle");
+
+        CompilePatterns.Apply(tree, default, null);
+
+        Assert.Contains("(float)Math.PI", Render(tree));
+    }
+
+    /// <summary>A class with no metadata behind it, for the receiver type the pattern pass has to look members up on.</summary>
+    private sealed class ClassStub(string name, string ns) :
+        ICSharpCode.Decompiler.TypeSystem.Implementation.UnknownType(name, ns, 0, false)
+    {
+        public override ICSharpCode.Decompiler.TypeSystem.TypeKind Kind =>
+            ICSharpCode.Decompiler.TypeSystem.TypeKind.Class;
+    }
+
     /// <summary>An enum with no metadata behind it: the fold only reads <see cref="ICSharpCode.Decompiler.TypeSystem.IType.Kind"/>.</summary>
     private sealed class EnumStub(string name) :
         ICSharpCode.Decompiler.TypeSystem.Implementation.UnknownType(name, "Tests", 0, false)

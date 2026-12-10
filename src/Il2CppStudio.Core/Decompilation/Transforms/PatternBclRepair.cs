@@ -70,6 +70,14 @@ internal static class PatternBclRepair
                 mr.RemoveAnnotations<ResolveResult>();
                 continue;
             }
+            // This repair is for receivers whose *instantiation* the resolver could not follow (an open or
+            // substituted generic such as `Dictionary<object, object>.Enumerator`). A non-generic receiver names its
+            // members literally, so a lookup miss there is a gap in the reference view, not an unresolved
+            // instantiation: `System.Math.PI` is a public const in mscorlib, yet it missed here and every `Math.PI`
+            // in the corpus was replaced by `default(float)`, i.e. 0. Leave those references alone.
+            if (tType.GetDefinition()?.TypeParameters.Count is not > 0 && tType.TypeArguments.Count == 0)
+                continue;
+
             if (mr.Parent is DirectionExpression dir)
             {
                 AstType dirType = dir.Parent is InvocationExpression invD && invD.Annotation<InvocationResolveResult>()?.Member is IMethod mD
