@@ -12,6 +12,7 @@ namespace Il2CppStudio.Core.Lifting;
 public sealed class InstructionTranslators(RegisterTracker regs, OperandReader ops, OperandWriter writer, CorLibTypeFactory f, ScalarIdioms? idioms = null)
 {
     public Expr? LastResult { get; private set; }
+    internal OperandWriter Writer => writer;
 
     public void ReplaceLastResult(Expr old, Expr replacement)
     {
@@ -64,6 +65,10 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             case Mnemonic.Shr: return Binary(ctx, ins, CilOpCodes.Shr_Un);
             case Mnemonic.Rol or Mnemonic.Ror when ins.Op1Kind is OpKind.Immediate8:
                 return Rotate(ctx, ins);
+            case Mnemonic.Shrd or Mnemonic.Shld when ins.OpCount == 3:
+                return DoubleShift(ctx, ins, left: m == Mnemonic.Shld);
+            case Mnemonic.Btr or Mnemonic.Bts when ins.OpCount == 2:
+                return BitTestModify(ctx, ins, setBit: m == Mnemonic.Bts);
             case Mnemonic.Inc or Mnemonic.Dec:
                 Write(ctx, ins, LastResult = new BinaryExpr(m == Mnemonic.Inc ? CilOpCodes.Add : CilOpCodes.Sub, ops.Read(ins, 0), new ConstExpr(1, IntKind(ins)), IntKind(ins)));
                 return true;
@@ -199,6 +204,13 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
     {
         var left = ops.Read(ins, 0);
         var right = ops.Read(ins, 1);
+        if (op == CilOpCodes.Shr_Un && left is StructChunkExpr chShr && right is ConstExpr { Value: (8 or 16 or 24) and var shBits }
+            && chShr.Offset + (int)(shBits / 8) is var byteOff)
+        {
+            var resolved = ops.ResolveChunkField(chShr.Source, byteOff, 1);
+            Write(ctx, ins, LastResult = resolved ?? new StructChunkExpr(chShr.Source, byteOff, Math.Max(1, chShr.Size - (int)(shBits / 8))));
+            return true;
+        }
         if (op == CilOpCodes.Shr_Un && left is PackedIntsExpr pi && right is ConstExpr { Value: 32 })
         {
             Write(ctx, ins, LastResult = pi.Hi);
@@ -324,6 +336,82 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             rotated = new BinaryExpr(CilOpCodes.And, rotated, new ConstExpr(mask, ValueKind.I4), ValueKind.I4);
         }
         Write(ctx, ins, rotated);
+        return true;
+    }
+
+    private bool DoubleShift(EmitContext ctx, in Instruction ins, bool left)
+    {
+        var width = (ins.Op0Kind == OpKind.Register ? ins.Op0Register.GetSize() : ins.MemorySize.GetSize()) * 8;
+        if (width is not (32 or 64)) return false;
+        var kind = width == 64 ? ValueKind.I8 : ValueKind.I4;
+        var dst = ops.Read(ins, 0);
+        var src = ops.Read(ins, 1);
+        var cnt = ops.Read(ins, 2);
+        var maskVal = width - 1;
+
+        if (cnt is ConstExpr cc)
+        {
+            var shift = (int)(cc.Value & maskVal);
+            if (shift == 0)
+            {
+                Write(ctx, ins, LastResult = dst);
+                return true;
+            }
+            var inv = width - shift;
+            if (dst is ConstExpr dc && src is ConstExpr sc)
+            {
+                if (width == 32)
+                {
+                    var d = unchecked((uint)dc.Value);
+                    var s = unchecked((uint)sc.Value);
+                    var res32 = left ? (d << shift) | (s >> inv) : (d >> shift) | (s << inv);
+                    Write(ctx, ins, LastResult = new ConstExpr(unchecked((int)res32), ValueKind.I4));
+                    return true;
+                }
+                var d64 = unchecked((ulong)dc.Value);
+                var s64 = unchecked((ulong)sc.Value);
+                var res64 = left ? (d64 << shift) | (s64 >> inv) : (d64 >> shift) | (s64 << inv);
+                Write(ctx, ins, LastResult = new ConstExpr(unchecked((long)res64), ValueKind.I8));
+                return true;
+            }
+            var scExpr = new ConstExpr(shift, ValueKind.I4);
+            var icExpr = new ConstExpr(inv, ValueKind.I4);
+            var partA = new BinaryExpr(left ? CilOpCodes.Shl : CilOpCodes.Shr_Un, dst, scExpr, kind);
+            var partB = new BinaryExpr(left ? CilOpCodes.Shr_Un : CilOpCodes.Shl, src, icExpr, kind);
+            Write(ctx, ins, LastResult = new BinaryExpr(CilOpCodes.Or, partA, partB, kind));
+            return true;
+        }
+
+        var masked = new BinaryExpr(CilOpCodes.And, cnt, new ConstExpr(maskVal, ValueKind.I4), ValueKind.I4);
+        var remShift = new BinaryExpr(CilOpCodes.Sub, new ConstExpr(width - 1, ValueKind.I4), masked, ValueKind.I4);
+        var aExpr = new BinaryExpr(left ? CilOpCodes.Shl : CilOpCodes.Shr_Un, dst, masked, kind);
+        var srcPreShift = new BinaryExpr(left ? CilOpCodes.Shr_Un : CilOpCodes.Shl, src, new ConstExpr(1, ValueKind.I4), kind);
+        var bExpr = new BinaryExpr(left ? CilOpCodes.Shr_Un : CilOpCodes.Shl, srcPreShift, remShift, kind);
+        var combined = new BinaryExpr(CilOpCodes.Or, aExpr, bExpr, kind);
+        var condType = kind == ValueKind.I8 ? f.Int64 : f.Int32;
+        Write(ctx, ins, LastResult = new CondSelectExpr(new CompareExpr(Condition.Eq, masked, new ConstExpr(0, ValueKind.I4)), dst, combined, condType));
+        return true;
+    }
+
+    private bool BitTestModify(EmitContext ctx, in Instruction ins, bool setBit)
+    {
+        var width = (ins.Op0Kind == OpKind.Register ? ins.Op0Register.GetSize() : ins.MemorySize.GetSize()) * 8;
+        if (width is not (32 or 64)) return false;
+        var kind = width == 64 ? ValueKind.I8 : ValueKind.I4;
+        var dst = ops.Read(ins, 0);
+        var bit = ops.Read(ins, 1);
+
+        Expr bitIdx = bit is ConstExpr bc
+            ? new ConstExpr(bc.Value & (width - 1), ValueKind.I4)
+            : new BinaryExpr(CilOpCodes.And, bit, new ConstExpr(width - 1, ValueKind.I4), ValueKind.I4);
+        Expr mask = bitIdx is ConstExpr bci
+            ? new ConstExpr(width == 64 ? 1L << (int)bci.Value : unchecked((int)(1u << (int)bci.Value)), kind)
+            : new BinaryExpr(CilOpCodes.Shl, new ConstExpr(1, kind), bitIdx, kind);
+        Expr updated = setBit
+            ? new BinaryExpr(CilOpCodes.Or, dst, mask, kind)
+            : new BinaryExpr(CilOpCodes.And, dst,
+                mask is ConstExpr mc ? new ConstExpr(~mc.Value, kind) : new UnaryExpr(CilOpCodes.Not, mask), kind);
+        Write(ctx, ins, updated);
         return true;
     }
 

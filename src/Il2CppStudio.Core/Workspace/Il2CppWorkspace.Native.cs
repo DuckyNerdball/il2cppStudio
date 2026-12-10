@@ -47,6 +47,15 @@ public sealed partial class Il2CppWorkspace
             return;
         }
 
+        if (Binary is Core.Binary.MachOBinaryImage { IsEncrypted: true } encMachO)
+        {
+            Names = new TypeNameService(Metadata, Model, null);
+            LiftingUnavailableReason =
+                $"FairPlay-encrypted Mach-O binary (cryptid != 0; encrypted file range 0x{encMachO.EncryptedRangeStart:X}..0x{encMachO.EncryptedRangeEnd:X}); " +
+                "native registration, field offsets, and method-body lifting are skipped — provide a decrypted IPA dump for full C# recovery";
+            return;
+        }
+
         Registration = Il2CppRegistration.Load(Binary, Metadata, Sink);
         Names = new TypeNameService(Metadata, Model, Registration);
         if (!Registration.IsComplete)

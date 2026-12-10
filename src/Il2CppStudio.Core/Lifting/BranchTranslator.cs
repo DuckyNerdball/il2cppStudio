@@ -262,6 +262,36 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
         return true;
     }
 
+    /// <summary>adc dst, src → dst = dst + src + (CF ? 1 : 0).</summary>
+    public bool EmitAdc(EmitContext ctx, in Instruction ins, OperandWriter writer)
+    {
+        if (ins.Mnemonic != Mnemonic.Adc || ins.OpCount != 2) return false;
+        Expr? carry = _flags.Source == FlagSource.Test
+            ? new ConstExpr(0, ValueKind.I4)
+            : ConditionMapper.Map(_flags, ConditionCode.b);
+
+        var width = ins.Op0Kind == OpKind.Register ? ins.Op0Register.GetSize() : ins.MemorySize.GetSize();
+        var kind = width == 8 ? ValueKind.I8 : ValueKind.I4;
+        var lhs = ops.Read(ins, 0);
+        var rhs = ops.Read(ins, 1);
+        var f = ctx.Module.CorLibTypeFactory;
+
+        Expr sum = lhs is ConstExpr lc && rhs is ConstExpr rc
+            ? new ConstExpr(kind == ValueKind.I8 ? unchecked(lc.Value + rc.Value) : unchecked((int)lc.Value + (int)rc.Value), kind)
+            : new BinaryExpr(CilOpCodes.Add, lhs, rhs, kind);
+        if (carry is not null && carry is not ConstExpr { Value: 0 })
+        {
+            var cExpr = kind == ValueKind.I8 ? (Expr)new ConvExpr(carry, f.Int64) : carry;
+            sum = new BinaryExpr(CilOpCodes.Add, sum, cExpr, kind);
+        }
+
+        ZeroTestRegister = Register.None;
+        writer.Write(ctx, ins, sum);
+        _flags = new(FlagSource.Result, sum, null);
+        _resultRegister = ins.Op0Kind == OpKind.Register ? ins.Op0Register : Register.None;
+        return true;
+    }
+
     /// <summary>cmovcc dst, src → dst = cond ? src : dst, materialized into a local with a small diamond.</summary>
     public void EmitCmov(EmitContext ctx, in Instruction ins)
     {

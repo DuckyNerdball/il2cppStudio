@@ -59,8 +59,14 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                         return true;
                     }
                 }
-                var l0 = SelectLane(a, imm & 3);
-                var l1 = SelectLane(a, (imm >> 2) & 3);
+                if (imm is 0x00 or 0x55 or 0xAA or 0xFF
+                    && SelectLane(a, imm & 3, allowNativeFallback: true) is { } singleBroadcast)
+                {
+                    writer.Write(ctx, ins, singleBroadcast);
+                    return true;
+                }
+                var l0 = SelectLane(a, imm & 3, allowNativeFallback: true);
+                var l1 = SelectLane(a, (imm >> 2) & 3, allowNativeFallback: true);
                 if (l0 is not null && l1 is not null)
                 {
                     writer.Write(ctx, ins, new PackedFloatsExpr(l0, l1, f.Single));
@@ -71,7 +77,7 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                     writer.Write(ctx, ins, sp1.Lane1);
                     return true;
                 }
-                if (l0 is not null && (imm & 3) == 1)
+                if (l0 is not null)
                 {
                     writer.Write(ctx, ins, l0);
                     return true;
@@ -82,19 +88,38 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
             {
                 var shift = (int)ins.Immediate8;
                 var src = regs.Get(ins.Op0Register);
+                if (shift == 0) return true;
                 switch (src)
                 {
                     case StructChunkExpr ch when shift > 0 && shift < ch.Size:
                         regs.Set(ins.Op0Register, new StructChunkExpr(ch.Source, ch.Offset + shift, ch.Size - shift));
                         return true;
+                    case StructChunkExpr ch when shift >= ch.Size && shift < 16 && ResolveFieldOffset(ch.Source) is >= 0:
+                        regs.Set(ins.Op0Register, new StructChunkExpr(ch.Source, ch.Offset + shift, 16 - shift));
+                        return true;
                     case { Kind: ValueKind.Struct, Type: not null } when shift > 0 && shift < mem.ValueSize(src.Type):
                         regs.Set(ins.Op0Register, new StructChunkExpr(src, shift, mem.ValueSize(src.Type) - shift));
                         return true;
+                    case PackedFloat4Expr pf4 when shift is 4 or 8 or 12:
+                    {
+                        Expr z = new FloatExpr(0, single: true);
+                        var shifted = shift switch
+                        {
+                            4 => new PackedFloat4Expr(pf4.Lane1, pf4.Lane2, pf4.Lane3, z, f.Single),
+                            8 => new PackedFloat4Expr(pf4.Lane2, pf4.Lane3, z, z, f.Single),
+                            _ => new PackedFloat4Expr(pf4.Lane3, z, z, z, f.Single),
+                        };
+                        regs.Set(ins.Op0Register, shifted);
+                        return true;
+                    }
                     case PackedFloatsExpr pf when shift == 4:
                         regs.Set(ins.Op0Register, pf.Lane1);
                         return true;
                     case PackedIntsExpr pi when shift == 4:
                         regs.Set(ins.Op0Register, pi.Hi);
+                        return true;
+                    case FieldExpr fe when shift is > 0 and < 16 && mem.FindFieldOffset(fe) is >= 0 and var fOff:
+                        regs.Set(ins.Op0Register, new StructChunkExpr(fe.Instance, fOff + shift, 16 - shift));
                         return true;
                     case VectorConstExpr vc when shift > 0 && shift % 4 == 0:
                     {
@@ -104,14 +129,35 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                         regs.Set(ins.Op0Register, new VectorConstExpr(shifted, f.Single));
                         return true;
                     }
+                    case NativeExpr ne when shift is > 0 and < 16:
+                        regs.Set(ins.Op0Register, new NativeExpr($"({ne.Text} >> {shift * 8})", ValueKind.I4));
+                        return true;
                     default:
                         return false;
                 }
             }
+            case Mnemonic.Unpckhpd when ins.Op0Kind == OpKind.Register:
+            {
+                var hiSrc = ops.Read(ins, 0);
+                Expr? unpacked = hiSrc switch
+                {
+                    VectorConstExpr vc when vc.Lanes.Count >= 4 => new PackedFloatsExpr(vc.Lane(2), vc.Lane(3), f.Single),
+                    PackedFloat4Expr pf4 => new PackedFloatsExpr(pf4.Lane2, pf4.Lane3, f.Single),
+                    StructChunkExpr ch when ch.Size > 8 => new StructChunkExpr(ch.Source, ch.Offset + 8, ch.Size - 8),
+                    { Kind: ValueKind.Struct, Type: not null } when mem.ValueSize(hiSrc.Type) > 8 =>
+                        new StructChunkExpr(hiSrc, 8, mem.ValueSize(hiSrc.Type) - 8),
+                    Const128Expr c128 => new ConstExpr(unchecked((long)c128.Hi), ValueKind.I8),
+                    _ => null,
+                };
+                if (unpacked is null) return false;
+                writer.Write(ctx, ins, unpacked);
+                return true;
+            }
             case Mnemonic.Movd when ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR32()
                                   && ins.Op1Kind == OpKind.Register && ins.Op1Register.IsXMM()
                                   && regs.Get(ins.Op1Register) is StructChunkExpr chMovd
-                                  && ResolveFieldAt(chMovd.Source, chMovd.Offset, 4) is { } f4:
+                                  && ResolveFieldAt(chMovd.Source, chMovd.Offset, 4) is { } f4
+                                  && f4.Type is not null && mem.ValueSize(f4.Type) == 4:
                 regs.Set(ins.Op0Register, f4);
                 return true;
             case Mnemonic.Movshdup when ops.Read(ins, 1) is PackedFloatsExpr sp2:
@@ -146,20 +192,23 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 var t = ins.Mnemonic is Mnemonic.Maxss or Mnemonic.Minss ? f.Single : f.Double;
                 var name = ins.Mnemonic is Mnemonic.Maxss or Mnemonic.Maxsd ? "Max" : "Min";
                 writer.Write(ctx, ins, new MathCallExpr(name, t, ops.Read(ins, 0), ops.Read(ins, 1))); return true;
-            case Mnemonic.Andps when TryStaticMemAddr(ins, out var absAddr) && reader.ReadU32(absAddr) == 0x7FFFFFFF:
+            case Mnemonic.Andps or Mnemonic.Andpd when TryMatchAbsMaskOperand(ins, out var isDoubleAbs, out var valOp):
             {
-                var src = ops.Read(ins, 0);
-                if (src is PackedFloatsExpr pf)
+                var src = ops.Read(ins, valOp);
+                if (isDoubleAbs)
+                    writer.Write(ctx, ins, new MathCallExpr("Abs", f.Double, src));
+                else if (src is PackedFloat4Expr pf4)
+                    writer.Write(ctx, ins, new PackedFloat4Expr(
+                        new MathCallExpr("Abs", f.Single, pf4.Lane0),
+                        new MathCallExpr("Abs", f.Single, pf4.Lane1),
+                        new MathCallExpr("Abs", f.Single, pf4.Lane2),
+                        new MathCallExpr("Abs", f.Single, pf4.Lane3), f.Single));
+                else if (src is PackedFloatsExpr pf)
                     writer.Write(ctx, ins, new PackedFloatsExpr(new MathCallExpr("Abs", f.Single, pf.Lane0), new MathCallExpr("Abs", f.Single, pf.Lane1), f.Single));
                 else
                     writer.Write(ctx, ins, new MathCallExpr("Abs", f.Single, src));
                 return true;
             }
-            case Mnemonic.Andps or Mnemonic.Andpd
-                when TryStaticMemAddr(ins, out var doubleAbsAddr) && reader.ReadU64(doubleAbsAddr) == 0x7FFF_FFFF_FFFF_FFFF
-                    && ops.Read(ins, 0) is { Kind: ValueKind.R8 } scalar:
-                writer.Write(ctx, ins, new MathCallExpr("Abs", f.Double, scalar));
-                return true;
             case Mnemonic.Xorps or Mnemonic.Xorpd when !(ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register)
                                                        && IsFloatSignMask(ins):
             {
@@ -198,26 +247,36 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
 
     private static Expr Lane0(Expr e) => e is PackedFloatsExpr p ? p.Lane0 : e is VectorConstExpr vc && vc.Lanes.Count > 0 ? vc.Lane(0) : e;
 
-    private Expr? SelectLane(Expr e, int lane)
+    private Expr? SelectLane(Expr e, int lane, bool allowNativeFallback = false)
     {
         // A value that is already a four-lane pack addresses its lanes directly.
         if (e is PackedFloat4Expr packed)
             return lane switch { 0 => packed.Lane0, 1 => packed.Lane1, 2 => packed.Lane2, 3 => packed.Lane3, _ => null };
-        return lane switch
+        var resolved = lane switch
         {
         0 => e is StructChunkExpr ch0 && ch0.Size >= 4 ? ResolveFieldAt(ch0.Source, ch0.Offset, 4) ?? Lane0(e)
             : StructFieldAt(e, 0) ?? Lane0(e),
-        1 => StructFieldAt(e, 4) ?? Split2(e).Item2,
+        1 => StructFieldAt(e, 4)
+            ?? (e is FieldExpr fe1 && mem.FindFieldOffset(fe1) is >= 0 and var fOff1 ? mem.Load(fe1.Instance, null, 1, fOff1 + 4, 4) : null)
+            ?? Split2(e).Item2,
         2 or 3 => e switch
         {
             VectorConstExpr vc when lane < vc.Lanes.Count => vc.Lane(lane),
             StructChunkExpr ch when lane * 4 + 4 <= ch.Size => ResolveFieldAt(ch.Source, ch.Offset + lane * 4, 4),
             { Kind: ValueKind.Struct, Type: not null } when lane * 4 + 4 <= mem.ValueSize(e.Type) => ResolveFieldAt(e, lane * 4, 4),
+            FieldExpr fe when mem.FindFieldOffset(fe) is >= 0 and var fOff => mem.Load(fe.Instance, null, 1, fOff + lane * 4, 4),
             _ => null,
         },
         _ => null,
         };
+        if (resolved is not null) return resolved;
+        if (allowNativeFallback && !e.IsMarker)
+            return lane == 0 ? e : new NativeExpr($"{e.Describe()}[{lane}]", ValueKind.R4);
+        return null;
     }
+
+    private int ResolveFieldOffset(Expr source) =>
+        source.Type is not null ? mem.TypeDefOf(source.Type) : -1;
 
     private Expr? ResolveFieldAt(Expr structValue, int offset, int desiredSize)
     {
@@ -264,6 +323,53 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
         }
         addr = 0;
         return false;
+    }
+
+    private bool TryMatchAbsMaskOperand(in Instruction ins, out bool isDouble, out int valueOperand)
+    {
+        isDouble = false;
+        valueOperand = 0;
+        if (TryStaticMemAddr(ins, out var memAddr))
+        {
+            if (reader.ReadU32(memAddr) == 0x7FFFFFFF) { isDouble = false; valueOperand = 0; return true; }
+            if (reader.ReadU64(memAddr) == 0x7FFF_FFFF_FFFF_FFFF) { isDouble = true; valueOperand = 0; return true; }
+        }
+        if (ins.Op1Kind == OpKind.Register && IsRegAbsMask(regs.Get(ins.Op1Register), out isDouble))
+        {
+            valueOperand = 0;
+            return true;
+        }
+        if (ins.Op0Kind == OpKind.Register && IsRegAbsMask(regs.Get(ins.Op0Register), out isDouble))
+        {
+            valueOperand = 1;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsRegAbsMask(Expr e, out bool isDouble)
+    {
+        isDouble = false;
+        switch (e)
+        {
+            case VectorConstExpr vc when vc.Lanes.Count >= 2 && vc.Lanes[0] == 0xFFFFFFFFu && vc.Lanes[1] == 0x7FFFFFFFu:
+                isDouble = true;
+                return true;
+            case VectorConstExpr vc when vc.Lanes.Count > 0 && vc.Lanes[0] == 0x7FFFFFFFu:
+                return true;
+            case ConstExpr ce when (uint)ce.Value == 0x7FFFFFFFu:
+                return true;
+            case ConstExpr ce when (ulong)ce.Value == 0x7FFF_FFFF_FFFF_FFFFUL:
+                isDouble = true;
+                return true;
+            case FloatExpr fe when (uint)BitConverter.SingleToInt32Bits((float)fe.Value) is 0x7FFFFFFFu:
+                return true;
+            case FloatExpr { Kind: ValueKind.R8 } fd when (ulong)BitConverter.DoubleToInt64Bits(fd.Value) == 0x7FFF_FFFF_FFFF_FFFFUL:
+                isDouble = true;
+                return true;
+            default:
+                return false;
+        }
     }
 
     private bool IsFloatSignMask(in Instruction ins)

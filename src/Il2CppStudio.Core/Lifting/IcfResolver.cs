@@ -140,7 +140,8 @@ public static class IcfResolver
                 var declName = md.GetString(declDef.NameIndex);
                 if (declName.Contains('<') || mname.Contains('<')) rank += 20_000;
                 if ((declDef.Flags & 0x7) is not (1 or 2)) rank += 500;
-                if (declDef.IsValueType) rank += 5000;
+                // Instance methods on structs take a managed ref-this pointer; only penalize those (not static conversions/helpers).
+                if (declDef.IsValueType && (mdef.Flags & 0x0010) == 0) rank += 5000;
                 if (mdef.ParameterCount == 0) rank -= 200;
             }
 

@@ -72,9 +72,11 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         var disp = unchecked((long)ins.MemoryDisplacement64);
         if (ArgumentLocations.PointerSize == 4 && disp > int.MaxValue) disp = unchecked((int)ins.MemoryDisplacement32);
         var scalarFloat = ins.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd;
-        if (ins.MemoryBase is Register.RSP or Register.ESP && ins.MemoryIndex == Register.None) return ReadStack(regs.SlotKey(disp), size, scalarFloat);
+        ValueKind? floatMemKind = ins.MemorySize == MemorySize.Float32 ? ValueKind.R4
+            : ins.MemorySize == MemorySize.Float64 ? ValueKind.R8 : null;
+        if (ins.MemoryBase is Register.RSP or Register.ESP && ins.MemoryIndex == Register.None) return ReadStack(regs.SlotKey(disp), size, scalarFloat, floatMemKind);
         var baseExpr = regs.Get(ins.MemoryBase);
-        if (baseExpr is StackAddrPlaceholder p && ins.MemoryIndex == Register.None) return ReadStack(p.Key + disp, size, scalarFloat);
+        if (baseExpr is StackAddrPlaceholder p && ins.MemoryIndex == Register.None) return ReadStack(p.Key + disp, size, scalarFloat, floatMemKind);
         var index = ins.MemoryIndex == Register.None ? null : regs.Get(ins.MemoryIndex);
         if (index is null && disp == 0 && _gotValues.Contains(baseExpr)) return baseExpr;   // [GOT value] = the metadata item
         if (index is null && disp == 0 && _slotUsage.TryGetValue(baseExpr, out var slotUsage)) return UsageValue(slotUsage);   // lea r,[usage]; mov x,[r]
@@ -83,12 +85,13 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 || (ins.Op0Kind == OpKind.Register && ins.Op0Register.IsXMM()))
             && mem.TryLoadFloatPair(baseExpr, disp) is { } floatPair)
             return floatPair;
+        var fallbackKind = floatMemKind ?? (size == 4 || ArgumentLocations.PointerSize == 4 && size != 8 ? ValueKind.I4 : ValueKind.I8);
         return mem.Load(baseExpr, index, ins.MemoryIndexScale, disp, size)
-               ?? new NativeExpr($"*({baseExpr.Describe()} + 0x{disp:X})", size == 4 || ArgumentLocations.PointerSize == 4 && size != 8 ? ValueKind.I4 : ValueKind.I8);
+               ?? new NativeExpr($"*({baseExpr.Describe()} + 0x{disp:X})", fallbackKind);
     }
 
     /// <summary>Scalar slot value, field of a struct-typed slot, or an opaque stack read.</summary>
-    public Expr ReadStack(long key, int size, bool scalarFloat = false)
+    public Expr ReadStack(long key, int size, bool scalarFloat = false, ValueKind? floatFallbackKind = null)
     {
         if (slots.TryFind(key, out var local, out var offset))
         {
@@ -132,7 +135,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 return new StructChunkExpr(sv, d, Math.Min(size, mem.ValueSize(sv.Type) - d));
             }
         }
-        return new NativeExpr($"stack[0x{key:X}]", size == 4 ? ValueKind.I4 : ValueKind.I8);
+        return new NativeExpr($"stack[0x{key:X}]", floatFallbackKind ?? (size == 4 ? ValueKind.I4 : ValueKind.I8));
     }
 
     /// <summary>Address computed by <c>lea</c>.</summary>
@@ -179,6 +182,11 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
     }
 
     public Expr? TryFieldAddress(Expr baseExpr, long disp) => mem.ResolveFieldAddress(baseExpr, disp);
+
+    public Expr? ResolveChunkField(Expr source, int offset, int desiredSize) =>
+        source.Type is not null && mem.TypeDefOf(source.Type) is var td and >= 0
+            ? (mem.Load(source, null, 1, offset, desiredSize) ?? mem.StructField(source, td, offset, desiredSize: desiredSize))
+            : null;
 
     internal Expr? ReadNullableHighWord(Expr value)
     {

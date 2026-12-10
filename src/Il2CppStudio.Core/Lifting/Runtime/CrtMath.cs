@@ -24,9 +24,45 @@ public static class CrtMath
         ["fmod"] = ("IEEERemainder", 2, false),
     };
 
-    public static bool IsKnown(string name) => Functions.ContainsKey(name) || name is "modf" or "modff" or "fmodf" or "__dtol3";
+    public static bool IsKnown(string name) => Functions.ContainsKey(name)
+        || name is "modf" or "modff" or "fmodf" or "__dtol3" or "_ftol2" or "_ftol2_64" or "_aullshr" or "_allshr" or "_allshl";
 
-    public static int ArgCount(string name) => Functions.TryGetValue(name, out var fn) ? fn.Args : name is "modf" or "modff" or "fmodf" ? 2 : name == "__dtol3" ? 1 : 0;
+    public static int ArgCount(string name) => Functions.TryGetValue(name, out var fn) ? fn.Args
+        : name is "modf" or "modff" or "fmodf" or "_aullshr" or "_allshr" or "_allshl" ? 2
+        : name is "__dtol3" or "_ftol2" or "_ftol2_64" ? 1 : 0;
+
+    /// <summary>Emits Win32 CRT 64-bit shift helpers (<c>_aullshr</c>/<c>_allshr</c>/<c>_allshl</c>) operating on EDX:EAX by CL.</summary>
+    public static bool TryEmitWin32Shift64(string name, EmitContext ctx, RegisterTracker regs, CorLibTypeFactory f)
+    {
+        if (name is not ("_aullshr" or "_allshr" or "_allshl")) return false;
+        var lo = regs.Get(Register.EAX);
+        var hi = regs.Get(Register.EDX);
+        var cnt = regs.Get(Register.ECX);
+
+        var lo64 = new BinaryExpr(CilOpCodes.And, new ConvExpr(lo, f.Int64), new ConstExpr(0xFFFFFFFFL, ValueKind.I8), ValueKind.I8);
+        Expr combined = hi is ConstExpr { Value: 0 }
+            ? lo64
+            : new BinaryExpr(CilOpCodes.Or,
+                new BinaryExpr(CilOpCodes.Shl, new ConvExpr(hi, f.Int64), new ConstExpr(32, ValueKind.I4), ValueKind.I8),
+                lo64, ValueKind.I8);
+        var shiftOp = name == "_allshl" ? CilOpCodes.Shl : name == "_allshr" ? CilOpCodes.Shr : CilOpCodes.Shr_Un;
+        Expr shiftAmt = cnt is ConstExpr { Value: >= 0 and < 64 }
+            ? cnt
+            : new BinaryExpr(CilOpCodes.And, cnt, new ConstExpr(63, ValueKind.I4), ValueKind.I4);
+        var shifted = new BinaryExpr(shiftOp, combined, shiftAmt, ValueKind.I8);
+
+        var resultLocal = regs.NewLocal(name == "_aullshr" ? f.UInt64 : f.Int64);
+        Expr.EmitAs(ctx, shifted, resultLocal.VariableType);
+        ctx.IL.Add(CilOpCodes.Stloc, resultLocal);
+        regs.ClobberVolatiles(CallEmitter.Volatile);
+
+        var resExpr = new LocalExpr(resultLocal);
+        regs.Set(Register.RAX, new ConvExpr(resExpr, f.Int32));
+        regs.Set(Register.RDX, new ConvExpr(
+            new BinaryExpr(CilOpCodes.Shr_Un, resExpr, new ConstExpr(32, ValueKind.I4), ValueKind.I8),
+            f.Int32));
+        return true;
+    }
 
     /// <summary>Emits <c>modf(x, double* intpart)</c> → stores <c>Math.Truncate(x)</c> into intpart and leaves fractional part in XMM0/ST0.</summary>
     public static bool TryEmitModF(string name, EmitContext ctx, RegisterTracker regs, MemoryResolver mem, StructSlotTable slots, CorLibTypeFactory f)
@@ -76,6 +112,10 @@ public static class CrtMath
     {
         if (name == "__dtol3")
             return new ConvExpr(regs.Get(Register.XMM0), f.Int64);
+        if (name == "_ftol2")
+            return new ConvExpr(regs.Get(Register.ST0), f.Int32);
+        if (name == "_ftol2_64")
+            return new ConvExpr(regs.Get(Register.ST0), f.Int64);
         var isWin32 = ArgumentLocations.Abi == NativeAbi.Win32;
         if (name == "fmodf")
         {

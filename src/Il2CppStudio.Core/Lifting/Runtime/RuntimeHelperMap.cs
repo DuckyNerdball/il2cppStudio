@@ -66,8 +66,11 @@ public sealed class RuntimeHelperMap
                      && barrierAnchor.Kind == RuntimeHelperKind.WriteBarrier)
                 map.Add(va, RuntimeHelperKind.ReferenceCompareExchange,
                     "locked compare-exchange on [rcx] with comparand from r8, followed by the anchored GC write barrier", s.Sites);
+            else if (abi == NativeAbi.Win32 && s.Sites >= 2 && IsWin32CompareExchange(disasm, va))
+                map.Add(va, RuntimeHelperKind.ReferenceCompareExchange,
+                    "Win32 locked compare-exchange helper (lock cmpxchg [reg], reg)", s.Sites);
             else if (s.Sites >= 2 && IsStackProbe(disasm, va))
-                map.Add(va, RuntimeHelperKind.ScopeCleanup, "reads the TEB stack limit (gs:[10]) to probe guard pages before a dynamic stack allocation", s.Sites);
+                map.Add(va, RuntimeHelperKind.ScopeCleanup, "reads the TEB stack limit (gs:[10] / __alloca_probe) to probe guard pages before a dynamic stack allocation", s.Sites);
             else if (s.Sites >= 2 && Ratio(s.RaxUsedAfter, s) < 0.1 && IsArrayStoreCheck(disasm, va, elementClassOff))
                 map.Add(va, RuntimeHelperKind.ArrayStoreCheck,
                     $"null-checked IsInst of the stored value against [arr->klass+0x{elementClassOff:X}] (element_class), raising when it fails; writes nothing", s.Sites);
@@ -106,6 +109,9 @@ public sealed class RuntimeHelperMap
             else if (Agrees(s.RdxFromTypeInfo, s, 0.25) && Ratio(s.RaxUsedAfter, s) >= 0.8 && s.FollowedByInt3 == 0 && IsInstHelper(disasm, va))
                 map.Add(va, RuntimeHelperKind.IsInst,
                     $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx; body tests the object, reads [object] for its class and returns the object or null (failing yields null, so this is isinst, not castclass)", s.Sites);
+            else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && IsWin32CastClass(disasm, va))
+                map.Add(va, RuntimeHelperKind.Cast,
+                    $"Win32 castclass helper (null-checked typeHierarchyDepth/typeHierarchy walk; {s.RdxFromTypeInfo}/{s.Sites} TypeInfo)", s.Sites);
             else if (Agrees(s.RdxFromTypeInfo, s, abi == Lifting.NativeAbi.Win32 ? 0.3 : 0.4) && Ratio(s.RaxUsedAfter, s) >= 0.8 && s.FollowedByInt3 == 0)
                 map.Add(va, RuntimeHelperKind.Cast, $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx, result used {s.RaxUsedAfter}/{s.Sites}", s.Sites);
             else if (abi is Lifting.NativeAbi.SysV or Lifting.NativeAbi.Win32 && Agrees(s.RcxFromTypeInfo, s, 0.4) && Ratio(s.RaxUsedAfter, s) >= 0.8 && Ratio(s.RdxFromTypeInfo, s) < 0.1)
@@ -307,12 +313,29 @@ public sealed class RuntimeHelperMap
 
     /// <summary>
     /// <c>__chkstk</c>-style stack probe: it walks the guard pages down from the TEB stack limit before a dynamic stack
-    /// allocation, so it has no CIL and cannot fail. The <c>gs:[10]</c> read is MSVC's stack-limit access on Win64.
+    /// allocation, so it has no CIL and cannot fail. The <c>gs:[10]</c> read is MSVC's stack-limit access on Win64,
+    /// while Win32 uses <c>__alloca_probe_16</c> / <c>__alloca_probe_8</c> or <c>fs:[4/8]</c>.
     /// </summary>
-    private static bool IsStackProbe(X64Disassembler disasm, ulong va)
+    internal static bool IsStackProbe(X64Disassembler disasm, ulong va)
     {
-        var fn = disasm.Disassemble(va, 0x80).Instructions;
-        if (fn.Count is < 6 or > 40) return false;
+        for (var hop = 0; hop < 3; hop++)
+        {
+            var fn = disasm.Disassemble(va, 0x80).Instructions;
+            var res = ClassifyStackProbe(fn, out var tailTarget);
+            if (res == true) return true;
+            if (tailTarget != 0) { va = tailTarget; continue; }
+            return false;
+        }
+        return false;
+    }
+
+    internal static bool ClassifyStackProbe(IReadOnlyList<Instruction> fn, out ulong tailTarget)
+    {
+        tailTarget = 0;
+        if (fn.Count is < 4 or > 40) return false;
+        var hasProbeMask = false;
+        var hasPageTouch = false;
+        ulong jmpTarget = 0;
         foreach (var ins in fn)
         {
             if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) break;
@@ -320,8 +343,96 @@ public sealed class RuntimeHelperMap
                 && (ins.Op0Kind == Iced.Intel.OpKind.Memory || ins.Op1Kind == Iced.Intel.OpKind.Memory)
                 && (long)ins.MemoryDisplacement64 == 0x10)
                 return true;
+            if (ins.SegmentPrefix == Iced.Intel.Register.FS
+                && (ins.Op0Kind == Iced.Intel.OpKind.Memory || ins.Op1Kind == Iced.Intel.OpKind.Memory)
+                && ins.MemoryDisplacement32 is 4 or 8)
+                return true;
+            if (ins.Mnemonic == Mnemonic.Sub && ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.EAX
+                && ins.Op1Kind is OpKind.Immediate32 or OpKind.Immediate16 && ins.GetImmediate(1) == 0x1000
+                && fn.Any(i => i.Mnemonic == Mnemonic.Test && i.Op0Kind == OpKind.Memory && i.MemoryBase == Register.EAX))
+                hasPageTouch = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.And && ins.Op0Kind == Iced.Intel.OpKind.Register
+                && ins.Op1Kind is Iced.Intel.OpKind.Immediate8 or Iced.Intel.OpKind.Immediate8to32 or Iced.Intel.OpKind.Immediate32
+                && ins.GetImmediate(1) is 7 or 0xF)
+                hasProbeMask = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Jmp && ins.Op0Kind is Iced.Intel.OpKind.NearBranch32 or Iced.Intel.OpKind.NearBranch64)
+            { jmpTarget = ins.NearBranchTarget; break; }
+        }
+        if (hasPageTouch) return true;
+        if (hasProbeMask && fn.Any(i => i.Mnemonic == Iced.Intel.Mnemonic.Sbb) && jmpTarget != 0)
+        { tailTarget = jmpTarget; return false; }
+        return hasProbeMask && fn.Any(i => i.Mnemonic is Iced.Intel.Mnemonic.Lea) && fn.Any(i => i.Mnemonic is Iced.Intel.Mnemonic.Sbb);
+    }
+
+    internal static bool IsWin32CastClass(X64Disassembler disasm, ulong va)
+    {
+        for (var hop = 0; hop < 3; hop++)
+        {
+            var fn = disasm.Disassemble(va, 0x100).Instructions;
+            if (fn.Count == 0) return false;
+            if (fn.Count <= 2 && fn[0].Mnemonic == Iced.Intel.Mnemonic.Jmp && fn[0].Op0Kind is Iced.Intel.OpKind.NearBranch32 or Iced.Intel.OpKind.NearBranch64)
+            { va = fn[0].NearBranchTarget; continue; }
+            return IsWin32CastClassInstructions(fn);
         }
         return false;
+    }
+
+    internal static bool IsWin32CastClassInstructions(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count is < 10 or > 40) return false;
+        var readsArg0 = false;
+        var readsArg1 = false;
+        var testsArg0 = false;
+        var readsDepth = false;
+        var checksHierarchy = false;
+        var returns = false;
+        var callsOrTraps = false;
+        foreach (var ins in fn)
+        {
+            if (ins.Op1Kind == OpKind.Memory && ins.MemoryBase == Register.EBP && ins.MemoryIndex == Register.None)
+            {
+                if ((long)ins.MemoryDisplacement32 == 8) readsArg0 = true;
+                else if ((long)ins.MemoryDisplacement32 == 0xC) readsArg1 = true;
+            }
+            if (ins.Mnemonic == Mnemonic.Test && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register)
+                testsArg0 = true;
+            if (ins.MemorySize == MemorySize.UInt8 && ins.Op1Kind == OpKind.Memory && ins.MemoryIndex == Register.None
+                && (long)ins.MemoryDisplacement32 >= 0x80)
+                readsDepth = true;
+            if (ins.Mnemonic == Mnemonic.Cmp && (ins.Op0Kind == OpKind.Memory || ins.Op1Kind == OpKind.Memory)
+                && ins.MemoryIndexScale == 4 && unchecked((int)ins.MemoryDisplacement32) == -4)
+                checksHierarchy = true;
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf) returns = true;
+            if (ins.Mnemonic is Mnemonic.Call or Mnemonic.Int3) callsOrTraps = true;
+        }
+        return readsArg0 && readsArg1 && testsArg0 && readsDepth && checksHierarchy && returns && callsOrTraps;
+    }
+
+    internal static bool IsWin32CompareExchange(X64Disassembler disasm, ulong va)
+    {
+        for (var hop = 0; hop < 3; hop++)
+        {
+            var fn = disasm.Disassemble(va, 0x80).Instructions;
+            if (fn.Count == 0) return false;
+            if (fn.Count <= 2 && fn[0].Mnemonic == Iced.Intel.Mnemonic.Jmp && fn[0].Op0Kind is Iced.Intel.OpKind.NearBranch32 or Iced.Intel.OpKind.NearBranch64)
+            { va = fn[0].NearBranchTarget; continue; }
+            return IsWin32CompareExchangeInstructions(fn);
+        }
+        return false;
+    }
+
+    internal static bool IsWin32CompareExchangeInstructions(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count is < 4 or > 28) return false;
+        var hasLockCmpxchg = false;
+        var hasRet = false;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic == Mnemonic.Int3) break;
+            if (ins.HasLockPrefix && ins.Mnemonic == Mnemonic.Cmpxchg) hasLockCmpxchg = true;
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf) hasRet = true;
+        }
+        return hasLockCmpxchg && hasRet;
     }
 
     private static bool IsArrayElementStore(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset)

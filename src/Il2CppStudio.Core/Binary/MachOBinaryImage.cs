@@ -46,6 +46,11 @@ public sealed class MachOBinaryImage : IBinaryImage
     public ReadOnlyMemory<byte> Data => _data;
     public int AppliedFixups { get; private set; }
     public bool IsEncrypted { get; private set; }
+    public ulong EncryptedRangeStart { get; private set; }
+    public ulong EncryptedRangeEnd { get; private set; }
+
+    public bool IsOffsetEncrypted(ulong fileOffset) =>
+        IsEncrypted && fileOffset >= EncryptedRangeStart && fileOffset < EncryptedRangeEnd;
 
     private MachOBinaryImage(string path, byte[] raw, IDiagnosticSink sink)
     {
@@ -121,8 +126,15 @@ public sealed class MachOBinaryImage : IBinaryImage
                 }
                 case LcEncryptionInfo64 or LcEncryptionInfo when cmdSize >= 20:
                 {
+                    var cryptOff = BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan(p + 8));
+                    var cryptSize = BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan(p + 12));
                     var cryptId = BinaryPrimitives.ReadUInt32LittleEndian(_data.AsSpan(p + 16));
-                    if (cryptId != 0) IsEncrypted = true;
+                    if (cryptId != 0)
+                    {
+                        IsEncrypted = true;
+                        EncryptedRangeStart = cryptOff;
+                        EncryptedRangeEnd = (ulong)cryptOff + cryptSize;
+                    }
                     break;
                 }
                 case LcDyldChainedFixups when cmdSize >= 16:
@@ -156,7 +168,7 @@ public sealed class MachOBinaryImage : IBinaryImage
         if (IsEncrypted)
         {
             sink.Warn(DiagnosticCategory.Binary, DiagnosticCodes.BinaryFormatUnsupported,
-                $"Encrypted Mach-O binary '{System.IO.Path.GetFileName(path)}' (FairPlay cryptid != 0); native code and pointers may require a decrypted IPA dump.",
+                $"Encrypted Mach-O binary '{System.IO.Path.GetFileName(path)}' (FairPlay cryptid != 0; encrypted range 0x{EncryptedRangeStart:X}..0x{EncryptedRangeEnd:X}); skipping native registration and code lifting in favor of metadata-only output.",
                 new() { File = path });
         }
 

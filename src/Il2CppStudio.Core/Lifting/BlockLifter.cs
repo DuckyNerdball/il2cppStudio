@@ -148,6 +148,7 @@ public sealed class BlockLifter(
             if (conditional && ins.Mnemonic.ToString().StartsWith("Set", StringComparison.Ordinal)) { branch.EmitSet(ins); continue; }
             if (conditional && ins.Mnemonic.ToString().StartsWith("Cmov", StringComparison.Ordinal)) { branch.EmitCmov(ctx, ins); branch.OnRegisterWritten(ins.Op0Register); continue; }
             if (ins.Mnemonic == Mnemonic.Sbb && branch.EmitSbb(ctx, ins)) continue;
+            if (ins.Mnemonic == Mnemonic.Adc && branch.EmitAdc(ctx, ins, arith.Writer)) continue;
             if (arith.Translate(ctx, ins))
             {
                 if ((ins.RflagsModified & IntegerFlags) != 0) branch.NoteResult(ins.OpCount > 0 && ins.Op0Kind == OpKind.Register ? ins.Op0Register : Register.None);

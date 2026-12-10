@@ -43,6 +43,7 @@ public static class ConditionMapper
     {
         UnaryExpr { Op.Code: CilCode.Neg } neg => new CompareExpr(Condition.Ne, neg.Operand, zero32),
         BinaryExpr { Op.Code: CilCode.Sub } sub => new CompareExpr(Condition.LtUn, sub.Left, sub.Right),
+        BinaryExpr { Op.Code: CilCode.Add } add => new CompareExpr(Condition.LtUn, add, add.Left),
         _ => null,
     };
 

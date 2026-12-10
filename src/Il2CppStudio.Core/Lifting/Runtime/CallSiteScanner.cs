@@ -225,7 +225,9 @@ public static class CallSiteScanner
             { raxSeen = true; }
             if (!raxSeen && ((ins[k].Op1Kind == OpKind.Register && ins[k].Op1Register.GetFullRegister() == Register.RAX)
                 || (ins[k].Mnemonic == Mnemonic.Push && ins[k].Op0Kind == OpKind.Register && ins[k].Op0Register.GetFullRegister() == Register.RAX)
-                || (ins[k].Mnemonic == Mnemonic.Test && ins[k].Op0Kind == OpKind.Register && ins[k].Op0Register.GetFullRegister() == Register.RAX)))
+                || (ins[k].Mnemonic == Mnemonic.Test && ins[k].Op0Kind == OpKind.Register && ins[k].Op0Register.GetFullRegister() == Register.RAX)
+                || ((ins[k].Op0Kind == OpKind.Memory || ins[k].Op1Kind == OpKind.Memory)
+                    && (ins[k].MemoryBase.GetFullRegister() == Register.RAX || ins[k].MemoryIndex.GetFullRegister() == Register.RAX))))
             { s.Inc(ref s.RaxUsedAfter); raxSeen = true; }
             if (ins[k].Mnemonic is Mnemonic.Jmp or Mnemonic.Ret or Mnemonic.Retf) break;
             if (ins[k].Mnemonic == Mnemonic.Call)

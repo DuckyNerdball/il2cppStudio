@@ -1,0 +1,254 @@
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
+using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
+using Iced.Intel;
+using Il2CppStudio.Core.Lifting;
+using Il2CppStudio.Core.Lifting.Runtime;
+
+namespace Il2CppStudio.Tests;
+
+public sealed class X86InstructionAndHelperTests
+{
+    private static List<Instruction> Decode32(params byte[] code)
+    {
+        var list = new List<Instruction>();
+        var decoder = Decoder.Create(32, new ByteArrayCodeReader(code), 0x1000_0000);
+        while (decoder.IP < 0x1000_0000UL + (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            list.Add(ins);
+        }
+        return list;
+    }
+
+    private sealed class MiniX86Harness
+    {
+        public ModuleDefinition Module { get; }
+        public CorLibTypeFactory CorLib => Module.CorLibTypeFactory;
+        public CilMethodBody Body { get; } = new();
+        public EmitContext Ctx { get; }
+        public RegisterTracker Regs { get; }
+        public StructSlotTable Slots { get; }
+        public OperandReader Ops { get; }
+        public OperandWriter Writer { get; }
+        public ScalarIdioms Idioms { get; }
+        public InstructionTranslators Translators { get; }
+        public BranchTranslator Branch { get; }
+
+        public MiniX86Harness()
+        {
+            Module = new ModuleDefinition("X86Test", KnownCorLibs.SystemRuntime_v8_0_0_0);
+            var dummyType = new TypeDefinition("Dummy", "Native", AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Public);
+            var dummyMethod = new MethodDefinition("Noop",
+                AsmResolver.PE.DotNet.Metadata.Tables.MethodAttributes.Public | AsmResolver.PE.DotNet.Metadata.Tables.MethodAttributes.Static,
+                MethodSignature.CreateStatic(CorLib.Void));
+            var intrinsics = new NativeIntrinsics
+            {
+                Type = dummyType,
+                Asm = dummyMethod,
+                Stmt = dummyMethod,
+                CallNative = dummyMethod,
+                Reinterpret = dummyMethod,
+                AsRef = dummyMethod,
+            };
+            Ctx = new EmitContext(Body.Instructions, Module, intrinsics);
+            Regs = new RegisterTracker(Body, CorLib);
+            Slots = new StructSlotTable(Regs);
+            Ops = new OperandReader(Regs, Slots, null!, null!, CorLib);
+            Writer = new OperandWriter(Regs, Slots, null!);
+            Idioms = new ScalarIdioms(Regs, Ops, Writer, CorLib, null!, null!);
+            Translators = new InstructionTranslators(Regs, Ops, Writer, CorLib, Idioms);
+            Branch = new BranchTranslator(Regs, Ops, Translators);
+        }
+    }
+
+    [Fact]
+    public void CrtMathDiscovery_MatchesWin32Ftol2_And_Win32Shift64()
+    {
+        // cmp dword ptr [1130F104h], 2; jl +8; sub esp, 4; fisttp dword ptr [esp], st; pop eax; ret
+        var ftolInsns = Decode32(0x83, 0x3D, 0x04, 0xF1, 0x30, 0x11, 0x02, 0x7C, 0x08, 0x83, 0xEC, 0x04, 0xDB, 0x0C, 0x24, 0x58, 0xC3);
+        Assert.True(CrtMathDiscovery.TryMatchWin32Ftol2(ftolInsns, out var ftolName));
+        Assert.Equal("_ftol2", ftolName);
+
+        // cmp cl, 40h; jae +15h; cmp cl, 20h; jae +6; shrd eax, edx, cl; shr edx, cl; ret; mov eax, edx; xor edx, edx; and cl, 1Fh; shr eax, cl; ret; xor eax, eax; xor edx, edx; ret
+        var aullshrInsns = Decode32(
+            0x80, 0xF9, 0x40, 0x73, 0x15, 0x80, 0xF9, 0x20, 0x73, 0x06,
+            0x0F, 0xAD, 0xD0, 0xD3, 0xEA, 0xC3,
+            0x8B, 0xC2, 0x33, 0xD2, 0x80, 0xE1, 0x1F, 0xD3, 0xE8, 0xC3,
+            0x33, 0xC0, 0x33, 0xD2, 0xC3);
+        Assert.True(CrtMathDiscovery.TryMatchWin32Shift64(aullshrInsns, out var shiftName));
+        Assert.Equal("_aullshr", shiftName);
+
+        // _allshl shape: cmp cl, 40h; cmp cl, 20h; shld edx, eax, cl; shl eax, cl; ret
+        var allshlInsns = new[]
+        {
+            Instruction.Create(Code.Cmp_rm8_imm8, Register.CL, 0x40),
+            Instruction.CreateBranch(Code.Jae_rel8_32, 0x1000_0020UL),
+            Instruction.Create(Code.Cmp_rm8_imm8, Register.CL, 0x20),
+            Instruction.CreateBranch(Code.Jae_rel8_32, 0x1000_0018UL),
+            Instruction.Create(Code.Shld_rm32_r32_CL, Register.EDX, Register.EAX, Register.CL),
+            Instruction.Create(Code.Shl_rm32_CL, Register.EAX, Register.CL),
+            Instruction.Create(Code.Retnd),
+            Instruction.Create(Code.Xor_r32_rm32, Register.EAX, Register.EAX),
+        };
+        Assert.True(CrtMathDiscovery.TryMatchWin32Shift64(allshlInsns, out var shlName));
+        Assert.Equal("_allshl", shlName);
+    }
+
+    [Fact]
+    public void CrtMath_EmitsWin32Ftol2_And_Shift64()
+    {
+        var h = new MiniX86Harness();
+        h.Regs.Set(Register.ST0, new FloatExpr(12.75, single: false));
+        var ftol = CrtMath.Build("_ftol2", h.Regs, h.CorLib);
+        var conv = Assert.IsType<ConvExpr>(ftol);
+        Assert.Equal(ValueKind.I4, conv.Kind);
+
+        h.Regs.Set(Register.EAX, new ConstExpr(0x11223344, ValueKind.I4));
+        h.Regs.Set(Register.EDX, new ConstExpr(0x55667788, ValueKind.I4));
+        h.Regs.Set(Register.ECX, new ConstExpr(24, ValueKind.I4));
+        Assert.True(CrtMath.TryEmitWin32Shift64("_aullshr", h.Ctx, h.Regs, h.CorLib));
+        Assert.Contains(h.Body.Instructions, i => i.OpCode.Code == CilCode.Shr_Un);
+        Assert.IsType<ConvExpr>(h.Regs.Get(Register.RAX));
+        Assert.IsType<ConvExpr>(h.Regs.Get(Register.RDX));
+    }
+
+    [Fact]
+    public void RuntimeHelperMap_ClassifiesWin32CastClass_CompareExchange_And_Chkstk()
+    {
+        // Win32 _chkstk: push ecx; lea ecx, [esp+4]; sub ecx, eax; sbb eax, eax; not eax; and ecx, eax;
+        // mov eax, esp; and eax, 0FFFFF000h; cmp ecx, eax; jb +0Ah; mov eax, ecx; pop ecx; xchg esp, eax; mov eax, [eax]; mov [esp], eax; ret;
+        // sub eax, 1000h; test [eax], eax; jmp ...
+        var chkstk = Decode32(
+            0x51, 0x8D, 0x4C, 0x24, 0x04, 0x2B, 0xC8, 0x1B, 0xC0, 0xF7, 0xD0, 0x23, 0xC8, 0x8B, 0xC4,
+            0x25, 0x00, 0xF0, 0xFF, 0xFF, 0x3B, 0xC8, 0x72, 0x0A, 0x8B, 0xC1, 0x59, 0x94, 0x8B, 0x00,
+            0x89, 0x04, 0x24, 0xC3, 0x2D, 0x00, 0x10, 0x00, 0x00, 0x85, 0x00, 0xEB, 0xE9);
+        Assert.True(RuntimeHelperMap.ClassifyStackProbe(chkstk, out _));
+
+        // Win32 CompareExchange (sub_103EB0)
+        var cmpxchg = Decode32(
+            0x55, 0x8B, 0xEC, 0x8B, 0x55, 0x0C, 0x8B, 0x4D, 0x08, 0x56, 0x8B, 0x75, 0x10, 0x8B, 0xC6,
+            0xF0, 0x0F, 0xB1, 0x11, 0x3B, 0xC6, 0x0F, 0x45, 0xF0, 0x8B, 0xC6, 0x5E, 0x5D, 0xC3);
+        Assert.True(RuntimeHelperMap.IsWin32CompareExchangeInstructions(cmpxchg));
+
+        // Win32 CastClass (il2cpp_codegen_castclass_class)
+        var castClass = Decode32(
+            0x55, 0x8B, 0xEC,
+            0x8B, 0x45, 0x08,                         // mov eax, [ebp+8]
+            0x85, 0xC0,                               // test eax, eax
+            0x75, 0x02,                               // jne +2
+            0x5D, 0xC3,                               // pop ebp; ret
+            0x56, 0x8B, 0x75, 0x0C,                   // push esi; mov esi, [ebp+0Ch]
+            0x57, 0x8B, 0x38,                         // push edi; mov edi, [eax]
+            0x8A, 0x8F, 0xB8, 0x00, 0x00, 0x00,       // mov cl, [edi+0B8h]
+            0x3A, 0x8E, 0xB8, 0x00, 0x00, 0x00,       // cmp cl, [esi+0B8h]
+            0x72, 0x12,                               // jb slow
+            0x0F, 0xB6, 0x96, 0xB8, 0x00, 0x00, 0x00, // movzx edx, byte ptr [esi+0B8h]
+            0x8B, 0x4F, 0x64,                         // mov ecx, [edi+64h]
+            0x39, 0x74, 0x91, 0xFC,                   // cmp [ecx+edx*4-4], esi
+            0x75, 0x03,                               // jne slow
+            0x5F, 0x5E, 0x5D, 0xC3,                   // pop edi; pop esi; pop ebp; ret
+            0xCC);                                    // int3
+        Assert.True(RuntimeHelperMap.IsWin32CastClassInstructions(castClass));
+    }
+
+    [Fact]
+    public void InstructionTranslators_LiftsShrd_Shld_Btr_Bts_And_Adc()
+    {
+        var h = new MiniX86Harness();
+
+        // 1. shrd ecx, eax, 18h
+        h.Regs.Set(Register.ECX, new ConstExpr(unchecked((int)0xAA000000u), ValueKind.I4));
+        h.Regs.Set(Register.EAX, new ConstExpr(0x00000055, ValueKind.I4));
+        var shrd = Decode32(0x0F, 0xAC, 0xC1, 0x18)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, shrd));
+        Assert.Equal(0x000055AA, Assert.IsType<ConstExpr>(h.Regs.Get(Register.ECX)).Value);
+
+        // 2. shld edx, esi, 18h
+        h.Regs.Set(Register.EDX, new ConstExpr(0, ValueKind.I4));
+        h.Regs.Set(Register.ESI, new ConstExpr(0x12000000, ValueKind.I4));
+        var shld = Decode32(0x0F, 0xA4, 0xF2, 0x18)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, shld));
+        Assert.Equal(0x00120000, Assert.IsType<ConstExpr>(h.Regs.Get(Register.EDX)).Value);
+
+        // 3. btr esi, eax (clear bit 2) & bts eax, edx (set bit 3)
+        var esiVal = new NativeExpr("maskA", ValueKind.I4);
+        h.Regs.Set(Register.ESI, esiVal);
+        h.Regs.Set(Register.EAX, new ConstExpr(2, ValueKind.I4));
+        var btr = Decode32(0x0F, 0xB3, 0xC6)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, btr));
+        var btrRes = Assert.IsType<BinaryExpr>(h.Regs.Get(Register.ESI));
+        Assert.Equal(CilCode.And, btrRes.Op.Code);
+        Assert.Equal(~(1 << 2), Assert.IsType<ConstExpr>(btrRes.Right).Value);
+
+        h.Regs.Set(Register.EAX, new NativeExpr("maskB", ValueKind.I4));
+        h.Regs.Set(Register.EDX, new ConstExpr(3, ValueKind.I4));
+        var bts = Decode32(0x0F, 0xAB, 0xD0)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, bts));
+        var btsRes = Assert.IsType<BinaryExpr>(h.Regs.Get(Register.EAX));
+        Assert.Equal(CilCode.Or, btsRes.Op.Code);
+        Assert.Equal(1 << 3, Assert.IsType<ConstExpr>(btsRes.Right).Value);
+
+        // 4. add eax, ecx; adc edx, esi -> carries via LtUn on (add, add.Left)
+        var loLeft = new NativeExpr("lo", ValueKind.I4);
+        var addIns = Decode32(0x03, 0xC1)[0];
+        h.Regs.Set(Register.EAX, loLeft);
+        h.Regs.Set(Register.ECX, new NativeExpr("loRight", ValueKind.I4));
+        Assert.True(h.Translators.Translate(h.Ctx, addIns));
+        h.Branch.NoteResult(Register.EAX);
+
+        h.Regs.Set(Register.EDX, new NativeExpr("hi", ValueKind.I4));
+        h.Regs.Set(Register.ESI, new ConstExpr(0, ValueKind.I4));
+        var adcIns = Decode32(0x13, 0xD6)[0];
+        Assert.True(h.Branch.EmitAdc(h.Ctx, adcIns, h.Writer));
+        var adcOuter = Assert.IsType<BinaryExpr>(h.Regs.Get(Register.EDX));
+        Assert.Equal(CilCode.Add, adcOuter.Op.Code);
+        var carryCmp = Assert.IsType<CompareExpr>(adcOuter.Right);
+        Assert.Equal(Condition.LtUn, carryCmp.Condition);
+    }
+
+    [Fact]
+    public void ScalarIdioms_LiftsAndpsRegMask_ShufpsBroadcast_PsrldqVector_And_Unpckhpd()
+    {
+        var h = new MiniX86Harness();
+
+        // 1. andps xmm0, xmm1 (xmm1 holds 0x7FFFFFFF mask) -> Math.Abs
+        h.Regs.Set(Register.XMM0, new NativeExpr("fval", ValueKind.R4));
+        h.Regs.Set(Register.XMM1, new VectorConstExpr([0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu], h.CorLib.Single));
+        var andps = Decode32(0x0F, 0x54, 0xC1)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, andps));
+        var absCall = Assert.IsType<MathCallExpr>(h.Regs.Get(Register.XMM0));
+        Assert.Equal("Abs", absCall.Name);
+
+        // 2. shufps xmm0, xmm1, 0FFh (lane 3 broadcast from VectorConstExpr [1, 2, 3, 4])
+        var v = new VectorConstExpr([
+            (uint)BitConverter.SingleToInt32Bits(1f),
+            (uint)BitConverter.SingleToInt32Bits(2f),
+            (uint)BitConverter.SingleToInt32Bits(3f),
+            (uint)BitConverter.SingleToInt32Bits(4f)], h.CorLib.Single);
+        h.Regs.Set(Register.XMM0, v);
+        h.Regs.Set(Register.XMM1, v);
+        var shufps = Decode32(0x0F, 0xC6, 0xC1, 0xFF)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, shufps));
+        var shufLane = Assert.IsType<FloatExpr>(h.Regs.Get(Register.XMM0));
+        Assert.Equal(4.0, shufLane.Value);
+
+        // 3. psrldq xmm0, 8 on VectorConstExpr -> shifts lanes 2 & 3 down
+        h.Regs.Set(Register.XMM0, v);
+        var psrldq = Decode32(0x66, 0x0F, 0x73, 0xD8, 0x08)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, psrldq));
+        var shifted = Assert.IsType<VectorConstExpr>(h.Regs.Get(Register.XMM0));
+        Assert.Equal(3.0, Assert.IsType<FloatExpr>(shifted.Lane(0)).Value);
+        Assert.Equal(4.0, Assert.IsType<FloatExpr>(shifted.Lane(1)).Value);
+        Assert.Equal(0.0, Assert.IsType<FloatExpr>(shifted.Lane(2)).Value);
+
+        // 4. unpckhpd xmm1, xmm1 -> PackedFloatsExpr(lane2, lane3)
+        h.Regs.Set(Register.XMM1, v);
+        var unpckhpd = Decode32(0x66, 0x0F, 0x15, 0xC9)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, unpckhpd));
+        var packed = Assert.IsType<PackedFloatsExpr>(h.Regs.Get(Register.XMM1));
+        Assert.Equal(3.0, Assert.IsType<FloatExpr>(packed.Lane0).Value);
+        Assert.Equal(4.0, Assert.IsType<FloatExpr>(packed.Lane1).Value);
+    }
+}

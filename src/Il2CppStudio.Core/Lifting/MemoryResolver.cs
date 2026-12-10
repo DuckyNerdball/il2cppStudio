@@ -222,6 +222,19 @@ public sealed class MemoryResolver
         return fr;
     }
 
+    public int FindFieldOffset(FieldExpr fe)
+    {
+        var td = TypeDefOf(fe.Instance.Type);
+        if (td < 0) return -1;
+        foreach (var rf in FieldsOf(td, fe.Instance.Type))
+        {
+            if (rf.IsStatic) continue;
+            if (FieldRef(rf, fe.Instance.Type) is { } fr && fr.Name == fe.Field.Name)
+                return rf.Offset;
+        }
+        return -1;
+    }
+
     public IFieldDescriptor? ResolveFieldRefDescriptor(int fieldRefIndex)
     {
         if ((uint)fieldRefIndex >= (uint)_md.FieldRefs.Length) return null;
@@ -1305,17 +1318,31 @@ public sealed class MemoryResolver
 
     private static void PeelScale(ref Expr? index, ref int scale)
     {
-        if (index is null || scale != 1) return;
-        var inner = UnwrapIntConv(index);
-        if (inner is BinaryExpr { Op.Code: CilCode.Mul, Left: var mulIdx, Right: ConstExpr { Value: > 1 and <= 65536 and var mulScale } })
+        for (var step = 0; step < 3 && index is not null; step++)
         {
-            index = UnwrapIntConv(mulIdx);
-            scale = (int)mulScale;
-        }
-        else if (inner is BinaryExpr { Op.Code: CilCode.Shl, Left: var shIdx, Right: ConstExpr { Value: >= 1 and <= 5 and var sh } })
-        {
-            index = UnwrapIntConv(shIdx);
-            scale = 1 << (int)sh;
+            var inner = UnwrapIntConv(index);
+            if (inner is BinaryExpr { Op.Code: CilCode.Mul, Left: var mulIdx, Right: ConstExpr { Value: > 1 and <= 65536 and var mulScale } }
+                && (long)scale * mulScale <= 65536)
+            {
+                index = UnwrapIntConv(mulIdx);
+                scale *= (int)mulScale;
+                continue;
+            }
+            if (inner is BinaryExpr { Op.Code: CilCode.Shl, Left: var shIdx, Right: ConstExpr { Value: >= 1 and <= 5 and var sh } }
+                && (long)scale << (int)sh <= 65536)
+            {
+                index = UnwrapIntConv(shIdx);
+                scale <<= (int)sh;
+                continue;
+            }
+            if (inner is BinaryExpr { Op.Code: CilCode.Add, Left: var addL, Right: var addR }
+                && SameValue(addL, addR) && (long)scale * 2 <= 65536)
+            {
+                index = UnwrapIntConv(addL);
+                scale *= 2;
+                continue;
+            }
+            break;
         }
     }
 

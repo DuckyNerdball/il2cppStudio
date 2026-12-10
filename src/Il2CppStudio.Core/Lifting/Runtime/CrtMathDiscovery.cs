@@ -113,6 +113,18 @@ public static class CrtMathDiscovery
                 map.Win32MathAbis[otherVa] = Win32MathAbi.XmmToInt64;
                 continue;
             }
+            if (isWin32 && TryMatchWin32Ftol2(subFn.Instructions, out var ftolName))
+            {
+                map.ExportNames.TryAdd(otherVa, ftolName);
+                if (targetVa != otherVa) map.ExportNames.TryAdd(targetVa, ftolName);
+                continue;
+            }
+            if (isWin32 && TryMatchWin32Shift64(subFn.Instructions, out var shiftName))
+            {
+                map.ExportNames.TryAdd(otherVa, shiftName);
+                if (targetVa != otherVa) map.ExportNames.TryAdd(targetVa, shiftName);
+                continue;
+            }
             if ((stats.Xmm0SetBefore > 0 || (isWin32 && stats.FollowedByInt3 == 0)) && stats.RaxUsedAfter == 0
                 && TryMatchTrigSingle(subFn.Instructions, reader, out var trigName))
             {
@@ -244,6 +256,68 @@ public static class CrtMathDiscovery
             else if (x.Mnemonic == Mnemonic.Psrlq) hasPsrlq = true;
         }
         return hasStmxcsr && hasFnstcw && hasPsrlq;
+    }
+
+    internal static bool TryMatchWin32Ftol2(IReadOnlyList<Instruction> insns, out string name)
+    {
+        name = "_ftol2";
+        if (insns.Count is < 3 or > 48) return false;
+        var hasFist = false;
+        var is64 = false;
+        var hasRet = false;
+        foreach (var x in insns)
+        {
+            if (x.Mnemonic is Mnemonic.Fisttp or Mnemonic.Fistp && x.Op0Kind == OpKind.Memory && x.MemoryBase == Register.ESP)
+            {
+                hasFist = true;
+                if (x.MemorySize.GetSize() == 8) is64 = true;
+            }
+            else if (x.Mnemonic is Mnemonic.Ret or Mnemonic.Retf)
+            {
+                hasRet = true;
+            }
+        }
+        if (!hasFist || !hasRet) return false;
+        name = is64 ? "_ftol2_64" : "_ftol2";
+        return true;
+    }
+
+    internal static bool TryMatchWin32Shift64(IReadOnlyList<Instruction> insns, out string name)
+    {
+        name = "";
+        if (insns.Count is < 8 or > 24 || insns.Any(x => x.Mnemonic == Mnemonic.Call)) return false;
+        var hasCmp40 = false;
+        var hasCmp20 = false;
+        var hasShrd = false;
+        var hasShld = false;
+        var hasShrEdx = false;
+        var hasSarEdx = false;
+        var hasShlEax = false;
+        foreach (var x in insns)
+        {
+            if (x.Mnemonic == Mnemonic.Cmp && x.Op0Kind == OpKind.Register && x.Op0Register == Register.CL
+                && x.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32)
+            {
+                var imm = x.GetImmediate(1);
+                if (imm == 0x40) hasCmp40 = true;
+                else if (imm == 0x20) hasCmp20 = true;
+            }
+            else if (x.Mnemonic == Mnemonic.Shrd && x.Op0Register == Register.EAX && x.Op1Register == Register.EDX)
+                hasShrd = true;
+            else if (x.Mnemonic == Mnemonic.Shld && x.Op0Register == Register.EDX && x.Op1Register == Register.EAX)
+                hasShld = true;
+            else if (x.Mnemonic == Mnemonic.Shr && x.Op0Register == Register.EDX)
+                hasShrEdx = true;
+            else if (x.Mnemonic == Mnemonic.Sar && x.Op0Register == Register.EDX)
+                hasSarEdx = true;
+            else if (x.Mnemonic == Mnemonic.Shl && x.Op0Register == Register.EAX)
+                hasShlEax = true;
+        }
+        if (!hasCmp40 || !hasCmp20) return false;
+        if (hasShrd && hasShrEdx) { name = "_aullshr"; return true; }
+        if (hasShrd && hasSarEdx) { name = "_allshr"; return true; }
+        if (hasShld && hasShlEax) { name = "_allshl"; return true; }
+        return false;
     }
 
     private static bool TryMatchWin32Dtol3(IReadOnlyList<Instruction> insns)
