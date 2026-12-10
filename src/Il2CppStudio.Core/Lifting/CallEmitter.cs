@@ -39,14 +39,21 @@ public sealed class CallEmitter(
     };
 
     /// <summary>Emits the call; returns false if the target cannot be referenced (caller falls back).</summary>
-    public bool Emit(EmitContext ctx, int methodIndex, int specIndex, Expr? explicitThis)
+    public bool Emit(EmitContext ctx, int methodIndex, int specIndex, Expr? explicitThis) =>
+        Emit(ctx, methodIndex, specIndex, explicitThis, null, null);
+
+    internal bool Emit(EmitContext ctx, int methodIndex, int specIndex, Expr? explicitThis,
+        GenericInstanceTypeSignature? interfaceType, Expr? forwardedArgument)
     {
         if (methodIndex < 0 && specIndex >= 0 && specIndex < reg.MethodSpecs.Count) methodIndex = reg.MethodSpecs[specIndex].MethodDefinitionIndex;
         if ((uint)methodIndex >= (uint)md.Methods.Length) return false;
         specIndex = ExactInstantiation(methodIndex, specIndex);
         var target = stubs.MethodRefFor(module, methodIndex, specIndex);
         if (target is null) return false;
-        var shape = MethodShape.Create(md, reg, stubs, mem, module, methodIndex, specIndex);
+        if (interfaceType is not null)
+            target = new MemberReference(new TypeSpecification(interfaceType), target.Name, target.Signature as MethodSignature);
+        var shape = MethodShape.Create(md, reg, stubs, mem, module, methodIndex, specIndex,
+            classArgsOverride: interfaceType?.TypeArguments.ToArray());
         shape.EnsureAbiSupported(mem);
         ArgumentLocations.Layout(shape.FloatLayout(mem),
             ArgumentLocations.Abi == NativeAbi.SysV ? shape.SysVLayout(mem) : null,
@@ -55,7 +62,7 @@ public sealed class CallEmitter(
         var retPtr = shape.HasReturnBuffer ? ArgumentLocations.Read(regs, 0, false) : null;
         var thisValue = shape.IsStatic ? null : explicitThis ?? ArgumentLocations.Read(regs, shape.ThisPosition, false);
 
-        if (RebindReceiverGeneric(ref target, ref shape, thisValue, md, reg, stubs, mem, module, methodIndex, specIndex))
+        if (interfaceType is null && RebindReceiverGeneric(ref target, ref shape, thisValue, md, reg, stubs, mem, module, methodIndex, specIndex))
         {
             shape.EnsureAbiSupported(mem);
             ArgumentLocations.Layout(shape.FloatLayout(mem),
@@ -63,6 +70,22 @@ public sealed class CallEmitter(
                 ArgumentLocations.Abi == NativeAbi.Win32 ? shape.Win32Layout(mem) : null);
             retPtr = shape.HasReturnBuffer ? ArgumentLocations.Read(regs, 0, false) : null;
             thisValue = shape.IsStatic ? null : explicitThis ?? ArgumentLocations.Read(regs, shape.ThisPosition, false);
+        }
+
+        if (thisValue is StackAddrPlaceholder slot
+            && target.DeclaringType is TypeSpecification { Signature: GenericInstanceTypeSignature nullable }
+            && nullable.GenericType.FullName == "System.Nullable`1"
+            && target.Name == ".ctor" && shape.Parameters.Count == 1)
+        {
+            EmitParameter(ctx, shape.Parameters[0], shape.FirstParameterPosition);
+            ctx.IL.Add(CilOpCodes.Newobj, target);
+            var size = mem.ValueSize(nullable);
+            for (var k = slot.Key; k < slot.Key + size; k++) regs.ClearSlot(k);
+            var local = slots.GetOrCreate(slot.Key, nullable, size, isMutableLvalue: true);
+            ctx.IL.Add(CilOpCodes.Stloc, local);
+            regs.SetSlotLocal(slot.Key, local);
+            regs.ClobberVolatiles(Volatile);
+            return true;
         }
 
         // object_new(klass) followed by klass::.ctor(obj, …) → newobj .ctor(…)
@@ -94,7 +117,8 @@ public sealed class CallEmitter(
         }
 
         if (thisValue is not null) EmitThis(ctx, shape, target, thisValue);
-        for (var i = 0; i < shape.Parameters.Count; i++) EmitParameter(ctx, shape.Parameters[i], shape.FirstParameterPosition + i);
+        for (var i = 0; i < shape.Parameters.Count; i++)
+            EmitParameter(ctx, shape.Parameters[i], shape.FirstParameterPosition + i, i == 0 ? forwardedArgument : null);
 
         var isBaseCall = explicitThis is null
             && thisValue is ArgExpr { Parameter.Index: -1 }
@@ -129,6 +153,13 @@ public sealed class CallEmitter(
         }
         if (shape.DeclaringIsValueType)
         {
+            // A native address at the start of a nullable may have bound to its flag. The method takes
+            // the enclosing value as its receiver, which begins at that same address.
+            if (declSig is GenericInstanceTypeSignature nullable && nullable.GenericType.FullName == "System.Nullable`1"
+                && value is AddressExpr { Target: FieldExpr { Field.Name.Value: "hasValue" } flag }
+                && flag.Instance.Type is { } storageType && SignatureComparer.Default.Equals(storageType, declSig)
+                && mem.StructField(flag.Instance, declTd, 0, desiredSize: 1) is FieldExpr { Field.Name.Value: "hasValue" })
+                value = new AddressExpr(flag.Instance);
             binder.BindAddress(ctx, value, declSig).Emit(ctx);
             return;
         }
@@ -137,7 +168,7 @@ public sealed class CallEmitter(
         if (value.Kind != ValueKind.Ref) Expr.Convert(ctx, value.Kind, ValueKind.Ref, declSig);
     }
 
-    private void EmitParameter(EmitContext ctx, TypeSignature type, int position)
+    private void EmitParameter(EmitContext ctx, TypeSignature type, int position, Expr? forwardedArgument = null)
     {
         if (type is ByReferenceTypeSignature byRef)
         {
@@ -173,7 +204,7 @@ public sealed class CallEmitter(
             Expr.EmitAs(ctx, bound, type);
             return;
         }
-        var v = ArgumentLocations.Read(regs, position, MethodShape.IsFloat(type));
+        var v = forwardedArgument ?? ArgumentLocations.Read(regs, position, MethodShape.IsFloat(type));
         if (v is StructChunkExpr { Offset: 0 } c && Expr.KindOf(type) == ValueKind.Struct) v = c.Source;
         // Windows x64 passes small structs (<= 8 bytes) in a GPR: Vector2 via unpcklps/movsd, InputBinding/SimulatedKeyState via packed ints or constants.
         if (Expr.KindOf(type) == ValueKind.Struct && !MethodShape.PassedByPointer(type, mem)

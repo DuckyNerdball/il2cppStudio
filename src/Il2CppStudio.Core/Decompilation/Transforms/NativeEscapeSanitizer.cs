@@ -110,7 +110,10 @@ internal static class NativeEscapeSanitizer
         {
             if (es.Parent is null) continue;
             var inner = es.Expression is AssignmentExpression { Left: IdentifierExpression { Identifier: "_" } } da ? Unwrap(da.Right) : Unwrap(es.Expression);
-            if (IsAsmCall(inner, out _)) es.Remove();
+            if (!IsAsmCall(inner, out var text)) continue;
+            if (text?.StartsWith("unlifted-body: ", StringComparison.Ordinal) == true)
+                es.Parent.InsertChildBefore(es, new Comment(" Il2CppStudio: " + text), Roles.Comment);
+            es.Remove();
         }
     }
 
@@ -127,6 +130,8 @@ internal static class NativeEscapeSanitizer
             // zero or a `default(T)` the program never produced.
             var reinterp = ReinterpretOf(anchor);
             if (IsCallNativeArgument(anchor) || (reinterp is not null && IsCallNativeArgument(reinterp))) continue;
+            if (anchor.Ancestors.OfType<ReturnStatement>().FirstOrDefault() is { Parent: BlockStatement body } ret)
+                body.InsertChildBefore(ret, new Comment(" Il2CppStudio: unrecovered native return value."), Roles.Comment);
             if (anchor.Parent is CastExpression cast)
             {
                 if (cast.Type is not ComposedType { PointerRank: > 0 })

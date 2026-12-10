@@ -84,6 +84,7 @@ public sealed class BlockLifter(
                     if (graph.BlockAt(ins.NearBranchTarget) is { } dup && !dup.IsTrap && depth < 2
                         && ((inlineJoinBlocks is not null && inlineJoinBlocks.Contains(dup))
                             || (dup.Predecessors.Count > 1 && dup.End - dup.Start <= 25
+                                && !graph.HasIncomingStoresToSameScalarSlot(dup)
                                 && dup.LiveIn.Any(r => r is not (Register.RSP or Register.RBP) && regs.TryGet(r, out var v) && !RegisterTracker.IsStorable(v)))))
                     {
                         var dupNext = graph.BlockAt(graph.Instructions[dup.End - 1].NextIP);
@@ -109,7 +110,8 @@ public sealed class BlockLifter(
                         ctx.IL.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Br, labels[0]);
                     return true;
                 }
-                case FlowControl.IndirectBranch when ins.Op0Kind == OpKind.Memory && ins.MemoryIndex == Register.None:
+                case FlowControl.IndirectBranch when ins.Op0Kind == OpKind.Memory && ins.MemoryIndex == Register.None
+                    || ins.Op0Kind == OpKind.Register && regs.Get(ins.Op0Register) is MarkerExpr { Marker: MarkerKind.VTableEntry }:
                     // Tail call through a vtable / function pointer (jmp [rax+398h]); jump tables use jmp reg / [base+index*8].
                     if (EmitTailCall(ctx, ins)) return true;
                     returns.Emit(ctx);
@@ -196,9 +198,9 @@ public sealed class BlockLifter(
     private bool EmitTailCall(EmitContext ctx, in Instruction ins)
     {
         if (ArgumentLocations.Abi != NativeAbi.Win32)
-            return calls.Handle(ctx, ins, (r, _) => regs.Get(r));
+            return calls.Handle(ctx, ins, (r, _) => regs.Get(r), tailFloatKind: returns.ScalarFloatKind);
         regs.RspDelta -= 4;
-        try { return calls.Handle(ctx, ins, (r, _) => regs.Get(r)); }
+        try { return calls.Handle(ctx, ins, (r, _) => regs.Get(r), tailFloatKind: returns.ScalarFloatKind); }
         finally { regs.RspDelta += 4; }
     }
 }

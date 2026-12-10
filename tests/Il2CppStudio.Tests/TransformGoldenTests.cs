@@ -14,6 +14,46 @@ namespace Il2CppStudio.Tests;
 public sealed class TransformGoldenTests
 {
     [Fact]
+    public void OutlinedCallPreservesAnExplicitCastToItsParameterType()
+    {
+        static InvocationExpression Read(Expression count) =>
+            new(new MemberReferenceExpression(new IdentifierExpression("stream"), "Read"), count);
+
+        var type = new TypeDeclaration { Name = "Reader", ClassType = ClassType.Class };
+        type.Members.Add(new FieldDeclaration
+        {
+            ReturnType = new SimpleType("Stream"),
+            Variables = { new VariableInitializer("stream") },
+        });
+        type.Members.Add(new MethodDeclaration
+        {
+            Name = "ReadCount",
+            Modifiers = Modifiers.Public,
+            ReturnType = new PrimitiveType("int"),
+            Parameters = { new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "count" } },
+            Body = new BlockStatement { Statements = { new ReturnStatement(Read(new IdentifierExpression("count"))) } },
+        });
+        var converted = new CastExpression(new PrimitiveType("int"), new IdentifierExpression("size"));
+        type.Members.Add(new MethodDeclaration
+        {
+            Name = "ReadNext",
+            Modifiers = Modifiers.Public,
+            ReturnType = new PrimitiveType("int"),
+            Parameters = { new ParameterDeclaration { Type = new PrimitiveType("uint"), Name = "size" } },
+            Body = new BlockStatement
+            {
+                Statements = { new ReturnStatement(new BinaryOperatorExpression(Read(converted), BinaryOperatorType.Add, new PrimitiveExpression(1))) },
+            },
+        });
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        Assert.True(InlinedCallReconstructor.Apply(tree));
+
+        Assert.Contains("ReadCount((int)size) + 1", Render(tree));
+    }
+
+    [Fact]
     public void AnonymousMethodBecomesALambda()
     {
         var tree = Tree(new ExpressionStatement(new AssignmentExpression(

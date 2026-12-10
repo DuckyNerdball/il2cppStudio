@@ -110,6 +110,7 @@ public static class DiagnosticCodes
     public const string LiftCompleted = "IS8005";
     public const string LiftFailed = "IS8006";
     public const string StackImbalance = "IS8007";
+    public const string UnliftedReturn = "IS8008";
 
     // Decompilation / accuracy (9xxx)
     public const string DecompilationFailed = "IS9000";

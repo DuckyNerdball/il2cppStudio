@@ -1371,9 +1371,14 @@ public static class InlinedCallReconstructor
             var paramIdx = FindParamIndex(tmpl, tId.Identifier);
             if (paramIdx >= 0)
             {
-                // Resolve caller expression through aliases & lossless int cast.
-                var resolvedC = UnwrapLosslessIntCast(ResolveThroughAliases(cExpr, aliases));
-                return TryBindArg(tmpl, tmpl.Parameters[paramIdx], resolvedC, bindings, aliases);
+                var parameter = tmpl.Parameters[paramIdx];
+                var resolved = ResolveThroughAliases(cExpr, aliases);
+                // A cast to the bare parameter's type belongs at the call site. A restored property
+                // may have lost its type annotation, so it cannot tell the binder the cast is needed.
+                if (ReferenceEquals(tParamCheck, tExpr) && parameter.TypeFullName is "System.Int32" or "int"
+                    && Unparen(resolved) is CastExpression { Type: PrimitiveType { Keyword: "int" } })
+                    return TryBindArg(tmpl, parameter, resolved, bindings, aliases);
+                return TryBindArg(tmpl, parameter, UnwrapLosslessIntCast(resolved), bindings, aliases);
             }
             if (bindings.LocalRenames.TryGetValue(tId.Identifier, out var renamed))
             {
