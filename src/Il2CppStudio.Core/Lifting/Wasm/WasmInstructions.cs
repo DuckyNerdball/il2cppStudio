@@ -32,6 +32,7 @@ internal sealed partial class WasmMethodEmit
                 _ = Pop();
                 return;
             case WasmMnemonic.Select:
+            case WasmMnemonic.SelectT:
                 EmitSelect();
                 return;
             case WasmMnemonic.LocalGet:
@@ -51,6 +52,7 @@ internal sealed partial class WasmMethodEmit
             {
                 var gi = (uint)OpUlong(ins);
                 if (gi == (uint)_spGlobal) { Push(new FrameAddrExpr(_frameSize), TI32); return; }
+                if (owner is null) { Push(new ConstExpr(0, ValueKind.I4), TI32); return; }
                 Push(new ConstExpr(owner.Image.TryGetGlobal(gi, out var g) ? g.Init : 0, TI64 == (owner.Image.TryGetGlobal(gi, out var g2) ? g2.ValueType : TI32) ? ValueKind.I8 : ValueKind.I4),
                     owner.Image.TryGetGlobal(gi, out var g3) ? g3.ValueType : TI32);
                 return;
@@ -129,6 +131,11 @@ internal sealed partial class WasmMethodEmit
             case WasmMnemonic.I32Shl: EmitBinary(CilOpCodes.Shl, TI32); return;
             case WasmMnemonic.I32Shr_S: EmitBinary(CilOpCodes.Shr, TI32); return;
             case WasmMnemonic.I32Shr_U: EmitBinary(CilOpCodes.Shr_Un, TI32); return;
+            case WasmMnemonic.I32Clz or WasmMnemonic.I32Ctz or WasmMnemonic.I32PopCnt:
+                EmitBitCount(ins.Mnemonic);
+                return;
+            case WasmMnemonic.I32Rotl: EmitRotate(is64: false, left: true); return;
+            case WasmMnemonic.I32Rotr: EmitRotate(is64: false, left: false); return;
 
             case WasmMnemonic.I64Add: EmitBinary(CilOpCodes.Add, TI64); return;
             case WasmMnemonic.I64Sub: EmitBinary(CilOpCodes.Sub, TI64); return;
@@ -143,6 +150,11 @@ internal sealed partial class WasmMethodEmit
             case WasmMnemonic.I64Shl: EmitBinary(CilOpCodes.Shl, TI64); return;
             case WasmMnemonic.I64Shr_S: EmitBinary(CilOpCodes.Shr, TI64); return;
             case WasmMnemonic.I64Shr_U: EmitBinary(CilOpCodes.Shr_Un, TI64); return;
+            case WasmMnemonic.I64Clz or WasmMnemonic.I64Ctz or WasmMnemonic.I64PopCnt:
+                EmitBitCount(ins.Mnemonic);
+                return;
+            case WasmMnemonic.I64Rotl: EmitRotate(is64: true, left: true); return;
+            case WasmMnemonic.I64Rotr: EmitRotate(is64: true, left: false); return;
 
             // Float unary & binary
             case WasmMnemonic.F32Add: EmitBinary(CilOpCodes.Add, TF32); return;
@@ -158,6 +170,7 @@ internal sealed partial class WasmMethodEmit
             case WasmMnemonic.F32Nearest: EmitMath1("Round", TF32); return;
             case WasmMnemonic.F32Min: EmitMath2("Min", TF32); return;
             case WasmMnemonic.F32Max: EmitMath2("Max", TF32); return;
+            case WasmMnemonic.F32Copysign: EmitCopySign(TF32); return;
 
             case WasmMnemonic.F64Add: EmitBinary(CilOpCodes.Add, TF64); return;
             case WasmMnemonic.F64Sub: EmitBinary(CilOpCodes.Sub, TF64); return;
@@ -172,15 +185,29 @@ internal sealed partial class WasmMethodEmit
             case WasmMnemonic.F64Nearest: EmitMath1("Round", TF64); return;
             case WasmMnemonic.F64Min: EmitMath2("Min", TF64); return;
             case WasmMnemonic.F64Max: EmitMath2("Max", TF64); return;
+            case WasmMnemonic.F64Copysign: EmitCopySign(TF64); return;
 
-            // Conversions & bit reinterpretations
+            // Conversions, sign-extensions, saturating truncations & bit reinterpretations
             case WasmMnemonic.I32Wrap_I64: Push(new ConvExpr(Pop().Expr, _f.Int32), TI32); return;
             case WasmMnemonic.I64Extend_I32_S: Push(new ConvExpr(Pop().Expr, _f.Int64), TI64); return;
             case WasmMnemonic.I64Extend_I32_U: Push(new ConvExpr(Pop().Expr, _f.UInt64), TI64); return;
-            case WasmMnemonic.I32Trunc_F32_S or WasmMnemonic.I32Trunc_F32_U or WasmMnemonic.I32Trunc_F64_S or WasmMnemonic.I32Trunc_F64_U:
+            case WasmMnemonic.I32Extend8_S: EmitSignExtend(CilOpCodes.Conv_I1, ValueKind.I4, TI32, 8); return;
+            case WasmMnemonic.I32Extend16_S: EmitSignExtend(CilOpCodes.Conv_I2, ValueKind.I4, TI32, 16); return;
+            case WasmMnemonic.I64Extend8_S: EmitSignExtend(CilOpCodes.Conv_I1, ValueKind.I8, TI64, 8); return;
+            case WasmMnemonic.I64Extend16_S: EmitSignExtend(CilOpCodes.Conv_I2, ValueKind.I8, TI64, 16); return;
+            case WasmMnemonic.I64Extend32_S: EmitSignExtend(CilOpCodes.Conv_I4, ValueKind.I8, TI64, 32); return;
+            case WasmMnemonic.I32Trunc_F32_S or WasmMnemonic.I32Trunc_F64_S
+                or WasmMnemonic.I32TruncSat_F32_S or WasmMnemonic.I32TruncSat_F64_S:
                 Push(new ConvExpr(Pop().Expr, _f.Int32), TI32); return;
-            case WasmMnemonic.I64Trunc_F32_S or WasmMnemonic.I64Trunc_F32_U or WasmMnemonic.I64Trunc_F64_S or WasmMnemonic.I64Trunc_F64_U:
+            case WasmMnemonic.I32Trunc_F32_U or WasmMnemonic.I32Trunc_F64_U
+                or WasmMnemonic.I32TruncSat_F32_U or WasmMnemonic.I32TruncSat_F64_U:
+                Push(new ConvExpr(Pop().Expr, _f.UInt32), TI32); return;
+            case WasmMnemonic.I64Trunc_F32_S or WasmMnemonic.I64Trunc_F64_S
+                or WasmMnemonic.I64TruncSat_F32_S or WasmMnemonic.I64TruncSat_F64_S:
                 Push(new ConvExpr(Pop().Expr, _f.Int64), TI64); return;
+            case WasmMnemonic.I64Trunc_F32_U or WasmMnemonic.I64Trunc_F64_U
+                or WasmMnemonic.I64TruncSat_F32_U or WasmMnemonic.I64TruncSat_F64_U:
+                Push(new ConvExpr(Pop().Expr, _f.UInt64), TI64); return;
             case WasmMnemonic.F32Convert_I32_S or WasmMnemonic.F32Convert_I32_U or WasmMnemonic.F32Convert_I64_S
                 or WasmMnemonic.F32Convert_I64_U or WasmMnemonic.F32Demote_F64:
                 Push(new ConvExpr(Pop().Expr, _f.Single), TF32); return;
@@ -216,9 +243,43 @@ internal sealed partial class WasmMethodEmit
                 return;
             }
 
+            // Reference & table instructions
+            case WasmMnemonic.RefNull: Push(new ConstExpr(0, ValueKind.Ref), TI32); return;
+            case WasmMnemonic.RefIsNull: Push(new CompareExpr(Condition.Eq, Pop().Expr, new ConstExpr(0, ValueKind.Ref)), TI32); return;
+            case WasmMnemonic.RefFunc: Push(new ConstExpr(unchecked((long)OpUlong(ins)), ValueKind.I4), TI32); return;
+            case WasmMnemonic.RefEq: EmitCompare(Condition.Eq); return;
+            case WasmMnemonic.RefAsNonNull: return;
+            case WasmMnemonic.TableGet: _ = Pop(); Push(new ConstExpr(0, ValueKind.I4), TI32); return;
+            case WasmMnemonic.TableSet: _ = Pop(); _ = Pop(); return;
+
+            // Bulk memory & table 0xFC ops
+            case WasmMnemonic.MemoryCopy: EmitMemoryCopy(); return;
+            case WasmMnemonic.MemoryFill: EmitMemoryFill(); return;
+            case WasmMnemonic.MemoryInit or WasmMnemonic.TableCopy or WasmMnemonic.TableInit or WasmMnemonic.TableFill:
+                _ = Pop(); _ = Pop(); _ = Pop(); return;
+            case WasmMnemonic.DataDrop or WasmMnemonic.ElemDrop:
+                return;
+            case WasmMnemonic.TableGrow:
+                _ = Pop(); _ = Pop(); Push(new ConstExpr(-1, ValueKind.I4), TI32); return;
+            case WasmMnemonic.TableSize:
+                Push(new ConstExpr(0, ValueKind.I4), TI32); return;
+
+            // v128 SIMD (0xFD)
+            case >= WasmMnemonic.V128Load and <= WasmMnemonic.F64x2ConvertLowI32x4U or WasmMnemonic.SimdRelaxed:
+                EmitSimdInstruction(ins);
+                return;
+
             // Calls
             case WasmMnemonic.Call: EmitCall((uint)OpUlong(ins)); return;
             case WasmMnemonic.CallIndirect: EmitCallIndirect((uint)OpUlong(ins)); return;
+            case WasmMnemonic.ReturnCall:
+                EmitCall((uint)OpUlong(ins));
+                if (_reachable) { EmitReturn(); _reachable = false; }
+                return;
+            case WasmMnemonic.ReturnCallIndirect:
+                EmitCallIndirect((uint)OpUlong(ins));
+                if (_reachable) { EmitReturn(); _reachable = false; }
+                return;
 
             default:
                 throw new WasmUnsupportedException($"unimplemented wasm instruction {ins.Mnemonic}");
@@ -230,6 +291,11 @@ internal sealed partial class WasmMethodEmit
         var c = Pop();
         var v2 = Pop();
         var v1 = Pop();
+        if (v1.Expr is WasmV128Expr || v2.Expr is WasmV128Expr || v1.Wasm == TV128 || v2.Wasm == TV128)
+        {
+            EmitSimdSelect(c.Expr, v1, v2);
+            return;
+        }
         var t = v1.Expr.Type ?? TypeOf(v1.Wasm);
         var local = NewLocal(t);
         var elseLabel = new CilInstructionLabel();
@@ -250,7 +316,7 @@ internal sealed partial class WasmMethodEmit
     {
         var offset = (int)Convert.ToUInt32(ins.Operands[1]);
         var addr = Pop();
-        if (addr.Expr is ConstExpr c)
+        if (addr.Expr is ConstExpr c && owner is not null)
         {
             var targetVa = unchecked((uint)(c.Value + addr.Disp + offset));
             if (owner.Symbolizer.TryGetUsage(targetVa, out var u))
@@ -739,4 +805,298 @@ internal sealed partial class WasmMethodEmit
     private static int OpInt(in WasmInstruction ins) => Convert.ToInt32(ins.Operands[0]);
     private static long OpLong(in WasmInstruction ins) => Convert.ToInt64(ins.Operands[0]);
     private static ulong OpUlong(in WasmInstruction ins) => Convert.ToUInt64(ins.Operands[0]);
+
+    private sealed class ShiftExpr(CilOpCode op, Expr value, Expr amount, bool is64) : Expr
+    {
+        public override ValueKind Kind => is64 ? ValueKind.I8 : ValueKind.I4;
+        public override void Emit(EmitContext ctx)
+        {
+            EmitAs(ctx, value, is64 ? ctx.Module.CorLibTypeFactory.Int64 : ctx.Module.CorLibTypeFactory.Int32);
+            EmitAs(ctx, amount, ctx.Module.CorLibTypeFactory.Int32);
+            ctx.IL.Add(op);
+        }
+    }
+
+    private sealed class SignExtendExpr(Expr operand, CilOpCode narrowOp, ValueKind resultKind) : Expr
+    {
+        public override ValueKind Kind => resultKind;
+        public override void Emit(EmitContext ctx)
+        {
+            operand.Emit(ctx);
+            ctx.IL.Add(narrowOp);
+            if (resultKind == ValueKind.I8) ctx.IL.Add(CilOpCodes.Conv_I8);
+        }
+    }
+
+    private void EmitSignExtend(CilOpCode narrowOp, ValueKind resultKind, byte wasm, int bits)
+    {
+        var v = Pop();
+        if (v.Expr is ConstExpr c)
+        {
+            long val = bits switch
+            {
+                8 => unchecked((sbyte)c.Value),
+                16 => unchecked((short)c.Value),
+                _ => unchecked((int)c.Value),
+            };
+            Push(new ConstExpr(val, resultKind), wasm);
+            return;
+        }
+        Push(new SignExtendExpr(v.Expr, narrowOp, resultKind), wasm);
+    }
+
+    private void EmitRotate(bool is64, bool left)
+    {
+        var cnt = Pop();
+        var val = Pop();
+        var bits = is64 ? 64 : 32;
+        var mask = bits - 1;
+        var kind = is64 ? ValueKind.I8 : ValueKind.I4;
+        var wasm = is64 ? TI64 : TI32;
+
+        if (val.Expr is ConstExpr vc && cnt.Expr is ConstExpr cc)
+        {
+            var s = unchecked((int)cc.Value) & mask;
+            if (!is64)
+            {
+                var u = unchecked((uint)vc.Value);
+                var r = left ? (u << s) | (u >> ((32 - s) & 31)) : (u >> s) | (u << ((32 - s) & 31));
+                Push(new ConstExpr(unchecked((int)r), ValueKind.I4), TI32);
+            }
+            else
+            {
+                var u = unchecked((ulong)vc.Value);
+                var r = left ? (u << s) | (u >> ((64 - s) & 63)) : (u >> s) | (u << ((64 - s) & 63));
+                Push(new ConstExpr(unchecked((long)r), ValueKind.I8), TI64);
+            }
+            return;
+        }
+
+        var vExpr = SpillIfImpure(As(val, kind), is64 ? _f.UInt64 : _f.UInt32);
+        var mainOp = left ? CilOpCodes.Shl : CilOpCodes.Shr_Un;
+        var invOp = left ? CilOpCodes.Shr_Un : CilOpCodes.Shl;
+
+        if (cnt.Expr is ConstExpr cc2)
+        {
+            var s = unchecked((int)cc2.Value) & mask;
+            if (s == 0) { Push(vExpr, wasm); return; }
+            var loShift = new ShiftExpr(mainOp, vExpr, new ConstExpr(s, ValueKind.I4), is64);
+            var hiShift = new ShiftExpr(invOp, vExpr, new ConstExpr(bits - s, ValueKind.I4), is64);
+            Push(new BinaryExpr(CilOpCodes.Or, loShift, hiShift, kind), wasm);
+            return;
+        }
+
+        var sExpr = SpillIfImpure(new BinaryExpr(CilOpCodes.And, As(cnt, ValueKind.I4), new ConstExpr(mask, ValueKind.I4), ValueKind.I4), _f.Int32);
+        var invExpr = new BinaryExpr(CilOpCodes.And, new BinaryExpr(CilOpCodes.Sub, new ConstExpr(bits, ValueKind.I4), sExpr, ValueKind.I4), new ConstExpr(mask, ValueKind.I4), ValueKind.I4);
+        var aShift = new ShiftExpr(mainOp, vExpr, sExpr, is64);
+        var bShift = new ShiftExpr(invOp, vExpr, invExpr, is64);
+        Push(new BinaryExpr(CilOpCodes.Or, aShift, bShift, kind), wasm);
+    }
+
+    private void EmitBitCount(WasmMnemonic op)
+    {
+        var is64 = op is WasmMnemonic.I64Clz or WasmMnemonic.I64Ctz or WasmMnemonic.I64PopCnt;
+        var v = Pop();
+        if (v.Expr is ConstExpr c)
+        {
+            if (is64)
+            {
+                var u = unchecked((ulong)c.Value);
+                var n = op switch
+                {
+                    WasmMnemonic.I64Clz => System.Numerics.BitOperations.LeadingZeroCount(u),
+                    WasmMnemonic.I64Ctz => System.Numerics.BitOperations.TrailingZeroCount(u),
+                    _ => System.Numerics.BitOperations.PopCount(u),
+                };
+                Push(new ConstExpr(n, ValueKind.I8), TI64);
+            }
+            else
+            {
+                var u = unchecked((uint)c.Value);
+                var n = op switch
+                {
+                    WasmMnemonic.I32Clz => System.Numerics.BitOperations.LeadingZeroCount(u),
+                    WasmMnemonic.I32Ctz => System.Numerics.BitOperations.TrailingZeroCount(u),
+                    _ => System.Numerics.BitOperations.PopCount(u),
+                };
+                Push(new ConstExpr(n, ValueKind.I4), TI32);
+            }
+            return;
+        }
+
+        var uType = is64 ? _f.UInt64 : _f.UInt32;
+        var uLocal = NewLocal(uType);
+        var cntLocal = NewLocal(_f.Int32);
+        Expr.EmitAs(ctx, v.Expr, uType);
+        ctx.IL.Add(CilOpCodes.Stloc, uLocal);
+
+        var loopHead = new CilInstructionLabel();
+        var loopCheck = new CilInstructionLabel();
+        var doneLabel = new CilInstructionLabel();
+
+        if (op is WasmMnemonic.I32Clz or WasmMnemonic.I64Clz)
+        {
+            ctx.IL.Add(CilOpCodes.Ldc_I4, is64 ? 64 : 32);
+            ctx.IL.Add(CilOpCodes.Stloc, cntLocal);
+            ctx.IL.Add(CilOpCodes.Br, loopCheck);
+            loopHead.Instruction = ctx.IL.Add(CilOpCodes.Ldloc, uLocal);
+            ctx.IL.Add(CilOpCodes.Ldc_I4_1);
+            ctx.IL.Add(CilOpCodes.Shr_Un);
+            ctx.IL.Add(CilOpCodes.Stloc, uLocal);
+            ctx.IL.Add(CilOpCodes.Ldloc, cntLocal);
+            ctx.IL.Add(CilOpCodes.Ldc_I4_1);
+            ctx.IL.Add(CilOpCodes.Sub);
+            ctx.IL.Add(CilOpCodes.Stloc, cntLocal);
+            loopCheck.Instruction = ctx.IL.Add(CilOpCodes.Ldloc, uLocal);
+            ctx.IL.Add(CilOpCodes.Brtrue, loopHead);
+        }
+        else if (op is WasmMnemonic.I32Ctz or WasmMnemonic.I64Ctz)
+        {
+            var nonZero = new CilInstructionLabel();
+            ctx.IL.Add(CilOpCodes.Ldloc, uLocal);
+            ctx.IL.Add(CilOpCodes.Brtrue, nonZero);
+            ctx.IL.Add(CilOpCodes.Ldc_I4, is64 ? 64 : 32);
+            ctx.IL.Add(CilOpCodes.Stloc, cntLocal);
+            ctx.IL.Add(CilOpCodes.Br, doneLabel);
+            nonZero.Instruction = ctx.IL.Add(CilOpCodes.Ldc_I4_0);
+            ctx.IL.Add(CilOpCodes.Stloc, cntLocal);
+            ctx.IL.Add(CilOpCodes.Br, loopCheck);
+            loopHead.Instruction = ctx.IL.Add(CilOpCodes.Ldloc, uLocal);
+            ctx.IL.Add(CilOpCodes.Ldc_I4_1);
+            ctx.IL.Add(CilOpCodes.Shr_Un);
+            ctx.IL.Add(CilOpCodes.Stloc, uLocal);
+            ctx.IL.Add(CilOpCodes.Ldloc, cntLocal);
+            ctx.IL.Add(CilOpCodes.Ldc_I4_1);
+            ctx.IL.Add(CilOpCodes.Add);
+            ctx.IL.Add(CilOpCodes.Stloc, cntLocal);
+            loopCheck.Instruction = ctx.IL.Add(CilOpCodes.Ldloc, uLocal);
+            if (is64) ctx.IL.Add(CilOpCodes.Ldc_I8, 1L);
+            else ctx.IL.Add(CilOpCodes.Ldc_I4_1);
+            ctx.IL.Add(CilOpCodes.And);
+            ctx.IL.Add(CilOpCodes.Brfalse, loopHead);
+            doneLabel.Instruction = ctx.IL.Add(CilOpCodes.Nop);
+        }
+        else
+        {
+            ctx.IL.Add(CilOpCodes.Ldc_I4_0);
+            ctx.IL.Add(CilOpCodes.Stloc, cntLocal);
+            ctx.IL.Add(CilOpCodes.Br, loopCheck);
+            loopHead.Instruction = ctx.IL.Add(CilOpCodes.Ldloc, uLocal);
+            ctx.IL.Add(CilOpCodes.Ldloc, uLocal);
+            if (is64) ctx.IL.Add(CilOpCodes.Ldc_I8, 1L);
+            else ctx.IL.Add(CilOpCodes.Ldc_I4_1);
+            ctx.IL.Add(CilOpCodes.Sub);
+            ctx.IL.Add(CilOpCodes.And);
+            ctx.IL.Add(CilOpCodes.Stloc, uLocal);
+            ctx.IL.Add(CilOpCodes.Ldloc, cntLocal);
+            ctx.IL.Add(CilOpCodes.Ldc_I4_1);
+            ctx.IL.Add(CilOpCodes.Add);
+            ctx.IL.Add(CilOpCodes.Stloc, cntLocal);
+            loopCheck.Instruction = ctx.IL.Add(CilOpCodes.Ldloc, uLocal);
+            ctx.IL.Add(CilOpCodes.Brtrue, loopHead);
+        }
+
+        Expr res = is64 ? new ConvExpr(new LocalExpr(cntLocal), _f.Int64) : new LocalExpr(cntLocal);
+        Push(res, is64 ? TI64 : TI32);
+    }
+
+    private void EmitCopySign(byte wasm)
+    {
+        var sign = Pop();
+        var mag = Pop();
+        var isSingle = wasm == TF32;
+        var type = isSingle ? _f.Single : _f.Double;
+        var kind = isSingle ? ValueKind.R4 : ValueKind.R8;
+
+        if (mag.Expr is FloatExpr mf && sign.Expr is FloatExpr sf)
+        {
+            var res = isSingle
+                ? MathF.CopySign((float)mf.Value, (float)sf.Value)
+                : Math.CopySign(mf.Value, sf.Value);
+            Push(new FloatExpr(res, isSingle), wasm);
+            return;
+        }
+
+        var magExpr = SpillIfImpure(As(mag, kind), type);
+        var absExpr = new MathCallExpr("Abs", type, magExpr);
+        if (sign.Expr is FloatExpr sfConst)
+        {
+            var neg = isSingle ? float.IsNegative((float)sfConst.Value) : double.IsNegative(sfConst.Value);
+            Push(neg ? new UnaryExpr(CilOpCodes.Neg, absExpr) : absExpr, wasm);
+            return;
+        }
+        var signExpr = As(sign, kind);
+        var zero = new FloatExpr(0.0, isSingle);
+        Push(new CondSelectExpr(new CompareExpr(Condition.Lt, signExpr, zero), new UnaryExpr(CilOpCodes.Neg, absExpr), absExpr, type), wasm);
+    }
+
+    private void EmitMemoryCopy()
+    {
+        var len = Pop();
+        var src = Pop();
+        var dst = Pop();
+        if (len.Expr is ConstExpr lc && lc.Value is >= 0 and <= 256)
+        {
+            var n = (int)lc.Value;
+            if (n == 0 || dst.Expr is ConstExpr) return;
+            var ok = true;
+            var off = 0;
+            for (; off + 4 <= n; off += 4)
+            {
+                var chunk = LoadFrom(src, 4, off);
+                if (chunk is null || !StoreTo(dst.WithDisp(off), 4, new WValue(chunk, WasmOf(chunk.Kind))))
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            for (; ok && off < n; off++)
+            {
+                var b = LoadFrom(src, 1, off);
+                if (b is null || !StoreTo(dst.WithDisp(off), 1, new WValue(b, TI32)))
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return;
+        }
+        ctx.IL.Add(CilOpCodes.Ldstr, $"memory.copy({dst.Expr.Describe()}, {src.Expr.Describe()}, {len.Expr.Describe()})");
+        ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+    }
+
+    private void EmitMemoryFill()
+    {
+        var len = Pop();
+        var val = Pop();
+        var dst = Pop();
+        if (len.Expr is ConstExpr lc && lc.Value is >= 0 and <= 256 && val.Expr is ConstExpr vc)
+        {
+            var n = (int)lc.Value;
+            if (n == 0 || dst.Expr is ConstExpr) return;
+            var byteVal = (byte)(vc.Value & 0xFF);
+            var wordVal = unchecked((int)(byteVal * 0x01010101u));
+            var ok = true;
+            var off = 0;
+            for (; off + 4 <= n; off += 4)
+            {
+                if (!StoreTo(dst.WithDisp(off), 4, new WValue(new ConstExpr(wordVal, ValueKind.I4), TI32)))
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            for (; ok && off < n; off++)
+            {
+                if (!StoreTo(dst.WithDisp(off), 1, new WValue(new ConstExpr(byteVal, ValueKind.I4), TI32)))
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return;
+        }
+        ctx.IL.Add(CilOpCodes.Ldstr, $"memory.fill({dst.Expr.Describe()}, {val.Expr.Describe()}, {len.Expr.Describe()})");
+        ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+    }
 }

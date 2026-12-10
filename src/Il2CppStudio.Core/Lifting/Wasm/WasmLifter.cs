@@ -167,8 +167,11 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
         {
             var m = insns[i].Mnemonic;
             if (m is WasmMnemonic.Block or WasmMnemonic.Loop or WasmMnemonic.If or WasmMnemonic.Else
+                or WasmMnemonic.Try or WasmMnemonic.TryTable or WasmMnemonic.Catch or WasmMnemonic.CatchAll
+                or WasmMnemonic.Delegate or WasmMnemonic.Throw or WasmMnemonic.ThrowRef or WasmMnemonic.Rethrow
                 or WasmMnemonic.Br or WasmMnemonic.BrIf or WasmMnemonic.BrTable
-                or WasmMnemonic.Call or WasmMnemonic.CallIndirect)
+                or WasmMnemonic.Call or WasmMnemonic.CallIndirect
+                or WasmMnemonic.ReturnCall or WasmMnemonic.ReturnCallIndirect)
                 return false;
 
             if (i + 2 < tail - 1

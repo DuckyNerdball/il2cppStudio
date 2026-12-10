@@ -41,13 +41,15 @@ public sealed class WasmTextDisassembler : ITextDisassembler
         var depth = 1;
         foreach (var ins in insns)
         {
-            if (ins.Mnemonic is WasmMnemonic.End or WasmMnemonic.Else) depth = Math.Max(1, depth - 1);
-            var ops = ins.Operands is { Length: > 0 } ? " " + string.Join(", ", ins.Operands) : "";
+            if (ins.Mnemonic is WasmMnemonic.End or WasmMnemonic.Else or WasmMnemonic.Catch or WasmMnemonic.CatchAll or WasmMnemonic.Delegate)
+                depth = Math.Max(1, depth - 1);
+            var ops = ins.Operands is { Length: > 0 } ? " " + WasmInstruction.FormatOperands(ins.Operands) : "";
             var line = $"{ins.Ip:X6}  {new string(' ', depth * 2)}{ins.Mnemonic.ToString().ToLowerInvariant()}{ops}";
             if (ins.Mnemonic == WasmMnemonic.Call && ins.Operands is [var target, ..] && SymbolResolver?.Invoke(Convert.ToUInt64(target)) is { } name)
                 line += $"    ; {name}";
             sb.AppendLine(line);
-            if (ins.Mnemonic is WasmMnemonic.Block or WasmMnemonic.Loop or WasmMnemonic.If or WasmMnemonic.Else) depth++;
+            if (ins.Mnemonic is WasmMnemonic.Block or WasmMnemonic.Loop or WasmMnemonic.If or WasmMnemonic.Else or WasmMnemonic.Try or WasmMnemonic.Catch or WasmMnemonic.CatchAll)
+                depth++;
         }
         return sb.ToString();
     }

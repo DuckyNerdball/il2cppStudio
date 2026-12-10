@@ -11,29 +11,87 @@ public static class Disassembler
         while (s.Position < s.Length)
         {
             var ip = virtualAddress + (uint)s.Position;
-            var mnemonic = (WasmMnemonic)reader.ReadByte();
+            var op = reader.ReadByte();
 
-            if (mnemonic > WasmMnemonic.LastValid)
-                throw new($"Encountered invalid mnemonic {mnemonic} at ip 0x{ip:X}, byte array position {s.Position}.");
-
-            var instruction = reader.ReadInstruction(mnemonic);
+            var instruction = reader.ReadInstruction(op, ip, s.Position);
             instruction.Ip = ip;
-            instruction.NextIp = virtualAddress + (uint)s.Position; //Next ip is position we go into the next instruction with
+            instruction.NextIp = virtualAddress + (uint)s.Position;
             ret.Add(instruction);
         }
 
         return ret;
     }
 
-    private static WasmInstruction ReadInstruction(this BinaryReader reader, WasmMnemonic mnemonic)
+    private static WasmInstruction ReadInstruction(this BinaryReader reader, byte op, uint ip, long streamPos)
     {
         var s = reader.BaseStream;
-        var ret = new WasmInstruction { Mnemonic = mnemonic };
+        var ret = new WasmInstruction();
+
+        if (op == 0xFC)
+        {
+            var sub = s.ReadLEB128Unsigned();
+            if (sub > 0x11)
+                throw new($"Encountered invalid 0xFC sub-opcode 0x{sub:X} at ip 0x{ip:X}, byte array position {streamPos}.");
+            ret.Mnemonic = (WasmMnemonic)(0xFC00u + sub);
+            ret.Operands = sub switch
+            {
+                0x08 or 0x0A or 0x0C or 0x0E => [s.ReadLEB128Unsigned(), s.ReadLEB128Unsigned()],
+                0x09 or 0x0B or 0x0D or 0x0F or 0x10 or 0x11 => [s.ReadLEB128Unsigned()],
+                _ => [],
+            };
+            return ret;
+        }
+
+        if (op == 0xFD)
+        {
+            var sub = s.ReadLEB128Unsigned();
+            if (sub is >= 0x100 and <= 0x113)
+            {
+                ret.Mnemonic = WasmMnemonic.SimdRelaxed;
+                ret.Operands = [sub];
+                return ret;
+            }
+            if (sub > 0xFF || !IsValidSimdSubOpcode((uint)sub))
+                throw new($"Encountered invalid 0xFD SIMD sub-opcode 0x{sub:X} at ip 0x{ip:X}, byte array position {streamPos}.");
+
+            ret.Mnemonic = (WasmMnemonic)(0xFD00u + sub);
+            if (sub <= 0x0B || sub is 0x5C or 0x5D)
+            {
+                ret.Operands = ReadMemArg(s);
+            }
+            else if (sub is 0x0C or 0x0D)
+            {
+                var imm = reader.ReadBytes(16);
+                if (imm.Length != 16)
+                    throw new EndOfStreamException($"Truncated v128 immediate at ip 0x{ip:X}.");
+                ret.Operands = [imm];
+            }
+            else if (sub is >= 0x15 and <= 0x22)
+            {
+                ret.Operands = [(ulong)reader.ReadByte()];
+            }
+            else if (sub is >= 0x54 and <= 0x5B)
+            {
+                var mem = ReadMemArg(s);
+                var lane = (ulong)reader.ReadByte();
+                ret.Operands = mem.Length == 3 ? [mem[0], mem[1], lane, mem[2]] : [mem[0], mem[1], lane];
+            }
+            else
+            {
+                ret.Operands = [];
+            }
+            return ret;
+        }
+
+        if (IsReservedSingleByteOpcode(op))
+            throw new($"Encountered invalid opcode 0x{op:X2} at ip 0x{ip:X}, byte array position {streamPos}.");
+
+        var mnemonic = (WasmMnemonic)op;
+        ret.Mnemonic = mnemonic;
 
         if (mnemonic is >= WasmMnemonic.I32Load and <= WasmMnemonic.I64Store32)
         {
-            //Align, offset
-            ret.Operands = [s.ReadLEB128Unsigned(), s.ReadLEB128Unsigned()];
+            ret.Operands = ReadMemArg(s);
             return ret;
         }
 
@@ -42,7 +100,24 @@ public static class Disassembler
             case WasmMnemonic.Block:
             case WasmMnemonic.Loop:
             case WasmMnemonic.If:
+            case WasmMnemonic.Try:
                 //block type, signed so the shorthand value types decode as negatives (non-negative is a type index)
+                ret.Operands = [s.ReadLEB128Signed()];
+                break;
+            case WasmMnemonic.TryTable:
+            {
+                var bt = s.ReadLEB128Signed();
+                var clauseCount = s.ReadLEB128Unsigned();
+                for (var c = 0UL; c < clauseCount; c++)
+                {
+                    var kind = reader.ReadByte();
+                    if (kind is 0 or 1) _ = s.ReadLEB128Unsigned();
+                    _ = s.ReadLEB128Unsigned();
+                }
+                ret.Operands = [bt, clauseCount];
+                break;
+            }
+            case WasmMnemonic.RefNull:
                 ret.Operands = [s.ReadLEB128Signed()];
                 break;
             case WasmMnemonic.LocalGet:
@@ -50,13 +125,30 @@ public static class Disassembler
             case WasmMnemonic.LocalTee:
             case WasmMnemonic.GlobalGet:
             case WasmMnemonic.GlobalSet:
+            case WasmMnemonic.TableGet:
+            case WasmMnemonic.TableSet:
             case WasmMnemonic.Br:
             case WasmMnemonic.BrIf:
+            case WasmMnemonic.BrOnNull:
+            case WasmMnemonic.BrOnNonNull:
             case WasmMnemonic.Call:
+            case WasmMnemonic.ReturnCall:
+            case WasmMnemonic.Catch:
+            case WasmMnemonic.Throw:
+            case WasmMnemonic.Rethrow:
+            case WasmMnemonic.Delegate:
+            case WasmMnemonic.RefFunc:
             case WasmMnemonic.MemorySize:
             case WasmMnemonic.MemoryGrow:
                 ret.Operands = [s.ReadLEB128Unsigned()];
                 break;
+            case WasmMnemonic.SelectT:
+            {
+                var count = s.ReadLEB128Unsigned();
+                var types = reader.ReadBytes((int)count);
+                ret.Operands = [types];
+                break;
+            }
             case WasmMnemonic.BrTable:
             {
                 var count = s.ReadLEB128Unsigned();
@@ -69,6 +161,7 @@ public static class Disassembler
                 break;
             }
             case WasmMnemonic.CallIndirect:
+            case WasmMnemonic.ReturnCallIndirect:
                 //Type, table
                 ret.Operands = [s.ReadLEB128Unsigned(), s.ReadLEB128Unsigned()];
                 break;
@@ -89,4 +182,57 @@ public static class Disassembler
 
         return ret;
     }
+
+    private static object[] ReadMemArg(Stream s)
+    {
+        var align = s.ReadLEB128Unsigned();
+        if ((align & 0x40) != 0)
+        {
+            var memIdx = s.ReadLEB128Unsigned();
+            var off = s.ReadLEB128Unsigned();
+            return [align & 0x3FUL, off, memIdx];
+        }
+        return [align, s.ReadLEB128Unsigned()];
+    }
+
+    private static bool IsReservedSingleByteOpcode(byte op) => op switch
+    {
+        >= 0x14 and <= 0x17 => true,
+        0x1A or 0x1B or 0x1C or 0x1F => false,
+        0x1D or 0x1E or 0x27 => true,
+        >= 0xC5 and <= 0xCF => true,
+        >= 0xD7 and <= 0xFB => true,
+        0xFE or 0xFF => true,
+        _ => false,
+    };
+
+    private static bool IsValidSimdSubOpcode(uint sub) => sub switch
+    {
+        <= 0x99 => true,
+        0x9A => false,
+        >= 0x9B and <= 0xA1 => true,
+        0xA2 => false,
+        0xA3 or 0xA4 => true,
+        0xA5 or 0xA6 => false,
+        >= 0xA7 and <= 0xAE => true,
+        0xAF or 0xB0 => false,
+        0xB1 => true,
+        >= 0xB2 and <= 0xB4 => false,
+        >= 0xB5 and <= 0xBA => true,
+        0xBB => false,
+        >= 0xBC and <= 0xC1 => true,
+        0xC2 => false,
+        0xC3 or 0xC4 => true,
+        0xC5 or 0xC6 => false,
+        >= 0xC7 and <= 0xCE => true,
+        0xCF or 0xD0 => false,
+        0xD1 => true,
+        >= 0xD2 and <= 0xD4 => false,
+        >= 0xD5 and <= 0xE1 => true,
+        0xE2 => false,
+        >= 0xE3 and <= 0xED => true,
+        0xEE => false,
+        >= 0xEF and <= 0xFF => true,
+        _ => false,
+    };
 }

@@ -35,6 +35,8 @@ public sealed class WasmBinaryImage : IBinaryImage
     private readonly List<(string Module, string Name)> _importFunctionNames = [];   // function imports, in index order
     private readonly List<uint> _definedFunctionTypes = [];             // code section entries, in index order
     private readonly List<WasmGlobal> _globals = [];                    // imported globals first, then defined
+    private readonly List<uint> _importTagTypes = [];                   // tag imports, in index order
+    private readonly List<uint> _definedTagTypes = [];                  // tag section entries, in index order
     private readonly Dictionary<string, WasmDynCallCoeff> _dynCalls = new(StringComparer.Ordinal);
 
     public string Path { get; }
@@ -46,6 +48,8 @@ public sealed class WasmBinaryImage : IBinaryImage
     public ReadOnlyMemory<byte> Data => _combined ?? _data;
     public int ImportedFunctions { get; private set; }
     public int DefinedFunctions => _bodies.Count;
+    public int DataCount { get; private set; }
+    public int TagCount => _importTagTypes.Count + _definedTagTypes.Count;
     public bool IsSplitFunctionTable => _dynCalls.Count > 0;
     public IReadOnlyDictionary<string, WasmDynCallCoeff> DynCallTables => _dynCalls;
 
@@ -225,7 +229,8 @@ public sealed class WasmBinaryImage : IBinaryImage
                     or (>= WasmDisassembler.WasmMnemonic.I64Clz and <= WasmDisassembler.WasmMnemonic.I64PopCnt)
                     or (>= WasmDisassembler.WasmMnemonic.F32Abs and <= WasmDisassembler.WasmMnemonic.F32Sqrt)
                     or (>= WasmDisassembler.WasmMnemonic.F64Abs and <= WasmDisassembler.WasmMnemonic.F64Sqrt)
-                    or (>= WasmDisassembler.WasmMnemonic.I32Wrap_I64 and <= WasmDisassembler.WasmMnemonic.Proposed_I64Extend32_S):
+                    or (>= WasmDisassembler.WasmMnemonic.I32Wrap_I64 and <= WasmDisassembler.WasmMnemonic.I64Extend32_S)
+                    or (>= WasmDisassembler.WasmMnemonic.I32TruncSat_F32_S and <= WasmDisassembler.WasmMnemonic.I64TruncSat_F64_U):
                     _ = Pop();
                     stack.Push(default);
                     break;
@@ -329,6 +334,18 @@ public sealed class WasmBinaryImage : IBinaryImage
         return true;
     }
 
+    /// <summary>Signature of an imported or defined exception tag.</summary>
+    public bool TryGetTagType(uint tagIndex, out WasmFuncType type)
+    {
+        type = default;
+        var typeIndex = tagIndex < (uint)_importTagTypes.Count
+            ? _importTagTypes[(int)tagIndex]
+            : (int)tagIndex - _importTagTypes.Count is var d && (uint)d < (uint)_definedTagTypes.Count ? _definedTagTypes[d] : uint.MaxValue;
+        if (typeIndex == uint.MaxValue || typeIndex >= (uint)_types.Count) return false;
+        type = _types[(int)typeIndex];
+        return true;
+    }
+
     public int FunctionCount => ImportedFunctions + _bodies.Count;
     public int TypeCount => _types.Count;
 
@@ -354,8 +371,20 @@ public sealed class WasmBinaryImage : IBinaryImage
                 case 9: ParseElements(p); break;
                 case 10: ParseCode(p); break;
                 case 11: ParseData(p); break;
+                case 12: DataCount = (int)Leb.U32(_data, ref p); break;
+                case 13: ParseTags(p); break;
             }
             p = end;
+        }
+    }
+
+    private void ParseTags(int p)
+    {
+        var n = Leb.U32(_data, ref p);
+        for (var i = 0; i < n; i++)
+        {
+            p++;                                                               // attribute byte (0 = exception)
+            _definedTagTypes.Add(Leb.U32(_data, ref p));
         }
     }
 
@@ -402,6 +431,13 @@ public sealed class WasmBinaryImage : IBinaryImage
             case 0x41 or 0x42: v = Leb.S64(_data, ref p); break;
             case 0x43: v = BitConverter.ToInt32(_data, p); p += 4; break;
             case 0x44: v = BitConverter.ToInt64(_data, p); p += 8; break;
+            case 0x23 or 0xD2: _ = Leb.U32(_data, ref p); v = 0; break;
+            case 0xD0: _ = Leb.S64(_data, ref p); v = 0; break;
+            case 0xFD:
+                var sub = Leb.U32(_data, ref p);
+                if (sub == 0x0C) p += 16;
+                v = 0;
+                break;
             default: v = 0; break;
         }
         while (_data[p++] != 0x0B) { }
@@ -426,6 +462,7 @@ public sealed class WasmBinaryImage : IBinaryImage
                 case 1: p++; Limits(ref p); break;                                     // table: elemtype + limits
                 case 2: Limits(ref p); break;                                          // memory
                 case 3: p += 2; break;                                                 // global: valtype + mut
+                case 4: p++; _importTagTypes.Add(Leb.U32(_data, ref p)); break;        // tag: attribute + typeidx
             }
         }
     }

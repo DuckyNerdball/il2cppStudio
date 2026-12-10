@@ -1097,7 +1097,7 @@ public sealed class StubAssemblyBuilder
         _ => fallback,
     };
 
-    private static NativeIntrinsics CreateIntrinsics(ModuleDefinition module)
+    internal static NativeIntrinsics CreateIntrinsics(ModuleDefinition module)
     {
         var f = module.CorLibTypeFactory;
         var type = new TypeDefinition("Il2CppStudio.Native", "NativeIntrinsics",
