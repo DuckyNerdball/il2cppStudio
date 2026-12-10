@@ -29,6 +29,8 @@ internal static class ReinterpretFixups
 
     public static void FoldEnums(SyntaxTree tree) => FoldReinterpretEnums(tree);
 
+    public static void FoldZeroes(SyntaxTree tree) => FoldZeroReinterpretArguments(tree);
+
     /// <summary>
     /// <c>NativeIntrinsics.Reinterpret&lt;T&gt;(object)</c> takes the value itself, so an address taken only to satisfy that
     /// parameter — <c>(nint)(&amp;local)</c> — is pure pointer syntax: it forces <c>unsafe</c> and is illegal outright in an
@@ -149,6 +151,53 @@ internal static class ReinterpretFixups
             if (EnumTypeOf(inv.Arguments.Single()) is null) continue;
             inv.ReplaceWith(new CastExpression(targetType.Clone(), inv.Arguments.Single().Detach()));
         }
+    }
+
+    /// <summary>
+    /// <c>Reinterpret&lt;T&gt;(0)</c> is a bitcast of an all-zero value, which is <c>default(T)</c> for every T: null for a
+    /// reference, zero for a numeric, an all-zero struct. The lifter emits the <c>ldnull</c> spelling when the zero
+    /// arrives as a tracked float constant; what reaches this pass is the same zero after the native-escape
+    /// sanitizer folded an unmodelled register read (an <c>xmm0</c> lane) to the literal <c>0</c>, plus the struct
+    /// targets the lifter has no <c>initobj</c> temp for. Pointer and by-ref type arguments are left alone: a
+    /// <c>default</c> there is not the value a reinterpretation in an address position stands for.
+    /// </summary>
+    private static void FoldZeroReinterpretArguments(SyntaxTree tree)
+    {
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (inv.Parent is null || !IsReinterpretCall(inv) || inv.Arguments.Count != 1) continue;
+            if (inv.Target is not MemberReferenceExpression { TypeArguments.Count: 1 } target) continue;
+            var typeArg = target.TypeArguments.First();
+            if (typeArg is ComposedType { PointerRank: > 0 } or ComposedType { HasRefSpecifier: true }) continue;
+            if (inv.Parent is DirectionExpression or PointerReferenceExpression or ExpressionStatement) continue;
+            if (!IsZeroLiteral(UnwrapParens(inv.Arguments.Single()))) continue;
+            inv.ReplaceWith(new DefaultValueExpression(typeArg.Clone()));
+        }
+    }
+
+    /// <summary>
+    /// True for a literal whose bits are all zero. -0f is not: its sign bit is set. A <c>default(U)</c> argument
+    /// counts too: the sanitizer rewrites an unmodelled register read inside a cast to <c>default(int)</c>, and
+    /// <c>DefaultValueLiterals</c> only turns that into the printed <c>0</c> after this pass has run.
+    /// </summary>
+    private static bool IsZeroLiteral(Expression e)
+    {
+        if (e is DefaultValueExpression) return true;
+        if (e is not PrimitiveExpression p) return false;
+        return p.Value switch
+        {
+            int v => v == 0,
+            long v => v == 0,
+            uint v => v == 0,
+            ulong v => v == 0,
+            short v => v == 0,
+            ushort v => v == 0,
+            byte v => v == 0,
+            sbyte v => v == 0,
+            float v => BitConverter.SingleToInt32Bits(v) == 0,
+            double v => BitConverter.DoubleToInt64Bits(v) == 0,
+            _ => false,
+        };
     }
 
     /// <summary>The enum type of a value expression, looking through the box that the helper's <c>object</c> parameter adds.</summary>

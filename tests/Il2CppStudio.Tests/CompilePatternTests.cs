@@ -195,6 +195,143 @@ public sealed class CompilePatternTests
         Assert.Equal(folded, !output.Contains("Reinterpret<" + target + ">(values)"));
     }
 
+    [Theory]
+    [InlineData("int", 0)]
+    [InlineData("long", 0L)]
+    [InlineData("float", 0f)]
+    [InlineData("double", 0d)]
+    public void ReinterpretOfALiteralZeroFoldsToTheDefaultOfTheTargetType(string target, object zero)
+    {
+        // All-zero bits are default(T) for every target: null for a reference, zero for a numeric, an all-zero
+        // struct. The zero arrives here after the sanitizer folded an unmodelled register read to a literal.
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("value"), AssignmentOperatorType.Assign,
+            Invoke("Reinterpret", new PrimitiveExpression(zero), typeArgument: new PrimitiveType(target)))));
+        AddLocal(tree, new PrimitiveType(target), "value");
+
+        ReinterpretFixups.FoldZeroes(tree);
+
+        var output = Render(tree);
+        Assert.Contains($"default({target})", output);
+        Assert.DoesNotContain("Reinterpret<", output);
+    }
+
+    [Fact]
+    public void ReinterpretOfAReferenceZeroFoldsToTheDefaultOfTheTargetType()
+    {
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("value"), AssignmentOperatorType.Assign,
+            Invoke("Reinterpret", new PrimitiveExpression(0f), typeArgument: new SimpleType("MyRef")))));
+        AddLocal(tree, new SimpleType("MyRef"), "value");
+
+        ReinterpretFixups.FoldZeroes(tree);
+
+        var output = Render(tree);
+        Assert.Contains("default(MyRef)", output);
+        Assert.DoesNotContain("Reinterpret<MyRef>", output);
+    }
+
+    [Fact]
+    public void ReinterpretOfADefaultArgumentFoldsToTheDefaultOfTheTargetType()
+    {
+        // The sanitizer rewrites an unmodelled register read inside a cast to `default(int)`; the literal `0`
+        // it later becomes (`DefaultValueLiterals` runs after the compile fixups) must not resurrect the
+        // reinterpretation, so a default argument folds here too.
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("value"), AssignmentOperatorType.Assign,
+            Invoke("Reinterpret", new DefaultValueExpression(new PrimitiveType("int")), typeArgument: new PrimitiveType("float")))));
+        AddLocal(tree, new PrimitiveType("float"), "value");
+
+        ReinterpretFixups.FoldZeroes(tree);
+
+        var output = Render(tree);
+        Assert.Contains("default(float)", output);
+        Assert.DoesNotContain("Reinterpret<float>", output);
+    }
+
+    [Fact]
+    public void ReinterpretOfANonZeroLiteralIsLeftAlone()
+    {
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("value"), AssignmentOperatorType.Assign,
+            Invoke("Reinterpret", new PrimitiveExpression(1), typeArgument: new PrimitiveType("int")))));
+        AddLocal(tree, new PrimitiveType("int"), "value");
+
+        ReinterpretFixups.FoldZeroes(tree);
+
+        Assert.Contains("Reinterpret<int>(1)", Render(tree));
+    }
+
+    [Fact]
+    public void ReinterpretOfANegativeZeroFloatIsLeftAlone()
+    {
+        // -0f compares equal to 0f but its sign bit is set, so it is not the all-zero value default(T) stands for.
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("value"), AssignmentOperatorType.Assign,
+            Invoke("Reinterpret", new PrimitiveExpression(-0f), typeArgument: new SimpleType("MyRef")))));
+        AddLocal(tree, new SimpleType("MyRef"), "value");
+
+        ReinterpretFixups.FoldZeroes(tree);
+
+        Assert.Contains("Reinterpret<MyRef>", Render(tree));
+    }
+
+    [Fact]
+    public void SanitizerKeepsAReinterpretReceiverVisible()
+    {
+        // `Reinterpret<T>(Asm("…")).Member`: collapsing the receiver to default(T) reads as a deliberate
+        // default local the program never produced, so the member-target shape keeps its provenance.
+        var member = new MemberReferenceExpression(
+            Invoke("Reinterpret", Invoke("Asm", new PrimitiveExpression("*(local + 0x90)")),
+                typeArgument: new SimpleType("MyRef")), "Member");
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("value"), AssignmentOperatorType.Assign, member)));
+        AddLocal(tree, new PrimitiveType("int"), "value");
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Reinterpret<MyRef>", output);
+        Assert.Contains("Asm(", output);
+        Assert.Contains(".Member", output);
+        Assert.DoesNotContain("default(MyRef)", output);
+    }
+
+    [Fact]
+    public void SanitizerStillCollapsesAReinterpretInValuePosition()
+    {
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("value"), AssignmentOperatorType.Assign,
+            Invoke("Reinterpret", Invoke("Asm", new PrimitiveExpression("*(local + 0x90)")),
+                typeArgument: new SimpleType("MyRef")))));
+        AddLocal(tree, new SimpleType("MyRef"), "value");
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("default(MyRef)", output);
+        Assert.DoesNotContain("Reinterpret<MyRef>", output);
+    }
+
+    [Fact]
+    public void SanitizerRewritesACastReceiverAsAReinterpret()
+    {
+        // `(MyRef)Asm("…")` cannot be a receiver -- a long does not cast to a managed type -- so the
+        // member-target cast becomes the reinterpretation spelling instead of default(MyRef).
+        var member = new MemberReferenceExpression(
+            new CastExpression(new SimpleType("MyRef"), Invoke("Asm", new PrimitiveExpression("*(local + 0x90)"))), "Member");
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("value"), AssignmentOperatorType.Assign, member)));
+        AddLocal(tree, new PrimitiveType("int"), "value");
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Reinterpret<MyRef>", output);
+        Assert.Contains("Asm(", output);
+        Assert.DoesNotContain("default(MyRef)", output);
+    }
+
     private static void AddLocal(SyntaxTree tree, AstType type, string name)
     {
         var method = (MethodDeclaration)((TypeDeclaration)tree.Members.First()).Members.First();

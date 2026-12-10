@@ -2,6 +2,7 @@ using AsmResolver;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
 using AsmResolver.PE.DotNet.Metadata.Tables;
 using Iced.Intel;
 using Il2CppStudio.Core.Lifting;
@@ -135,5 +136,63 @@ public sealed class LifterStateTests
 
         // The coroutine pass rebuilds these bodies from their dispatch shape; a resolved `this` there breaks it.
         Assert.Null(regs.GetSlot(0x8));
+    }
+
+    /// <summary>An emit context over a bare module; only the methods the conversion paths name are fabricated.</summary>
+    private static (EmitContext Ctx, CilInstructionCollection Il) NewEmitContext(out ModuleDefinition module)
+    {
+        module = new ModuleDefinition("EmitAs", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var intrinsicsType = new TypeDefinition("NativeIntrinsics", "Il2CppStudio.Native",
+            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, corlib.Object.Type);
+        MethodDefinition Dummy(string name, MethodSignature sig)
+        {
+            var m = new MethodDefinition(name, MethodAttributes.Public | MethodAttributes.Static, sig);
+            intrinsicsType.Methods.Add(m);
+            return m;
+        }
+
+        var reinterpret = Dummy("Reinterpret",
+            MethodSignature.CreateStatic(new GenericParameterSignature(GenericParameterType.Method, 0), 1, [corlib.Object]));
+        reinterpret.GenericParameters.Add(new GenericParameter("T"));
+        var intrinsics = new NativeIntrinsics
+        {
+            Type = intrinsicsType,
+            Asm = Dummy("Asm", MethodSignature.CreateStatic(corlib.Int64, 0, [corlib.String])),
+            Stmt = Dummy("Stmt", MethodSignature.CreateStatic(corlib.Void, 0, [corlib.String])),
+            CallNative = Dummy("CallNative", MethodSignature.CreateStatic(corlib.Int64, 0,
+                [corlib.String, corlib.Int64, corlib.Int64, corlib.Int64, corlib.Int64])),
+            Reinterpret = reinterpret,
+            AsRef = Dummy("AsRef",
+                MethodSignature.CreateStatic(new GenericParameterSignature(GenericParameterType.Method, 0), 1, [corlib.Object])),
+        };
+        module.TopLevelTypes.Add(intrinsicsType);
+        var il = new CilInstructionCollection(new CilMethodBody());
+        return (new EmitContext(il, module, intrinsics), il);
+    }
+
+    [Fact]
+    public void FloatZeroToAReferenceTargetEmitsLdnull()
+    {
+        // Native code zeroes a reference-sized slot through XMM (`xorps` + `movsd`), so the value arrives as a
+        // float zero; a reference field must read as null, not `Reinterpret<…>(0f)`.
+        var (ctx, il) = NewEmitContext(out var module);
+
+        Expr.EmitAs(ctx, new FloatExpr(0, true), module.CorLibTypeFactory.String);
+
+        Assert.Single(il);
+        Assert.Equal(CilCode.Ldnull, il[0].OpCode.Code);
+    }
+
+    [Fact]
+    public void NegativeFloatZeroToAReferenceTargetKeepsTheReinterpret()
+    {
+        // -0f compares equal to 0f but its sign bit is set: those bits are not a null pointer.
+        var (ctx, il) = NewEmitContext(out var module);
+
+        Expr.EmitAs(ctx, new FloatExpr(-0.0, true), module.CorLibTypeFactory.String);
+
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Call);
+        Assert.DoesNotContain(il, i => i.OpCode.Code == CilCode.Ldnull);
     }
 }
