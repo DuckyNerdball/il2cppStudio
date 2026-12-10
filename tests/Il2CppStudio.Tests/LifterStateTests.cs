@@ -1,0 +1,139 @@
+using AsmResolver;
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
+using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Metadata.Tables;
+using Iced.Intel;
+using Il2CppStudio.Core.Lifting;
+
+namespace Il2CppStudio.Tests;
+
+/// <summary>
+/// Cover for the x64 lift rules that make a spilled argument resolvable at a join: the callee-save prologue/epilogue
+/// classifier, the entry-frame home-slot carry-over, and its iterator carve-out. These are corpus-verified through the
+/// export, but the rules themselves are invisible to the transform tests, so each is pinned here.
+/// </summary>
+public sealed class LifterStateTests
+{
+    private static (RegisterTracker Regs, ArgExpr Arg, ArgExpr OtherArg) NewTracker()
+    {
+        var module = new ModuleDefinition("LifterState", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var type = new TypeDefinition("Fixture", "Sample", TypeAttributes.Public, corlib.Object.Type);
+        var method = new MethodDefinition("Read",
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+            MethodSignature.CreateStatic(corlib.Void, 0, [corlib.Object, corlib.Int32]));
+        method.ParameterDefinitions.Add(new ParameterDefinition(1, "this", 0));
+        method.ParameterDefinitions.Add(new ParameterDefinition(2, "count", 0));
+        type.Methods.Add(method);
+        module.TopLevelTypes.Add(type);
+        var regs = new RegisterTracker(new CilMethodBody(), corlib);
+        return (regs, new ArgExpr(method.Parameters[0], corlib.Object), new ArgExpr(method.Parameters[1], corlib.Int32));
+    }
+
+    private static NativeBlock NewBlock() => new() { Start = 0, End = 1, Va = 0x1000 };
+
+    /// <summary>Decodes one instruction from raw bytes so the classifier is fed real Iced state.</summary>
+    private static Instruction Decode(params byte[] code)
+    {
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instruction = new Instruction();
+        decoder.Decode(out instruction);
+        return instruction;
+    }
+
+    [Fact]
+    public void PrologueSaveAndEpilogueRestore_AreRecognised()
+    {
+        // mov [rsp+8], rbx
+        Assert.True(CalleeSaveElision.TryMatch(Decode(0x48, 0x89, 0x5C, 0x24, 0x08), out var saved, out var isStore));
+        Assert.Equal(Register.RBX, saved);
+        Assert.True(isStore);
+
+        // mov rbx, [rsp+70h]  — the epilogue load, 0x68 below the entry RSP once the frame is accounted for
+        Assert.True(CalleeSaveElision.TryMatch(Decode(0x48, 0x8B, 0x5C, 0x24, 0x70), out var restored, out isStore));
+        Assert.Equal(Register.RBX, restored);
+        Assert.False(isStore);
+    }
+
+    [Fact]
+    public void PrologueClassifier_RejectsWhatIsNotARegisterSave()
+    {
+        // mov [rsp+10h], eax — a 4-byte temporary spill, not a callee-saved register
+        Assert.False(CalleeSaveElision.TryMatch(Decode(0x89, 0x44, 0x24, 0x10), out _, out _));
+
+        // mov [rax+rcx+8], rbx — indexed, so not a simple frame slot
+        Assert.False(CalleeSaveElision.TryMatch(Decode(0x48, 0x89, 0x5C, 0x08, 0x08), out _, out _));
+
+        // add rsp, 8 — a frame adjustment, not a move
+        Assert.False(CalleeSaveElision.TryMatch(Decode(0x48, 0x83, 0xC4, 0x08), out _, out _));
+    }
+
+    [Fact]
+    public void SaveSlot_IsTheEntryFrameShadowSpaceOnly()
+    {
+        Assert.True(CalleeSaveElision.IsSaveSlot(0x8));
+        Assert.True(CalleeSaveElision.IsSaveSlot(0x20));
+        Assert.True(CalleeSaveElision.IsSaveSlot(0x27));
+        // Incoming stack arguments start here, so they are values, not saves.
+        Assert.False(CalleeSaveElision.IsSaveSlot(0x28));
+        Assert.False(CalleeSaveElision.IsSaveSlot(0x7));
+        // Frame-local slots are path dependent.
+        Assert.False(CalleeSaveElision.IsSaveSlot(-0x8));
+    }
+
+    [Fact]
+    public void CalleeSaveRegistry_IsScopedBySlotAndRegister()
+    {
+        var (regs, _, _) = NewTracker();
+        regs.NoteCalleeSave(0x8, Register.RBX);
+
+        Assert.True(regs.IsCalleeSaveRestore(0x8, Register.RBX));
+        // A sub-register names the same save.
+        Assert.True(regs.IsCalleeSaveRestore(0x8, Register.EBX));
+        Assert.False(regs.IsCalleeSaveRestore(0x10, Register.RBX));
+        Assert.False(regs.IsCalleeSaveRestore(0x8, Register.RSI));
+    }
+
+    [Fact]
+    public void SpilledArguments_SurviveAJoinWithoutPredecessorRecord()
+    {
+        var (regs, thisArg, countArg) = NewTracker();
+        regs.SetSlot(0x8, thisArg);
+        regs.SetSlot(0x10, countArg);
+
+        // Reached without a predecessor record: a jump-table target or a shared epilogue.
+        regs.EnterBlock(NewBlock(), isEntry: false);
+
+        Assert.Same(thisArg, regs.GetSlot(0x8));
+        Assert.Same(countArg, regs.GetSlot(0x10));
+    }
+
+    [Fact]
+    public void TemporariesAndFrameLocals_AreDroppedAtTheSameJoin()
+    {
+        var (regs, thisArg, _) = NewTracker();
+        regs.SetSlot(0x8, thisArg);
+        regs.SetSlot(-0x8, thisArg);                       // frame-local slot, path dependent
+        regs.SetSlot(0x18, new ConstExpr(0x2A, ValueKind.I4)); // scratch use of the home area
+
+        regs.EnterBlock(NewBlock(), isEntry: false);
+
+        Assert.Same(thisArg, regs.GetSlot(0x8));
+        Assert.Null(regs.GetSlot(-0x8));
+        Assert.Null(regs.GetSlot(0x18));
+    }
+
+    [Fact]
+    public void IteratorMoveNext_KeepsNoHomeSlots()
+    {
+        var (regs, thisArg, _) = NewTracker();
+        regs.KeepHomeSlotsEnabled = false;
+        regs.SetSlot(0x8, thisArg);
+
+        regs.EnterBlock(NewBlock(), isEntry: false);
+
+        // The coroutine pass rebuilds these bodies from their dispatch shape; a resolved `this` there breaks it.
+        Assert.Null(regs.GetSlot(0x8));
+    }
+}

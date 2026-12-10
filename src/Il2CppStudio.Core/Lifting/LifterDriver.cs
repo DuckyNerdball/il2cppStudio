@@ -1,3 +1,4 @@
+using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
@@ -130,6 +131,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var loads = new LoadMaterializer(graph, regs, branch);
             regs.Slots = slots;
             regs.Mem = mem;
+            regs.KeepHomeSlotsEnabled = !IsIteratorMoveNext(method);
             mem.OnFieldStored = (val, fieldExpr) => { regs.ReplaceStructurallyEqual(val, fieldExpr); branch.ReplaceStructurallyEqual(val, fieldExpr); arith.ReplaceLastResult(val, fieldExpr); };
             Func<ulong, Runtime.RuntimeHelperKind>? helperKind = helpers is null ? null : helpers.KindOf;
             var inlineJoinBlocks = ComputeInlineJoinBlocks(graph, helperKind);
@@ -299,6 +301,16 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             }
         }
         return AllCallArgs;
+    }
+
+    /// <summary>
+    /// The <c>MoveNext</c> of a compiler-generated iterator. Obfuscated builds strip the angle brackets from the
+    /// state field name, so only the <c>1__state</c> suffix is matched.
+    /// </summary>
+    private static bool IsIteratorMoveNext(MethodDefinition method)
+    {
+        if (method.Name?.Value != "MoveNext" || method.DeclaringType is not { } type) return false;
+        return type.Fields.Any(f => f.Name?.Value is { } name && name.Contains("1__state", StringComparison.Ordinal));
     }
 
     /// <summary>Short block whose only call goes to a non-metadata helper (class init / metadata init).</summary>

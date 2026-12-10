@@ -37,6 +37,13 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     private readonly Dictionary<NativeBlock, Dictionary<Register, List<SpillRecord>>> _exitSpills = [];
     private readonly Dictionary<NativeBlock, SlotExitRecord> _exitSlotRecords = [];
     private readonly Dictionary<NativeBlock, Dictionary<long, CilLocalVariable>> _entrySlotLocals = [];
+    private readonly HashSet<(long Key, Register Reg)> _calleeSaves = [];
+
+    /// <summary>
+    /// False for the <c>MoveNext</c> body of a compiler-generated iterator. Those bodies are rebuilt into <c>yield</c>
+    /// form from their exact dispatch shape, so resolving a home-slot value there is better left to the coroutine pass.
+    /// </summary>
+    public bool KeepHomeSlotsEnabled { get; set; } = true;
 
     public StructSlotTable? Slots { get; set; }
     public MemoryResolver? Mem { get; set; }
@@ -132,6 +139,12 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
 
     /// <summary>Forgets the value tracked at a stack slot (it was overwritten by a wider store).</summary>
     public void ClearSlot(long key) { _slots.Remove(key); _slotLocals.Remove(key); _slotArgs.Remove(key); }
+
+    /// <summary>Remembers a prologue `mov [frame+disp], reg` that only saves a callee-saved register.</summary>
+    internal void NoteCalleeSave(long key, Register reg) => _calleeSaves.Add((key, reg.GetFullRegister()));
+
+    /// <summary>True for the epilogue load that restores the register saved by <see cref="NoteCalleeSave"/>.</summary>
+    internal bool IsCalleeSaveRestore(long key, Register reg) => _calleeSaves.Contains((key, reg.GetFullRegister()));
 
     public void SetSlot(long key, Expr value)
     {
@@ -479,15 +492,34 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
 
     private void RestoreSlots(NativeBlock block, bool allDone)
     {
+        // Slots at or above the entry RSP are this function's home area: the shadow space of the incoming arguments
+        // and the `this` a prologue spills there. A frame adjustment never moves them, so the argument a read returns
+        // is the same on every path — including blocks the CFG reaches without a listed predecessor (jump-table
+        // targets, shared epilogues). Ordinary values and locals are not kept: the home area doubles as scratch space
+        // (`mov [rsp+18h],eax` spills a temporary into it), so carrying those across a join would resurrect a dead
+        // store, and a stale temporary changes the shape of the lifted body. Frame-local slots below the entry RSP
+        // stay path dependent and are rebuilt from the predecessor records.
+        var homeSlots = _slots.Where(kv => kv.Key >= 0 && kv.Value is ArgExpr).ToDictionary(kv => kv.Key, kv => kv.Value);
+        var homeArgs = _slotArgs.Where(kv => kv.Key >= 0).ToDictionary(kv => kv.Key, kv => kv.Value);
         _slots.Clear();
         _slotLocals.Clear();
         _slotArgs.Clear();
+        void KeepHomeSlots()
+        {
+            if (!KeepHomeSlotsEnabled) return;
+            foreach (var (k, v) in homeSlots) _slots.TryAdd(k, v);
+            foreach (var (k, v) in homeArgs) _slotArgs.TryAdd(k, v);
+        }
 
         var records = block.Predecessors
             .Where(_exitSlotRecords.ContainsKey)
             .Select(p => _exitSlotRecords[p])
             .ToList();
-        if (records.Count == 0) return;
+        if (records.Count == 0)
+        {
+            KeepHomeSlots();
+            return;
+        }
 
         if (records.Count == 1)
         {
@@ -505,9 +537,11 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                         entryMap[k] = le.Local;
                 }
             }
+            KeepHomeSlots();
             return;
         }
 
+        KeepHomeSlots();
         var minKey = -RspDelta;
         var commonKeys = records[0].Slots.Keys
             .Where(k => k >= minKey && records.All(r => r.Slots.ContainsKey(k)))

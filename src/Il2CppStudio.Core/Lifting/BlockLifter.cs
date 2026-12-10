@@ -14,6 +14,29 @@ public sealed class BlockLifter(
 
     public int Unsupported { get; private set; }
 
+    /// <summary>
+    /// Elides the <c>mov [frame+8], rbx</c> / <c>mov rbx, [rsp+70h]</c> pair that saves and restores a callee-saved
+    /// register around a method body. They are pure ABI plumbing: without elision the epilogue loads surface as
+    /// <c>stack[...]</c> reads (and the saved register looks like a live stack value at every join, so those reads can
+    /// never be resolved). The ARM64 lifter already elides the same prologue/epilogue pattern.
+    /// </summary>
+    private bool TryElideCalleeSave(in Instruction ins, NativeBlock block)
+    {
+        if (!CalleeSaveElision.TryMatch(ins, out var reg, out var isStore)) return false;
+        var disp = unchecked((long)ins.MemoryDisplacement64);
+        long? key = ins.MemoryBase is Register.RSP or Register.ESP ? regs.SlotKey(disp)
+            : regs.Get(ins.MemoryBase) is StackAddrPlaceholder p ? p.Key + disp
+            : null;
+        if (key is not { } k || !CalleeSaveElision.IsSaveSlot(k)) return false;
+        if (isStore)
+        {
+            if (regs.Get(reg) is not NativeExpr) return false;   // a genuine value spill, not a register save
+            regs.NoteCalleeSave(k, reg);
+            return true;
+        }
+        return regs.IsCalleeSaveRestore(k, reg) && !block.LiveOut.Contains(reg);
+    }
+
     /// <summary>Helper calls that cannot modify managed fields (no need to pin earlier loads).</summary>
     private bool IsPureHelperCall(in Instruction ins) =>
         ins.FlowControl == FlowControl.Call && helperKind is not null && ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
@@ -39,6 +62,7 @@ public sealed class BlockLifter(
         {
             if (graph.Elided.Contains(i)) continue;
             var ins = graph.Instructions[i];
+            if (TryElideCalleeSave(ins, block)) continue;
             if (branch.Observe(ins)) continue;
             if (loads is not null && LoadMaterializer.WritesMemory(ins) && !IsPureHelperCall(ins)) loads.BeforeMemoryWrite(ctx, block, i);
 
