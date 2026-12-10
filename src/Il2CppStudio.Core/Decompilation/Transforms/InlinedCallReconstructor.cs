@@ -346,6 +346,7 @@ public static class InlinedCallReconstructor
                     continue;
                 if (node.Parent is AssignmentExpression a && a.Left == node) continue;
                 if (node.Parent is DirectionExpression) continue;
+                if (node is MemberReferenceExpression member && InlinedGetterRestorer.IsWrite(member)) continue;
 
                 foreach (var tmpl in templates)
                 {

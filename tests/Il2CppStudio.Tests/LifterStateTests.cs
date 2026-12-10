@@ -195,4 +195,22 @@ public sealed class LifterStateTests
         Assert.Contains(il, i => i.OpCode.Code == CilCode.Call);
         Assert.DoesNotContain(il, i => i.OpCode.Code == CilCode.Ldnull);
     }
+
+    [Fact]
+    public void UnresolvedLocalAddressesAreNamedByVariableIndex()
+    {
+        // `*(LocalExpr + 0x8)` named nothing; the address form carries the variable index so the same local
+        // reads the same way at every site of a method.
+        var (_, _) = NewEmitContext(out var module);
+        var body = new CilMethodBody();
+        var first = new CilLocalVariable(module.CorLibTypeFactory.String);
+        body.LocalVariables.Add(first);
+        var second = new CilLocalVariable(module.CorLibTypeFactory.Int32);
+        body.LocalVariables.Add(second);
+
+        Assert.Equal("V_0", new LocalExpr(first).DescribeAddress());
+        Assert.Equal("V_1", new LocalExpr(second).DescribeAddress());
+        var binary = new BinaryExpr(CilOpCodes.Add, new LocalExpr(first), new ConstExpr(8, ValueKind.I8), ValueKind.I8);
+        Assert.Equal("(add V_0, 0x8)", binary.DescribeAddress());
+    }
 }

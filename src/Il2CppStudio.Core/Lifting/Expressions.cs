@@ -39,6 +39,9 @@ public abstract class Expr
     public virtual bool IsMarker => false;
     public virtual string Describe() => GetType().Name;
 
+    /// <summary>Formats the base of an unresolved native memory read.</summary>
+    internal virtual string DescribeAddress() => Describe();
+
     public static ITypeDefOrRef TypeToken(TypeSignature sig) =>
         sig is TypeDefOrRefSignature tdr ? tdr.Type
         : sig is CorLibTypeSignature cl ? cl.Type
@@ -298,6 +301,7 @@ public sealed class LocalExpr(CilLocalVariable local) : Expr
     public override TypeSignature Type => local.VariableType;
     public override ValueKind Kind => KindOf(local.VariableType);
     public override void Emit(EmitContext ctx) => ctx.IL.Add(CilOpCodes.Ldloc, local);
+    internal override string DescribeAddress() => local.Index >= 0 ? $"V_{local.Index}" : Describe();
 }
 
 /// <summary>Address of a stack slot holding a struct (hidden return buffers, by-ref struct arguments).</summary>
@@ -382,6 +386,7 @@ public sealed class BinaryExpr(CilOpCode op, Expr left, Expr right, ValueKind ki
     public Expr Right => right;
     public CilOpCode Op => op;
     public override ValueKind Kind => kind;
+    internal override string DescribeAddress() => $"({op.Mnemonic} {left.DescribeAddress()}, {right.DescribeAddress()})";
     public override void Emit(EmitContext ctx)
     {
         EmitOperand(ctx, left);
@@ -480,16 +485,18 @@ public enum Condition { Eq, Ne, Lt, LtUn, Gt, GtUn, Le, LeUn, Ge, GeUn }
 public sealed class NativeExpr(string text, ValueKind kind = ValueKind.I8) : Expr
 {
     public string Text => text;
+    internal string? AsmText { get; init; }
     public override ValueKind Kind => kind == ValueKind.I8 ? ValueKind.I8 : kind;
     public override void Emit(EmitContext ctx)
     {
-        ctx.Native(text);
+        ctx.Native(AsmText ?? text);
         if (kind is ValueKind.I4) ctx.IL.Add(CilOpCodes.Conv_I4);
         else if (kind is ValueKind.Native) ctx.IL.Add(CilOpCodes.Conv_I);
         else if (kind is ValueKind.R4) ctx.IL.Add(CilOpCodes.Conv_R4);
         else if (kind is ValueKind.R8) ctx.IL.Add(CilOpCodes.Conv_R8);
     }
     public override string Describe() => text;
+    internal override string DescribeAddress() => AsmText ?? text;
 }
 
 /// <summary>Address-only runtime values (Il2CppClass*, static field base, MethodInfo*, vtable slot) used for pattern matching.</summary>

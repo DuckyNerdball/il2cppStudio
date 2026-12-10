@@ -80,14 +80,18 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         var index = ins.MemoryIndex == Register.None ? null : regs.Get(ins.MemoryIndex);
         if (index is null && disp == 0 && _gotValues.Contains(baseExpr)) return baseExpr;   // [GOT value] = the metadata item
         if (index is null && disp == 0 && _slotUsage.TryGetValue(baseExpr, out var slotUsage)) return UsageValue(slotUsage);   // lea r,[usage]; mov x,[r]
+        var receiver = mem.SingleReferenceField(baseExpr) ?? baseExpr;
         if (size == 8 && index is null
             && (ins.Mnemonic is Mnemonic.Movsd or Mnemonic.Movq or Mnemonic.Movlps or Mnemonic.Movlpd or Mnemonic.Movddup
                 || (ins.Op0Kind == OpKind.Register && ins.Op0Register.IsXMM()))
-            && mem.TryLoadFloatPair(baseExpr, disp) is { } floatPair)
+            && mem.TryLoadFloatPair(receiver, disp) is { } floatPair)
             return floatPair;
         var fallbackKind = floatMemKind ?? (size == 4 || ArgumentLocations.PointerSize == 4 && size != 8 ? ValueKind.I4 : ValueKind.I8);
-        return mem.Load(baseExpr, index, ins.MemoryIndexScale, disp, size)
-               ?? new NativeExpr($"*({baseExpr.Describe()} + 0x{disp:X})", fallbackKind);
+        return mem.Load(receiver, index, ins.MemoryIndexScale, disp, size)
+               ?? new NativeExpr($"*({baseExpr.Describe()} + 0x{disp:X})", fallbackKind)
+               {
+                   AsmText = $"*({baseExpr.DescribeAddress()} + 0x{disp:X})",
+               };
     }
 
     /// <summary>Scalar slot value, field of a struct-typed slot, or an opaque stack read.</summary>

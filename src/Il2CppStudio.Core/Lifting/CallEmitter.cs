@@ -153,6 +153,13 @@ public sealed class CallEmitter(
         }
         if (shape.DeclaringIsValueType)
         {
+            // A by-ref carrier and its first field share an address. Preserve the field's type for the instance call.
+            if (mem.RecoverStructMemory && value is (ArgExpr or LocalExpr)
+                && value.Type is ByReferenceTypeSignature { BaseType: { IsValueType: true } carrier }
+                && !SignatureComparer.Default.Equals(carrier, declSig)
+                && mem.Load(value, null, 1, 0, mem.ValueSize(declSig)) is FieldExpr { Type: { } fieldType } field
+                && SignatureComparer.Default.Equals(fieldType, declSig))
+                value = new AddressExpr(field);
             // A native address at the start of a nullable may have bound to its flag. The method takes
             // the enclosing value as its receiver, which begins at that same address.
             if (declSig is GenericInstanceTypeSignature nullable && nullable.GenericType.FullName == "System.Nullable`1"
