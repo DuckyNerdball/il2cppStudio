@@ -22,7 +22,7 @@ Designed to replace juggling 4,000 different unpackers, dumpers, and Python scri
 
 ## Quick Start
 
-- **Desktop & Android GUI:** Launch Il2CppStudio, then drag and drop a game folder or archive (`.apk`, `.xapk`, `.ipa`, `.nsp`, `.pkg`, WebGL, etc.) onto the window—or use **File → Load File** (on Android, use **File → Open Installed App…**).
+- **Desktop & Android GUI:** Launch Il2CppStudio, then drag and drop a game folder or archive (`.apk`, `.xapk`, `.ipa`, `.nsp`, `.pkg`, WebGL, etc.) onto the window—or use **File → Load File** (selecting a standalone binary or `global-metadata.dat` will automatically prompt for its companion file if it isn't auto-detected; on Android, use **File → Open Installed App…**).
 - **Headless CLI:**
   ```bash
   # Export decompiled C# from a game folder or archive
@@ -51,16 +51,23 @@ Designed to replace juggling 4,000 different unpackers, dumpers, and Python scri
 
 | Target / Area | Status | Details |
 | :--- | :--- | :--- |
-| **Windows (`x64` / `x86` / `arm64`) & Linux (`x64`)** | Supported | Fast metadata loading, native-to-C# lifting (including Win32 `x86` cdecl/x87/SSE and Windows ARM64 PE), and 0-error `Assembly-CSharp` compilation across Unity 5.3–6000.6. |
-| **Android (`.apk` / `.xapk` / Split APKs / Installed Apps)** | Supported | Zero-copy archive streaming, Split-APK bundle support, on-device installed-app picker, pure-C# ARMv7/Thumb-2 & ARM64 lifting on all 7 host platforms, and 0-error `Assembly-CSharp` compilation. |
-| **WebGL (`.wasm` & Legacy `asm.js`)** | Supported | Modern `.wasm` + `unitywebdata` (`Brotli`/`Gzip`) **and** legacy Unity 5.3–5.5 `asm.js` (`*.jsgz`, `*.js.memgz`, `*.datagz`) with full type recovery and `AsmJsLifter` method-body decompilation. |
+| **Windows (`x64` / `x86` / `arm64`) & Linux (`x64`)** | Supported | Fast metadata loading, native-to-C# lifting (including Win32 `x86` cdecl/x87/SSE and Windows ARM64 PE), and 0-error `Assembly-CSharp` compilation across Unity 5.3–7000.0. |
+| **Android & Chrome OS (`.apk` / `.xapk` / Split APKs / Installed Apps)** | Supported | Zero-copy archive streaming, Split-APK bundle support, Unity 7000 `lib/<abi>/libil2cpp-global-metadata.dat.so` discovery, on-device installed-app picker, pure-C# ARMv7/Thumb-2, ARM64, x86 & x64 lifting on all 7 host platforms, and 0-error `Assembly-CSharp` compilation. |
+| **WebGL (`.wasm` & Legacy `asm.js`)** | Supported | Modern `.wasm` + `unitywebdata` (`.br`, `.gz`, `.unityweb`, uncompressed) **and** legacy Unity 5.3–5.5 `asm.js` (`*.jsgz`, `*.js.memgz`, `*.datagz`, plus Unity 5.5 Brotli `*.asm.jsbr`, `*.membr`, `*.databr`) with full type recovery and `AsmJsLifter` method-body decompilation. |
 | **PlayStation 4 (`.pkg` & `.prx`)** | Supported | Native C# `.pkg`/PFS extraction, FSELF-to-ELF64 unpacking (`Il2CppUserAssemblies.prx`), Orbis relocations, SysV AMD64 lifting, and 0-error `Assembly-CSharp` compilation. |
 | **Nintendo Switch (`main` NSO & `.nsp`)** | Supported | Commercial Switch `Assembly-CSharp` builds (67,000+ methods) compile with **0 errors**, with direct `.nsp` loading via user-supplied `prod.keys` (`title.keys` + embedded `.tik` fallback). |
-| **iOS (`.ipa`) & macOS (`.app` / Mach-O)** | Experimental | Mach-O64 (`arm64`/`x86_64`, Universal/Fat, chained fixups) and zero-copy `.ipa` loading work on test samples; needs more testing against custom-compiled Apple builds before full release. |
-| **Metadata Versions** | v16 – v108 | Full support from **Unity 5.3 (`v16`)** through **Unity 6000.3 (`v39`)** and **Unity 6000.6 (`v108`)** (including `Il2CppSectionMetadata`, compact serialized indices, and metadata-embedded generic/RGCTX tables). |
-| **Performance & UI** | Active / Polishing | Zero-copy memory-mapped archive slicing for `Stored` `.apk`/`.xapk`/`.ipa`/`.data` entries (with `*-resources.dat` parity). Cold `--export-all --substitute-bcl` runs finish in ~38s (~10.5s warm via Brotli `.dcache`). Includes GUI drag-and-drop, debounced/virtualized search, and a pure-C# VS Code Dark+ syntax highlighter for Android & IL views. |
+| **iOS (`.ipa`) & macOS (`.app` / Mach-O)** | Experimental | Mach-O64 (`arm64`/`x86_64`, Universal/Fat, chained fixups) and zero-copy `.ipa` loading work on decrypted test samples (FairPlay-encrypted App Store IPAs cannot be decrypted off-device); needs more testing against custom-compiled Apple builds before full release. |
+| **Metadata Versions** | v16 – v112 | Full support from **Unity 5.3 (`v16`)** through **Unity 6000.3 (`v39`)**, **Unity 6000.6 (`v108`)**, **Unity 6000.7 (`v112`)**, and **Unity 7000.0 (`v112`)** (including `Il2CppSectionMetadata`, compact `v112` `methodSigs`/token reconstruction, and metadata-embedded generic/RGCTX tables). |
+| **Performance & UI** | Active / Polishing | Zero-copy memory-mapped archive slicing for `Stored` `.apk`/`.xapk`/`.ipa`/`.data` entries (with `*-resources.dat` parity). Cold `--export-all --substitute-bcl` runs finish in ~38s (~10.5s warm via Brotli `.dcache`). Includes GUI drag-and-drop, two-step companion-file prompts (`GameAssembly` ↔ `global-metadata.dat`), debounced/virtualized search, and a pure-C# VS Code Dark+ syntax highlighter for Android & IL views. |
 
 ---
+
+## Recent Highlights on `main` (Since v2.4.0)
+
+- **Metadata `v112` & Unity 6000.7 / 7000.0 Support:** Added full `v112` 45-section header parsing, compact `methodSigs` & per-image ECMA-335 token reconstruction, Unity 7000 Android APK `lib/<abi>/libil2cpp-global-metadata.dat.so` extraction, and Unity 7000+ `Il2CppClass.vtable` (`0x138`) layout handling.
+- **Unity 5.3 (`v16`) & Legacy WebGL Parity:** Added synthetic ECMA-335 token generation, `v16` RGCTX/32-bit `< v21` offsets, full ARMv7/Thumb-2 & ELF32 x86 PLT/EH/helper lifting, Unity 5.5 Brotli WebGL (`.databr`/`.asm.jsbr`/`.membr`), and legacy Mono BCL directory resolution (`Mono\lib\mono\unity`, `2.0`).
+- **Lifter & C# Decompilation Upgrades:** Added Win64 interface-slot tail-call proving, `Interlocked.CompareExchange<T>` atomic helper recovery, closed `Nullable<T>` / `KeyValuePair<K, V>` / anonymous-type field layouts, P/Invoke `[DllImport]` recovery, publicized reference-assembly pre-warming, `ExportService` thread-pool deadlock fix, and `InlinedCallReconstructor` match budgets.
+- **GUI & Dependency Maintenance:** Updated to **Avalonia `12.2.1`**, refreshed Load File dialogs/filters across all supported targets, and added two-step companion-file pickers when opening standalone binaries or `global-metadata.dat` files.
 
 ## What's New in v2.4.0
 
@@ -68,7 +75,7 @@ Designed to replace juggling 4,000 different unpackers, dumpers, and Python scri
 - **Cross-References, Native AOT & Obfuscation Recovery:** Lazy indexed `CrossReferenceIndex` (`find_callers`, `find_field_refs`, `find_string_refs`), cross-caller ICF disambiguation, IDA Pro / Ghidra annotation script export (`ida_il2cpp.py`, `ghidra_il2cpp.py`), `PublishAot=true` native AOT CLI/MCP builds with source-generated JSON, and clean-room obfuscated/encrypted metadata & registration recovery (`--metadata-xor-key`).
 - **Win32 (`x86`) Decompilation Parity:** Full MSVC `__dtol3` & x87/SSE CRT math ABI lifting (`sin`, `sqrt`, `atan2`, `floor`, `ceil`), per-block stack-slot snapshots with typed join-block phi reconciliation (preserving tail-merged branch constants, coroutine state machines, and mutable `out` structs), x87 status-flag masking, and 4-float stack/XMM struct packing (`Quaternion` / `Vector3`)—achieving **0 error-log entries** across Unity 6000.3 Win32, Win64, and Unity 2022 targets.
 - **Decompilation Fidelity:** Generic-definition body recovery via donor instantiation borrowing & per-module RGCTX lifting (e.g. `Singleton<T>`), x64 packed-single SSE (`addps`/`subps`/`mulps`/`shufps`), `sbb`, x64/ARM64 jump tables, `il2cpp_value_box` CIL `box` lifting, ICF property-setter recovery, CRT math (`sinf`/`modf`), generic struct enumerators, coroutine tail-return reconstruction, Unity 6000.5 (`v104`–`v107`) & 6000.6 (`v108`) metadata support, iOS `.ipa` `Data/` & metadata-only enum fixes, and default `private` visibility preservation.
-- **UI & Android 17:** Upgraded to **Avalonia `12.2.0`** and **AvaloniaEdit `12.0.0`** (`0` vulnerable NuGet packages via Central Package Management), added the built-in **Debug & Performance Monitor** (`F12` / `View → Debug & Perf Monitor`), and hardened Android 17 support (16 KB ELF alignment, full-screen tablet viewport, cold-launch rendering, trim-safe JSON).
+- **UI & Android 17:** Upgraded to **Avalonia `12.2`** and **AvaloniaEdit `12.0.0`** (`0` vulnerable NuGet packages via Central Package Management), added the built-in **Debug & Performance Monitor** (`F12` / `View → Debug & Perf Monitor`), and hardened Android 17 support (16 KB ELF alignment, full-screen tablet viewport, cold-launch rendering, trim-safe JSON).
 - **Performance:** Zero-copy `PEReader`, cached `DecompilerTypeSystem`, per-assembly pre-lifting, and a 128-entry LRU render cache (~2.46× faster navigation, ~50% lower GC churn).
 
 ---
@@ -122,7 +129,7 @@ Example MCP client configuration (Claude Desktop `claude_desktop_config.json`, `
 - **Runtime:** `.NET 11 SDK` (`net11.0`, C# 15).
 - **Android Builds (Optional):** `.NET Android` workload (`dotnet workload install android`), Android SDK, and JDK 21+ (auto-detected from `ANDROID_HOME` / Android Studio).
 - **IDE / Editor:** Visual Studio 2026, VS Code, Antigravity IDE, or JetBrains Rider.
-- **Local Reference Assets (Optional):** Il2CppStudio can use local Unity Hub editor installations (`C:\Program Files\Unity\Hub\Editor`) to reference runtime headers (`libil2cpp`) for specialized builds.
+- **Local Reference Assemblies (Optional):** Il2CppStudio can automatically use local Unity Hub editor installations (`C:\Program Files\Unity\Hub\Editor`) to resolve matching BCL reference assemblies (`--substitute-bcl`, including legacy Mono `2.0`/`unity` and `MonoBleedingEdge`).
 
 ### Build & Run
 ```bash
@@ -161,7 +168,7 @@ dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r osx-x6
 
 ## Testing & Validation
 
-Il2CppStudio includes an automated **210+ test** unit and cross-platform integration suite (`tests/Il2CppStudio.Tests`) guarding against regressions across Windows (`x64`/`x86`/`arm64`), Linux, Android (`arm64-v8a`/`armeabi-v7a`/Split APKs), WebGL (`.wasm`/`asm.js`), PS4, Switch, iOS/Mach-O, and Unity `5.3` through `6000.6`.
+Il2CppStudio includes an automated **315+ test** unit and cross-platform integration suite (`tests/Il2CppStudio.Tests`) guarding against regressions across Windows (`x64`/`x86`/`arm64`), Linux, Android & Chrome OS (`arm64-v8a`/`armeabi-v7a`/`x86`/`x64`/Split APKs), WebGL (`.wasm`/`asm.js`, Brotli/Gzip/uncompressed), PS4, Switch, iOS/Mach-O, and **Unity `5.3` through `7000.0`** (`v16`–`v112`).
 
 ```bash
 dotnet test -c Release
