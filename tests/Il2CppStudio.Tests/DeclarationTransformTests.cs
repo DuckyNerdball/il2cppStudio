@@ -1,7 +1,10 @@
+using System.Linq;
 using System.Text;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation.Transforms;
+using Il2CppStudio.Core.Decompilation.Transforms.Hygiene;
 
 namespace Il2CppStudio.Tests;
 
@@ -107,6 +110,115 @@ public sealed class DeclarationTransformTests
         Assert.Contains("Type.SX;", output);
         Assert.DoesNotContain("Subject.Type", output);
     }
+
+    [Fact]
+    public void QualifiesKeywordAliasedNestedTypeInTypePosition()
+    {
+        // ILSpy prints a nested type of a keyword-aliased type through the alias (`decimal.DecCalc`),
+        // which does not parse in a type position; the qualified System name does.
+        var decCalc = new MemberType(new PrimitiveType("decimal"), "DecCalc");
+        var tree = Tree(
+            new VariableDeclarationStatement
+            {
+                Type = decCalc,
+                Variables = { new VariableInitializer("result", new DefaultValueExpression(decCalc.Clone())) },
+            },
+            Statement(new InvocationExpression(
+                new MemberReferenceExpression(new TypeReferenceExpression(new PrimitiveType("string")), "Concat"),
+                new IdentifierExpression("a"), new IdentifierExpression("b"))));
+
+        KeywordNestedTypeQualification.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("System.Decimal.DecCalc result", output);
+        Assert.Contains("default(System.Decimal.DecCalc)", output);
+        // Expression positions keep the alias: `string.Concat` is a member access, not a MemberType.
+        Assert.Contains("string.Concat(a, b)", output);
+        Assert.DoesNotContain("System.String.Concat", output);
+    }
+
+    [Fact]
+    public void QualifiesKeywordAliasedNestedTypeInTypeArgument()
+    {
+        // `Reinterpret<string.TrimType>(…)` — the MemberType is a generic type argument (CS0119 as printed).
+        var call = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret"))
+        {
+            Arguments = { new PrimitiveExpression(2) },
+        };
+        call.Target.AddChild(new MemberType(new PrimitiveType("string"), "TrimType"), Roles.TypeArgument);
+        var tree = Tree(Statement(call));
+
+        KeywordNestedTypeQualification.Apply(tree);
+
+        Assert.Contains("Reinterpret<System.String.TrimType>(2)", Render(tree));
+    }
+
+    [Fact]
+    public void AmbiguousQualificationSegmentsRelativeAndFull()
+    {
+        // Ambiguous across usings: qualify relative to the enclosing namespace when nested inside it.
+        Assert.Equal(["Report", "Event"],
+            AmbiguousTypeQualification.QualificationSegments(
+                "Bokura.Plugins.Report.Event", "Event",
+                ["Bokura.Plugins.Report.Event", "UnityEngine.Event"], "Bokura.Plugins")!);
+        // Not nested inside the enclosing namespace: qualify in full.
+        Assert.Equal(["UnityEngine", "Vector3"],
+            AmbiguousTypeQualification.QualificationSegments(
+                "UnityEngine.Vector3", "Vector3",
+                ["UnityEngine.Vector3", "System.Numerics.Vector3"], "Panda.ZGame")!);
+        // Unambiguous, unresolved-candidate, and global-namespace cases stay bare.
+        Assert.Null(AmbiguousTypeQualification.QualificationSegments(
+            "UnityEngine.Vector3", "Vector3", ["UnityEngine.Vector3"], "Panda.ZGame"));
+        Assert.Null(AmbiguousTypeQualification.QualificationSegments(
+            "Other.Vector3", "Vector3", ["UnityEngine.Vector3", "System.Numerics.Vector3"], "Panda.ZGame"));
+        Assert.Null(AmbiguousTypeQualification.QualificationSegments(
+            "Vector3", "Vector3", ["Vector3", "UnityEngine.Vector3"], "Panda.ZGame"));
+    }
+
+    [Fact]
+    public void KeepsRefAndByValueOverloadPair()
+    {
+        // Overloads differing only by a parameter's ref modifier are distinct legal C# members;
+        // dropping one as a duplicate leaves call sites passed by ref with no matching overload (CS1615).
+        var tree = new SyntaxTree();
+        var type = new TypeDeclaration { Name = "T", ClassType = ClassType.Class };
+        type.Members.Add(ParamMethod("M", ReferenceKind.None, withBody: true));
+        type.Members.Add(ParamMethod("M", ReferenceKind.Ref, withBody: true));
+        tree.Members.Add(type);
+
+        DuplicateSignatureRemoval.Apply(tree);
+
+        Assert.Equal(2, type.Members.Count);
+        var output = Render(tree);
+        Assert.Contains("void M(int x)", output);
+        Assert.Contains("void M(ref int x)", output);
+    }
+
+    [Fact]
+    public void DropsTrueDuplicateKeepingBody()
+    {
+        var tree = new SyntaxTree();
+        var type = new TypeDeclaration { Name = "T", ClassType = ClassType.Class };
+        var declarationOnly = ParamMethod("M", ReferenceKind.None, withBody: false);
+        var withBody = ParamMethod("M", ReferenceKind.None, withBody: true);
+        type.Members.Add(declarationOnly);
+        type.Members.Add(withBody);
+        tree.Members.Add(type);
+
+        DuplicateSignatureRemoval.Apply(tree);
+
+        Assert.Single(type.Members);
+        Assert.Same(withBody, type.Members.First());
+    }
+
+    private static MethodDeclaration ParamMethod(string name, ReferenceKind modifier, bool withBody) => new()
+    {
+        Name = name,
+        ReturnType = new PrimitiveType("void"),
+        Parameters = { new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "x", ParameterModifier = modifier } },
+        Body = withBody ? new BlockStatement() : null,
+    };
 
     [Fact]
     public void MakesNestedTypeOfExposedSignaturePublic()

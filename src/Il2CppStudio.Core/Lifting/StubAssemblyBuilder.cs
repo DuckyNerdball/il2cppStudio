@@ -401,6 +401,32 @@ public sealed class StubAssemblyBuilder
             _methodDefs[mi] = method;
             td.Methods.Add(method);
         }
+        // C# requires equality operators in pairs (CS0216). IL2CPP metadata may carry only one of the pair
+        // (the other stripped as unused in the native build); synthesize the missing partner over the existing one.
+        var eqMethod = td.Methods.FirstOrDefault(m => m.Name?.Value == "op_Equality");
+        var neMethod = td.Methods.FirstOrDefault(m => m.Name?.Value == "op_Inequality");
+        if ((eqMethod is null) != (neMethod is null))
+        {
+            var src = eqMethod ?? neMethod!;
+            if (src.IsStatic && src.GenericParameters.Count == 0
+                && src.Signature is { ParameterTypes.Count: 2, ReturnType.ElementType: ElementType.Boolean }
+                && src.Signature.ParameterTypes[0].FullName == src.Signature.ParameterTypes[1].FullName)
+            {
+                var partner = new MethodDefinition(eqMethod is null ? "op_Equality" : "op_Inequality",
+                    src.Attributes, MethodSignature.CreateStatic(src.Signature.ReturnType, src.Signature.ParameterTypes.ToArray()));
+                foreach (var pd in src.ParameterDefinitions)
+                    partner.ParameterDefinitions.Add(new ParameterDefinition(pd.Sequence, pd.Name, pd.Attributes));
+                var body = new CilMethodBody();
+                body.Instructions.Add(CilOpCodes.Ldarg_0);
+                body.Instructions.Add(CilOpCodes.Ldarg_1);
+                body.Instructions.Add(CilOpCodes.Call, src);
+                body.Instructions.Add(CilOpCodes.Ldc_I4_0);
+                body.Instructions.Add(CilOpCodes.Ceq);
+                body.Instructions.Add(CilOpCodes.Ret);
+                partner.CilMethodBody = body;
+                td.Methods.Add(partner);
+            }
+        }
         if (_reg is null) RestoreInterfaceOverrides(module, def, td);
 
         var addedDefaultMember = false;

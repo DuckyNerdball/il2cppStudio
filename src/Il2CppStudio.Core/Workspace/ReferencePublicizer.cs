@@ -13,7 +13,7 @@ namespace Il2CppStudio.Core.Workspace;
 /// </summary>
 public static class ReferencePublicizer
 {
-    public static byte[] Publicize(byte[] image)
+    public static byte[] Publicize(byte[] image, ISet<string>? skipTypeFullNames = null)
     {
         var module = ModuleDefinition.FromBytes(image);
         // A reference assembly is only ever read for signatures, so its method bodies can go. They have to go before
@@ -35,9 +35,33 @@ public static class ReferencePublicizer
         foreach (var helper in module.TopLevelTypes
                      .Where(t => t.Namespace == "Il2CppStudio.Native" && t.Name == "NativeIntrinsics").ToList())
             module.TopLevelTypes.Remove(helper);
+        // Unsafe.As<TFrom, TTo>(ref TFrom) is used with ref-struct type arguments, which C# 11+ rejects
+        // (CS9244) unless the parameters carry the allows-ref-struct anti-constraint. Neither the pristine
+        // BCL copy (compiled before anti-constraints existed) nor the IL2CPP stub carries it; restore it here
+        // so every publicized copy — pristine or stub — exposes the shape callers were compiled against.
+        foreach (var type in module.GetAllTypes())
+        {
+            if (type.Name?.Value != "Unsafe" || type.Namespace?.Value != "System.Runtime.CompilerServices") continue;
+            foreach (var m in type.Methods)
+            {
+                if (m.Name?.Value != "As" || m.GenericParameters.Count != 2) continue;
+                foreach (var gp in m.GenericParameters) gp.HasAllowByRefLike = true;
+            }
+        }
         foreach (var type in module.GetAllTypes())
         {
             if (type.IsModuleType) continue;
+            // A type whose full name is duplicated in another assembly's stub (an internal BCL type copied into a
+            // third-party library, or the same type compiled into two BCL assemblies) is publicized only in its home
+            // assembly's copy; publicizing both makes the simple name ambiguous (CS0433) for every consumer
+            // referencing both. The caller computes the skip set from the metadata model. Non-home copies are demoted
+            // to internal rather than merely skipped: the foreign original may already be public.
+            if (skipTypeFullNames is not null && type.FullName is { } fullName && skipTypeFullNames.Contains(fullName))
+            {
+                type.Attributes = (type.Attributes & ~TypeAttributes.VisibilityMask) |
+                                  (type.DeclaringType is null ? TypeAttributes.NotPublic : TypeAttributes.NestedPrivate);
+                continue;
+            }
             type.Attributes = (type.Attributes & ~TypeAttributes.VisibilityMask) |
                               (type.DeclaringType is null ? TypeAttributes.Public : TypeAttributes.NestedPublic);
             foreach (var f in type.Fields)

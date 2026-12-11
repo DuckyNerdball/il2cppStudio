@@ -28,7 +28,7 @@ public static class CompileFixups
     /// compiles against. Without it, a member that the decompiler sees as private/internal in another assembly is
     /// replaced by a native call even though the publicized reference makes it callable.
     /// </param>
-    internal static void Apply(SyntaxTree tree, in TreeFlags flags, Func<IMember, bool>? visibleInReference)
+    internal static void Apply(SyntaxTree tree, in TreeFlags flags, Func<IMember, bool>? visibleInReference, ICompilation? compilation = null)
     {
         // ILSpy bridges an instantiation it could not resolve with (X<object>)(object)expr; that cast exists in no IL.
         BridgeCastRecovery.Apply(tree);
@@ -193,6 +193,7 @@ public static class CompileFixups
         CastFixups.WrapNullPatternOperands(tree);
         IteratorFixups.UnaddressIteratorAddressOf(tree);
         IteratorFixups.StripThisStoreStatements(tree);
+        UnwrapRefArgumentsToValueParameters(tree, compilation);
         MaterializeRefArguments(tree);
         UnwrapReinterpretBool(tree);
         ReinterpretFixups.FoldEnums(tree);
@@ -1545,6 +1546,142 @@ public static class CompileFixups
             inv.ReplaceWith(new InvocationExpression(target, inv.Arguments.Select(a => a.Detach())));
         }
     }
+
+    /// <summary>
+    /// A <c>ref</c>/<c>in</c> argument whose resolved overload takes the parameter by value (CS1615): the
+    /// lifter resolved the call to a by-ref instantiation variant of shared generic code, but the printed
+    /// source binds the by-value overload. Passing the variable by value is the source the native code was
+    /// compiled from, so the direction wrapper is dropped.
+    /// </summary>
+    internal static void UnwrapRefArgumentsToValueParameters(SyntaxTree tree, ICompilation? compilation = null)
+    {
+        var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree).ToList())
+        {
+            var method = (inv.Target.Annotation<MemberResolveResult>()?.Member ?? inv.Target.GetSymbol()) as IMethod
+                ?? ResolveMethodFallback(inv, compilation, enclosingNs);
+            if (method is null) continue;
+            if (method.Parameters.Count != inv.Arguments.Count) continue;
+            for (var i = 0; i < inv.Arguments.Count; i++)
+            {
+                if (inv.Arguments.ElementAt(i) is not DirectionExpression dir) continue;
+                if (dir.FieldDirection is not (FieldDirection.Ref or FieldDirection.In)) continue;
+                if (method.Parameters[i].Type.Kind != TypeKind.ByReference)
+                {
+                    dir.ReplaceWith(dir.Expression.Detach());
+                    continue;
+                }
+                // The IL operand resolved to a by-ref instantiation variant of shared generic code whose
+                // constraints the actual type arguments violate (e.g. Value: struct instantiated with a
+                // class), while a by-value overload of the same shape exists: source-level overload
+                // resolution at the printed call binds the by-value overload, so the ref wrapper is
+                // CS1615 there. Unwrap only when the resolved variant's own constraints are violated.
+                if (!ConstraintsViolated(method, inv)) continue;
+                var byValueSibling = method.DeclaringTypeDefinition?.Methods.Any(other =>
+                    !ReferenceEquals(other, method) && other.Name == method.Name
+                    && other.Parameters.Count == method.Parameters.Count
+                    && other.Parameters[i].Type.Kind != TypeKind.ByReference) == true;
+                if (!byValueSibling) continue;
+                dir.ReplaceWith(dir.Expression.Detach());
+            }
+        }
+    }
+
+    private static bool ConstraintsViolated(IMethod method, InvocationExpression inv)
+    {
+        for (var gi = 0; gi < method.TypeParameters.Count; gi++)
+        {
+            var gp = method.TypeParameters[gi];
+            // Constructed method: TypeArguments are the substituted arguments. Open definition (fallback
+            // resolution): infer the argument from the actual argument types at the call site.
+            var ta = gi < method.TypeArguments.Count && method.TypeArguments[gi] is { } substituted
+                && substituted.Kind != TypeKind.TypeParameter
+                ? substituted
+                : InferGenericArgument(method, gi, inv);
+            if (ta is null) continue;
+            if (gp.HasValueTypeConstraint && ta.IsReferenceType == true) return true;
+            if (gp.HasReferenceTypeConstraint && ta.IsReferenceType == false && ta.Kind != TypeKind.TypeParameter) return true;
+        }
+        return false;
+    }
+
+    private static IType? InferGenericArgument(IMethod method, int genericIndex, InvocationExpression inv)
+    {
+        for (var pi = 0; pi < method.Parameters.Count && pi < inv.Arguments.Count; pi++)
+        {
+            var expr = inv.Arguments.ElementAt(pi);
+            if (expr is DirectionExpression d) expr = d.Expression;
+            var argType = expr.Annotation<ResolveResult>()?.Type ?? expr.Annotation<LocalResolveResult>()?.Type;
+            if (argType is null) continue;
+            if (InferFromType(method.Parameters[pi].Type, argType, genericIndex) is { } found) return found;
+        }
+        return null;
+    }
+
+    private static IType? InferFromType(IType paramType, IType argType, int genericIndex)
+    {
+        switch (paramType)
+        {
+            case ByReferenceType br:
+                return InferFromType(br.ElementType, argType, genericIndex);
+            case ITypeParameter tp when tp.Index == genericIndex && tp.Owner is IMethod:
+                return argType;
+            case ParameterizedType pt when argType is ParameterizedType at:
+                for (var i = 0; i < pt.TypeArguments.Count && i < at.TypeArguments.Count; i++)
+                    if (InferFromType(pt.TypeArguments[i], at.TypeArguments[i], genericIndex) is { } found)
+                        return found;
+                return null;
+            default:
+                return null;
+        }
+    }
+
+    private static IMethod? ResolveMethodFallback(InvocationExpression inv, ICompilation? compilation, string enclosingNs)
+    {
+        if (compilation is null || inv.Target is not MemberReferenceExpression mrt) return null;
+        var typeName = mrt.Target switch
+        {
+            TypeReferenceExpression tre => DottedName(tre.Type),
+            _ => null,
+        };
+        if (string.IsNullOrEmpty(typeName)) return null;
+        var segments = typeName.Split('.');
+        ITypeDefinition? def = null;
+        for (var split = segments.Length - 1; split >= 1 && def is null; split--)
+        {
+            var ns = string.Join(".", segments.Take(split));
+            var name = segments[^1];
+            def = compilation.FindType(new TopLevelTypeName(ns, name))?.GetDefinition();
+        }
+        if (def is null && segments.Length == 1)
+        {
+            def = compilation.FindType(new TopLevelTypeName(enclosingNs, typeName))?.GetDefinition()
+                ?? compilation.FindType(new TopLevelTypeName("", typeName))?.GetDefinition();
+        }
+        if (def is null) return null;
+        var candidates = def.Methods.Where(m => m.Name == mrt.MemberName && m.Parameters.Count == inv.Arguments.Count).ToList();
+        if (candidates.Count == 0) return null;
+        // Prefer the overload whose by-ref-ness matches the printed direction arguments, if any.
+        foreach (var cand in candidates)
+        {
+            var matches = true;
+            for (var i = 0; i < inv.Arguments.Count; i++)
+            {
+                var isRef = inv.Arguments.ElementAt(i) is DirectionExpression;
+                var paramByRef = cand.Parameters[i].Type.Kind == TypeKind.ByReference;
+                if (isRef != paramByRef) { matches = false; break; }
+            }
+            if (matches) return cand;
+        }
+        return candidates[0];
+    }
+
+    private static string? DottedName(AstType? type) => type switch
+    {
+        SimpleType s => s.Identifier,
+        MemberType m => DottedName(m.Target) is { } head ? head + "." + m.MemberName : null,
+        _ => null,
+    };
 
     /// <summary>
     /// A <c>ref</c>/<c>out</c> argument must be an assignable variable, but a lifted native fallback hands over a value
