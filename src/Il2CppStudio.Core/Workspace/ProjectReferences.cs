@@ -1,4 +1,7 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Signatures;
 using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Metadata;
 
@@ -32,7 +35,7 @@ public static class ProjectReferences
         foreach (var name in new[] { "mscorlib", "System", "System.Core" })
         {
             if (sharedBcl.Find(name) is { } p)
-                tasks.Add(GetOrCreateBclLazy(p, fullRefDir, materialized));
+                tasks.Add(GetOrCreateBclLazy(p, fullRefDir, materialized, ws.Model));
         }
 
         foreach (var dep in uniqueDeps.Values)
@@ -40,7 +43,7 @@ public static class ProjectReferences
             if (SkipDuplicateUnsafe(dep.Name, sharedBcl)) continue;
             if (BclReferenceProvider.IsBclAssembly(dep.Name) && sharedBcl.Find(dep.Name) is { } pristine)
             {
-                tasks.Add(GetOrCreateBclLazy(pristine, fullRefDir, materialized));
+                tasks.Add(GetOrCreateBclLazy(pristine, fullRefDir, materialized, ws.Model));
                 continue;
             }
             var target = Path.GetFullPath(Path.Combine(fullRefDir, dep.ImageName));
@@ -71,9 +74,10 @@ public static class ProjectReferences
         {
             if (bcl.Find(name) is not { } p) continue;
             if (materialized is not null)
-                coreBcl.Add((p, GetOrCreateBclLazy(p, fullRefDir, materialized)));
+                coreBcl.Add((p, GetOrCreateBclLazy(p, fullRefDir, materialized, ws.Model)));
             else
-                paths.Add(PublicizedCopyCore(p, fullRefDir, Path.GetFullPath(Path.Combine(fullRefDir, Path.GetFileName(p)))));
+                paths.Add(PublicizedCopyCore(p, fullRefDir, Path.GetFullPath(Path.Combine(fullRefDir, Path.GetFileName(p))),
+                    SkipPublicizingFor(ws.Model, Path.GetFileNameWithoutExtension(p))));
         }
 
         var depEntries = new List<(string? PristineFallback, Lazy<string?> Lazy)>();
@@ -84,9 +88,10 @@ public static class ProjectReferences
             if (BclReferenceProvider.IsBclAssembly(dep.Name) && bcl.Find(dep.Name) is { } pristine)
             {
                 if (materialized is not null)
-                    depEntries.Add((pristine, GetOrCreateBclLazy(pristine, fullRefDir, materialized)));
+                    depEntries.Add((pristine, GetOrCreateBclLazy(pristine, fullRefDir, materialized, ws.Model)));
                 else
-                    paths.Add(PublicizedCopyCore(pristine, fullRefDir, Path.GetFullPath(Path.Combine(fullRefDir, Path.GetFileName(pristine)))));
+                    paths.Add(PublicizedCopyCore(pristine, fullRefDir, Path.GetFullPath(Path.Combine(fullRefDir, Path.GetFileName(pristine))),
+                        SkipPublicizingFor(ws.Model, Path.GetFileNameWithoutExtension(pristine))));
                 continue;
             }
             var target = Path.GetFullPath(Path.Combine(fullRefDir, dep.ImageName));
@@ -132,13 +137,160 @@ public static class ProjectReferences
         return paths;
     }
 
+    /// <summary>Collects the simple names of every assembly scope named in the module's type signatures.</summary>
+    private static void CollectSignatureScopes(ModuleDefinition module, HashSet<string> scopeNames,
+        ISet<string>? onlyDeclaringFullNames = null) =>
+        WalkTypeSignatures(module, n => scopeNames.Add(n), null, onlyDeclaringFullNames);
+
+    /// <summary>
+    /// Collects the full names of types from the given stub-discovered assemblies that this module
+    /// references, from signatures and from method-body member references.
+    /// </summary>
+    private static void CollectReferencedTypes(ModuleDefinition module, HashSet<string> stubDepNames, HashSet<string> typeFullNames)
+    {
+        WalkTypeSignatures(module, null, tr =>
+        {
+            if (AssemblyScopeName(tr.Scope) is { } n && stubDepNames.Contains(n))
+                typeFullNames.Add(tr.FullName);
+        }, null);
+        foreach (var type in module.GetAllTypes())
+        {
+            foreach (var m in type.Methods)
+            {
+                if (m.CilMethodBody is null) continue;
+                foreach (var ins in m.CilMethodBody.Instructions)
+                {
+                    if (ins.Operand is IMemberDescriptor md && md.DeclaringType is { } dt)
+                    {
+                        var (fullName, scopeName) = DeclaringKey(dt);
+                        if (fullName is not null && scopeName is not null && stubDepNames.Contains(scopeName))
+                            typeFullNames.Add(fullName);
+                    }
+                }
+            }
+        }
+    }
+
+    private static string? AssemblyScopeName(IResolutionScope? scope) => scope switch
+    {
+        AssemblyReference ar => ar.Name?.Value,
+        ITypeDescriptor td => AssemblyScopeName(td.Scope),
+        _ => null,
+    };
+
+    private static (string? FullName, string? ScopeName) DeclaringKey(ITypeDescriptor tdr) => tdr switch
+    {
+        TypeReference tr => (tr.FullName, AssemblyScopeName(tr.Scope)),
+        TypeSpecification ts => DeclaringKeyFromSignature(ts.Signature),
+        // Same-module definition: the owning assembly is the module being walked, never a stub dependency.
+        TypeDefinition td => (td.FullName, null),
+        _ => (null, null),
+    };
+
+    private static (string? FullName, string? ScopeName) DeclaringKeyFromSignature(TypeSignature? sig)
+    {
+        switch (sig)
+        {
+            case GenericInstanceTypeSignature gi:
+                return gi.GenericType switch
+                {
+                    TypeReference tr => (tr.FullName, AssemblyScopeName(tr.Scope)),
+                    ITypeDefOrRef tdr => DeclaringKey(tdr),
+                    var other => (other.FullName, null),
+                };
+            case TypeDefOrRefSignature s:
+                return DeclaringKey(s.Type);
+            case ByReferenceTypeSignature br:
+                return DeclaringKeyFromSignature(br.BaseType);
+            case PointerTypeSignature ptr:
+                return DeclaringKeyFromSignature(ptr.BaseType);
+            case SzArrayTypeSignature sz:
+                return DeclaringKeyFromSignature(sz.BaseType);
+            case ArrayTypeSignature arr:
+                return DeclaringKeyFromSignature(arr.BaseType);
+            default:
+                return (null, null);
+        }
+    }
+
+    private static void WalkTypeSignatures(ModuleDefinition module, Action<string>? onScopeName,
+        Action<TypeReference>? onTypeReference, ISet<string>? onlyDeclaringFullNames)
+    {
+        void FromTypeDefOrRef(ITypeDefOrRef? tdr)
+        {
+            switch (tdr)
+            {
+                case TypeReference tr:
+                    if (AssemblyScopeName(tr.Scope) is { } n) onScopeName?.Invoke(n);
+                    onTypeReference?.Invoke(tr);
+                    break;
+                case TypeSpecification ts:
+                    FromSignature(ts.Signature);
+                    break;
+            }
+        }
+
+        void FromSignature(TypeSignature? sig)
+        {
+            switch (sig)
+            {
+                case null:
+                    break;
+                case TypeDefOrRefSignature s:
+                    FromTypeDefOrRef(s.Type);
+                    break;
+                case GenericInstanceTypeSignature gi:
+                    FromTypeDefOrRef(gi.GenericType);
+                    foreach (var a in gi.TypeArguments) FromSignature(a);
+                    break;
+                case ByReferenceTypeSignature br:
+                    FromSignature(br.BaseType);
+                    break;
+                case PointerTypeSignature ptr:
+                    FromSignature(ptr.BaseType);
+                    break;
+                case SzArrayTypeSignature sz:
+                    FromSignature(sz.BaseType);
+                    break;
+                case ArrayTypeSignature arr:
+                    FromSignature(arr.BaseType);
+                    break;
+                case PinnedTypeSignature pin:
+                    FromSignature(pin.BaseType);
+                    break;
+                case TypeSpecificationSignature tsp:
+                    FromSignature(tsp.BaseType);
+                    break;
+            }
+        }
+
+        foreach (var type in module.GetAllTypes())
+        {
+            if (onlyDeclaringFullNames is not null && !onlyDeclaringFullNames.Contains(type.FullName)) continue;
+            FromTypeDefOrRef(type.BaseType);
+            foreach (var iface in type.Interfaces) FromTypeDefOrRef(iface.Interface);
+            foreach (var f in type.Fields) FromSignature(f.Signature?.FieldType);
+            foreach (var p in type.Properties)
+            {
+                if (p.Signature is { } ps)
+                    foreach (var pt in ps.ParameterTypes) FromSignature(pt);
+            }
+            foreach (var m in type.Methods)
+            {
+                if (m.Signature is not { } msig) continue;
+                FromSignature(msig.ReturnType);
+                foreach (var pt in msig.ParameterTypes) FromSignature(pt);
+            }
+        }
+    }
+
     /// <summary>
     /// The assemblies a generated project needs: the metadata reference closure plus every assembly scope the emitted
     /// stub actually names. IL2CPP builds do not always list statically referenced assemblies in the metadata reference
     /// table (merged plugin images can reference none while their code still calls into UniTask/MessagePack/…), so the
     /// stub's own assembly references are the authoritative set — missing them leaves the project with CS0246 usings.
     /// </summary>
-    private static List<AssemblyModel> DependenciesOf(Il2CppWorkspace ws, AssemblyModel asm)
+    internal static List<AssemblyModel> DependenciesOf(Il2CppWorkspace ws, AssemblyModel asm)
     {
         var closure = new List<AssemblyModel>(AssemblyClosure.Of(ws.Model, asm));
         var known = closure.Select(a => a.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -158,11 +310,49 @@ public static class ProjectReferences
         AsmResolver.DotNet.ModuleDefinition module;
         try { module = AsmResolver.DotNet.ModuleDefinition.FromBytes(bytes); }
         catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException) { return closure; }
+        var stubDeps = new List<AssemblyModel>();
         foreach (var reference in module.AssemblyReferences)
         {
             if (reference.Name?.Value is not { } name) continue;
             if (!known.Add(name)) continue;
-            if (bySimpleName.TryGetValue(name, out var dep) && dep.Name != asm.Name) closure.Add(dep);
+            if (bySimpleName.TryGetValue(name, out var dep) && dep.Name != asm.Name)
+            {
+                closure.Add(dep);
+                stubDeps.Add(dep);
+            }
+        }
+        // Assemblies named only in the signatures of the types this assembly actually references from its
+        // direct dependencies are missing too (e.g. an interface in ProxyCallCallback's Invoke signature
+        // lives in a third assembly — CS0012 when this assembly binds that delegate). Expand along exactly
+        // those referenced types, over every direct dependency (metadata closure and stub-discovered
+        // alike): collect the assemblies named in their signatures, nothing broader (the dependencies'
+        // full closures would pull in every implementation-only reference wholesale).
+        if (stubDeps.Count > 0 || closure.Count > 1)
+        {
+            var directDeps = closure.Where(d => !ReferenceEquals(d, asm)).ToList();
+            var directNames = directDeps.Select(d => d.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var referencedTypes = new HashSet<string>(StringComparer.Ordinal);
+            CollectReferencedTypes(module, directNames, referencedTypes);
+            foreach (var dep in directDeps)
+            {
+                var depImage = ws.Stubs.FindImage(dep.ImageName);
+                if (depImage < 0) continue;
+                var depBytes = ws.Decompiler.GetStubImage(depImage);
+                if (depBytes is null) continue;
+                var scopeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    var depModule = AsmResolver.DotNet.ModuleDefinition.FromBytes(depBytes);
+                    CollectSignatureScopes(depModule, scopeNames, referencedTypes);
+                }
+                catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException) { continue; }
+                foreach (var scopeName in scopeNames)
+                {
+                    if (!known.Add(scopeName)) continue;
+                    if (bySimpleName.TryGetValue(scopeName, out var dep2) && dep2.Name != asm.Name)
+                        closure.Add(dep2);
+                }
+            }
         }
         return closure;
     }
@@ -191,11 +381,11 @@ public static class ProjectReferences
         });
     }
 
-    private static Lazy<string?> GetOrCreateBclLazy(string pristine, string fullRefDir, ConcurrentDictionary<string, Lazy<string?>> materialized)
+    private static Lazy<string?> GetOrCreateBclLazy(string pristine, string fullRefDir, ConcurrentDictionary<string, Lazy<string?>> materialized, MetadataModel model)
     {
         var target = Path.GetFullPath(Path.Combine(fullRefDir, Path.GetFileName(pristine)));
         return materialized.GetOrAdd(target, _ => new Lazy<string?>(
-            () => PublicizedCopyCore(pristine, fullRefDir, target),
+            () => PublicizedCopyCore(pristine, fullRefDir, target, SkipPublicizingFor(model, Path.GetFileNameWithoutExtension(pristine))),
             LazyThreadSafetyMode.ExecutionAndPublication));
     }
 
@@ -204,7 +394,7 @@ public static class ProjectReferences
         var image = ws.Stubs.FindImage(dep.ImageName);
         if (image >= 0 && ws.Decompiler.GetStubImage(image) is { } bytes)
         {
-            WriteAtomic(target, referencesDir, ReferencePublicizer.Publicize(bytes));
+            WriteAtomic(target, referencesDir, ReferencePublicizer.Publicize(bytes, SkipPublicizingFor(ws.Model, dep.Name)));
             return target;
         }
         return File.Exists(target) ? target : null;
@@ -222,15 +412,71 @@ public static class ProjectReferences
         return PublicizedCopyCore(pristine, referencesDir, target);
     }
 
-    private static string PublicizedCopyCore(string pristine, string referencesDir, string target)
+    private static string PublicizedCopyCore(string pristine, string referencesDir, string target, ISet<string>? skipTypeFullNames = null)
     {
         if (File.Exists(target)) return target;
         try
         {
-            WriteAtomic(target, referencesDir, ReferencePublicizer.Publicize(File.ReadAllBytes(pristine)));
+            WriteAtomic(target, referencesDir, ReferencePublicizer.Publicize(File.ReadAllBytes(pristine), skipTypeFullNames));
             return target;
         }
         catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException) { return pristine; }
+    }
+
+    // Full names (AsmResolver '/' nested separator) defined by more than one assembly, mapped to their home
+    // assembly: mscorlib first, then other BCL assemblies, then by name. Internal BCL types compiled into
+    // several assemblies (System.Number, RSAManaged) are publicized only in their home copy (see
+    // ReferencePublicizer's skip set) so consumers referencing both assemblies see no CS0433 ambiguity.
+    private static readonly ConditionalWeakTable<MetadataModel, Dictionary<string, string>> DuplicateTypeHomes = new();
+
+    private static HashSet<string> SkipPublicizingFor(MetadataModel model, string assemblyName)
+    {
+        var homes = DuplicateTypeHomes.GetValue(model, static m =>
+        {
+            var byFullName = new Dictionary<string, List<AssemblyModel>>(StringComparer.Ordinal);
+            foreach (var asm in m.Assemblies)
+            {
+                foreach (var type in AllTypes(asm))
+                {
+                    var key = type.FullName.Replace('+', '/');
+                    if (!byFullName.TryGetValue(key, out var list)) byFullName[key] = list = [];
+                    if (!list.Contains(asm)) list.Add(asm);
+                }
+            }
+            var result = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (fullName, assemblies) in byFullName)
+            {
+                if (assemblies.Count < 2) continue;
+                result[fullName] = assemblies
+                    .OrderBy(a => a.Name.Equals("mscorlib", StringComparison.OrdinalIgnoreCase) ? 0
+                        : BclReferenceProvider.IsBclAssembly(a.Name) ? 1 : 2)
+                    .ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
+                    .First().Name;
+            }
+            return result;
+        });
+        var skip = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (fullName, home) in homes)
+            if (!home.Equals(assemblyName, StringComparison.OrdinalIgnoreCase)) skip.Add(fullName);
+        return skip;
+    }
+
+    private static IEnumerable<TypeModel> AllTypes(AssemblyModel asm)
+    {
+        foreach (var type in asm.Namespaces.SelectMany(n => n.Types))
+        {
+            yield return type;
+            foreach (var nested in NestedTypes(type)) yield return nested;
+        }
+    }
+
+    private static IEnumerable<TypeModel> NestedTypes(TypeModel type)
+    {
+        foreach (var nested in type.NestedTypes)
+        {
+            yield return nested;
+            foreach (var deeper in NestedTypes(nested)) yield return deeper;
+        }
     }
 
     private static void WriteAtomic(string target, string referencesDir, byte[] content)

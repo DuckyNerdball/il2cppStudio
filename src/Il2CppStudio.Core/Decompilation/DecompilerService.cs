@@ -93,6 +93,14 @@ public sealed class DecompilerService : IDisposable
         var tAnn = ExportProfiler.Start();
         if (annotate && Annotations is { } a && Mapper() is { } mapper) new AstAnnotator(a, mapper).Annotate(tree);
         ExportProfiler.RecordFinishAnnotate(tAnn);
+        if (annotate)
+        {
+            // Qualify ambiguous type names and unwrap ref arguments while the decompiler's resolution
+            // annotations are still on the original nodes; later passes rebuild nodes and drop them.
+            // Both passes are idempotent and run again in the hygiene stage below.
+            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model);
+            Transforms.CompileFixups.UnwrapRefArgumentsToValueParameters(tree, compilation);
+        }
 
         // Diagnostic switch: IL2CPPSTUDIO_NO_AST_TRANSFORMS=1 prints the raw ILSpy tree (no coroutine / else-if rewrites).
         var skipAstTransforms = noAstTransforms ?? (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_AST_TRANSFORMS") == "1");
@@ -155,12 +163,14 @@ public sealed class DecompilerService : IDisposable
             tSub = ExportProfiler.Start();
             Transforms.IndirectInterfaceCallRecovery.Apply(tree);
             Transforms.CallBindingRepair.Apply(tree);
-            Transforms.CompileFixups.Apply(tree, in flags, IsVisibleInReference);
+            Transforms.CompileFixups.Apply(tree, in flags, IsVisibleInReference, compilation);
             // A `value:` label can only come from a property setter the lifter resolved the call through (CS1739).
             Transforms.CompileFixups.DropUnmatchedArgumentLabels(tree);
             Transforms.SharedGenericRecovery.Apply(tree);
             Transforms.LocalTypeNarrowing.Apply(tree);
             Transforms.NestedTypeQualification.Apply(tree);
+            Transforms.KeywordNestedTypeQualification.Apply(tree);
+            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model);
             Transforms.StructLambdaThisCopier.Apply(tree);
             Transforms.NullGuardCleaner.CleanNullComparisonCasts(tree);
             ExportProfiler.RecordHygFixups(tSub);
@@ -348,7 +358,8 @@ public sealed class DecompilerService : IDisposable
         var file = GetStubFile(image);
         ct.ThrowIfCancellationRequested();
         var provider = new TemplateProvider(this, image, GetOrCreateTypeSystem(image, file, isPristine: false), ct);
-        return Guard(() => Header(image, false) + Finish(NewDecompiler(image, file, isPristine: false, ct).DecompileType(new FullTypeName(TopLevelOf(type).FullName)), image, annotate: true, templateProvider: provider, declaringTypeFullName: type.FullName), type.FullName);
+        var dc = NewDecompiler(image, file, isPristine: false, ct);
+        return Guard(() => Header(image, false) + Finish(dc.DecompileType(new FullTypeName(TopLevelOf(type).FullName)), image, annotate: true, templateProvider: provider, declaringTypeFullName: type.FullName, compilation: dc.TypeSystem), type.FullName);
     }
 
     public string DecompileMethod(TypeModel type, MethodModel method, CancellationToken ct = default)
@@ -369,7 +380,8 @@ public sealed class DecompilerService : IDisposable
         {
             var handle = FindMethod(file, type, method);
             if (handle.IsNil) return $"// Method {type.FullName}::{method.Name} not found in {(isPristine ? "BCL reference" : "stub")} module.";
-            return Header(image, isPristine) + Finish(NewDecompiler(image, file, isPristine, ct).Decompile(handle), image, annotate: !isPristine, templateProvider: provider, declaringTypeFullName: type.FullName);
+            var dc = NewDecompiler(image, file, isPristine, ct);
+            return Header(image, isPristine) + Finish(dc.Decompile(handle), image, annotate: !isPristine, templateProvider: provider, declaringTypeFullName: type.FullName, compilation: dc.TypeSystem);
         }, $"{type.FullName}::{method.Name}");
     }
 
@@ -384,8 +396,9 @@ public sealed class DecompilerService : IDisposable
         var file = GetStubFile(image);
         ct.ThrowIfCancellationRequested();
         var provider = new TemplateProvider(this, image, GetOrCreateTypeSystem(image, file, isPristine: false), ct);
-        return Guard(() => Header(image, false) + Finish(NewDecompiler(image, file, isPristine: false, ct).DecompileType(new FullTypeName(TopLevelOf(type).FullName)), image,
-            annotate: true, select: t => MemberExtractor.Extract(t, type.Name, method.Name, method.ParameterNames), templateProvider: provider, declaringTypeFullName: type.FullName), $"{type.FullName}::{method.Name}");
+        var dc = NewDecompiler(image, file, isPristine: false, ct);
+        return Guard(() => Header(image, false) + Finish(dc.DecompileType(new FullTypeName(TopLevelOf(type).FullName)), image,
+            annotate: true, select: t => MemberExtractor.Extract(t, type.Name, method.Name, method.ParameterNames), templateProvider: provider, declaringTypeFullName: type.FullName, compilation: dc.TypeSystem), $"{type.FullName}::{method.Name}");
     }
 
     public string DisassembleType(TypeModel type, CancellationToken ct = default)

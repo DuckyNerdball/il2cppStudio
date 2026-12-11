@@ -57,6 +57,13 @@ internal static class ReinterpretFixups
     /// </summary>
     private static void FixRefLikeReinterprets(SyntaxTree tree)
     {
+        var usedNames = new HashSet<string>(StringComparer.Ordinal);
+        AstWalk.ForEachNode(tree, n =>
+        {
+            if (n is IdentifierExpression id) usedNames.Add(id.Identifier);
+            else if (n is VariableInitializer vi) usedNames.Add(vi.Name);
+        });
+        var seq = 0;
         foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
         {
             if (inv.Parent is null) continue;
@@ -65,12 +72,23 @@ internal static class ReinterpretFixups
             // no C# expression can name; every site uses it as a temporary receiver, so the target type's default
             // value keeps that member access well-formed.
             if (inv.Target is MemberReferenceExpression { MemberName: "As", TypeArguments.Count: > 0 } unsafeAs
-                && inv.Parent is MemberReferenceExpression or InvocationExpression
                 && unsafeAs.TypeArguments.Any(IsByRefLikeArgument))
             {
                 var view = unsafeAs.TypeArguments.Count >= 2 ? unsafeAs.TypeArguments.ElementAt(1) : unsafeAs.TypeArguments.ElementAt(0);
-                inv.ReplaceWith(new DefaultValueExpression(view.Clone()));
-                continue;
+                if (inv.Parent is MemberReferenceExpression or InvocationExpression or VariableInitializer
+                    or AssignmentExpression or ParenthesizedExpression or CastExpression)
+                {
+                    inv.ReplaceWith(new DefaultValueExpression(view.Clone()));
+                    continue;
+                }
+                // Passed by ref (ParseTag(ref As<…>(ref input), …)): a default cannot be a ref argument, so
+                // materialize the view in a temp local before the enclosing statement and pass that instead.
+                if (inv.Parent is DirectionExpression dir
+                    && HoistDefaultTemp(inv, view, usedNames, ref seq) is { } temp)
+                {
+                    dir.Expression = temp;
+                    continue;
+                }
             }
             if (inv.Target is not MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } mr) continue;
             var arg = mr.TypeArguments.ElementAt(0);
@@ -86,6 +104,25 @@ internal static class ReinterpretFixups
             }
             inv.ReplaceWith(new DefaultValueExpression(arg.Clone()));
         }
+    }
+
+    private static IdentifierExpression? HoistDefaultTemp(InvocationExpression inv, AstType view,
+        HashSet<string> usedNames, ref int seq)
+    {
+        var statement = inv.GetParent<Statement>();
+        while (statement is not null && statement.Parent is not (BlockStatement or SwitchSection))
+            statement = statement.Parent as Statement;
+        if (statement is null) return null;
+        string name;
+        do { name = "__ref" + ++seq; } while (!usedNames.Add(name));
+        var decl = new VariableDeclarationStatement(view.Clone(), name, new DefaultValueExpression(view.Clone()));
+        if (statement.Parent is BlockStatement block)
+            block.InsertChildBefore(statement, decl, BlockStatement.StatementRole);
+        else if (statement.Parent is SwitchSection section)
+            section.Statements.InsertBefore(statement, decl);
+        else
+            return null;
+        return new IdentifierExpression(name);
     }
 
     /// <summary>
