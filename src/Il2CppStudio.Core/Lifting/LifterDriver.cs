@@ -274,6 +274,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 return arity == 0 ? [Register.RCX, Register.RDX, Register.R8] : [Register.RCX, Register.RDX, Register.R8, Register.R9];
             switch (helpers.KindOf(target))
             {
+                case Runtime.RuntimeHelperKind.Win64StackProbe:
+                    return [Register.RAX];
                 case Runtime.RuntimeHelperKind.MetadataInit or Runtime.RuntimeHelperKind.ClassInit or Runtime.RuntimeHelperKind.ObjectNew
                     or Runtime.RuntimeHelperKind.Raise or Runtime.RuntimeHelperKind.ThrowHelper or Runtime.RuntimeHelperKind.ExceptionFactory
                     or Runtime.RuntimeHelperKind.ScopeCleanup:

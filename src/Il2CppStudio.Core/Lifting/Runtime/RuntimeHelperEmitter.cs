@@ -27,6 +27,8 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         Handled++;
         switch (kind)
         {
+            case RuntimeHelperKind.Win64StackProbe:
+                return HelperOutcome.Handled;
             case RuntimeHelperKind.WriteBarrier or RuntimeHelperKind.MetadataInit or RuntimeHelperKind.ClassInit
                  or RuntimeHelperKind.ScopeCleanup or RuntimeHelperKind.ArrayStoreCheck:
                 regs.ClobberVolatiles(CallEmitter.Volatile);

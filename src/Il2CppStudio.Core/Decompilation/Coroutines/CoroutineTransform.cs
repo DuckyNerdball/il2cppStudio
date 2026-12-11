@@ -40,7 +40,11 @@ public static class CoroutineTransform
             var parameters = factory.Parameters.Select(p => p.Name).ToHashSet();
             AvoidHoistedLocalCollisions(newBody, info, parameters);
             LocalCleanup.Run(newBody);
-            if (!YieldRewriter.Rewrite(newBody, info, labels, parameters)) { report?.Invoke(type.Name, "yield transitions not recognized"); continue; }
+            if (!YieldRewriter.Rewrite(newBody, info, labels, parameters, out var failure))
+            {
+                report?.Invoke(type.Name, failure!);
+                continue;
+            }
             if (type.GetSymbol() is { } machineType && newBody.Descendants.OfType<ThisReferenceExpression>()
                 .Any(self => Equals(self.Annotation<ResolveResult>()?.Type.GetDefinition(), machineType)))
             {
@@ -65,18 +69,20 @@ public static class CoroutineTransform
                 continue;
             }
 
-            var comment = new Comment($" Il2CppStudio: coroutine reconstructed from {type.Name}.MoveNext (state machine class hidden).");
             factory.Body = newBody;
-            if (newBody.Statements.FirstOrDefault() is { } first) newBody.InsertChildBefore(first, comment, Roles.Comment);
-            else newBody.AddChild(comment, Roles.Comment);
             ThisQualifier.Simplify(factory);
             foreach (var m in outer.Members.OfType<MethodDeclaration>().Where(m => m != factory && !m.Body.IsNull))
                 TempInliner.Run(m.Body);
             FactoryCallSites.Collapse(outer, type.Name, factory);
-            if (StillReferenced(tree, type)
-                || (referencedElsewhere is not null && referencedElsewhere.Contains($"{outer.Name}/{type.Name}")))
+            var keepMachine = StillReferenced(tree, type)
+                || (referencedElsewhere is not null && referencedElsewhere.Contains($"{outer.Name}/{type.Name}"));
+            if (keepMachine)
                 report?.Invoke(type.Name, "body reconstructed, but a call site still constructs the state machine directly - class kept so the code compiles");
             else RemoveWithComments(type);
+            var disposition = keepMachine ? "retained" : "hidden";
+            var comment = new Comment($" Il2CppStudio: coroutine reconstructed from {type.Name}.MoveNext (state machine class {disposition}).");
+            if (newBody.Statements.FirstOrDefault() is { } first) newBody.InsertChildBefore(first, comment, Roles.Comment);
+            else newBody.AddChild(comment, Roles.Comment);
             rebuilt++;
         }
         return rebuilt;
@@ -109,8 +115,13 @@ public static class CoroutineTransform
     /// </summary>
     private static MethodDeclaration? SelectFactory(TypeDeclaration outer, StateMachineInfo info, TypeDeclaration machine)
     {
+        // Explicit interface implementations name the machine after the full interface method
+        // (dashes) while the factory's name is the dotted short form: compare trailing
+        // segments, scoring disambiguates overloads.
+        static string LastSegment(string s) => s.Split('.', ':', '-').LastOrDefault(x => x.Length > 0) ?? s;
+        var shortName = LastSegment(info.MethodName);
         var candidates = outer.Members.OfType<MethodDeclaration>()
-            .Where(m => m.Name == info.MethodName && !m.Body.IsNull
+            .Where(m => (m.Name == info.MethodName || LastSegment(m.Name) == shortName) && !m.Body.IsNull
                         && m.Body.Descendants.OfType<ObjectCreateExpression>().Any(o => o.Type.ToString().Contains(machine.Name)))
             .ToList();
         if (candidates.Count <= 1) return candidates.FirstOrDefault();

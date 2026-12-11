@@ -60,6 +60,10 @@ public enum RuntimeHelperKind
     ArrayStoreCheck,
     /// <summary>Atomic reference compare-and-exchange followed by the IL2CPP GC write barrier.</summary>
     ReferenceCompareExchange,
+    /// <summary>Interface slot lookup returning the slot's MethodInfo*, as used to construct closed delegates.</summary>
+    InterfaceMethodInfo,
+    /// <summary>A Win64 stack probe that takes its size in RAX, preserves registers and returns with the original RSP.</summary>
+    Win64StackProbe,
 }
 
 /// <summary>Classification of one helper address with the evidence used (logged for verification).</summary>

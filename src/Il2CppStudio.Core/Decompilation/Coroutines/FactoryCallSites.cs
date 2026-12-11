@@ -1,4 +1,6 @@
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Semantics;
 
 namespace Il2CppStudio.Core.Decompilation.Coroutines;
 
@@ -22,21 +24,58 @@ public static class FactoryCallSites
             var args = new Dictionary<string, Expression>();
             var setup = new List<Statement>();
             var siblings = block.Statements.ToList();
-            var index = siblings.IndexOf(decl) + 1;
+            var declIndex = siblings.IndexOf(decl);
+            var index = declIndex + 1;
             Statement? Next() => index < siblings.Count ? siblings[index++] : null;
+            Expression? receiver = null;
             var cursor = Next();
             while (cursor is ExpressionStatement { Expression: AssignmentExpression { Left: MemberReferenceExpression { Target: IdentifierExpression id } m } a }
                    && id.Identifier == v.Name)
             {
                 var param = m.MemberName.StartsWith("<>3__", StringComparison.Ordinal) ? m.MemberName[5..] : m.MemberName;
                 if (m.MemberName is StateMachineInfo.StateField) { }
-                else if (m.MemberName is StateMachineInfo.ThisField && a.Right is ThisReferenceExpression) { }
+                else if (m.MemberName is StateMachineInfo.ThisField && a.Right is ThisReferenceExpression) { receiver = a.Right; }
+                else if (m.MemberName is StateMachineInfo.ThisField) break;
                 else if (parameters.Contains(param)) args[param] = a.Right;
                 else break;
                 setup.Add(cursor);
                 cursor = Next();
             }
             if (!parameters.All(args.ContainsKey)) continue;
+
+            var factoryIsStatic = factory.Modifiers.HasFlag(Modifiers.Static);
+            if (receiver is null && !factoryIsStatic)
+            {
+                // The compiler elides the <>4__this store when MoveNext never reads it; the receiver
+                // value is then a dead local of the factory's type computed just before the allocation.
+                var candidates = siblings.Take(declIndex).OfType<VariableDeclarationStatement>()
+                    .Where(d => d.Variables.Count == 1
+                        && (d.Type.ToString() == outer.Name || d.Type.ToString().EndsWith("." + outer.Name, StringComparison.Ordinal))
+                        && !block.Descendants.OfType<IdentifierExpression>().Any(i => i.Identifier == d.Variables.First().Name))
+                    .ToList();
+                if (candidates.Count == 1)
+                {
+                    receiver = new IdentifierExpression(candidates[0].Variables.First().Name);
+                }
+                else
+                {
+                    // The load may survive only as a discard assignment (`_ = Singleton<X>.Instance;`)
+                    // whose value the elided <>4__this store would have carried.
+                    var outerDef = outer.GetSymbol() as ICSharpCode.Decompiler.TypeSystem.ITypeDefinition;
+                    var discards = siblings.Take(declIndex).OfType<ExpressionStatement>()
+                        .Where(s => s.Expression is AssignmentExpression { Left: IdentifierExpression { Identifier: "_" }, Right: var rhs }
+                            && outerDef is not null
+                            && rhs.Annotation<ResolveResult>()?.Type?.GetDefinition()?.Equals(outerDef) == true)
+                        .ToList();
+                    if (discards.Count == 1 && discards[0].Expression is AssignmentExpression { Right: var discardRhs })
+                    {
+                        receiver = discardRhs;
+                        discards[0].Remove();
+                    }
+                    else if (decl.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Modifiers.HasFlag(Modifiers.Static) == true)
+                        continue;
+                }
+            }
 
             var uses = block.Descendants.OfType<IdentifierExpression>().Where(i => i.Identifier == v.Name && !setup.Any(s => i.Ancestors.Contains(s))).ToList();
             if (uses.Count == 0 && cursor is ExpressionStatement { Expression: InvocationExpression { Arguments.Count: 1 } inv }
@@ -45,7 +84,10 @@ public static class FactoryCallSites
                 uses.Add(orphan);
             if (uses.Count != 1) continue;
 
-            var call = new InvocationExpression(new IdentifierExpression(factory.Name), parameters.Select(p => args[p].Clone()));
+            Expression target = receiver is null or ThisReferenceExpression
+                ? new IdentifierExpression(factory.Name)
+                : new MemberReferenceExpression(receiver.Clone(), factory.Name);
+            var call = new InvocationExpression(target, parameters.Select(p => args[p].Clone()));
             uses[0].ReplaceWith(call);
             foreach (var s in setup) s.Remove();
             decl.Remove();

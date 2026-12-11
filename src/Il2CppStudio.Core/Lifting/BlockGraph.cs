@@ -104,11 +104,17 @@ public sealed class BlockGraph
             if (flag == 0) continue;
             if (c.Op1Kind == OpKind.Register && c.Op1Register.IsGPR8())
             {
-                if (TryElideRegisterMetadataGuard(reg, i, flag))
+                if (TryElideMetadataGuardToBranchTarget(reg, i, flag))
                     ElidedGuards++;
                 continue;
             }
             if (c.Op1Kind != OpKind.Immediate8 || c.Immediate8 != 0) continue;
+            // A large method can initialize more metadata cells than fit in the legacy look-ahead window.
+            if (ArgumentLocations.Abi == NativeAbi.Win64 && TryElideMetadataGuardToBranchTarget(reg, i, flag))
+            {
+                ElidedGuards++;
+                continue;
+            }
             for (var j = i + 1; j < Math.Min(Instructions.Count, i + 64); j++)
             {
                 var s = Instructions[j];
@@ -133,7 +139,7 @@ public sealed class BlockGraph
         }
     }
 
-    private bool TryElideRegisterMetadataGuard(Il2CppRegistration reg, int start, ulong flag)
+    private bool TryElideMetadataGuardToBranchTarget(Il2CppRegistration reg, int start, ulong flag)
     {
         var branch = Instructions[start + 1];
         if (branch.Mnemonic != Mnemonic.Jne || !_indexOfVa.TryGetValue(branch.NearBranchTarget, out var end)
@@ -653,7 +659,12 @@ public sealed class BlockGraph
             if (!zeroIdiom && u.Access is OpAccess.Read or OpAccess.ReadWrite or OpAccess.CondRead or OpAccess.ReadCondWrite) reads.Add(r);
             if (u.Access is OpAccess.Write or OpAccess.ReadWrite) writes.Add(r);
         }
-        if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || IsTailCall(i, ins)) { reads.AddRange(_callReads(ins)); writes.AddRange(CallClobbers); }
+        if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || IsTailCall(i, ins))
+        {
+            reads.AddRange(_callReads(ins));
+            if (CallKind(ins) != Runtime.RuntimeHelperKind.Win64StackProbe)
+                writes.AddRange(CallClobbers);
+        }
         if (ins.FlowControl == FlowControl.Return) reads.AddRange(_returnRegs);
         if (ins.FlowControl == FlowControl.IndirectBranch && JumpTables.TryGetValue(i, out var jt))
         {
@@ -733,8 +744,9 @@ public sealed class BlockGraph
                 {
                     foreach (var r in _callReads(ins))
                         if (!b.Def.Contains(r)) b.Use.Add(r);
-                    foreach (var r in CallClobbers)
-                        b.Def.Add(r);
+                    if (CallKind(ins) != Runtime.RuntimeHelperKind.Win64StackProbe)
+                        foreach (var r in CallClobbers)
+                            b.Def.Add(r);
                 }
                 if (ins.FlowControl == FlowControl.Return)
                     foreach (var rr in _returnRegs)

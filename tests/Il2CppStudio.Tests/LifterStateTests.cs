@@ -138,6 +138,57 @@ public sealed class LifterStateTests
         Assert.Null(regs.GetSlot(0x8));
     }
 
+    [Fact]
+    public void ReferenceSlotValues_AreUnifiedByPhiAtJoin()
+    {
+        // A reference slot assigned on one predecessor (allocation) and null on the other must
+        // survive the join as a phi local instead of being dropped to a default read.
+        var (regs, listLocal, join) = PhiScenario();
+
+        var phi = Assert.IsType<LocalExpr>(regs.GetSlot(24));
+
+        Assert.NotSame(listLocal, phi.Local);
+        Assert.True(SignatureComparer.Default.Equals(phi.Local.VariableType, listLocal.VariableType));
+    }
+
+    [Fact]
+    public void ReferenceSlotValues_StayDroppedInIteratorBodies()
+    {
+        // Same join inside an iterator MoveNext: the carve-out keeps the lifted shape untouched.
+        var (regs, _, _) = PhiScenario(keepHomeSlots: false);
+
+        Assert.Null(regs.GetSlot(24));
+    }
+
+    private static (RegisterTracker Regs, CilLocalVariable ListLocal, NativeBlock Join) PhiScenario(bool keepHomeSlots = true)
+    {
+        var module = new ModuleDefinition("Phi", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var listRef = new TypeReference(module, corlib.CorLibScope, "System.Collections.Generic", "List`1");
+        var listType = new GenericInstanceTypeSignature(listRef, false, new TypeSignature[] { corlib.Int32 });
+        var regs = new RegisterTracker(new CilMethodBody(), corlib) { KeepHomeSlotsEnabled = keepHomeSlots };
+        var listLocal = regs.NewLocal(listType);
+
+        var predA = NewBlock();
+        var predB = NewBlock();
+        var join = NewBlock();
+        predA.Successors.Add(join);
+        predB.Successors.Add(join);
+        join.Predecessors.Add(predA);
+        join.Predecessors.Add(predB);
+
+        regs.SetSlot(24, new LocalExpr(listLocal));
+        var (ctxA, _) = NewEmitContext(out _);
+        regs.SpillLiveOut(ctxA, predA);
+
+        regs.SetSlot(24, new ConstExpr(0, ValueKind.I4));
+        var (ctxB, _) = NewEmitContext(out _);
+        regs.SpillLiveOut(ctxB, predB);
+
+        regs.EnterBlock(join, isEntry: false);
+        return (regs, listLocal, join);
+    }
+
     /// <summary>An emit context over a bare module; only the methods the conversion paths name are fabricated.</summary>
     private static (EmitContext Ctx, CilInstructionCollection Il) NewEmitContext(out ModuleDefinition module)
     {
