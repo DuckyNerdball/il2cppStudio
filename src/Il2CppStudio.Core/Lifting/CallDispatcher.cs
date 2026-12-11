@@ -36,6 +36,63 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     /// <summary>Metadata index of the calling method currently being lifted, or -1.</summary>
     public int CurrentMethodIndex { get; init; } = -1;
 
+    /// <summary>Fuses a MethodInfo lookup consumed immediately by a delegate constructor in the same block.</summary>
+    internal int TryEmitInterfaceDelegate(EmitContext ctx, BlockGraph graph, NativeBlock block, int index)
+    {
+        var call = graph.Instructions[index];
+        if (helperMap is null || ArgumentLocations.Abi != NativeAbi.Win64
+            || call.Op0Kind != OpKind.NearBranch64
+            || helperMap.KindOf(call.NearBranchTarget) != Runtime.RuntimeHelperKind.InterfaceMethodInfo
+            || index + 5 >= block.End)
+            return -1;
+
+        var ctorIndex = index + 5;
+        var clearMethodInfo = graph.Instructions[index + 1];
+        var method = graph.Instructions[index + 2];
+        var target = graph.Instructions[index + 3];
+        var allocation = graph.Instructions[index + 4];
+        var ctorCall = graph.Instructions[ctorIndex];
+        if (clearMethodInfo is not { Mnemonic: Mnemonic.Xor, Op0Kind: OpKind.Register, Op0Register: Register.R9D,
+                Op1Kind: OpKind.Register, Op1Register: Register.R9D }
+            || !MovesInto(method, Register.R8) || method.Op1Register != Register.RAX
+            || !MovesInto(target, Register.RDX) || !IsNonvolatile(target.Op1Register)
+            || !MovesInto(allocation, Register.RCX) || !IsNonvolatile(allocation.Op1Register)
+            || ctorCall is not { FlowControl: FlowControl.Call, Op0Kind: OpKind.NearBranch64 }
+            || Enumerable.Range(index + 1, 5).Any(graph.Elided.Contains))
+            return -1;
+
+        var receiver = regs.Get(Register.RCX);
+        if (receiver is not (ArgExpr or LocalExpr) || receiver.Type is not { } receiverType
+            || !RegisterTracker.AreStructurallyEqual(receiver, regs.Get(target.Op1Register))
+            || regs.Get(allocation.Op1Register) is not NewObjExpr { IsMaterialized: false } pending
+            || regs.Get(Register.RDX) is not ConstExpr { Value: >= 0 and <= ushort.MaxValue and var slot }
+            || regs.Get(Register.R8) is not MarkerExpr { Marker: MarkerKind.TypeInfo, Index: var iface }
+            || emitter.Mem.TypeDefOf(receiverType) != iface || (uint)iface >= (uint)sym.Metadata.TypeDefinitions.Length)
+            return -1;
+
+        var ifaceDef = sym.Metadata.TypeDefinitions[iface];
+        if ((ifaceDef.Flags & (uint)System.Reflection.TypeAttributes.Interface) == 0
+            || ifaceDef.GenericContainerIndex >= 0
+            || VTableResolver.Resolve(sym.Metadata, iface, (int)slot, sym.Registration, sym.Names) is not
+                { MethodIndex: var methodIndex and >= 0, SpecIndex: < 0 }
+            || sym.Metadata.Methods[methodIndex].DeclaringType != iface)
+            return -1;
+
+        var constructors = sym.Map.CandidatesAt(ResolveThunkChain(ctorCall.NearBranchTarget));
+        if (!constructors.Any(c => CallEmitter.IsDelegateConstructor(emitter.Stubs.GetMethodDef(c.MethodIndex)))
+            || !emitter.EmitInterfaceDelegate(ctx, pending, receiver, methodIndex))
+            return -1;
+        Elided++;
+        return ctorIndex;
+
+        static bool MovesInto(in Instruction ins, Register destination) =>
+            ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+            && ins.Op0Register == destination;
+
+        static bool IsNonvolatile(Register register) =>
+            register is Register.RBX or Register.RBP or Register.RSI or Register.RDI or >= Register.R12 and <= Register.R15;
+    }
+
     /// <summary>Emits the call. Returns true when the call never returns (throw), terminating the block.</summary>
     public bool Handle(EmitContext ctx, in Instruction ins, Func<Register, long, Expr?> memoryBase, bool resultNullTested = false,
         bool? returnValueUsed = null, ValueKind? expectedReturnKind = null, ValueKind? tailFloatKind = null)
@@ -80,6 +137,23 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                                          || InConstructor && recv is ArgExpr { Parameter.Index: -1 },
                     receiverType: emitter.ReceiverType(), stubs: emitter.Stubs, module: emitter.Module,
                     context: icfCtx);
+                if (ArgumentLocations.Abi == NativeAbi.Win64 && candidates.Count > 1
+                    && regs.Get(Register.RCX) is StackAddrPlaceholder buffer && regs.Get(Register.RDX) is ConstExpr { Value: 0 }
+                    && MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+                        s.MethodIndex, s.MethodSpecIndex) is { IsStatic: false, DeclaringIsValueType: false, HasReturnBuffer: true } folded)
+                {
+                    if (helperMap is not null && FoldedStructGetter.Resolve(sym, helperMap, emitter, target) is { Type: { } fieldType } field
+                        && SignatureComparer.Default.Equals(fieldType, folded.ReturnType))
+                    {
+                        field.Emit(ctx);
+                        regs.ClobberVolatiles(CallEmitter.Volatile);
+                        emitter.StoreBufferedResult(ctx, fieldType, buffer);
+                        return false;
+                    }
+                    // This address aliases several members and the proposed instance argument is zero.
+                    // Keep the call opaque when the static field proof fails.
+                    return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind);
+                }
                 if (emitter.Emit(ctx, s.MethodIndex, s.MethodSpecIndex, null)) return false;
             }
             return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind);
@@ -319,6 +393,7 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             regs.Set(Register.RAX, a0Keep);
             return false;
         }
+        if (TryEmitLabeledRgctxCall(ctx)) return false;
         name ??= $"sub_{target - sym.Registration.Reader.ImageBase:X}";
         Report(DiagnosticCodes.UnresolvedCall, $"Call to {name} (no metadata method; runtime helper or inlined-function thunk).", ip);
         EmitNative(ctx, name, tailFloatKind);
@@ -367,6 +442,131 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             _ => false,
         };
         return matchesArgument && emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, value);
+    }
+
+    /// <summary>
+    /// Emits a metadata-labeled generic thunk call (the shared-generic dispatch helpers whose
+    /// MethodInfo argument identifies the instantiation) as the real method call. The marker must sit
+    /// exactly after receiver and parameters, so the remaining register arguments line up with the
+    /// resolved shape; anything else keeps the opaque native call.
+    /// </summary>
+    private bool TryEmitLabeledRgctxCall(EmitContext ctx)
+    {
+        if (ArgumentLocations.Abi != NativeAbi.Win64) return false;
+        Registration.MetadataUsage usage = default;
+        var markerPos = -1;
+        for (var i = 0; i < 4; i++)
+        {
+            if (ArgumentLocations.TryReadHelperArg(regs, i, out var arg)
+                && arg is MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { } found }
+                && found.Kind is Registration.MetadataUsageKind.MethodDef or Registration.MetadataUsageKind.MethodRef)
+            {
+                usage = found;
+                markerPos = i;
+                break;
+            }
+        }
+        if (markerPos < 0) return false;
+        int methodIndex, specIndex;
+        if (usage.Kind == Registration.MetadataUsageKind.MethodDef)
+        {
+            methodIndex = usage.Index;
+            specIndex = -1;
+        }
+        else
+        {
+            specIndex = usage.Index;
+            if ((uint)specIndex >= (uint)sym.Registration.MethodSpecs.Count) return false;
+            methodIndex = sym.Registration.MethodSpecs[specIndex].MethodDefinitionIndex;
+        }
+        if ((uint)methodIndex >= (uint)sym.Metadata.Methods.Length) return false;
+        if (specIndex < 0 && sym.Metadata.Methods[methodIndex].GenericContainerIndex >= 0) return false;
+        var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
+            methodIndex, specIndex);
+        if (shape.HasReturnBuffer) return false;
+        // An open instantiation (type argument is an enclosing generic parameter) cannot be bound
+        // by inference at the emitted call site; keep the opaque native call there.
+        if (ContainsGenericParameter(shape.ReturnType) || shape.Parameters.Any(ContainsGenericParameter)) return false;
+        if (markerPos != (shape.IsStatic ? 0 : 1) + shape.Parameters.Count) return false;
+        if (shape.Parameters.Any(p => Expr.KindOf(p) is ValueKind.R4 or ValueKind.R8)) return false;
+        Expr? receiver = null;
+        if (!shape.IsStatic)
+        {
+            if (!ArgumentLocations.TryReadHelperArg(regs, 0, out var recvArg)) return false;
+            receiver = DeriveLabeledReceiver(recvArg);
+            if (receiver is null) return false;
+            var recvType = receiver is AddressExpr { Target: var recvTarget } ? recvTarget.Type : receiver.Type;
+            if (recvType is ByReferenceTypeSignature recvByRef) recvType = recvByRef.BaseType;
+            if (emitter.Mem.TypeDefOf(recvType) != sym.Metadata.Methods[methodIndex].DeclaringType)
+                return false;
+        }
+        if (!emitter.Emit(ctx, methodIndex, specIndex, receiver)) return false;
+        Elided++;
+        return true;
+    }
+
+    private static bool ContainsGenericParameter(TypeSignature? type) => type switch
+    {
+        GenericParameterSignature => true,
+        GenericInstanceTypeSignature generic => generic.TypeArguments.Any(ContainsGenericParameter),
+        SzArrayTypeSignature array => ContainsGenericParameter(array.BaseType),
+        ByReferenceTypeSignature byRef => ContainsGenericParameter(byRef.BaseType),
+        PointerTypeSignature pointer => ContainsGenericParameter(pointer.BaseType),
+        _ => false,
+    };
+
+    /// <summary>The managed receiver behind a thunk's first argument: the value itself, or the field at
+    /// <c>base + offset</c> when the thunk received the field's address (<c>this + 8</c> for a builder field).</summary>
+    private Expr? DeriveLabeledReceiver(Expr arg)
+    {
+        while (arg is ConvExpr conv) arg = conv.Operand;
+        switch (arg)
+        {
+            case FieldExpr field:
+                return new AddressExpr(field);
+            case AddressExpr { Target: FieldExpr }:
+                return arg;
+            case AddressExpr { Target: LocalExpr local }:
+                return local;
+            case AddressExpr { Target: ArgExpr thisArg }:
+                return thisArg;
+            case ArgExpr or LocalExpr:
+                return arg;
+            case BinaryExpr bin when bin.Op == CilOpCodes.Add:
+            {
+                Expr? baseExpr = null;
+                long offset = 0;
+                if (bin.Right is ConstExpr { Value: var rightConst } && bin.Left is not ConstExpr)
+                {
+                    baseExpr = bin.Left;
+                    offset = rightConst;
+                }
+                else if (bin.Left is ConstExpr { Value: var leftConst } && bin.Right is not ConstExpr)
+                {
+                    baseExpr = bin.Right;
+                    offset = leftConst;
+                }
+                if (baseExpr is null || offset < 0) return null;
+                while (baseExpr is ConvExpr convBase) baseExpr = convBase.Operand;
+                if (baseExpr is AddressExpr { Target: var addrTarget }) baseExpr = addrTarget;
+                if (emitter.Mem.ResolveFieldAddress(baseExpr, offset) is AddressExpr fieldAddress)
+                    return fieldAddress;
+                if (baseExpr.Type is null) return null;
+                var ownerType = baseExpr.Type is ByReferenceTypeSignature byRef ? byRef.BaseType : baseExpr.Type;
+                var td = emitter.Mem.TypeDefOf(ownerType);
+                if (td < 0) return null;
+                foreach (var f in emitter.Mem.FieldsOf(td))
+                {
+                    if (f.IsStatic || f.Offset != offset) continue;
+                    return emitter.Mem.FieldRef(f, ownerType) is { } fr
+                        ? new AddressExpr(new FieldExpr(baseExpr, fr, emitter.Mem.FieldType(f, ownerType)))
+                        : null;
+                }
+                return null;
+            }
+            default:
+                return null;
+        }
     }
 
     /// <summary>Records the unresolved call and preserves its observed return class.</summary>

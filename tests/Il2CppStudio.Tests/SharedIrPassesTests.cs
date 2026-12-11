@@ -185,6 +185,38 @@ public sealed class SharedIrPassesTests
     }
 
     [Theory]
+    [InlineData("08", "08", true)]
+    [InlineData("00", "08", false)]
+    [InlineData("08", "00", false)]
+    public void Win64InterfaceMethodInfo_RequiresTheMetadataFieldOnBothPaths(string slowField, string fastField, bool matches)
+    {
+        var code = Convert.FromHexString(
+            "40574883EC204D8BD00FB7FA4C8BD94885C90F848600000048895C2430488B1933C9"
+            + "440FB7832E01000066413BC873274C8B8BB0000000660F1F840000000000"
+            + "0FB7D18BC24803C04D3914C1742766FFC166413BC872E9440FB7C7498BD2498BCBE801020304"
+            + "488B5C2430488B40" + slowField + "4883C4205FC3"
+            + "4803D20FB7C7410344D108489848C1E0044805380100004803C3488B5C2430488B40" + fastField
+            + "4883C4205FC3E8F0E0D0C0CC");
+
+        Assert.Equal(matches, RuntimeHelperMap.IsInterfaceMethodInfoLookup(code));
+        Assert.False(RuntimeHelperMap.IsInterfaceMethodInfoLookup(code.AsSpan(0, code.Length - 1)));
+    }
+
+    [Fact]
+    public void Win64StackProbe_RequiresTheRegisterAndStackRestore()
+    {
+        var code = Convert.FromHexString(
+            "4883EC104C8914244C895C24084D33DB4C8D5424184C2BD04D0F42D3654C8B1C2510000000"
+            + "4D3BD3F27317664181E200F04D8D9B00F0FFFF41C603004D3BD3F275EF"
+            + "4C8B14244C8B5C24084883C410F2C3");
+
+        Assert.True(RuntimeHelperMap.IsPreservingStackProbe(code));
+        Assert.False(RuntimeHelperMap.IsPreservingStackProbe(code.AsSpan(0, code.Length - 1)));
+        code[^3] = 8;
+        Assert.False(RuntimeHelperMap.IsPreservingStackProbe(code));
+    }
+
+    [Theory]
     [InlineData("F0480FB111", true)]
     [InlineData("90480FB111", false)]
     [InlineData("F0480FB112", false)]

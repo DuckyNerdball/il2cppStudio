@@ -3,6 +3,7 @@ using System.Text;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using Il2CppStudio.Core.Decompilation.Transforms;
+using Il2CppStudio.Core.Decompilation.Transforms.Casts;
 using Il2CppStudio.Core.Decompilation.Transforms.Reinterprets;
 
 namespace Il2CppStudio.Tests;
@@ -295,6 +296,213 @@ public sealed class CompilePatternTests
         Assert.Contains("Asm(", output);
         Assert.Contains(".Member", output);
         Assert.DoesNotContain("default(MyRef)", output);
+    }
+
+    [Fact]
+    public void SanitizerKeepsUnknownValuesInBranchConditions()
+    {
+        var rawValue = Invoke("Asm", new PrimitiveExpression("stack[8]"));
+        var typedValue = Invoke("Reinterpret", Invoke("Asm", new PrimitiveExpression("stack[16]")),
+            typeArgument: new SimpleType("MyRef"));
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(rawValue, BinaryOperatorType.InEquality, new PrimitiveExpression(0L)),
+            new BlockStatement()), new IfElseStatement(
+            new BinaryOperatorExpression(typedValue, BinaryOperatorType.InEquality, new NullReferenceExpression()),
+            new BlockStatement()));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Asm(\"stack[8]\") != 0L", output);
+        // Equality against null is a bit test: the reinterpretation drops, the unknown stays visible.
+        Assert.Contains("NativeIntrinsics.Asm(\"stack[16]\") != 0L", output);
+        Assert.DoesNotContain("Reinterpret<MyRef>", output);
+    }
+
+    [Fact]
+    public void SanitizerKeepsTheSourceOfASpilledComparisonOperand()
+    {
+        var local = new VariableDeclarationStatement(new PrimitiveType("long"), "slot",
+            Invoke("Asm", new PrimitiveExpression("stack[8]")));
+        var comparison = new BinaryOperatorExpression(
+            Invoke("Reinterpret", new IdentifierExpression("slot"), typeArgument: new SimpleType("MyRef")),
+            BinaryOperatorType.InEquality, new NullReferenceExpression());
+        var tree = Tree(local, new IfElseStatement(comparison, new BlockStatement()));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("long slot = NativeIntrinsics.Asm(\"stack[8]\")", output);
+        Assert.Contains("slot != 0L", output);
+        Assert.DoesNotContain("Reinterpret<MyRef>", output);
+    }
+
+    [Fact]
+    public void SanitizerDropsReinterpretForEqualityAgainstZeroKeepingInnerCasts()
+    {
+        // A 32-bit register read reaches the helper as `(long)Reinterpret<nint>((int)Asm("…"))`;
+        // dropping the reinterpretation must keep the truncating cast or the predicate changes meaning.
+        var inner = new CastExpression(new PrimitiveType("int"),
+            Invoke("Asm", new PrimitiveExpression("stack[24]")));
+        var typed = Invoke("Reinterpret", inner, typeArgument: new SimpleType("nint"));
+        var casted = new CastExpression(new PrimitiveType("long"), typed);
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(casted, BinaryOperatorType.InEquality, new PrimitiveExpression(0)),
+            new BlockStatement()));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("(int)NativeIntrinsics.Asm(\"stack[24]\") != 0L", output);
+        Assert.DoesNotContain("Reinterpret", output);
+    }
+
+    [Fact]
+    public void SanitizerKeepsReinterpretOutsideEqualityAgainstZero()
+    {
+        // Float-family reinterpretations compare numerically, not by bits (-0.0), and an order
+        // comparison against a reinterpreted read is not a bit test: both keep their spelling.
+        var floatValue = Invoke("Reinterpret", Invoke("Asm", new PrimitiveExpression("stack[8]")),
+            typeArgument: new PrimitiveType("float"));
+        var ordered = Invoke("Reinterpret", Invoke("Asm", new PrimitiveExpression("stack[16]")),
+            typeArgument: new PrimitiveType("int"));
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(floatValue, BinaryOperatorType.InEquality, new NullReferenceExpression()),
+            new BlockStatement()), new IfElseStatement(
+            new BinaryOperatorExpression(ordered, BinaryOperatorType.LessThan, new PrimitiveExpression(5)),
+            new BlockStatement()));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Reinterpret<float>(NativeIntrinsics.Asm(\"stack[8]\")) != null", output);
+        Assert.Contains("Reinterpret<int>(NativeIntrinsics.Asm(\"stack[16]\")) < 5", output);
+    }
+
+    [Fact]
+    public void SanitizerDropsNestedReinterpretsForEqualityAgainstNull()
+    {
+        // `Reinterpret<MyRef>(Reinterpret<object>(Asm("…"))) == null` is a bit test at both layers.
+        var nested = Invoke("Reinterpret", Invoke("Reinterpret", Invoke("Asm", new PrimitiveExpression("x")),
+            typeArgument: new PrimitiveType("object")), typeArgument: new SimpleType("MyRef"));
+        var kept = new BinaryOperatorExpression(
+            new MemberReferenceExpression(Invoke("Reinterpret",
+                Invoke("Reinterpret", Invoke("Asm", new PrimitiveExpression("y")),
+                    typeArgument: new PrimitiveType("object")), typeArgument: new SimpleType("MyRef")), "Member"),
+            BinaryOperatorType.InEquality, new NullReferenceExpression());
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(nested, BinaryOperatorType.Equality, new NullReferenceExpression()),
+            new BlockStatement()), new IfElseStatement(kept, new BlockStatement()));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("NativeIntrinsics.Asm(\"x\") == 0L", output);
+        Assert.Contains("Reinterpret<MyRef>(NativeIntrinsics.Reinterpret<object>(NativeIntrinsics.Asm(\"y\"))).Member != null", output);
+    }
+
+    [Fact]
+    public void SanitizerDropsCastToReferenceOverReinterpretForEqualityAgainstNull()
+    {
+        // `(Object)Reinterpret<object>(Asm("…")) == null` (castclass over a reinterpretation):
+        // both layers are bit tests against null, so the bare operand against 0L says the same thing.
+        var casted = new CastExpression(new SimpleType("MyRef"),
+            Invoke("Reinterpret", Invoke("Asm", new PrimitiveExpression("x")),
+                typeArgument: new PrimitiveType("object")));
+        var floatCasted = new CastExpression(new PrimitiveType("float"),
+            Invoke("Reinterpret", Invoke("Asm", new PrimitiveExpression("y")),
+                typeArgument: new PrimitiveType("object")));
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(casted, BinaryOperatorType.Equality, new NullReferenceExpression()),
+            new BlockStatement()), new IfElseStatement(
+            new BinaryOperatorExpression(floatCasted, BinaryOperatorType.Equality,
+                new DefaultValueExpression(new PrimitiveType("float"))), new BlockStatement()));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("NativeIntrinsics.Asm(\"x\") == 0L", output);
+        // A float cast layer compares numerically (-0.0), so its spelling stays.
+        Assert.Contains("Reinterpret<object>", output);
+        Assert.Contains("default(float)", output);
+    }
+
+    [Fact]
+    public void SanitizerKeepsEqualityWhenTheReinterpretArgumentIsAReferenceCast()
+    {
+        // `Reinterpret<MyRef>((object)Asm("…")) == null`: the replacement would be the object cast,
+        // which does not compare against 0L.
+        var typed = Invoke("Reinterpret", new CastExpression(new PrimitiveType("object"),
+            Invoke("Asm", new PrimitiveExpression("y"))), typeArgument: new SimpleType("MyRef"));
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(typed, BinaryOperatorType.Equality, new NullReferenceExpression()),
+            new BlockStatement()));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("== null", output);
+        Assert.DoesNotContain("== 0L", output);
+    }
+
+    [Fact]
+    public void RetargetOpaqueCastsKeepsIntegralCastsOfRawLongValues()
+    {
+        // `(byte)Asm("…")` is a legal conversion from the raw long denoting the same bits;
+        // only casts C# cannot prove (here: to a reference type) become reinterpretations.
+        ExpressionStatement Assign(Expression value) => new(new AssignmentExpression(
+            new IdentifierExpression("value"), AssignmentOperatorType.Assign, value));
+        var tree = Tree(
+            Assign(new CastExpression(new PrimitiveType("byte"),
+                Invoke("Asm", new PrimitiveExpression("stack[8]")))),
+            Assign(new CastExpression(new SimpleType("MyRef"),
+                Invoke("Asm", new PrimitiveExpression("stack[16]")))));
+
+        CastFixups.RetargetOpaqueCasts(tree);
+
+        var output = Render(tree);
+        Assert.Contains("(byte)NativeIntrinsics.Asm(\"stack[8]\")", output);
+        Assert.Contains("Reinterpret<MyRef>(NativeIntrinsics.Asm(\"stack[16]\"))", output);
+    }
+
+    [Fact]
+    public void SanitizerDropsIdentityReinterpretOfLongLocal()
+    {
+        // `Reinterpret<long>(x)` where x already is a long local is a no-op wrapper; dropping it
+        // must not fire for values merely reinterpreted from another type (object local here).
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("long"), "slot", new PrimitiveExpression(0L)),
+            new VariableDeclarationStatement(new PrimitiveType("long"), "value", new PrimitiveExpression(0L)),
+            new VariableDeclarationStatement(new PrimitiveType("object"), "obj", new NullReferenceExpression()),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("value"), AssignmentOperatorType.Assign,
+                Invoke("Reinterpret", new IdentifierExpression("slot"), typeArgument: new PrimitiveType("long")))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("value"), AssignmentOperatorType.Assign,
+                Invoke("Reinterpret", new IdentifierExpression("obj"), typeArgument: new PrimitiveType("long")))));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("value = slot", output);
+        Assert.DoesNotContain("Reinterpret<long>(slot)", output);
+        Assert.Contains("Reinterpret<long>(obj)", output);
+    }
+
+    [Fact]
+    public void SanitizerFoldsGlobalAsmOperandsInPredicates()
+    {
+        // Unresolved global reads carry no type information; their predicates fold as before
+        // instead of exposing the surrounding (already erased) body behind a kept comparison.
+        var globalValue = Invoke("Reinterpret", Invoke("Asm", new PrimitiveExpression("global_123")),
+            typeArgument: new SimpleType("MyRef"));
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(globalValue, BinaryOperatorType.InEquality, new NullReferenceExpression()),
+            new BlockStatement()));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("default(MyRef) != null", output);
+        Assert.DoesNotContain("global_123", output);
     }
 
     [Fact]

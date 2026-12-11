@@ -565,10 +565,16 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 continue;
             }
 
-            // On x64, restrict differing stack values to scalar slots with all incoming states present.
-            if (ArgumentLocations.Abi != NativeAbi.Win32
-                && (!allDone || first.Kind is not (ValueKind.I4 or ValueKind.R4 or ValueKind.R8)
-                    || vals.Any(v => v.Kind != first.Kind)))
+            // On x64, restrict differing stack values to scalar slots (and, outside iterator
+            // bodies, reference slots of one type, possibly mixed with a null constant on
+            // some predecessor) with all incoming states present.
+            var scalarUniform = first.Kind is ValueKind.I4 or ValueKind.R4 or ValueKind.R8
+                && vals.All(v => v.Kind == first.Kind);
+            var refUniform = KeepHomeSlotsEnabled
+                && vals.Any(v => v.Kind == ValueKind.Ref)
+                && vals.All(v => v.Kind == ValueKind.Ref || v is ConstExpr { Value: 0 })
+                && vals.Where(v => v is not ConstExpr).Select(v => v.Type).Distinct(SignatureComparer.Default).Count() <= 1;
+            if (ArgumentLocations.Abi != NativeAbi.Win32 && (!allDone || !(scalarUniform || refUniform)))
                 continue;
 
             if (vals.All(v => v is PackedFloatsExpr))
@@ -809,6 +815,30 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
                 unified = refLocal;
                 return true;
             }
+        }
+
+        // Rule D: several reference locals of one type (plus optional null spills): unify into a
+        // fresh phi local, copying each predecessor's spill into it. Outside iterator bodies only,
+        // for the same reason as the home-slot carve-out.
+        if (KeepHomeSlotsEnabled && refLocals.Count > 1
+            && refLocals.All(l => SignatureComparer.Default.Equals(l.VariableType, refLocals[0].VariableType))
+            && allRecs.All(rec => refLocals.Contains(rec.Local) || rec.Value is ConstExpr { Value: 0 }))
+        {
+            var phiLocal = NewLocal(refLocals[0].VariableType);
+            foreach (var (_, recs) in predSpills)
+            {
+                if (recs is null) continue;
+                for (var i = 0; i < recs.Count; i++)
+                {
+                    var rec = recs[i];
+                    InsertAfter(rec.Instructions, rec.Stloc ?? rec.Anchor,
+                        rec.Value is ConstExpr { Value: 0 } ? new CilInstruction(CilOpCodes.Ldnull) : new CilInstruction(CilOpCodes.Ldloc, rec.Local),
+                        new CilInstruction(CilOpCodes.Stloc, phiLocal));
+                    recs[i] = rec with { Local = phiLocal };
+                }
+            }
+            unified = phiLocal;
+            return true;
         }
 
         return false;

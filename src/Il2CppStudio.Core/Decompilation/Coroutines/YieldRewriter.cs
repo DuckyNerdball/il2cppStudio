@@ -10,18 +10,39 @@ namespace Il2CppStudio.Core.Decompilation.Coroutines;
 /// </summary>
 public static class YieldRewriter
 {
-    public static bool Rewrite(BlockStatement body, StateMachineInfo info, IReadOnlyDictionary<long, string> labels, ISet<string> parameters)
+    public static bool Rewrite(BlockStatement body, StateMachineInfo info, IReadOnlyDictionary<long, string> labels, ISet<string> parameters) =>
+        Rewrite(body, info, labels, parameters, out _);
+
+    internal static bool Rewrite(BlockStatement body, StateMachineInfo info, IReadOnlyDictionary<long, string> labels,
+        ISet<string> parameters, out string? failure)
     {
+        failure = null;
         InlineSharedReturns(body);
         foreach (var ret in OwnNodes<ReturnStatement>(body).ToList())
         {
             if (ret.Expression is PrimitiveExpression { Value: false }) { ret.ReplaceWith(new YieldBreakStatement()); continue; }
-            if (ret.Expression is not PrimitiveExpression { Value: true } || ret.Parent is not BlockStatement block) return false;
+            if (ret.Expression is not PrimitiveExpression { Value: true } || ret.Parent is not BlockStatement block)
+            {
+                failure = $"MoveNext has a return that cannot be paired with a yield ({ret.Expression.GetType().Name})";
+                return false;
+            }
             var siblings = block.Statements.ToList();
             var at = siblings.IndexOf(ret);
             var stateIdx = siblings.FindLastIndex(at, s => StateStore(s) is not null);
             var currentIdx = stateIdx < 0 ? -1 : siblings.FindLastIndex(stateIdx, s => IsFieldStore(s, StateMachineInfo.CurrentField, out _));
-            if (stateIdx < 0 || currentIdx < 0 || StateStore(siblings[stateIdx]) is not { } k || !labels.TryGetValue(k, out var label)) return false;
+            if (stateIdx < 0 || currentIdx < 0)
+            {
+                failure = stateIdx < 0
+                    ? "return true has no preceding resume-state store in its block"
+                    : "return true has no preceding current-value store in its block";
+                return false;
+            }
+            var state = StateStore(siblings[stateIdx])!.Value;
+            if (!labels.TryGetValue(state, out var label))
+            {
+                failure = $"yield has no dispatch target for resume state {state}";
+                return false;
+            }
 
             IsFieldStore(siblings[currentIdx], StateMachineInfo.CurrentField, out var value);
             var intervening = siblings.Skip(currentIdx + 1).Take(stateIdx - currentIdx - 1).Any();
@@ -44,7 +65,10 @@ public static class YieldRewriter
         }
         foreach (var s in OwnNodes<ExpressionStatement>(body).Where(s => StateStore(s) is not null || IsFieldStore(s, StateMachineInfo.StateField, out _)).ToList())
             s.Remove();
-        return RewriteFields(body, info, parameters);
+        var unresolvedField = RewriteFields(body, info, parameters);
+        if (unresolvedField is null) return true;
+        failure = $"iterator body still reads the state-machine field {unresolvedField}";
+        return false;
     }
 
     public static void NormalizeBoolResultReturn(BlockStatement body)
@@ -186,7 +210,7 @@ public static class YieldRewriter
         }
     }
 
-    private static bool RewriteFields(BlockStatement body, StateMachineInfo info, ISet<string> parameters)
+    private static string? RewriteFields(BlockStatement body, StateMachineInfo info, ISet<string> parameters)
     {
         foreach (var node in body.Descendants.Where(n => n is IdentifierExpression or MemberReferenceExpression { Target: ThisReferenceExpression }).ToList())
         {
@@ -195,9 +219,9 @@ public static class YieldRewriter
             else if (info.HoistedLocals.TryGetValue(name, out var local)) node.ReplaceWith(new IdentifierExpression(local.Name));
             else if (name.StartsWith("<>3__", StringComparison.Ordinal) && parameters.Contains(name[5..])) node.ReplaceWith(new IdentifierExpression(name[5..]));
             else if (node is MemberReferenceExpression && parameters.Contains(name)) node.ReplaceWith(new IdentifierExpression(name));
-            else if (StateMachineInfo.IsPlumbing(name)) return false;   // plumbing used in an unsupported way
+            else if (StateMachineInfo.IsPlumbing(name)) return name;
         }
-        return true;
+        return null;
     }
 
     private static long? StateStore(Statement s) =>

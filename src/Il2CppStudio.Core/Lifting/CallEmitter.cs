@@ -1,4 +1,5 @@
 using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
@@ -109,10 +110,7 @@ public sealed class CallEmitter(
                 ctorTarget = new MemberReference(new TypeSpecification(pgi), ctorTarget.Name, ctorTarget.Signature as MethodSignature);
             }
             ctx.IL.Add(CilOpCodes.Newobj, ctorTarget);
-            regs.ClobberVolatiles(Volatile);
-            var obj = regs.NewLocal(pending.Type);
-            ctx.IL.Add(CilOpCodes.Stloc, obj);
-            regs.ReplaceAll(pending, new LocalExpr(obj));
+            StoreConstructedObject(ctx, pending);
             return true;
         }
 
@@ -132,6 +130,53 @@ public sealed class CallEmitter(
         regs.ClobberVolatiles(Volatile);
         StoreResult(ctx, shape, retPtr);
         return true;
+    }
+
+    internal static bool IsDelegateConstructor(MethodDefinition? method) =>
+        method is { IsConstructor: true, IsStatic: false,
+            DeclaringType.BaseType.FullName: "System.MulticastDelegate",
+            Signature.ParameterTypes: [var target, var pointer] }
+        && target.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Object
+        && pointer.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I;
+
+    internal bool EmitInterfaceDelegate(EmitContext ctx, NewObjExpr pending, Expr receiver, int methodIndex)
+    {
+        var memberDef = stubs.GetMethodDef(methodIndex);
+        if (memberDef is not { IsVirtual: true, IsStatic: false, IsPublic: true, GenericParameters.Count: 0 }
+            || pending.Definition?.Methods.FirstOrDefault(IsDelegateConstructor) is not { Signature: { } ctorSignature }
+            || stubs.MethodRefFor(module, methodIndex) is not { } member)
+            return false;
+
+        var delegateType = mem.TypeDefOf(pending.Type);
+        if (delegateType < 0) return false;
+        var def = md.TypeDefinitions[delegateType];
+        var invokeIndex = -1;
+        for (var i = def.MethodStart; i < def.MethodStart + def.MethodCount; i++)
+            if (md.GetString(md.Methods[i].NameIndex) == "Invoke") { invokeIndex = i; break; }
+        if (invokeIndex < 0) return false;
+
+        var signature = MethodShape.Create(md, reg, stubs, mem, module, methodIndex, -1);
+        var invoke = MethodShape.Create(md, reg, stubs, mem, module, invokeIndex, -1,
+            classArgsOverride: (pending.Type as GenericInstanceTypeSignature)?.TypeArguments.ToArray());
+        var comparer = SignatureComparer.Default;
+        if (!comparer.Equals(signature.ReturnType, invoke.ReturnType)
+            || !signature.Parameters.SequenceEqual(invoke.Parameters, comparer))
+            return false;
+
+        receiver.Emit(ctx);
+        ctx.IL.Add(CilOpCodes.Dup);
+        ctx.IL.Add(CilOpCodes.Ldvirtftn, member);
+        ctx.IL.Add(CilOpCodes.Newobj, new MemberReference(pending.Type.ToTypeDefOrRef(), ".ctor", ctorSignature));
+        StoreConstructedObject(ctx, pending);
+        return true;
+    }
+
+    private void StoreConstructedObject(EmitContext ctx, NewObjExpr pending)
+    {
+        regs.ClobberVolatiles(Volatile);
+        var obj = regs.NewLocal(pending.Type);
+        ctx.IL.Add(CilOpCodes.Stloc, obj);
+        regs.ReplaceAll(pending, new LocalExpr(obj));
     }
 
     private void EmitThis(EmitContext ctx, MethodShape shape, IMethodDescriptor target, Expr value)
@@ -397,29 +442,8 @@ public sealed class CallEmitter(
         if (Expr.KindOf(ret) == ValueKind.Void) return;
         if (shape.HasReturnBuffer)
         {
-            switch (retPtr)
-            {
-                case StackAddrPlaceholder p:
-                {
-                    var retSize = mem.ValueSize(ret);
-                    for (var k = p.Key; k < p.Key + retSize; k++) regs.ClearSlot(k);
-                    var local = slots.GetOrCreate(p.Key, ret, retSize);
-                    ctx.IL.Add(CilOpCodes.Stloc, local);
-                    regs.Set(Register.RAX, new AddressExpr(new LocalExpr(local)));
-                    return;
-                }
-                case AddressExpr { Target: LocalExpr l }:
-                    ctx.IL.Add(CilOpCodes.Stloc, l.Local);
-                    regs.Set(Register.RAX, retPtr);
-                    return;
-                default:
-                {
-                    var temp = regs.NewLocal(ret);
-                    ctx.IL.Add(CilOpCodes.Stloc, temp);
-                    regs.Set(Register.RAX, new AddressExpr(new LocalExpr(temp)));
-                    return;
-                }
-            }
+            StoreBufferedResult(ctx, ret, retPtr);
+            return;
         }
         var result = regs.NewLocal(ret);
         ctx.IL.Add(CilOpCodes.Stloc, result);
@@ -465,6 +489,28 @@ public sealed class CallEmitter(
             ? (ArgumentLocations.Abi == NativeAbi.Win32 ? Register.ST0 : Register.XMM0)
             : Register.RAX;
         regs.Set(retReg, winRet);
+    }
+
+    internal void StoreBufferedResult(EmitContext ctx, TypeSignature type, Expr? buffer)
+    {
+        CilLocalVariable local;
+        switch (buffer)
+        {
+            case StackAddrPlaceholder p:
+                var size = mem.ValueSize(type);
+                for (var k = p.Key; k < p.Key + size; k++) regs.ClearSlot(k);
+                local = slots.GetOrCreate(p.Key, type, size);
+                break;
+            case AddressExpr { Target: LocalExpr result }:
+                local = result.Local;
+                break;
+            default:
+                local = regs.NewLocal(type);
+                break;
+        }
+        ctx.IL.Add(CilOpCodes.Stloc, local);
+        regs.Set(Register.RAX, buffer is AddressExpr { Target: LocalExpr }
+            ? buffer : new AddressExpr(new LocalExpr(local)));
     }
 
     internal static void EmitStructFromChunks(EmitContext ctx, TypeSignature type, IReadOnlyList<Expr> chunks, MemoryResolver mem, RegisterTracker regs)

@@ -188,6 +188,11 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
                 regs.RspDelta += unchecked((int)ins.GetImmediate(1)); return true;
             case Mnemonic.Add when rspDest && ins.Op1Kind != OpKind.Register:
                 regs.RspDelta -= unchecked((int)ins.GetImmediate(1)); return true;
+            case Mnemonic.Sub or Mnemonic.Add when rspDest && ins.Op1Kind == OpKind.Register
+                && ArgumentLocations.Abi == NativeAbi.Win64
+                && regs.Get(ins.Op1Register) is ConstExpr { Value: >= 0 and <= int.MaxValue and var size }:
+                regs.RspDelta += ins.Mnemonic == Mnemonic.Sub ? size : -size;
+                return true;
             case Mnemonic.And when rspDest:
                 return true;   // dynamic stack realignment (and esp, -16) in Win32 prologues
             case Mnemonic.Mov when ins.Op1Kind == OpKind.Register && ins.Op1Register is Register.RSP or Register.ESP:

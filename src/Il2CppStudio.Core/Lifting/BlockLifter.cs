@@ -42,7 +42,8 @@ public sealed class BlockLifter(
         ins.FlowControl == FlowControl.Call && helperKind is not null && ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
         && helperKind(ins.NearBranchTarget) is Runtime.RuntimeHelperKind.WriteBarrier or Runtime.RuntimeHelperKind.MetadataInit
             or Runtime.RuntimeHelperKind.ObjectNew or Runtime.RuntimeHelperKind.ArrayNew or Runtime.RuntimeHelperKind.Box or Runtime.RuntimeHelperKind.Cast
-            or Runtime.RuntimeHelperKind.Unbox or Runtime.RuntimeHelperKind.InterfaceLookup or Runtime.RuntimeHelperKind.ScopeCleanup;
+            or Runtime.RuntimeHelperKind.Unbox or Runtime.RuntimeHelperKind.InterfaceLookup or Runtime.RuntimeHelperKind.ScopeCleanup
+            or Runtime.RuntimeHelperKind.Win64StackProbe;
 
     /// <summary>True when the call's result is null-tested right away (`test rax,rax`) — isinst rather than castclass.</summary>
     private bool NextTestsRax(NativeBlock block, int i)
@@ -70,6 +71,11 @@ public sealed class BlockLifter(
             {
                 case FlowControl.Call or FlowControl.IndirectCall:
                 {
+                    if (calls.TryEmitInterfaceDelegate(ctx, graph, block, i) is var constructor && constructor > i)
+                    {
+                        i = constructor;
+                        continue;
+                    }
                     var (retUsed, expRet) = InspectReturnUsage(block, i);
                     if (calls.Handle(ctx, ins, (r, _) => regs.Get(r), NextTestsRax(block, i), retUsed, expRet)) return true;   // no-return helper emitted a throw
                     continue;

@@ -148,8 +148,12 @@ internal static class PatternBclRepair
                         || CompilePatterns.HasAccessibleMember(member.DeclaringType, mr.MemberName, enclosingTd));
                 if (isRewrittenExplicitImpl)
                     continue;
-                var derivedOk = !lockedProtectedOverride && member.Accessibility is Accessibility.Protected or Accessibility.ProtectedOrInternal
-                    && (enclosingTd.Equals(declTd) || CompilePatterns.IsStrictDerivedType(enclosingTd, declTd));
+                // A locked (cross-assembly protected override) member stays callable through
+                // base/this from a derived type: the reference copy keeps it protected, and a
+                // protected base member is exactly what a derived class may reach that way.
+                var derivedOk = member.Accessibility is Accessibility.Protected or Accessibility.ProtectedOrInternal
+                    && (enclosingTd.Equals(declTd) || CompilePatterns.IsStrictDerivedType(enclosingTd, declTd))
+                    && (!lockedProtectedOverride || mr.Target is BaseReferenceExpression or ThisReferenceExpression);
                 if (!derivedOk)
                 {
                     if (parentInv is not null)

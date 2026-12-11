@@ -61,6 +61,10 @@ public sealed class RuntimeHelperMap
             var impl = RuntimeHelperAnchors.ResolveImplementation(reader, va);
             if (anchors.TryGetValue(impl, out var a) || anchors.TryGetValue(va, out a))
                 map.Add(va, a.Kind, $"thunk chain reaches {a.Api} (impl 0x{impl - reader.ImageBase:X})", s.Sites);
+            else if (abi == NativeAbi.Win64 && vtableOff == 0x138 && s.Sites >= 2
+                     && IsInterfaceMethodInfoLookup(reader.SliceMemory(impl, 0xA4).Span))
+                map.Add(va, RuntimeHelperKind.InterfaceMethodInfo,
+                    "walks the interface offset table and returns the MethodInfo field on both lookup paths", s.Sites);
             else if (abi == NativeAbi.Win64 && ReferenceCompareExchangeBarrier(reader.SliceMemory(impl, 0x23).Span, impl) is { } barrier
                      && anchors.TryGetValue(RuntimeHelperAnchors.ResolveImplementation(reader, barrier), out var barrierAnchor)
                      && barrierAnchor.Kind == RuntimeHelperKind.WriteBarrier)
@@ -69,6 +73,9 @@ public sealed class RuntimeHelperMap
             else if (abi == NativeAbi.Win32 && s.Sites >= 2 && IsWin32CompareExchange(disasm, va))
                 map.Add(va, RuntimeHelperKind.ReferenceCompareExchange,
                     "Win32 locked compare-exchange helper (lock cmpxchg [reg], reg)", s.Sites);
+            else if (abi == NativeAbi.Win64 && IsPreservingStackProbe(reader.SliceMemory(impl, 0x51).Span))
+                map.Add(va, RuntimeHelperKind.Win64StackProbe,
+                    "Win64 stack probe reads RAX, probes from the TEB stack limit, and restores R10, R11 and RSP", s.Sites);
             else if (s.Sites >= 2 && IsStackProbe(disasm, va))
                 map.Add(va, RuntimeHelperKind.ScopeCleanup, "reads the TEB stack limit (gs:[10] / __alloca_probe) to probe guard pages before a dynamic stack allocation", s.Sites);
             else if (s.Sites >= 2 && Ratio(s.RaxUsedAfter, s) < 0.1 && IsArrayStoreCheck(disasm, va, elementClassOff))
@@ -165,6 +172,30 @@ public sealed class RuntimeHelperMap
     }
 
     private void Add(ulong va, RuntimeHelperKind kind, string evidence, int sites) => _byVa[va] = new RuntimeHelperInfo(va, kind, evidence, sites);
+
+    internal static bool IsInterfaceMethodInfoLookup(ReadOnlySpan<byte> code)
+    {
+        // Win64 implementation of (obj, uint16 slot, iface). Match the full body, allowing the two
+        // relative call displacements to vary. Returning [invokeData + 8] differs from returning the
+        // record itself or its first field (the code pointer).
+        ReadOnlySpan<byte> search = [
+            0x40, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x4D, 0x8B, 0xD0, 0x0F, 0xB7, 0xFA, 0x4C, 0x8B, 0xD9,
+            0x48, 0x85, 0xC9, 0x0F, 0x84, 0x86, 0, 0, 0, 0x48, 0x89, 0x5C, 0x24, 0x30, 0x48, 0x8B, 0x19,
+            0x33, 0xC9, 0x44, 0x0F, 0xB7, 0x83, 0x2E, 1, 0, 0, 0x66, 0x41, 0x3B, 0xC8, 0x73, 0x27,
+            0x4C, 0x8B, 0x8B, 0xB0, 0, 0, 0, 0x66, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0,
+            0x0F, 0xB7, 0xD1, 0x8B, 0xC2, 0x48, 0x03, 0xC0, 0x4D, 0x39, 0x14, 0xC1, 0x74, 0x27, 0x66,
+            0xFF, 0xC1, 0x66, 0x41, 0x3B, 0xC8, 0x72, 0xE9, 0x44, 0x0F, 0xB7, 0xC7, 0x49, 0x8B, 0xD2,
+            0x49, 0x8B, 0xCB, 0xE8];
+        ReadOnlySpan<byte> returns = [
+            0x48, 0x8B, 0x5C, 0x24, 0x30, 0x48, 0x8B, 0x40, 8, 0x48, 0x83, 0xC4, 0x20, 0x5F, 0xC3,
+            0x48, 0x03, 0xD2, 0x0F, 0xB7, 0xC7, 0x41, 0x03, 0x44, 0xD1, 8, 0x48, 0x98, 0x48, 0xC1, 0xE0,
+            4, 0x48, 0x05, 0x38, 1, 0, 0, 0x48, 0x03, 0xC3, 0x48, 0x8B, 0x5C, 0x24, 0x30, 0x48, 0x8B,
+            0x40, 8, 0x48, 0x83, 0xC4, 0x20, 0x5F, 0xC3, 0xE8];
+        var afterSlowCall = search.Length + sizeof(int);
+        var trap = afterSlowCall + returns.Length + sizeof(int);
+        return code.Length > trap && code.StartsWith(search) && code[afterSlowCall..].StartsWith(returns)
+            && code[trap] == 0xCC;
+    }
 
     internal static ulong? ReferenceCompareExchangeBarrier(ReadOnlySpan<byte> code, ulong va)
     {
@@ -327,6 +358,20 @@ public sealed class RuntimeHelperMap
             return false;
         }
         return false;
+    }
+
+    internal static bool IsPreservingStackProbe(ReadOnlySpan<byte> code)
+    {
+        // This Win64 leaf preserves RAX and both scratch registers. Match the complete body,
+        // including both internal branches and the balanced return, before eliding its clobbers.
+        ReadOnlySpan<byte> body = [
+            0x48, 0x83, 0xEC, 0x10, 0x4C, 0x89, 0x14, 0x24, 0x4C, 0x89, 0x5C, 0x24, 8,
+            0x4D, 0x33, 0xDB, 0x4C, 0x8D, 0x54, 0x24, 0x18, 0x4C, 0x2B, 0xD0, 0x4D, 0x0F, 0x42, 0xD3,
+            0x65, 0x4C, 0x8B, 0x1C, 0x25, 0x10, 0, 0, 0, 0x4D, 0x3B, 0xD3, 0xF2, 0x73, 0x17,
+            0x66, 0x41, 0x81, 0xE2, 0, 0xF0, 0x4D, 0x8D, 0x9B, 0, 0xF0, 0xFF, 0xFF, 0x41, 0xC6, 3, 0,
+            0x4D, 0x3B, 0xD3, 0xF2, 0x75, 0xEF, 0x4C, 0x8B, 0x14, 0x24, 0x4C, 0x8B, 0x5C, 0x24, 8,
+            0x48, 0x83, 0xC4, 0x10, 0xF2, 0xC3];
+        return code.StartsWith(body);
     }
 
     internal static bool ClassifyStackProbe(IReadOnlyList<Instruction> fn, out ulong tailTarget)

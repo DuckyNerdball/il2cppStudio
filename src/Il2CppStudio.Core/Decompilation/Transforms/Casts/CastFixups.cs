@@ -102,6 +102,9 @@ internal static class CastFixups
             // A pointer or void target cannot be a generic type argument, so those casts stay as they are.
             if (cast.Type is ComposedType { PointerRank: > 0 } or PrimitiveType { Keyword: "void" or "dynamic" }) continue;
             if (AstWalk.HasAny(cast.Type, static t => t is ComposedType { PointerRank: > 0 })) continue;
+            // An integral cast of the raw long is provable by C# itself and already denotes the same bits.
+            if (NativeEscapeSanitizer.IsIntegralPrimitive(cast.Type)
+                && NativeEscapeSanitizer.IsAsmCall(UnwrapParens(cast.Expression), out _)) continue;
             if (!IsOpaqueLiftedValue(cast.Expression)) continue;
             cast.ReplaceWith(new InvocationExpression(
                 new MemberReferenceExpression(

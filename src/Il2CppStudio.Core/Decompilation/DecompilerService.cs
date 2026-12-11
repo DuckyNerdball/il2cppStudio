@@ -100,6 +100,9 @@ public sealed class DecompilerService : IDisposable
             // Both passes are idempotent and run again in the hygiene stage below.
             Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model);
             Transforms.CompileFixups.UnwrapRefArgumentsToValueParameters(tree, compilation);
+            // Identity reinterpretations of already-long values drop here, while the
+            // resolution annotations the gate reads are still on the original nodes.
+            Transforms.NativeEscapeSanitizer.DropIdentityReinterprets(tree);
         }
 
         // Diagnostic switch: IL2CPPSTUDIO_NO_AST_TRANSFORMS=1 prints the raw ILSpy tree (no coroutine / else-if rewrites).
