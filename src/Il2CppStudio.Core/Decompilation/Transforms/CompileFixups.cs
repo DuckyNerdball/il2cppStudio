@@ -28,7 +28,7 @@ public static class CompileFixups
     /// compiles against. Without it, a member that the decompiler sees as private/internal in another assembly is
     /// replaced by a native call even though the publicized reference makes it callable.
     /// </param>
-    internal static void Apply(SyntaxTree tree, in TreeFlags flags, Func<IMember, bool>? visibleInReference, ICompilation? compilation = null)
+    internal static void Apply(SyntaxTree tree, in TreeFlags flags, Func<IMember, bool>? visibleInReference, ICompilation? compilation = null, Il2CppStudio.Core.Metadata.MetadataModel? model = null)
     {
         // ILSpy bridges an instantiation it could not resolve with (X<object>)(object)expr; that cast exists in no IL.
         BridgeCastRecovery.Apply(tree);
@@ -187,6 +187,7 @@ public static class CompileFixups
         ReinterpretFixups.Apply(tree);
         RetargetValuePointerCasts(tree);
         CastFixups.RetargetInvalidValueCasts(tree);
+        CastFixups.RetargetArrayStoreCasts(tree);
         CastFixups.InsertObjectCastsFromTypeParameters(tree);
         DisambiguateMathRound(tree);
         DropHiddenStateMachineCalls(tree);
@@ -194,12 +195,28 @@ public static class CompileFixups
         IteratorFixups.UnaddressIteratorAddressOf(tree);
         IteratorFixups.StripThisStoreStatements(tree);
         UnwrapRefArgumentsToValueParameters(tree, compilation);
+        DropProvenObjectReinterpretWrappers(tree);
+        RepairErasedArguments(tree, compilation, model);
+        FoldIteratorFactoryStores(tree);
+        FoldBaseConstructorStores(tree);
+        TrimExcessBaseConstructorArguments(tree);
+        DropBaseCastThisReceivers(tree);
+        QualifyHiddenMemberReceivers(tree);
         MaterializeRefArguments(tree);
+        FixNullCastToStructTypeParameter(tree);
+        RestoreNullableFieldReads(tree, model);
+        RetargetUnboundParameterCasts(tree);
+        RepairPointerSubtraction(tree);
+        RepairErasedAssignments(tree, model);
+        WrapThrowOperands(tree);
+        FixNumericReferenceCasts(tree, compilation);
+        FixBitwiseNotOnFloatOperands(tree);
         UnwrapReinterpretBool(tree);
         ReinterpretFixups.FoldEnums(tree);
         ReinterpretFixups.FoldZeroes(tree);
         StripRedundantZeroFieldStores(tree);
         HoistRefAssignTargetLocals(tree);
+        SinkRefAssignTargetLocals(tree);
         StripImmutableKeyValuePairFieldStores(tree);
         FoldReinterpretFloatLocals(tree);
         FixDoubleToFloatAndThisAddress(tree, in flags);
@@ -207,6 +224,43 @@ public static class CompileFixups
         PurgeDiscardsAndDeadStatements(tree);
         EmptyIfRemover.Apply(tree);
         CompileHygiene.RefreshUnsafe(tree);
+    }
+
+    /// <summary>A <c>Reinterpret&lt;object&gt;(x)</c> wrapper over a provably typed value is
+    /// exactly the box/upcast the original call performed; spelling it as a cast removes
+    /// an intrinsic token without changing semantics. Unknown-provenance inners (native
+    /// escapes, calls) keep the wrapper — their bits may be a reference, not a box.</summary>
+    private static void DropProvenObjectReinterpretWrappers(SyntaxTree tree)
+    {
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree).ToList())
+        {
+            if (call.Parent is null) continue;
+            if (call.Parent is DirectionExpression { FieldDirection: FieldDirection.Ref or FieldDirection.Out }) continue;
+            if (call.Target is not MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } mr
+                || call.Arguments.Count != 1) continue;
+            var typeArg = mr.TypeArguments.First();
+            if (typeArg is not PrimitiveType { Keyword: "object" } && typeArg.ToString() != "System.Object") continue;
+            var inner = call.Arguments.Single();
+            if (UnwrapParens(inner) is not (IdentifierExpression or MemberReferenceExpression or CastExpression or ParenthesizedExpression)) continue;
+            var innerType = inner.Annotation<ResolveResult>()?.Type
+                ?? inner.Annotation<LocalResolveResult>()?.Type
+                ?? (inner.Annotation<MemberResolveResult>()?.Member as IField)?.ReturnType
+                ?? (inner.Annotation<MemberResolveResult>()?.Member as IProperty)?.ReturnType
+                ?? (UnwrapParens(inner) as MemberReferenceExpression)?.GetSymbol() switch
+                {
+                    IField f => f.ReturnType,
+                    IProperty p => p.ReturnType,
+                    _ => null,
+                };
+            if (innerType is null || innerType.Kind is TypeKind.Pointer or TypeKind.Unknown) continue;
+            if (innerType.IsKnownType(KnownTypeCode.Object)) continue;
+            if (UnwrapParens(inner) is CastExpression { Type: PrimitiveType { Keyword: "object" } } already)
+            {
+                call.ReplaceWith(already.Detach());
+                continue;
+            }
+            call.ReplaceWith(new CastExpression(new PrimitiveType("object"), inner.Detach()));
+        }
     }
 
     private static void RewriteMemberCalls(SyntaxTree tree)
@@ -288,6 +342,7 @@ public static class CompileFixups
             else if (target.MemberName == "As" && target.TypeArguments.Count == 2 && args.Count == 1
                 && IsUnsafeTarget(target.Target)
                 && args[0] is DirectionExpression { Expression: var asInner }
+                && asInner.Annotation<InlinedCallReconstructor.OutlinedReference>() is null
                 && UnwrapParens(asInner) is not (IdentifierExpression or MemberReferenceExpression or IndexerExpression or PointerReferenceExpression or UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference }))
             {
                 call.ReplaceWith(new InvocationExpression(
@@ -406,6 +461,10 @@ public static class CompileFixups
 
     private static void RewriteCtorStatement(InvocationExpression call, MemberReferenceExpression target, List<Expression> args, ExpressionStatement s)
     {
+        // Keep explicit base calls until native housekeeping and dead locals
+        // have been removed from the prefix of the constructor body.
+        if (s.Parent is BlockStatement { Parent: ConstructorDeclaration { Initializer.IsNull: true } }
+            && Unwrap(target.Target) is BaseReferenceExpression && args.Count > 0) return;
         if (s.GetParent<ConstructorDeclaration>() is not null && args.Count == 0 && Unwrap(target.Target) is BaseReferenceExpression or ThisReferenceExpression)
         { s.Remove(); return; }
         if (target.Target is IdentifierExpression local && s.PrevSibling is VariableDeclarationStatement { Variables.Count: 1 } d
@@ -511,6 +570,64 @@ public static class CompileFixups
             }
         }
         s.Remove();
+    }
+
+    internal static void RestoreBaseConstructorInitializers(SyntaxTree tree)
+    {
+        foreach (var ctor in AstWalk.Collect<ConstructorDeclaration>(tree))
+        {
+            var safePrefix = true;
+            foreach (var stmt in ctor.Body.Statements.ToArray())
+            {
+                if (stmt is ExpressionStatement { Expression: InvocationExpression
+                    { Target: MemberReferenceExpression { MemberName: ".ctor" or "_ctor" } member } call }
+                    && Unwrap(member.Target) is BaseReferenceExpression)
+                {
+                    if (ctor.Initializer.IsNull && safePrefix && call.Arguments.All(a => IsInitializerArgument(a, ctor)))
+                    {
+                        var initializer = new ConstructorInitializer { ConstructorInitializerType = ConstructorInitializerType.Base };
+                        foreach (var argument in call.Arguments.ToArray()) initializer.Arguments.Add(argument.Detach());
+                        ctor.Initializer = initializer;
+                    }
+                    stmt.Remove();
+                    break;
+                }
+                safePrefix &= stmt is VariableDeclarationStatement declaration
+                    && declaration.Variables.All(v => v.Initializer.IsNull
+                        || v.Initializer is DefaultValueExpression
+                        || IsInitializerArgument(v.Initializer, ctor));
+            }
+        }
+
+        static bool IsInitializerArgument(Expression argument, ConstructorDeclaration ctor) => argument switch
+        {
+            NamedArgumentExpression named => IsInitializerArgument(named.Expression, ctor),
+            DirectionExpression direction => IsInitializerArgument(direction.Expression, ctor),
+            NullReferenceExpression or PrimitiveExpression => true,
+            IdentifierExpression identifier => ctor.Parameters.Any(p => p.Name == identifier.Identifier),
+            _ => false,
+        };
+    }
+
+    private static void RestoreNullableFieldReads(SyntaxTree tree, Il2CppStudio.Core.Metadata.MetadataModel? model)
+    {
+        if (model is null) return;
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
+        {
+            var value = UnwrapParens(cast.Expression);
+            if (cast.Type is not ComposedType { HasNullableSpecifier: true } nullable
+                || nullable.Annotation<TypeResolveResult>()?.Type is not ParameterizedType destination
+                || value.Annotation<ResolveResult>()?.Type is not ParameterizedType { Kind: TypeKind.Struct } source
+                || source.GetDefinition() is not { } definition
+                || source.GetFields().FirstOrDefault(f => !f.IsStatic) is not { } field
+                || !Equals(field.ReturnType, destination)
+                || model.Types.FirstOrDefault(t => t.FullName == definition.ReflectionName) is not { } layout
+                || (layout.Flags & 0x18) != 0x08)
+                continue;
+            // A load of the first sequential field can arrive as a cast of the
+            // enclosing struct if the native address was folded into the array load.
+            cast.ReplaceWith(new MemberReferenceExpression(value.Detach(), field.Name));
+        }
     }
 
     /// <summary>
@@ -1138,13 +1255,23 @@ public static class CompileFixups
 
     private static Expression UnwrapParens(Expression e) => e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
 
+    private static bool IsAddressOfCastChain(Expression e) => UnwrapParens(e) switch
+    {
+        UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf } => true,
+        CastExpression c => IsAddressOfCastChain(c.Expression),
+        _ => false,
+    };
+
     private static bool IsUnresolvedDelegatePtr(Expression first, Expression last) => last switch
     {
         DefaultValueExpression d => IsNintAstType(d.Type),
+        CastExpression c when UnwrapParens(c.Expression) is InvocationExpression { Target: IdentifierExpression { Identifier: "__ldftn" } } => true,
+        CastExpression c when IsAddressOfCastChain(c) => true,
         CastExpression { Expression: PrimitiveExpression { Value: 0 } } c =>
             IsNintAstType(c.Type) || first is NullReferenceExpression,
         InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } mr } =>
             IsNintAstType(mr.TypeArguments.FirstOrDefault()),
+        InvocationExpression { Target: IdentifierExpression { Identifier: "__ldftn" } } => true,
         _ => false,
     };
 
@@ -1531,6 +1658,23 @@ public static class CompileFixups
             cast.ReplaceWith(repl);
         }
 
+        // The same folded call, printed as a plain member reference on a stale register's variable
+        // instead of through a pointer cast: `(list).Dispose();`. Empty method bodies fold to one
+        // address in native code, so the lifter resolves such a call to whichever empty spec shares
+        // the address; the receiver variable is typed as the collection, which has no Dispose member,
+        // so the printed call cannot bind (CS1061). Drop it only in that guaranteed-unbindable shape:
+        // a zero-argument Dispose invocation whose receiver's resolved type declares no Dispose.
+        foreach (var stmt in AstWalk.Collect<ExpressionStatement>(tree))
+        {
+            if (stmt.Expression is not InvocationExpression { Arguments.Count: 0 } dispose) continue;
+            if (dispose.Target is not MemberReferenceExpression { MemberName: "Dispose", TypeArguments.Count: 0 } memberRef) continue;
+            var receiver = UnwrapParens(memberRef.Target);
+            var receiverType = receiver.Annotation<ResolveResult>()?.Type;
+            if (receiverType is null || receiverType.Kind is TypeKind.TypeParameter or TypeKind.Pointer or TypeKind.ByReference) continue;
+            if (receiverType.GetMembers().Any(m => m.Name == "Dispose" && !m.IsStatic)) continue;
+            stmt.Remove();
+        }
+
         // NativeIntrinsics.Reinterpret<T>(x).field = v: the store was made into the reinterpreted object, so the same
         // reference form is what carries it.
         foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree))
@@ -1585,6 +1729,702 @@ public static class CompileFixups
                 dir.ReplaceWith(dir.Expression.Detach());
             }
         }
+    }
+
+    /// <summary>
+    /// An argument whose static type the erased shared generic code left as <c>object</c> (or an integral type
+    /// the source spelled differently) bound to a typed parameter does not convert (CS1503). The native move
+    /// carried the same bits, so cast to the parameter's element type; a <c>default(object)</c> becomes that
+    /// type's default. Only the erased-object and integral-to-integral shapes are repaired.
+    /// </summary>
+    private static List<string> LeafTypes(ITypeDefinition def)
+    {
+        var leaves = new List<string>();
+        void Expand(IType t, HashSet<string> seen)
+        {
+            var d = t.GetDefinition();
+            if (d is null || !seen.Add(d.FullName)) { leaves.Add(t.FullName); return; }
+            var fields = d.Fields.Where(f => !f.IsStatic).ToList();
+            if (fields.Count == 0) leaves.Add(t.FullName);
+            foreach (var f in fields) Expand(f.ReturnType, seen);
+            seen.Remove(d.FullName);
+        }
+        Expand(def, new HashSet<string>(StringComparer.Ordinal));
+        return leaves;
+    }
+
+    internal static void RepairErasedArguments(SyntaxTree tree, ICompilation? compilation = null, Il2CppStudio.Core.Metadata.MetadataModel? model = null)
+    {
+        var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree).ToList())
+        {
+            var method = (inv.Target.Annotation<MemberResolveResult>()?.Member ?? inv.Target.GetSymbol()) as IMethod
+                ?? ResolveMethodFallback(inv, compilation, enclosingNs);
+            var candidates = method is null
+                ? ReceiverTypeCandidates(inv).Where(c => c.Parameters.Count >= inv.Arguments.Count
+                    && c.Parameters.Skip(inv.Arguments.Count).All(p => p.IsOptional)).ToList()
+                : [];
+            if (method is null && candidates.Count == 1) method = candidates[0];
+            if (method is not null && inv.Arguments.Count > method.Parameters.Count) continue;
+            if (method is not null && method.Parameters.Skip(inv.Arguments.Count).Any(p => !p.IsOptional)) continue;
+            // Cross-argument recovery: a generic call whose inference the erased
+            // shared body breaks — M<T>(Holder<T>, T) printed as
+            // M((Holder<Map<object,object>>)Map<object,object>.pool_, (object)value).
+            // An (object)/Reinterpret<object> wrapper at a T position still carries
+            // the concrete inner type; that fixes T for the whole call, and the
+            // other arguments' erased generic spellings are rewritten to match.
+            var defMethod = method?.MemberDefinition as IMethod ?? method;
+            if (defMethod is not null && defMethod.TypeParameters.Count > 0
+                && !inv.Arguments.Any(a => a is NamedArgumentExpression))
+            {
+                var subs = new Dictionary<int, IType>();
+                var consistent = true;
+                var conflictIndex = -1;
+                var shapeCandidates = new Dictionary<int, List<IType>>();
+                for (var i = 0; i < inv.Arguments.Count; i++)
+                {
+                    var paramElem = defMethod.Parameters[i].Type is ByReferenceType brp ? brp.ElementType : defMethod.Parameters[i].Type;
+                    var rawArg = inv.Arguments.ElementAt(i) is DirectionExpression dirArg ? dirArg.Expression : inv.Arguments.ElementAt(i);
+                    var shapeExpr = UnwrapErasedWrapper(rawArg) ?? UnwrapParens(rawArg);
+                    var shapeType = StaticTypeOfExpr(shapeExpr);
+                    if (shapeType is not null)
+                    {
+                        for (var j = 0; j < defMethod.TypeParameters.Count; j++)
+                        {
+                            var cand = ExtractShapeCandidate(paramElem, shapeType, j);
+                            if (cand is null || cand.IsKnownType(KnownTypeCode.Object)) continue;
+                            if (!shapeCandidates.TryGetValue(j, out var list)) shapeCandidates[j] = list = [];
+                            var key = cand is ITypeParameter ctp ? $"p:{ctp.Index}:{ctp.Owner}" : cand.FullName;
+                            if (!list.Any(c => (c is ITypeParameter cp ? $"p:{cp.Index}:{cp.Owner}" : c.FullName) == key)) list.Add(cand);
+                        }
+                    }
+                    if (shapeExpr is CastExpression castShape)
+                    {
+                        // Cast nodes created by earlier passes often carry no annotations;
+                        // the printed cast type still spells the instantiation. Align its
+                        // type arguments with the parameter shape's by document order.
+                        var paramLeaves = TypeArgumentLeaves(new TypeSystemAstBuilder().ConvertType(paramElem));
+                        var castLeaves = TypeArgumentLeaves(castShape.Type);
+                        for (var j = 0; j < defMethod.TypeParameters.Count; j++)
+                        {
+                            var tpName = defMethod.TypeParameters[j].Name;
+                            var k = paramLeaves.FindIndex(n => n is SimpleType { Identifier: var id } && id == tpName);
+                            if (k < 0 || k >= castLeaves.Count) continue;
+                            var cand = TypeFromPrintedArg(castLeaves[k], compilation, enclosingNs);
+                            if (cand is null || cand.IsKnownType(KnownTypeCode.Object)) continue;
+                            if (!shapeCandidates.TryGetValue(j, out var list)) shapeCandidates[j] = list = [];
+                            var key = cand is ITypeParameter ctp ? $"p:{ctp.Index}:{ctp.Owner}" : cand.FullName;
+                            if (!list.Any(c => (c is ITypeParameter cp ? $"p:{cp.Index}:{cp.Owner}" : c.FullName) == key)) list.Add(cand);
+                        }
+                    }
+                    if (paramElem is not ITypeParameter tp || tp.Owner is not IMethod) continue;
+                    // Erasure signal: an (object)/Reinterpret<object> wrapper at this
+                    // position, or an explicit <object> type argument on the target.
+                    var unwrapped = UnwrapErasedWrapper(rawArg);
+                    var printedErased = unwrapped is not null
+                        || (inv.Target is MemberReferenceExpression { TypeArguments.Count: > 0 } pt4
+                            && tp.Index < pt4.TypeArguments.Count
+                            && IsPrintedObjectType(pt4.TypeArguments.ElementAt(tp.Index)));
+                    if (!printedErased) continue;
+                    var t = StaticTypeOfExpr(unwrapped ?? UnwrapParens(rawArg));
+                    if (t is null || t.Kind is TypeKind.TypeParameter or TypeKind.Unknown || t.IsKnownType(KnownTypeCode.Object)) continue;
+                    if (UnwrapParens(unwrapped ?? rawArg) is NullReferenceExpression) continue;
+                    if (!CandidateFits(t, tp)) continue;
+                    // A printed explicit argument already decides this parameter;
+                    // a wrapper's inner register type must agree with it.
+                    if (inv.Target is MemberReferenceExpression { TypeArguments.Count: > 0 } pt5
+                        && tp.Index < pt5.TypeArguments.Count
+                        && pt5.TypeArguments.ElementAt(tp.Index) is PrimitiveType { Keyword: var kw } && kw != "object"
+                        && !CandidateMatchesKeyword(t, kw)) continue;
+                    if (subs.TryGetValue(tp.Index, out var existing) && !existing.Equals(t)) { consistent = false; conflictIndex = tp.Index; }
+                    else subs[tp.Index] = t;
+                }
+                var conflictResolved = false;
+                if (!consistent || subs.Count == 0)
+                {
+                    // Conflicting candidates (a canonical-spec argument against the
+                    // enclosing type's own parameter) cannot infer: the enclosing
+                    // parameter is the definition body's real shape, so it wins and
+                    // the conflicting argument is cast through object to match.
+                    var enclosingDef = inv.GetParent<TypeDeclaration>()?.GetSymbol() as ITypeDefinition;
+                    var toResolve = consistent ? shapeCandidates.Where(kv => kv.Value.Count > 1).Select(kv => kv.Key).ToList() : [conflictIndex];
+                    foreach (var j in toResolve)
+                    {
+                        if (!shapeCandidates.TryGetValue(j, out var cands)) continue;
+                        var preferred = cands.Where(c => IsEnclosingTypeParameterCandidate(c, enclosingDef)).ToList();
+                        if (preferred.Count != 1) continue;
+                        subs = new Dictionary<int, IType> { [j] = preferred[0] };
+                        consistent = true;
+                        conflictResolved = true;
+                    }
+                }
+                // One shape candidate from a cast argument, with another argument
+                // erased to object: inference cannot cross a duplicate-copy identity
+                // gap between the cast type and the parameter type, so make the
+                // candidate explicit and cast the erased argument to it.
+                var explicitSingle = false;
+                MemberReferenceExpression? singleMr = null;
+                if (consistent && subs.Count == 0 && defMethod.TypeParameters.Count == 1
+                    && inv.Target is MemberReferenceExpression { TypeArguments.Count: <= 1 } smr
+                    && (smr.TypeArguments.Count == 0 || IsPrintedObjectType(smr.TypeArguments.First()))
+                    && shapeCandidates.TryGetValue(0, out var singleCands) && singleCands.Count == 1
+                    && CandidateFits(singleCands[0], defMethod.TypeParameters[0])
+                    && inv.Arguments.Any(a => UnwrapParens(a) is CastExpression)
+                    && inv.Arguments.Any(a => a is not DirectionExpression
+                        && StaticTypeOfExpr(UnwrapParens(a)) is { } ot && ot.IsKnownType(KnownTypeCode.Object)))
+                {
+                    subs[0] = singleCands[0];
+                    explicitSingle = true;
+                    singleMr = smr;
+                }
+                if (consistent && subs.Count == 0
+                    && inv.Target is MemberReferenceExpression { TypeArguments.Count: > 0 } printedMr)
+                {
+                    // A by-ref (`in T`) parameter instantiated with the caller's own type
+                    // parameter: subs inference skips type-parameter candidates, but the
+                    // printed explicit argument already pins the shape. An erased (object)
+                    // wrapper around a value of exactly that printed type is unwrapped
+                    // (CS1503 against `in T` otherwise).
+                    for (var i = 0; i < inv.Arguments.Count; i++)
+                    {
+                        if (defMethod.Parameters[i].Type is not ByReferenceType byRefParam
+                            || byRefParam.ElementType is not ITypeParameter elemParam
+                            || elemParam.Index >= printedMr.TypeArguments.Count) continue;
+                        var printedAst = printedMr.TypeArguments.ElementAt(elemParam.Index);
+                        var printedArgType = printedAst.Annotation<TypeResolveResult>()?.Type
+                            ?? TypeFromPrinted(printedAst, compilation, enclosingNs);
+                        var rawArg = inv.Arguments.ElementAt(i);
+                        var inner = rawArg is DirectionExpression dir ? dir.Expression : rawArg;
+                        if (UnwrapErasedWrapper(inner) is { } unwrappedInner
+                            && StaticTypeOfExpr(unwrappedInner) is { } innerType
+                            && (innerType.Equals(printedArgType)
+                                || (innerType is ITypeParameter innerParam && innerParam.Name == elemParam.Name
+                                    && printedAst is SimpleType { Identifier: var printedId } && printedId == elemParam.Name)))
+                        {
+                            if (rawArg is DirectionExpression dir2) dir2.Expression.ReplaceWith(unwrappedInner.Detach());
+                            else rawArg.ReplaceWith(unwrappedInner.Detach());
+                        }
+                    }
+                }
+                if (consistent && subs.Count > 0)
+                {
+                    for (var i = 0; i < inv.Arguments.Count; i++)
+                    {
+                        var substituted = SubstituteTypeParams(defMethod.Parameters[i].Type, subs);
+                        if (substituted is ByReferenceType byRefSubst)
+                        {
+                            // `in T`/`ref T` parameter: an erased (object) wrapper around a
+                            // value of the element type does not bind (CS1503); the identity
+                            // substitution above would otherwise skip the argument entirely.
+                            var byRefArg = inv.Arguments.ElementAt(i);
+                            if (byRefArg is not DirectionExpression
+                                && UnwrapErasedWrapper(byRefArg) is { } byRefUnwrapped
+                                && StaticTypeOfExpr(byRefUnwrapped) is { } byRefExprType
+                                && byRefExprType.Equals(byRefSubst.ElementType))
+                                byRefArg.ReplaceWith(byRefUnwrapped.Detach());
+                            continue;
+                        }
+                        if (substituted.Equals(defMethod.Parameters[i].Type)) continue;
+                        // Partial substitution would spell the callee's remaining
+                        // parameters at this call site (unbound names); only a
+                        // fully concrete substituted type may rewrite the argument.
+                        if (HasForeignTypeParameter(substituted, inv)) continue;
+                        var argI = inv.Arguments.ElementAt(i);
+                        if (argI is DirectionExpression) continue;
+                        var unwrapped = UnwrapErasedWrapper(argI);
+                        if (unwrapped is not null && StaticTypeOfExpr(unwrapped) is { } exprType && exprType.Equals(substituted))
+                        {
+                            argI.ReplaceWith(unwrapped.Detach());
+                            continue;
+                        }
+                        if (conflictResolved && unwrapped is null && argI is not CastExpression
+                            && StaticTypeOfExpr(UnwrapParens(argI)) is { } conflictType && !conflictType.Equals(substituted))
+                        {
+                            argI.ReplaceWith(new CastExpression(new TypeSystemAstBuilder().ConvertType(substituted),
+                                new CastExpression(new PrimitiveType("object"), argI.Clone())));
+                            continue;
+                        }
+                        if (explicitSingle && unwrapped is null && argI is not CastExpression
+                            && StaticTypeOfExpr(UnwrapParens(argI)) is { } objType && objType.IsKnownType(KnownTypeCode.Object))
+                        {
+                            argI.ReplaceWith(new CastExpression(new TypeSystemAstBuilder().ConvertType(substituted), argI.Clone()));
+                            continue;
+                        }
+                        if (argI is CastExpression castI)
+                        {
+                            castI.Type.ReplaceWith(new TypeSystemAstBuilder().ConvertType(substituted));
+                            if (substituted is ParameterizedType { TypeArguments.Count: 1 } singleArg
+                                && singleArg.TypeArguments[0] is ParameterizedType innerConcrete
+                                && innerConcrete.GetDefinition() is { } innerDef)
+                            {
+                                foreach (var tre in castI.Expression.Descendants.OfType<TypeReferenceExpression>().ToList())
+                                {
+                                    if (tre.Parent is MemberReferenceExpression { } ownerMr
+                                        && (ownerMr.Annotation<MemberResolveResult>()?.Member ?? ownerMr.GetSymbol()) is IMember ownerMember
+                                        && ownerMember.DeclaringType?.GetDefinition()?.Equals(innerDef) == true
+                                        && tre.Type.Descendants.Any(t => t is PrimitiveType { Keyword: "object" }))
+                                        tre.Type.ReplaceWith(new TypeSystemAstBuilder().ConvertType(innerConcrete));
+                                }
+                            }
+                        }
+                    }
+                    if (explicitSingle && singleMr is not null)
+                    {
+                        var explicitAst = new TypeSystemAstBuilder().ConvertType(subs[0]);
+                        if (singleMr.TypeArguments.Count == 0) singleMr.TypeArguments.Add(explicitAst);
+                        else singleMr.TypeArguments.First().ReplaceWith(explicitAst);
+                    }
+                }
+            }
+            for (var i = 0; i < inv.Arguments.Count; i++)
+            {
+                var arg = inv.Arguments.ElementAt(i);
+                var named = arg as NamedArgumentExpression;
+                var dir = (named?.Expression ?? arg) as DirectionExpression;
+                if (dir is not null && dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out) continue;
+                var inner = dir?.Expression ?? named?.Expression ?? arg;
+                var argType = inner.Annotation<ResolveResult>()?.Type ?? inner.Annotation<LocalResolveResult>()?.Type;
+                // A Reinterpret<T> wrapper's annotations resolve against the generic
+                // definition (its own type parameter), but the printed type argument
+                // is the erased instantiation the call was lifted with.
+                if ((argType is null || argType.Kind == TypeKind.TypeParameter)
+                    && inner is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } rw }
+                    && rw.TypeArguments.First().Annotation<TypeResolveResult>()?.Type is { } wrappedType)
+                    argType = wrappedType;
+                if (argType is null && inner is InvocationExpression innerInv)
+                {
+                    argType = (innerInv.Target.GetSymbol() as IMethod)?.ReturnType
+                        ?? (innerInv.Annotation<InvocationResolveResult>()?.Member as IMethod)?.ReturnType;
+                    if (argType is null)
+                    {
+                        var innerCands = ReceiverTypeCandidates(innerInv);
+                        if (innerCands.Count == 1) argType = innerCands[0].ReturnType;
+                    }
+                }
+                if (argType is null && UnwrapParens(inner) is MemberReferenceExpression innerMr)
+                    argType = (innerMr.GetSymbol() as IField)?.ReturnType
+                        ?? (innerMr.GetSymbol() as IProperty)?.ReturnType;
+                if ((argType is null || argType.Kind == TypeKind.TypeParameter) && inner is IdentifierExpression idExpr)
+                {
+                    // Erased shared code leaves the annotation as a dummy type parameter; the
+                    // declared local type is the proof of the argument's static type.
+                    var decl = inv.GetParent<MethodDeclaration>()?.Descendants.OfType<VariableDeclarationStatement>()
+                        .FirstOrDefault(v => v.Variables.Any(x => x.Name == idExpr.Identifier));
+                    if (decl?.Type.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.TypeParameter } declared)
+                        argType = declared;
+                }
+                if (IsErasedDefault(inner)
+                    && ReceiverElementAst(inv) is { } dvElemAst && dvElemAst.ToString() != "object")
+                {
+                    Expression dvReplacement = new DefaultValueExpression(dvElemAst);
+                    if (named is not null) named.Expression = dvReplacement;
+                    else if (dir is not null) dir.ReplaceWith(dvReplacement);
+                    else arg.ReplaceWith(dvReplacement);
+                    continue;
+                }
+                var paramIndex = i;
+                if (method is not null && named is not null && !string.IsNullOrEmpty(named.Name))
+                {
+                    var byName = method.Parameters.Select((p, idx) => (p, idx)).FirstOrDefault(x => x.p.Name == named.Name);
+                    if (byName.p is null) continue;
+                    paramIndex = byName.idx;
+                }
+                IType elementType;
+                if (method is not null)
+                {
+                    if (paramIndex >= method.Parameters.Count) continue;
+                    var paramType = method.Parameters[paramIndex].Type;
+                    elementType = paramType is ByReferenceType br ? br.ElementType : paramType;
+                }
+                else elementType = argType!;
+                if (elementType is not null && elementType.Kind == TypeKind.TypeParameter)
+                {
+                    // Fallback resolution returns the generic definition; the printed
+                    // explicit type argument at this call site is its substitution.
+                    if (method is not null && inv.Target is MemberReferenceExpression { TypeArguments.Count: > 0 } printedTarget
+                        && elementType is ITypeParameter tp && tp.Owner is IMethod
+                        && tp.Index < printedTarget.TypeArguments.Count
+                        && tp.Index < method.TypeParameters.Count
+                        && Equals(tp.Owner, method.MemberDefinition)
+                        && printedTarget.TypeArguments.ElementAt(tp.Index).Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.TypeParameter } printedArg)
+                        elementType = printedArg;
+                }
+                if (elementType is not null && elementType.Kind == TypeKind.TypeParameter)
+                {
+                    // The receiver's spelled generic argument carries the concrete element type.
+                    var recvAst = inv.Target switch
+                    {
+                        MemberReferenceExpression mrt when UnwrapParens(mrt.Target) is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } reMrt }
+                            => reMrt.TypeArguments.FirstOrDefault(),
+                        PointerReferenceExpression prt when UnwrapParens(prt.Target) is CastExpression cast => cast.Type,
+                        _ => null,
+                    };
+                    if (recvAst?.Annotation<TypeResolveResult>()?.Type is ParameterizedType recvPt && recvPt.TypeArguments.Count > 0)
+                        elementType = recvPt.TypeArguments[0];
+                }
+                // Printed primitive type arguments carry no annotations (and the
+                // early-stage tree spells parameters as `!0`), but the printed text
+                // at this call site is still evidence: a Reinterpret<object> wrapper
+                // is erased by construction, and a primitive explicit argument on
+                // the target names the element type directly.
+                var printedErasedWrapper = inner is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } rw3 }
+                    && IsPrintedObjectType(rw3.TypeArguments.First());
+                // An `(object)expr` cast argument is erased by construction too: the
+                // shared body boxed the value, and the cast target is the proof.
+                var objectCastWrapper = inner is CastExpression { Type: PrimitiveType { Keyword: "object" } };
+                AstType? printedElemAst = null;
+                if (elementType is ITypeParameter tp3 && tp3.Owner is IMethod
+                    && inv.Target is MemberReferenceExpression { TypeArguments.Count: > 0 } pt3
+                    && tp3.Index < pt3.TypeArguments.Count
+                    && pt3.TypeArguments.ElementAt(tp3.Index) is PrimitiveType { Keyword: not "object" } printedPrim)
+                    printedElemAst = printedPrim.Clone();
+                if ((argType is null || argType.Equals(elementType)) && !printedErasedWrapper && !objectCastWrapper)
+                {
+                    // Annotation-free fallback: an erased `object` local bound (as `in`) to a
+                    // concretely-spelled generic receiver needs the element cast the annotations
+                    // cannot prove (they resolve to dummy type parameters on both sides).
+                    if (dir is not null && dir.FieldDirection == FieldDirection.In
+                        && inner is IdentifierExpression idExpr2
+                        && DeclaredTypeText(inv, idExpr2.Identifier) == "object"
+                        && ReceiverElementAst(inv) is { } elemAst && elemAst.ToString() != "object")
+                    {
+                        var cast = new CastExpression(elemAst, inner.Clone());
+                        if (named is not null) named.Expression = cast;
+                        else dir.ReplaceWith(cast);
+                    }
+                    continue;
+                }
+                if (method is null && objectCastWrapper
+                    && ReceiverElementAst(inv) is { } recvElemAst && recvElemAst.ToString() != "object")
+                {
+                    // The method did not resolve (Reinterpret/pointer receiver), but the
+                    // receiver's concrete element type names the parameter type directly.
+                    var recvCast = new CastExpression(recvElemAst,
+                        (inner is CastExpression ocRecv ? ocRecv.Expression : inner).Clone());
+                    if (named is not null) named.Expression = recvCast;
+                    else if (dir is not null && dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out)
+                        dir.Expression = recvCast;
+                    else if (dir is not null) dir.ReplaceWith(recvCast);
+                    else arg.ReplaceWith(recvCast);
+                    continue;
+                }
+                if (elementType is ITypeParameter elemTp && method?.DeclaringType?.GetDefinition() is { } methodDeclDef)
+                {
+                    // Definition-body parameter (`!0`, ownerless dummy in erased shared
+                    // code): the receiver's instantiated type carries the concrete
+                    // argument this call site binds.
+                    var receiverExpr = inv.Target switch
+                    {
+                        MemberReferenceExpression mrt2 => UnwrapParens(mrt2.Target),
+                        PointerReferenceExpression prt2 => UnwrapParens(prt2.Target),
+                        _ => null,
+                    };
+                    IType? recvType0 = null;
+                    if (receiverExpr is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } reMrt2 })
+                        recvType0 = reMrt2.TypeArguments.First().Annotation<TypeResolveResult>()?.Type
+                            ?? TypeFromPrinted(reMrt2.TypeArguments.First(), compilation, enclosingNs);
+                    if (recvType0 is null && receiverExpr is not null)
+                        recvType0 = StaticTypeOfExpr(receiverExpr);
+                    if (recvType0 is not null)
+                    {
+                        var recvCore = recvType0 is PointerType ptrType ? ptrType.ElementType : recvType0;
+                        if (recvCore is ParameterizedType pt && pt.GetDefinition() is { } ptDef && ptDef.Equals(methodDeclDef)
+                            && elemTp.Index < pt.TypeArguments.Count)
+                            elementType = pt.TypeArguments[elemTp.Index];
+                    }
+                    if (elementType is ITypeParameter
+                        && receiverExpr is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } reMrt3 })
+                    {
+                        // Receiver resolved only to the open definition: the printed
+                        // Reinterpret<T> argument still names the concrete element type.
+                        var recvArgAsts = reMrt3.TypeArguments.First() switch
+                        {
+                            SimpleType st => st.TypeArguments.ToList(),
+                            MemberType mt => mt.TypeArguments.ToList(),
+                            _ => null,
+                        };
+                        if (recvArgAsts is not null && elemTp.Index < recvArgAsts.Count)
+                            printedElemAst ??= recvArgAsts[elemTp.Index].Clone();
+                    }
+                }
+                if (method is null || method.Parameters[paramIndex].IsParams) continue;
+                if (elementType is null || elementType.Kind == TypeKind.Array || (printedElemAst is null && HasForeignTypeParameter(elementType, inv))) continue;
+                if (inner is PrimitiveExpression) continue;
+                if (inner is MemberReferenceExpression cmr && cmr.Annotation<MemberResolveResult>()?.Member is IField { IsConst: true }) continue;
+                var erased = printedErasedWrapper || objectCastWrapper || argType?.IsKnownType(KnownTypeCode.Object) == true;
+                var floatToIntegral = argType is not null
+                    && (argType.IsKnownType(KnownTypeCode.Single) || argType.IsKnownType(KnownTypeCode.Double))
+                    && IsIntegral(elementType);
+                var layoutCast = argType is not null && !erased && !floatToIntegral && !(IsIntegral(argType) && IsIntegral(elementType))
+                    && SameLayout(elementType, argType)
+                    && !method.DeclaringType.GetMethods(m => m.Name == method.Name && m.IsStatic == method.IsStatic
+                        && m.Parameters.Count >= inv.Arguments.Count
+                        && m.Parameters.Skip(inv.Arguments.Count).All(p => p.IsOptional))
+                        .Any(m => !Equals(m.MemberDefinition, method.MemberDefinition));
+                if (!erased && !floatToIntegral && !(IsIntegral(argType) && IsIntegral(elementType)) && !layoutCast) continue;
+                var elementAst = printedElemAst ?? new TypeSystemAstBuilder().ConvertType(elementType);
+                // Drop the erased (object) layer itself: a later pass strips outer casts
+                // around (object) operands back to the erased form.
+                var replacementOperand = objectCastWrapper && inner is CastExpression ocCast
+                    ? ocCast.Expression
+                    : inner;
+                Expression replacement = layoutCast
+                    ? new InvocationExpression(
+                        new MemberReferenceExpression(IntrinsicsTypeReference(), "Reinterpret", elementAst),
+                        inner.Clone())
+                    : (inner is DefaultValueExpression || IsNullLiteralCast(inner)) && erased
+                        ? new DefaultValueExpression(elementAst)
+                        : new CastExpression(elementAst, replacementOperand.Clone());
+                if (named is not null) named.Expression = replacement;
+                else if (dir is not null && dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out)
+                    dir.Expression = replacement;
+                else if (dir is not null) dir.ReplaceWith(replacement);
+                else arg.ReplaceWith(replacement);
+            }
+        }
+
+        static bool IsPrintedObjectType(AstType t) =>
+            t is PrimitiveType { Keyword: "object" }
+            || t.ToString() is "object" or "System.Object";
+
+        static bool CandidateFits(IType candidate, ITypeParameter param)
+        {
+            if (param.HasReferenceTypeConstraint && candidate.IsReferenceType != true) return false;
+            if (param.HasValueTypeConstraint && candidate.IsReferenceType == true) return false;
+            foreach (var b in param.DirectBaseTypes)
+            {
+                if (b.IsKnownType(KnownTypeCode.Object)) continue;
+                if (candidate.Equals(b)) continue;
+                if (!candidate.GetAllBaseTypes().Any(bt => bt.Equals(b) || bt.FullName == b.FullName)) return false;
+            }
+            return true;
+        }
+
+        static bool CandidateMatchesKeyword(IType candidate, string keyword) => keyword switch
+        {
+            "int" => candidate.IsKnownType(KnownTypeCode.Int32),
+            "long" => candidate.IsKnownType(KnownTypeCode.Int64),
+            "uint" => candidate.IsKnownType(KnownTypeCode.UInt32),
+            "ulong" => candidate.IsKnownType(KnownTypeCode.UInt64),
+            "short" => candidate.IsKnownType(KnownTypeCode.Int16),
+            "ushort" => candidate.IsKnownType(KnownTypeCode.UInt16),
+            "byte" => candidate.IsKnownType(KnownTypeCode.Byte),
+            "sbyte" => candidate.IsKnownType(KnownTypeCode.SByte),
+            "bool" => candidate.IsKnownType(KnownTypeCode.Boolean),
+            "char" => candidate.IsKnownType(KnownTypeCode.Char),
+            "float" => candidate.IsKnownType(KnownTypeCode.Single),
+            "double" => candidate.IsKnownType(KnownTypeCode.Double),
+            "string" => candidate.IsKnownType(KnownTypeCode.String),
+            "decimal" => candidate.IsKnownType(KnownTypeCode.Decimal),
+            _ => true,
+        };
+
+        static bool IsNullLiteralCast(Expression e) => UnwrapParens(e) switch
+        {
+            NullReferenceExpression => true,
+            DefaultValueExpression => true,
+            CastExpression cast => IsNullLiteralCast(cast.Expression),
+            _ => false,
+        };
+
+        static Expression? UnwrapErasedWrapper(Expression e)
+        {
+            var u = UnwrapParens(e);
+            if (u is CastExpression { Type: PrimitiveType { Keyword: "object" } } oc)
+                return UnwrapParens(oc.Expression);
+            if (u is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } rw, Arguments.Count: 1 } ri
+                && IsPrintedObjectType(rw.TypeArguments.First()))
+                return UnwrapParens(ri.Arguments.Single());
+            return null;
+        }
+
+        static IType? StaticTypeOfExpr(Expression e)
+        {
+            if (e.Annotation<ResolveResult>()?.Type is { } t) return t;
+            if (e.Annotation<LocalResolveResult>()?.Type is { } lt) return lt;
+            return UnwrapParens(e) switch
+            {
+                MemberReferenceExpression mr => (mr.GetSymbol() as IField)?.ReturnType
+                    ?? (mr.GetSymbol() as IProperty)?.ReturnType,
+                InvocationExpression iv => (iv.Target.GetSymbol() as IMethod)?.ReturnType
+                    ?? (iv.Annotation<InvocationResolveResult>()?.Member as IMethod)?.ReturnType,
+                CastExpression ce => ce.Annotation<ConversionResolveResult>()?.Type
+                    ?? ce.Type.Annotation<TypeResolveResult>()?.Type
+                    ?? StaticTypeOfExpr(ce.Expression),
+                _ => null,
+            };
+        }
+
+        static List<AstType> TypeArgumentLeaves(AstType t) =>
+            t.Descendants.OfType<AstType>().Where(n =>
+                (n.Parent is SimpleType st && st.TypeArguments.Any(x => ReferenceEquals(x, n)))
+                || (n.Parent is MemberType mt && mt.TypeArguments.Any(x => ReferenceEquals(x, n)))).ToList();
+
+        static IType? TypeFromPrintedArg(AstType printed, ICompilation? compilation, string enclosingNs)
+        {
+            if (printed.Annotation<TypeResolveResult>()?.Type is { } ann) return ann;
+            if (compilation is null) return null;
+            var dotted = DottedName(printed);
+            if (dotted is null) return null;
+            var segments = dotted.Split('.');
+            for (var split = segments.Length - 1; split >= 1; split--)
+            {
+                if (compilation.FindType(new TopLevelTypeName(string.Join(".", segments.Take(split)), segments[^1])) is { } found)
+                    return found;
+            }
+            return compilation.FindType(new TopLevelTypeName(enclosingNs, dotted))
+                ?? compilation.FindType(new TopLevelTypeName("", dotted));
+        }
+
+        static IType? ExtractShapeCandidate(IType paramShape, IType argShape, int index)
+        {
+            if (paramShape is ITypeParameter tp && tp.Index == index) return argShape;
+            if (paramShape is ByReferenceType br)
+                return ExtractShapeCandidate(br.ElementType, argShape is ByReferenceType abr ? abr.ElementType : argShape, index);
+            if (paramShape is ParameterizedType pp && argShape is ParameterizedType pa
+                && pp.TypeArguments.Count == pa.TypeArguments.Count)
+            {
+                for (var k = 0; k < pp.TypeArguments.Count; k++)
+                {
+                    var r = ExtractShapeCandidate(pp.TypeArguments[k], pa.TypeArguments[k], index);
+                    if (r is not null) return r;
+                }
+            }
+            return null;
+        }
+
+        static bool IsEnclosingTypeParameterCandidate(IType candidate, ITypeDefinition? enclosingDef)
+        {
+            if (enclosingDef is null) return false;
+            if (candidate is ITypeParameter tp && tp.Owner is ITypeDefinition od && od.FullName == enclosingDef.FullName)
+                return true;
+            return candidate.TypeArguments.Any(a => IsEnclosingTypeParameterCandidate(a, enclosingDef));
+        }
+
+        static IType SubstituteTypeParams(IType t, Dictionary<int, IType> subs)
+        {
+            switch (t)
+            {
+                case ITypeParameter tp2 when tp2.Owner is IMethod && subs.TryGetValue(tp2.Index, out var sub):
+                    return sub;
+                case ParameterizedType pt when pt.GetDefinition() is { } def:
+                    var newArgs = pt.TypeArguments.Select(a => SubstituteTypeParams(a, subs)).ToList();
+                    return newArgs.SequenceEqual(pt.TypeArguments) ? t : new ParameterizedType(def, newArgs);
+                default:
+                    return t;
+            }
+        }
+
+        static bool IsErasedDefault(Expression e) =>
+            e is DefaultValueExpression dv && dv.Type.ToString() == "object"
+            || e is InvocationExpression rie
+                && rie.Target is MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } rmt
+                && rmt.TypeArguments.First().ToString() == "object"
+                && rie.Arguments.Count == 1
+                && UnwrapParens(rie.Arguments.Single()) is DefaultValueExpression;
+
+        static string? DeclaredTypeText(InvocationExpression inv, string name) =>
+            inv.GetParent<MethodDeclaration>()?.Descendants.OfType<VariableDeclarationStatement>()
+                .FirstOrDefault(v => v.Variables.Any(x => x.Name == name))?.Type.ToString();
+
+        static AstType? ReceiverElementAst(InvocationExpression inv) => inv.Target switch
+        {
+            MemberReferenceExpression mrt when UnwrapParens(mrt.Target) is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } reMrt }
+                => GenericArgumentAst(reMrt.TypeArguments.FirstOrDefault()),
+            PointerReferenceExpression prt when UnwrapParens(prt.Target) is CastExpression cast
+                => GenericArgumentAst((cast.Type as ComposedType)?.BaseType ?? cast.Type),
+            _ => null,
+        };
+
+        static AstType? GenericArgumentAst(AstType? t) => t switch
+        {
+            SimpleType { TypeArguments.Count: > 0 } st => st.TypeArguments.FirstOrDefault()?.Clone(),
+            MemberType { TypeArguments.Count: > 0 } mt => mt.TypeArguments.FirstOrDefault()?.Clone(),
+            _ => null,
+        };
+
+        bool SameLayout(IType a, IType b)
+        {
+            if (a.Kind != TypeKind.Struct || b.Kind != TypeKind.Struct
+                || a.TypeArguments.Count != 0 || b.TypeArguments.Count != 0) return false;
+            if (a.GetDefinition() is { } da && b.GetDefinition() is { } db)
+            {
+                if (da.KnownTypeCode != KnownTypeCode.None || db.KnownTypeCode != KnownTypeCode.None) return false;
+                var fa = da.Fields.Where(f => !f.IsStatic).ToList();
+                var fb = db.Fields.Where(f => !f.IsStatic).ToList();
+                if (fa.Count > 0 && fb.Count > 0)
+                {
+                    // Byte-layout prefix: the destination's primitive leaves must match the
+                    // source's first leaves (field names are irrelevant to a bit copy).
+                    var la = LeafTypes(da);
+                    var lb = LeafTypes(db);
+                    return la.Count > 0 && la.Count <= lb.Count && la.SequenceEqual(lb.Take(la.Count));
+                }
+            }
+            if (model is null) return false;
+            var ta = model.Types.FirstOrDefault(t => t.FullName == a.FullName);
+            var tb = model.Types.FirstOrDefault(t => t.FullName == b.FullName);
+            if (ta is null || tb is null || ta.Fields.Count == 0 || ta.Fields.Count > tb.Fields.Count) return false;
+            return ta.Fields.Zip(tb.Fields).All(p =>
+                p.First.Name == p.Second.Name
+                && ModelTypeName(model, p.First.TypeIndex) == ModelTypeName(model, p.Second.TypeIndex));
+
+            static string? ModelTypeName(Il2CppStudio.Core.Metadata.MetadataModel m, int idx) =>
+                (uint)idx < (uint)m.Types.Count ? m.Types[idx].FullName : null;
+        }
+
+        static bool IsIntegral(IType? t) => t is not null && (t.IsKnownType(KnownTypeCode.SByte) || t.IsKnownType(KnownTypeCode.Byte)
+            || t.IsKnownType(KnownTypeCode.Int16) || t.IsKnownType(KnownTypeCode.UInt16)
+            || t.IsKnownType(KnownTypeCode.Int32) || t.IsKnownType(KnownTypeCode.UInt32)
+            || t.IsKnownType(KnownTypeCode.Int64) || t.IsKnownType(KnownTypeCode.UInt64)
+            || t.IsKnownType(KnownTypeCode.Char));
+    }
+
+    // Resolution fallbacks can return the generic method definition. Its parameter
+    // types cannot be spelled in a different caller until they are instantiated.
+    private static bool HasForeignTypeParameter(IType type, AstNode context) => type switch
+    {
+        ITypeParameter p => !context.Ancestors.OfType<EntityDeclaration>()
+            .Any(d => Equals(d.GetSymbol(), p.Owner)),
+        ArrayType a => HasForeignTypeParameter(a.ElementType, context),
+        PointerType p => HasForeignTypeParameter(p.ElementType, context),
+        ByReferenceType b => HasForeignTypeParameter(b.ElementType, context),
+        ParameterizedType p => p.TypeArguments.Any(t => HasForeignTypeParameter(t, context)),
+        _ => false,
+    };
+
+    // Receiver-typed fallback: every overload of the invoked name on the receiver's type,
+    // with the receiver's own type arguments substituted into the signatures.
+    private static List<IMethod> ReceiverTypeCandidates(InvocationExpression inv)
+    {
+        string? memberName;
+        Expression? recvExpr;
+        switch (inv.Target)
+        {
+            case IdentifierExpression idExpr:
+                var enclosing = inv.GetParent<TypeDeclaration>()?.GetSymbol() as ITypeDefinition;
+                return enclosing?.GetMembers(m => m.Name == idExpr.Identifier).OfType<IMethod>().ToList() ?? [];
+            case MemberReferenceExpression mrt:
+                memberName = mrt.MemberName;
+                recvExpr = UnwrapParens(mrt.Target);
+                break;
+            case PointerReferenceExpression prt:
+                memberName = prt.MemberName;
+                recvExpr = UnwrapParens(prt.Target);
+                break;
+            default:
+                return [];
+        }
+        var recvType = recvExpr.Annotation<ResolveResult>()?.Type
+            ?? recvExpr.Annotation<LocalResolveResult>()?.Type
+            ?? recvExpr.Annotation<TypeResolveResult>()?.Type
+            ?? (recvExpr is TypeReferenceExpression tre ? tre.Type.Annotation<TypeResolveResult>()?.Type : null);
+        if (recvType is null && recvExpr is InvocationExpression reInv
+            && reInv.Target is MemberReferenceExpression { MemberName: "Reinterpret" } reMrt)
+            recvType = reMrt.TypeArguments.FirstOrDefault()?.Annotation<TypeResolveResult>()?.Type;
+        if (recvType is PointerType ptr) recvType = ptr.ElementType;
+        if (recvType is null) return [];
+        return recvType.GetMembers(m => m.Name == memberName).OfType<IMethod>().ToList();
     }
 
     private static bool ConstraintsViolated(IMethod method, InvocationExpression inv)
@@ -1657,23 +2497,53 @@ public static class CompileFixups
         {
             def = compilation.FindType(new TopLevelTypeName(enclosingNs, typeName))?.GetDefinition()
                 ?? compilation.FindType(new TopLevelTypeName("", typeName))?.GetDefinition();
+            if (def is null)
+            {
+                // An unqualified static type usually arrives through a using directive.
+                var root = (AstNode)inv;
+                while (root.Parent is not null) root = root.Parent;
+                foreach (var u in AstWalk.Collect<UsingDeclaration>(root))
+                {
+                    if (u.Namespace is { Length: > 0 } uns
+                        && compilation.FindType(new TopLevelTypeName(uns, typeName))?.GetDefinition() is { } found)
+                    { def = found; break; }
+                }
+                for (var ns = enclosingNs; def is null && ns.Length > 0;)
+                {
+                    var cut = ns.LastIndexOf('.');
+                    ns = cut < 0 ? "" : ns[..cut];
+                    if (ns.Length > 0)
+                        def = compilation.FindType(new TopLevelTypeName(ns, typeName))?.GetDefinition();
+                }
+            }
         }
         if (def is null) return null;
         var candidates = def.Methods.Where(m => m.Name == mrt.MemberName && m.Parameters.Count == inv.Arguments.Count).ToList();
         if (candidates.Count == 0) return null;
         // Prefer the overload whose by-ref-ness matches the printed direction arguments, if any.
-        foreach (var cand in candidates)
-        {
-            var matches = true;
-            for (var i = 0; i < inv.Arguments.Count; i++)
+        // Only a unique match may be returned: the first of several same-arity
+        // overloads (Math.Min/Max) would steer repairs to the wrong parameter types.
+        // Among by-ref matches, annotated argument types disambiguate further:
+        // a candidate whose parameter types cannot accept the annotated types is out.
+        var matching = candidates.Where(cand =>
+            Enumerable.Range(0, inv.Arguments.Count).All(i =>
+                (inv.Arguments.ElementAt(i) is DirectionExpression)
+                == (cand.Parameters[i].Type.Kind == TypeKind.ByReference))).ToList();
+        if (matching.Count == 1) return matching[0];
+        var compatible = matching.Where(cand =>
+            Enumerable.Range(0, inv.Arguments.Count).All(i =>
             {
-                var isRef = inv.Arguments.ElementAt(i) is DirectionExpression;
-                var paramByRef = cand.Parameters[i].Type.Kind == TypeKind.ByReference;
-                if (isRef != paramByRef) { matches = false; break; }
-            }
-            if (matches) return cand;
-        }
-        return candidates[0];
+                var arg = inv.Arguments.ElementAt(i) is DirectionExpression d ? d.Expression : inv.Arguments.ElementAt(i);
+                if (arg is NamedArgumentExpression na) arg = na.Expression;
+                var argType = arg.Annotation<ResolveResult>()?.Type ?? arg.Annotation<LocalResolveResult>()?.Type;
+                if (argType is null) return true;
+                var paramType = cand.Parameters[i].Type;
+                var elem = paramType is ByReferenceType br ? br.ElementType : paramType;
+                if (elem.Kind == TypeKind.TypeParameter) return true;
+                if (argType.IsKnownType(KnownTypeCode.Object)) return true;
+                return elem.FullName == argType.FullName;
+            })).ToList();
+        return compatible.Count == 1 ? compatible[0] : null;
     }
 
     private static string? DottedName(AstType? type) => type switch
@@ -1684,14 +2554,15 @@ public static class CompileFixups
     };
 
     /// <summary>
-    /// A <c>ref</c>/<c>out</c> argument must be an assignable variable, but a lifted native fallback hands over a value
-    /// (<c>ref NativeIntrinsics.Reinterpret&lt;T&gt;(this)</c>). Materialize it in a local so the callee still sees a
-    /// reference; only for a call that is a statement of its own, where the local has a scope to live in.
+    /// A <c>ref</c>/<c>out</c>/<c>in</c> argument with an explicit direction keyword must be an assignable variable,
+    /// but a lifted native fallback hands over a value (<c>ref NativeIntrinsics.Reinterpret&lt;T&gt;(this)</c>,
+    /// <c>in new Vector3(...)</c>). Materialize it in a local so the callee still sees a reference; only for a call
+    /// that is a statement of its own, where the local has a scope to live in.
     /// </summary>
     internal static void MaterializeRefArguments(SyntaxTree tree)
     {
         var dirs = new List<DirectionExpression>();
-        AstWalk.Collect(tree, static (DirectionExpression d) => d.FieldDirection is FieldDirection.Ref or FieldDirection.Out, dirs);
+        AstWalk.Collect(tree, static (DirectionExpression d) => d.FieldDirection is FieldDirection.Ref or FieldDirection.Out or FieldDirection.In, dirs);
         if (dirs.Count == 0) return;
         var used = new HashSet<string>(StringComparer.Ordinal);
         AstWalk.ForEachNode(tree, n =>
@@ -1701,20 +2572,702 @@ public static class CompileFixups
         var seq = 0;
         foreach (var dir in dirs)
         {
-            if (dir.Parent is not InvocationExpression inv) continue;
-            if (IsAssignableVariable(dir.Expression)) continue;
+            Expression? host = dir.Parent switch
+            {
+                InvocationExpression inv => inv,
+                NamedArgumentExpression nae when nae.Parent is InvocationExpression ninv => ninv,
+                var p when p is not null && p.GetType().Name == "ObjectCreationExpression" => (Expression)p,
+                _ => null,
+            };
+            if (host is null)
+            {
+                if (dir.FieldDirection == FieldDirection.In && !IsAssignableVariable(dir.Expression))
+                    dir.ReplaceWith(dir.Expression.Detach());
+                continue;
+            }
+            // An `in` parameter passed as `ref` (CS8329) is a readonly variable: copy it first.
+            var inParamRef = dir.FieldDirection == FieldDirection.Ref
+                && dir.Expression is IdentifierExpression inId
+                && host.GetParent<MethodDeclaration>()?.Parameters.Any(p => p.Name == inId.Identifier && p.ParameterModifier == ReferenceKind.In) == true;
+            if (!inParamRef && IsAssignableVariable(dir.Expression)) continue;
             // A call that is not the whole statement is reached through a condition or a nested expression; the temp
             // still has to be declared before the innermost statement inside a block that contains the call
             // (`else if (F(ref 0f))`: the declaration goes in front of the whole `if`, not of its `else` branch).
             // Only a literal is taken there: any other by-ref value is a reinterpret the later by-ref passes rewrite.
-            var statement = inv.GetParent<Statement>();
-            if (!(statement is ExpressionStatement es && es.Expression == inv) && dir.Expression is not PrimitiveExpression)
+            var statement = host.GetParent<Statement>();
+            var wholeStatement = host is InvocationExpression && statement is ExpressionStatement es && es.Expression == host;
+            // A static property passed by ref (CS0206) hoists like a literal: the value is copied
+            // into the temp either way, and the declaration lands before the enclosing statement.
+            var nestedStaticRef = dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out
+                && UnwrapParens(dir.Expression) is MemberReferenceExpression { Target: TypeReferenceExpression };
+            if (!wholeStatement && dir.Expression is not PrimitiveExpression && !nestedStaticRef && !inParamRef)
+            {
+                // An `in` parameter accepts a plain expression (the compiler makes its own
+                // temporary), so where no hoisted local can be declared the wrapper is dropped.
+                if (dir.FieldDirection == FieldDirection.In) dir.ReplaceWith(dir.Expression.Detach());
                 continue;
+            }
 
             while (statement is not null && statement.Parent is not BlockStatement)
                 statement = statement.Parent as Statement;
-            if (statement is null || statement.Parent is not BlockStatement block) continue;
+            if (statement is null || statement.Parent is not BlockStatement block)
+            {
+                if (dir.FieldDirection == FieldDirection.In) dir.ReplaceWith(dir.Expression.Detach());
+                continue;
+            }
             Materialize(block, statement, dir, used, ref seq);
+        }
+    }
+
+    /// <summary>Bitwise-not on a floating-point operand (CS0023): native code negates the bit pattern held in the
+    /// register, so reinterpret the bits as the same-width integer before negating.</summary>
+    /// <summary>
+    /// An iterator factory whose arguments the lifter routed into state-machine field stores —
+    /// <c>x = recv.Factory(); … x.triggerHash = h;</c> — does not bind (CS7036). When every factory
+    /// parameter is stored into the result before any other use, fold the stores back into the call.
+    /// </summary>
+    private static void FoldIteratorFactoryStores(SyntaxTree tree)
+    {
+        foreach (var block in AstWalk.Collect<BlockStatement>(tree).ToList())
+        {
+            var stmts = block.Statements.ToList();
+            for (var i = 0; i < stmts.Count; i++)
+            {
+                if (stmts[i].Parent is null) continue;
+                InvocationExpression? inv;
+                string? targetKey;
+                VariableDeclarationStatement? declStmt = null;
+                if (stmts[i] is ExpressionStatement { Expression: AssignmentExpression { Right: InvocationExpression e1 } a1 }
+                    && a1.Left is IdentifierExpression or MemberReferenceExpression)
+                {
+                    inv = e1;
+                    targetKey = a1.Left.ToString();
+                }
+                else if (stmts[i] is VariableDeclarationStatement { Variables.Count: 1 } vds
+                    && vds.Variables.Single().Initializer is InvocationExpression e2)
+                {
+                    inv = e2;
+                    targetKey = vds.Variables.Single().Name;
+                    declStmt = vds;
+                }
+                else continue;
+                var annotated = (inv.Annotation<InvocationResolveResult>()?.Member
+                    ?? inv.Target.Annotation<MemberResolveResult>()?.Member
+                    ?? inv.Target.GetSymbol()) as IMethod;
+                var candidates = annotated is not null ? [annotated] : ReceiverTypeCandidates(inv);
+                if (candidates.Count == 0) continue;
+                if (declStmt is not null)
+                {
+                    // A factory result declared with the state machine's own type does not convert
+                    // from the factory's IEnumerator return (CS0266); spell the declared type as
+                    // the factory's return type.
+                    var ret = candidates[0].ReturnType;
+                    var declType = declStmt.Type.Annotation<TypeResolveResult>()?.Type;
+                    var isMachineType = declType?.GetDefinition() is { } def
+                        && def.DeclaringTypeDefinition is not null
+                        && def.DeclaringTypeDefinition.Equals(candidates[0].DeclaringTypeDefinition)
+                        && !def.Equals(ret.GetDefinition());
+                    if (!isMachineType && declType is null && declStmt.Type.ToString().Contains("_d__"))
+                        isMachineType = true;
+                    if (isMachineType && ret is not null && !ret.Equals(declType))
+                        declStmt.Type = new TypeSystemAstBuilder().ConvertType(ret);
+                }
+                var paramNames = candidates.SelectMany(m => m.Parameters.Select(p => p.Name)).Distinct().ToList();
+                if (paramNames.Count == 0) continue;
+                var stores = new Dictionary<string, ExpressionStatement>();
+                var argExprs = new Dictionary<string, Expression>();
+                var complete = true;
+                for (var j = i + 1; j < stmts.Count && stores.Count < paramNames.Count; j++)
+                {
+                    var s = stmts[j];
+                    if (s is ExpressionStatement { Expression: AssignmentExpression storeAssign }
+                        && storeAssign.Left is MemberReferenceExpression { Target: { } storeTarget, MemberName: var fname }
+                        && storeTarget.ToString() == targetKey && paramNames.Contains(fname)
+                        && storeAssign.Operator == AssignmentOperatorType.Assign
+                        && !stores.ContainsKey(fname))
+                    {
+                        stores[fname] = (ExpressionStatement)s;
+                        argExprs[fname] = storeAssign.Right;
+                        continue;
+                    }
+                    if (AstWalk.HasAny(s, n => n is IdentifierExpression id && id.Identifier == targetKey
+                            || n is MemberReferenceExpression mr && mr.Target.ToString() == targetKey))
+                    {
+                        complete = false;
+                        break;
+                    }
+                }
+                var method = candidates.FirstOrDefault(m =>
+                    m.Parameters.Count == stores.Count && m.Parameters.All(p => stores.ContainsKey(p.Name)));
+                if (!complete || method is null) continue;
+                paramNames = method.Parameters.Select(p => p.Name).ToList();
+                foreach (var p in paramNames)
+                    inv.Arguments.Add(argExprs[p].Detach());
+                foreach (var s in stores.Values) s.Remove();
+            }
+        }
+    }
+
+    /// <summary>A <c>(T)null</c> cast to a type parameter does not convert when T may be a non-nullable
+    /// value type (CS0037); the native default-initialised slot is <c>default(T)</c>.</summary>
+    private static void FixNullCastToStructTypeParameter(SyntaxTree tree)
+    {
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree).ToList())
+        {
+            if (UnwrapParens(cast.Expression) is not NullReferenceExpression) continue;
+            if (cast.Type.Annotation<TypeResolveResult>()?.Type is ITypeParameter tp
+                && tp.GetDefinition() is { } def)
+            {
+                cast.ReplaceWith(new DefaultValueExpression(new TypeSystemAstBuilder().ConvertType(def)));
+                continue;
+            }
+            if (cast.Type is SimpleType { TypeArguments.Count: 0 } simple)
+            {
+                var paramNames = cast.Ancestors.OfType<TypeDeclaration>()
+                    .SelectMany(td => td.TypeParameters.Select(tp2 => tp2.Name))
+                    .Concat(cast.Ancestors.OfType<MethodDeclaration>()
+                        .SelectMany(md => md.TypeParameters.Select(tp2 => tp2.Name)));
+                if (paramNames.Contains(simple.Identifier))
+                    cast.ReplaceWith(new DefaultValueExpression(simple.Clone()));
+            }
+        }
+    }
+
+    /// <summary>A cast to a type-parameter name no enclosing declaration declares (CS0246) — the shared
+    /// generic body's open parameter leaking into a closed instantiation. In an assignment the field's own
+    /// type is the cast the native store performed.</summary>
+    private static void RetargetUnboundParameterCasts(SyntaxTree tree)
+    {
+        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree).ToList())
+        {
+            if (assign.Operator != AssignmentOperatorType.Assign) continue;
+            if (UnwrapParens(assign.Right) is not CastExpression cast) continue;
+            if (cast.Type is not SimpleType { TypeArguments.Count: 0 } simple) continue;
+            var inScope = cast.Ancestors.OfType<TypeDeclaration>()
+                .SelectMany(td => td.TypeParameters.Select(tp => tp.Name))
+                .Concat(cast.Ancestors.OfType<MethodDeclaration>()
+                    .SelectMany(md => md.TypeParameters.Select(tp => tp.Name)));
+            if (inScope.Contains(simple.Identifier)) continue;
+            // The field's instantiated type comes from the receiver's own generic arguments:
+            // `(pair2)._Second = (U)0` inside Scheduler<Client> stores into Pair<Event, int>.U.
+            IType? leftType = null;
+            if (UnwrapParens(assign.Left) is MemberReferenceExpression leftMember)
+            {
+                var recvExpr = UnwrapParens(leftMember.Target);
+                var recvType = recvExpr.Annotation<ResolveResult>()?.Type
+                    ?? recvExpr.Annotation<LocalResolveResult>()?.Type;
+                leftType = recvType?.GetMembers(m => m.Name == leftMember.MemberName).OfType<IField>().FirstOrDefault()?.ReturnType
+                    ?? recvType?.GetMembers(m => m.Name == leftMember.MemberName).OfType<IProperty>().FirstOrDefault()?.ReturnType;
+            }
+            leftType ??= UnwrapParens(assign.Left).Annotation<ResolveResult>()?.Type;
+            if (leftType is not null && leftType.Kind != TypeKind.TypeParameter)
+                cast.Type = new TypeSystemAstBuilder().ConvertType(leftType);
+        }
+    }
+
+    /// <summary>Pointer arithmetic spelled on the pointer's static type — <c>0 - inStr</c> over a char array
+    /// (CS0019). Native code computes on the address bits, so reinterpret both sides as long.</summary>
+    private static void RepairPointerSubtraction(SyntaxTree tree)
+    {
+        foreach (var b in AstWalk.Collect<BinaryOperatorExpression>(tree).ToList())
+        {
+            if (b.Operator is not (BinaryOperatorType.Subtract or BinaryOperatorType.Add)) continue;
+            var leftType = UnwrapParens(b.Left).Annotation<ResolveResult>()?.Type;
+            var rightType = UnwrapParens(b.Right).Annotation<ResolveResult>()?.Type;
+            if (!((IsPointerLike(leftType) && IsIntegralType(leftType) == false && IsIntegralType(rightType))
+                || (IsIntegralType(leftType) && IsPointerLike(rightType))))
+                continue;
+            Expression ReinterpretLong(Expression e) => new InvocationExpression(
+                new MemberReferenceExpression(IntrinsicsTypeReference(), "Reinterpret", new PrimitiveType("long")),
+                UnwrapParens(e).Clone());
+            b.Left.ReplaceWith(ReinterpretLong(b.Left));
+            b.Right.ReplaceWith(ReinterpretLong(b.Right));
+        }
+
+        static bool IsPointerLike(IType? t) => t is not null
+            && t.Kind is TypeKind.Array or TypeKind.Pointer;
+        static bool IsIntegralType(IType? t) => t is not null
+            && (t.IsKnownType(KnownTypeCode.SByte) || t.IsKnownType(KnownTypeCode.Byte)
+                || t.IsKnownType(KnownTypeCode.Int16) || t.IsKnownType(KnownTypeCode.UInt16)
+                || t.IsKnownType(KnownTypeCode.Int32) || t.IsKnownType(KnownTypeCode.UInt32)
+                || t.IsKnownType(KnownTypeCode.Int64) || t.IsKnownType(KnownTypeCode.UInt64)
+                || t.IsKnownType(KnownTypeCode.Char));
+    }
+
+    /// <summary>An assignment whose right side's static type the erased shared code left as <c>object</c> (or an
+    /// integral/float type the source spelled differently) does not convert to the left's type (CS0266).
+    /// The native move carried the same bits, so cast to the left type.</summary>
+    // A throw whose operand register was reused by the lifter for a non-exception
+    // value (the unreachable tail after a noreturn call) does not bind (CS0029).
+    // String operands become the exception message; other dropped operands were
+    // register junk in an unreachable tail, so a parameterless exception is exact.
+    private static void WrapThrowOperands(SyntaxTree tree)
+    {
+        foreach (var ts in AstWalk.Collect<ThrowStatement>(tree).ToList())
+        {
+            if (ts.Expression is null) continue;
+            var operand = UnwrapParens(ts.Expression);
+            var type = operand.Annotation<ResolveResult>()?.Type
+                ?? operand.Annotation<LocalResolveResult>()?.Type
+                ?? (operand as MemberReferenceExpression)?.GetSymbol() switch
+                {
+                    IField f => f.ReturnType,
+                    IProperty p => p.ReturnType,
+                    _ => null,
+                };
+            if (type is null) continue;
+            if (type.FullName == "System.Exception"
+                || type.GetAllBaseTypes().Any(bt => bt.FullName == "System.Exception"))
+                continue;
+            var exceptionType = new MemberType(new SimpleType("System"), "Exception");
+            if (type.IsKnownType(KnownTypeCode.String))
+                ts.Expression = new ObjectCreateExpression(exceptionType, operand.Detach());
+            else if (operand is IdentifierExpression or MemberReferenceExpression)
+                ts.Expression = new ObjectCreateExpression(exceptionType);
+        }
+    }
+
+    // `0L as IObjPooled` / `(IObjPooled)0L`: an isinst/cast whose operand the lifter
+    // proved to be the numeric constant zero. No reference conversion exists from a
+    // numeric literal (CS0039); the value is null, spelled as the default.
+    // `(int)null`: an erased operand spelled null against a value-type target does
+    // not bind either (CS0037); the erased register held zero, spelled as the default.
+    internal static void FixNumericReferenceCasts(SyntaxTree tree, ICompilation? compilation = null)
+    {
+        var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
+        var sites = new List<(AstNode Node, AstType Type, Expression Operand)>();
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
+            sites.Add((cast, cast.Type, cast.Expression));
+        foreach (var asexpr in AstWalk.Collect<AsExpression>(tree))
+            sites.Add((asexpr, asexpr.Type, asexpr.Expression));
+        foreach (var (node, typeNode, rawOperand) in sites)
+        {
+            if (node.Parent is null) continue;
+            var operand = UnwrapParens(rawOperand);
+            // `(T)/*OpCode not supported: LdMemberToken*/`: the operand is an ILSpy
+            // ErrorExpression placeholder (ldtoken has no C# spelling here). Keep the
+            // failure visible as the delegate-placeholder shape instead of emitting
+            // an empty cast, which does not bind (CS0119).
+            if (operand is ErrorExpression)
+            {
+                node.ReplaceWith(new InvocationExpression(
+                    new MemberReferenceExpression(IntrinsicsTypeReference(), "Reinterpret", typeNode.Clone()),
+                    new PrimitiveExpression("unresolved member token")));
+                continue;
+            }
+            // `(uint)(0 | int.MinValue)`: a constant int.MinValue cast to uint does not
+            // bind (CS0221); the value spells exactly as the uint literal.
+            if (typeNode is PrimitiveType { Keyword: "uint" } && IsIntMinValueConstant(operand))
+            {
+                node.ReplaceWith(new PrimitiveExpression(2147483648u));
+                continue;
+            }
+            var target = typeNode.Annotation<TypeResolveResult>()?.Type
+                ?? node.Annotation<ConversionResolveResult>()?.Type
+                ?? node.Annotation<ResolveResult>()?.Type
+                ?? TypeFromPrinted(typeNode, compilation, enclosingNs);
+            if (operand is PrimitiveExpression or DefaultValueExpression)
+            {
+                // `object` is exempt: a numeric operand boxes legally, it is not null.
+                if (target is null || target.Kind is not (TypeKind.Class or TypeKind.Interface or TypeKind.Delegate)
+                    || target.IsKnownType(KnownTypeCode.Object)) continue;
+                node.ReplaceWith(new DefaultValueExpression(typeNode.Clone()));
+            }
+            else if (operand is NullReferenceExpression && !IsNullableTarget(target))
+            {
+                // PrimitiveType also spells the reference keywords object/string/dynamic.
+                if (typeNode is PrimitiveType { Keyword: not ("object" or "string" or "dynamic") }) { node.ReplaceWith(new DefaultValueExpression(typeNode.Clone())); continue; }
+                if (target is null || target.Kind is not (TypeKind.Struct or TypeKind.Enum)) continue;
+                node.ReplaceWith(new DefaultValueExpression(typeNode.Clone()));
+            }
+        }
+
+        static bool IsNullableTarget(IType? target) =>
+            target is not null && target.Kind == TypeKind.Struct
+            && target.Namespace == "System" && target.Name == "Nullable`1";
+    }
+
+    private static bool IsIntMinValueConstant(Expression e) => UnwrapParens(e) switch
+    {
+        PrimitiveExpression { Value: int.MinValue } => true,
+        MemberReferenceExpression mr => mr.MemberName == "MinValue"
+            && mr.Target is TypeReferenceExpression tre
+            && (tre.Type is PrimitiveType { Keyword: "int" } || DottedName(tre.Type) == "int"),
+        BinaryOperatorExpression { Operator: BinaryOperatorType.BitwiseOr } b =>
+            (IsIntMinValueConstant(b.Left) && IsZeroConstant(b.Right))
+            || (IsZeroConstant(b.Left) && IsIntMinValueConstant(b.Right)),
+        _ => false,
+    };
+
+    private static bool IsZeroConstant(Expression e) =>
+        UnwrapParens(e) is PrimitiveExpression { Value: 0 };
+
+    private static IType? TypeFromPrinted(AstType printed, ICompilation? compilation, string enclosingNs)
+    {
+        if (compilation is null) return null;
+        if (printed.Annotation<TypeResolveResult>()?.Type is { } ann) return ann;
+        var dotted = DottedName(printed);
+        if (dotted is null) return null;
+        var segments = dotted.Split('.');
+        for (var split = segments.Length - 1; split >= 1; split--)
+        {
+            if (compilation.FindType(new TopLevelTypeName(string.Join(".", segments.Take(split)), segments[^1])) is { } found)
+                return found;
+        }
+        if (compilation.FindType(new TopLevelTypeName(enclosingNs, dotted)) is { } inNs) return inNs;
+        if (segments.Length == 1)
+        {
+            // An unqualified type usually arrives through a using directive.
+            var root = (AstNode)printed;
+            while (root.Parent is not null) root = root.Parent;
+            foreach (var u in AstWalk.Collect<UsingDeclaration>(root))
+            {
+                if (u.Namespace is { Length: > 0 } uns
+                    && compilation.FindType(new TopLevelTypeName(uns, dotted)) is { } found)
+                    return found;
+            }
+            for (var ns = enclosingNs; ns.Length > 0;)
+            {
+                var cut = ns.LastIndexOf('.');
+                ns = cut < 0 ? "" : ns[..cut];
+                if (ns.Length > 0
+                    && compilation.FindType(new TopLevelTypeName(ns, dotted)) is { } found)
+                    return found;
+            }
+        }
+        return compilation.FindType(new TopLevelTypeName("", dotted));
+    }
+
+    internal static void RepairErasedAssignments(SyntaxTree tree, Il2CppStudio.Core.Metadata.MetadataModel? model = null)
+    {
+        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree).ToList())
+        {
+            if (assign.Operator != AssignmentOperatorType.Assign) continue;
+            var leftType = UnwrapParens(assign.Left).Annotation<ResolveResult>()?.Type;
+            var right = UnwrapParens(assign.Right);
+            if (right is DirectionExpression) continue;
+            var rightType = right.Annotation<ResolveResult>()?.Type ?? right.Annotation<LocalResolveResult>()?.Type
+                ?? (right is InvocationExpression ri ? (ri.Target.GetSymbol() as IMethod)?.ReturnType : null);
+            if (leftType is null || rightType is null || leftType.Equals(rightType)) continue;
+            var erased = rightType.IsKnownType(KnownTypeCode.Object);
+            var floatToIntegral = (rightType.IsKnownType(KnownTypeCode.Single) || rightType.IsKnownType(KnownTypeCode.Double))
+                && IsIntegralType(leftType);
+            var integralMismatch = IsIntegralType(leftType) && IsIntegralType(rightType)
+                && !ImplicitIntegral(CodeOf(rightType), CodeOf(leftType));
+            var erasedLeft = HasErasedLeftTypeArguments(leftType, rightType);
+            if (!erased && !floatToIntegral && !integralMismatch && !erasedLeft)
+            {
+                if (SameLayout(leftType, rightType))
+                    assign.Right = ReinterpretAs(leftType, assign.Right);
+                continue;
+            }
+            // Between two instantiations of one invariant generic type C# allows
+            // no direct conversion (CS0030); the reference passes through object.
+            Expression erasedLeftValue = assign.Right.Clone();
+            if (erasedLeft && UnwrapParens(assign.Right) is not CastExpression { Type: PrimitiveType { Keyword: "object" } })
+                erasedLeftValue = new CastExpression(new PrimitiveType("object"), erasedLeftValue);
+            assign.Right = new CastExpression(new TypeSystemAstBuilder().ConvertType(leftType), erasedLeftValue);
+        }
+
+        foreach (var vds in AstWalk.Collect<VariableDeclarationStatement>(tree).ToList())
+        {
+            if (vds.Variables.Count != 1) continue;
+            var variable = vds.Variables.Single();
+            if (variable.Initializer.IsNull) continue;
+            var leftType = vds.Type.Annotation<TypeResolveResult>()?.Type;
+            var right = UnwrapParens(variable.Initializer);
+            if (right is DirectionExpression) continue;
+            var rightType = right.Annotation<ResolveResult>()?.Type ?? right.Annotation<LocalResolveResult>()?.Type
+                ?? (right is InvocationExpression ri2 ? (ri2.Target.GetSymbol() as IMethod)?.ReturnType : null);
+            if (leftType is null || rightType is null || leftType.Equals(rightType)) continue;
+            if (SameLayout(leftType, rightType))
+            {
+                variable.Initializer = ReinterpretAs(leftType, variable.Initializer);
+                continue;
+            }
+            var erased = rightType.IsKnownType(KnownTypeCode.Object);
+            var floatToIntegral = (rightType.IsKnownType(KnownTypeCode.Single) || rightType.IsKnownType(KnownTypeCode.Double))
+                && IsIntegralType(leftType);
+            var integralMismatch = IsIntegralType(leftType) && IsIntegralType(rightType)
+                && !ImplicitIntegral(CodeOf(rightType), CodeOf(leftType));
+            var erasedLeft = HasErasedLeftTypeArguments(leftType, rightType);
+            if (!erased && !floatToIntegral && !integralMismatch && !erasedLeft) continue;
+            Expression erasedLeftInit = variable.Initializer.Clone();
+            if (erasedLeft && UnwrapParens(variable.Initializer) is not CastExpression { Type: PrimitiveType { Keyword: "object" } })
+                erasedLeftInit = new CastExpression(new PrimitiveType("object"), erasedLeftInit);
+            variable.Initializer = new CastExpression(new TypeSystemAstBuilder().ConvertType(leftType), erasedLeftInit);
+        }
+
+        static InvocationExpression ReinterpretAs(IType leftType, Expression right) => new(
+            new MemberReferenceExpression(IntrinsicsTypeReference(), "Reinterpret", new TypeSystemAstBuilder().ConvertType(leftType)),
+            right.Clone());
+
+        // Symmetric erasure: the left side's instantiation is the erased one
+        // (`AsyncOperationBase<object>` local) while the right side carries the
+        // concrete argument. Same definition, reference kinds only — an explicit
+        // cast to the left type is the exact reference conversion the native
+        // pointer move performed.
+        static bool HasErasedLeftTypeArguments(IType leftType, IType rightType)
+        {
+            if (leftType is not ParameterizedType lp || rightType is not ParameterizedType rp) return false;
+            if (lp.Kind is not (TypeKind.Class or TypeKind.Interface or TypeKind.Delegate)) return false;
+            if (lp.GetDefinition() is not { } ldef || !ldef.Equals(rp.GetDefinition())) return false;
+            if (lp.TypeArguments.Count == 0 || lp.TypeArguments.Count != rp.TypeArguments.Count) return false;
+            return lp.TypeArguments.Zip(rp.TypeArguments).Any(p => p.First.IsKnownType(KnownTypeCode.Object)
+                    && !p.Second.IsKnownType(KnownTypeCode.Object))
+                && lp.TypeArguments.Zip(rp.TypeArguments).All(p => p.First.IsKnownType(KnownTypeCode.Object)
+                    || p.First.Equals(p.Second));
+        }
+
+        bool SameLayout(IType a, IType b)
+        {
+            if (a.Kind != TypeKind.Struct || b.Kind != TypeKind.Struct
+                || a.TypeArguments.Count != 0 || b.TypeArguments.Count != 0) return false;
+            // The destination's primitive leaves must be a prefix of the source's: a native
+            // struct copy moves min(size) bytes, so reinterpret is exact for truncating copies.
+            if (a.GetDefinition() is { } da && b.GetDefinition() is { } db)
+            {
+                var fa = da.Fields.Where(f => !f.IsStatic).ToList();
+                var fb = db.Fields.Where(f => !f.IsStatic).ToList();
+                if (fa.Count > 0 && fb.Count > 0)
+                {
+                    var la = LeafTypes(da);
+                    var lb = LeafTypes(db);
+                    return la.Count > 0 && la.Count <= lb.Count && la.SequenceEqual(lb.Take(la.Count));
+                }
+            }
+            // BCL-substituted types expose no fields through the type system; the metadata
+            // model's field lists (name + type index) still prove identical layouts.
+            if (model is null) return false;
+            var ta = model.Types.FirstOrDefault(t => t.FullName == a.FullName);
+            var tb = model.Types.FirstOrDefault(t => t.FullName == b.FullName);
+            if (ta is null || tb is null || ta.Fields.Count == 0 || ta.Fields.Count > tb.Fields.Count) return false;
+            return ta.Fields.Zip(tb.Fields).All(p =>
+                p.First.Name == p.Second.Name
+                && ModelTypeName(model, p.First.TypeIndex) == ModelTypeName(model, p.Second.TypeIndex));
+
+            static string? ModelTypeName(Il2CppStudio.Core.Metadata.MetadataModel m, int idx) =>
+                (uint)idx < (uint)m.Types.Count ? m.Types[idx].FullName : null;
+        }
+
+        static KnownTypeCode CodeOf(IType t) => (t as ITypeDefinition)?.KnownTypeCode ?? KnownTypeCode.None;
+
+        static bool IsIntegralType(IType t) => t.IsKnownType(KnownTypeCode.SByte) || t.IsKnownType(KnownTypeCode.Byte)
+            || t.IsKnownType(KnownTypeCode.Int16) || t.IsKnownType(KnownTypeCode.UInt16)
+            || t.IsKnownType(KnownTypeCode.Int32) || t.IsKnownType(KnownTypeCode.UInt32)
+            || t.IsKnownType(KnownTypeCode.Int64) || t.IsKnownType(KnownTypeCode.UInt64)
+            || t.IsKnownType(KnownTypeCode.Char);
+
+        static bool ImplicitIntegral(KnownTypeCode from, KnownTypeCode to) => from switch
+        {
+            KnownTypeCode.SByte => to is KnownTypeCode.Int16 or KnownTypeCode.Int32 or KnownTypeCode.Int64 or KnownTypeCode.Single or KnownTypeCode.Double or KnownTypeCode.Decimal,
+            KnownTypeCode.Byte => to is KnownTypeCode.Int16 or KnownTypeCode.UInt16 or KnownTypeCode.Int32 or KnownTypeCode.UInt32 or KnownTypeCode.Int64 or KnownTypeCode.UInt64 or KnownTypeCode.Single or KnownTypeCode.Double or KnownTypeCode.Decimal,
+            KnownTypeCode.Int16 => to is KnownTypeCode.Int32 or KnownTypeCode.Int64 or KnownTypeCode.Single or KnownTypeCode.Double or KnownTypeCode.Decimal,
+            KnownTypeCode.UInt16 => to is KnownTypeCode.Int32 or KnownTypeCode.UInt32 or KnownTypeCode.Int64 or KnownTypeCode.UInt64 or KnownTypeCode.Single or KnownTypeCode.Double or KnownTypeCode.Decimal,
+            KnownTypeCode.Int32 => to is KnownTypeCode.Int64 or KnownTypeCode.Single or KnownTypeCode.Double or KnownTypeCode.Decimal,
+            KnownTypeCode.UInt32 => to is KnownTypeCode.Int64 or KnownTypeCode.UInt64 or KnownTypeCode.Single or KnownTypeCode.Double or KnownTypeCode.Decimal,
+            KnownTypeCode.Int64 => to is KnownTypeCode.Single or KnownTypeCode.Double or KnownTypeCode.Decimal,
+            KnownTypeCode.UInt64 => to is KnownTypeCode.Single or KnownTypeCode.Double or KnownTypeCode.Decimal,
+            KnownTypeCode.Char => to is KnownTypeCode.UInt16 or KnownTypeCode.Int32 or KnownTypeCode.UInt32 or KnownTypeCode.Int64 or KnownTypeCode.UInt64 or KnownTypeCode.Single or KnownTypeCode.Double or KnownTypeCode.Decimal,
+            _ => false,
+        };
+    }
+
+    /// <summary>Base-constructor arguments the lifter routed into field stores at the top of the derived
+    /// constructor body — <c>: base(game) { base.manager_ = manager; … }</c> — do not bind (CS7036).
+    /// When every missing base parameter is stored from the first body statements, fold the stores
+    /// back into the initializer.</summary>
+    private static void FoldBaseConstructorStores(SyntaxTree tree)
+    {
+        foreach (var ctor in AstWalk.Collect<ConstructorDeclaration>(tree).ToList())
+        {
+            if (ctor.Initializer.IsNull || ctor.Body.IsNull) continue;
+            if (ctor.Initializer is not { ConstructorInitializerType: ConstructorInitializerType.Base } init) continue;
+            var td = ctor.GetParent<TypeDeclaration>();
+            var resolvedType = td?.Annotation<TypeResolveResult>()?.Type ?? td?.GetSymbol() as IType;
+            var baseType = resolvedType?.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class && !b.IsKnownType(KnownTypeCode.Object));
+            if (baseType is null) continue;
+            var candidates = baseType.GetConstructors()
+                .Where(c => !c.IsStatic && c.Parameters.Count > init.Arguments.Count).ToList();
+            if (candidates.Count == 0) continue;
+            var paramNames = candidates.SelectMany(c => c.Parameters.Select(p => p.Name)).Distinct().ToList();
+            var stores = new Dictionary<string, (ExpressionStatement Stmt, Expression Rhs)>();
+            foreach (var s in ctor.Body.Statements)
+            {
+                string? fname = null;
+                if (s is ExpressionStatement { Expression: AssignmentExpression assign0 }
+                    && assign0.Operator == AssignmentOperatorType.Assign)
+                {
+                    fname = assign0.Left switch
+                    {
+                        MemberReferenceExpression { MemberName: var mn } lm when lm.Target is BaseReferenceExpression or ThisReferenceExpression => mn,
+                        IdentifierExpression id => id.Identifier,
+                        _ => null,
+                    };
+                    if (fname is not null && paramNames.Any(pn => FieldMatchesParam(fname, pn))
+                        && baseType.GetMembers(m => m.Name == fname).Any()
+                        && !stores.ContainsKey(fname))
+                    {
+                        stores[fname] = ((ExpressionStatement)s, assign0.Right);
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (stores.Count == 0) continue;
+            var chosen = candidates.FirstOrDefault(c =>
+                c.Parameters.Count == init.Arguments.Count + stores.Count
+                && c.Parameters.Skip(init.Arguments.Count).All(p => stores.Keys.Any(f => FieldMatchesParam(f, p.Name))));
+            if (chosen is null) continue;
+            foreach (var p in chosen.Parameters.Skip(init.Arguments.Count))
+            {
+                var key = stores.Keys.First(f => FieldMatchesParam(f, p.Name));
+                init.Arguments.Add(stores[key].Rhs.Detach());
+            }
+            foreach (var (stmt, _) in stores.Values) stmt.Remove();
+        }
+
+        static bool FieldMatchesParam(string field, string param) =>
+            field == param || field == param + "_";
+    }
+
+    /// <summary>A base initializer carrying more arguments than any base constructor takes (CS1729) — the
+    /// intermediate constructor's own constant argument flattened into the derived call. Drop the
+    /// arguments no base parameter corresponds to, matched by type in order.</summary>
+    private static void TrimExcessBaseConstructorArguments(SyntaxTree tree)
+    {
+        foreach (var ctor in AstWalk.Collect<ConstructorDeclaration>(tree).ToList())
+        {
+            if (ctor.Initializer.IsNull) continue;
+            if (ctor.Initializer is not { ConstructorInitializerType: ConstructorInitializerType.Base } init) continue;
+            var td = ctor.GetParent<TypeDeclaration>();
+            var resolvedType = td?.Annotation<TypeResolveResult>()?.Type ?? td?.GetSymbol() as IType;
+            var baseType = resolvedType?.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class && !b.IsKnownType(KnownTypeCode.Object));
+            if (baseType is null) continue;
+            var argTypes = init.Arguments.Select(a => UnwrapParens(a).Annotation<ResolveResult>()?.Type).ToList();
+            if (argTypes.Any(t => t is null)) continue;
+            var candidates = baseType.GetConstructors()
+                .Where(c => !c.IsStatic && c.Parameters.Count < init.Arguments.Count).ToList();
+            IMethod? chosen = null;
+            List<int>? chosenMap = null;
+            foreach (var cand in candidates)
+            {
+                var map = new List<int>();
+                var ai = 0;
+                foreach (var p in cand.Parameters)
+                {
+                    var pt = p.Type is ByReferenceType br ? br.ElementType : p.Type;
+                    var found = -1;
+                    for (var k = ai; k < argTypes.Count; k++)
+                        if (pt.Equals(argTypes[k]) || argTypes[k]!.IsKnownType(KnownTypeCode.Object)) { found = k; break; }
+                    if (found < 0) { map = null; break; }
+                    map.Add(found);
+                    ai = found + 1;
+                }
+                if (map is not null && chosen is null) { chosen = cand; chosenMap = map; }
+                else if (map is not null) { chosen = null; chosenMap = null; break; }
+            }
+            if (chosen is null || chosenMap is null) continue;
+            var keep = init.Arguments.Cast<Expression>().Where((_, idx) => chosenMap!.Contains(idx)).ToList();
+            foreach (var a in init.Arguments.ToList()) if (!keep.Contains(a)) a.Remove();
+        }
+    }
+
+    /// <summary><c>((Base)this).Protected()</c> does not compile (CS1540): a protected member must be
+    /// accessed through the derived type. The cast receiver is just <c>this</c>.</summary>
+    private static void DropBaseCastThisReceivers(SyntaxTree tree)
+    {
+        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree).ToList())
+        {
+            if (UnwrapParens(mr.Target) is not CastExpression { Expression: ThisReferenceExpression } cast) continue;
+            if (cast.Type.Annotation<TypeResolveResult>()?.Type?.GetDefinition() is not { } castDef) continue;
+            var enclosing = mr.GetParent<TypeDeclaration>()?.GetSymbol() as ITypeDefinition;
+            if (enclosing is null) continue;
+            var isBase = false;
+            for (var b = enclosing.DirectBaseTypes.FirstOrDefault(t => t.Kind == TypeKind.Class)?.GetDefinition(); b is not null; b = b.DirectBaseTypes.FirstOrDefault(t => t.Kind == TypeKind.Class)?.GetDefinition())
+            {
+                if (b.Equals(castDef)) { isBase = true; break; }
+                if (b.Equals(enclosing)) break;
+            }
+            if (!isBase) continue;
+            if (mr.Annotation<MemberResolveResult>()?.Member is { } member
+                && (member.Accessibility == Accessibility.Public
+                    || member.Accessibility is Accessibility.Internal or Accessibility.ProtectedOrInternal
+                        && member.ParentModule?.AssemblyName == enclosing.ParentModule?.AssemblyName))
+                continue;
+            mr.Target = new ThisReferenceExpression();
+        }
+    }
+
+    /// <summary>A field/property store whose declaring type is hidden by a nearer same-name
+    /// member in the receiver's hierarchy prints as a plain member access, which rebinds to
+    /// the nearer member (wrong storage, or CS0029 when the types differ). The IL names the
+    /// declaring type directly; the only C# spelling that binds it from a derived receiver
+    /// is a cast: <c>((Base)this).field_ = value</c>.</summary>
+    private static void QualifyHiddenMemberReceivers(SyntaxTree tree)
+    {
+        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree).ToList())
+        {
+            if (mr.Parent is null || mr.Target is null) continue;
+            IMember? member = mr.Annotation<MemberResolveResult>()?.Member ?? mr.GetSymbol() as IMember;
+            if (member is null || member.IsStatic) continue;
+            if (member is not (IField or IProperty)) continue;
+            var declaring = member.DeclaringType?.GetDefinition();
+            if (declaring is null) continue;
+            var target = UnwrapParens(mr.Target);
+            if (target is TypeReferenceExpression or CastExpression) continue;
+            var enclosing = mr.GetParent<TypeDeclaration>()?.GetSymbol() as ITypeDefinition;
+            IType? receiverType = target.Annotation<ResolveResult>()?.Type;
+            Expression? castSource = null;
+            if (target is ThisReferenceExpression)
+            {
+                receiverType ??= enclosing;
+                castSource = target;
+            }
+            else if (target is BaseReferenceExpression)
+            {
+                receiverType ??= enclosing?.DirectBaseTypes.FirstOrDefault(t => t.Kind == TypeKind.Class);
+                castSource = new ThisReferenceExpression();
+            }
+            else
+            {
+                castSource = target;
+            }
+            var receiverDef = receiverType?.GetDefinition();
+            if (receiverDef is null || castSource is null) continue;
+            // Walk the receiver hierarchy from nearest to farthest; the member the
+            // plain spelling binds is the first same-name declaration. Only when
+            // that declaration hides the resolved member's declaring type (which
+            // must appear later in the same walk) is a cast required.
+            var chain = new List<ITypeDefinition>();
+            for (ITypeDefinition? def = receiverDef; def is not null; def = def.DirectBaseTypes.FirstOrDefault(t => t.Kind == TypeKind.Class)?.GetDefinition())
+                chain.Add(def);
+            var declaringIndex = chain.FindIndex(d => d.Equals(declaring) || d.FullName == declaring.FullName);
+            if (declaringIndex <= 0) continue;
+            var hides = chain.Take(declaringIndex).Any(def =>
+                def.GetMembers(m => m.Name == member.Name).Any(m => m is (IField or IProperty) && !m.Equals(member)
+                    && m.DeclaringType?.GetDefinition()?.FullName == def.FullName));
+            if (!hides) continue;
+            var castType = new TypeSystemAstBuilder { AlwaysUseGlobal = true, AddResolveResultAnnotations = true }
+                .ConvertType(member.DeclaringType);
+            mr.Target = new CastExpression(castType, castSource.Detach());
+        }
+    }
+
+    private static void FixBitwiseNotOnFloatOperands(SyntaxTree tree)
+    {
+        foreach (var u in AstWalk.Collect<UnaryOperatorExpression>(tree).ToList())
+        {
+            if (u.Operator != UnaryOperatorType.BitNot) continue;
+            var operand = UnwrapParens(u.Expression);
+            var operandType = operand.Annotation<ResolveResult>()?.Type;
+            var keyword = operandType is not null && operandType.IsKnownType(KnownTypeCode.Single) ? "int"
+                : operandType is not null && operandType.IsKnownType(KnownTypeCode.Double) ? "long"
+                : null;
+            if (keyword is null) continue;
+            u.Expression = new InvocationExpression(
+                new MemberReferenceExpression(IntrinsicsTypeReference(), "Reinterpret", new PrimitiveType(keyword)),
+                operand.Detach());
         }
     }
 
@@ -1730,6 +3283,9 @@ public static class CompileFixups
 
     private static bool IsAssignableVariable(Expression e) => e switch
     {
+        InvocationExpression call => call.Annotation<InlinedCallReconstructor.OutlinedReference>() is not null
+            || call.Annotation<ResolveResult>()?.Type.Kind == TypeKind.ByReference
+            || call.Annotation<InvocationResolveResult>()?.Member.ReturnType.Kind == TypeKind.ByReference,
         IdentifierExpression or IndexerExpression or DeclarationExpression => true,
         MemberReferenceExpression mr => mr.Target is not TypeReferenceExpression,
         ParenthesizedExpression p => IsAssignableVariable(p.Expression),
@@ -1885,6 +3441,58 @@ public static class CompileFixups
             return ids.Count == 1
                 && ids[0].Parent is DirectionExpression { FieldDirection: FieldDirection.Out };
         }
+    }
+
+    /// <summary>Ref-assigning a result tied to narrower-scoped variables into a wider-scoped ref local does
+    /// not compile (CS8374). When every use of the target stays inside the assignment's block, the declaration
+    /// sinks to the assignment itself.</summary>
+    internal static void SinkRefAssignTargetLocals(SyntaxTree tree)
+    {
+        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree).ToList())
+        {
+            if (assign.Operator != AssignmentOperatorType.Assign
+                || assign.Left is not IdentifierExpression refId
+                || assign.Right is not DirectionExpression { FieldDirection: FieldDirection.Ref })
+                continue;
+            if (assign.Parent is not ExpressionStatement stmt) continue;
+            var assignBlock = stmt.GetParent<BlockStatement>();
+            if (assignBlock is null) continue;
+            VariableDeclarationStatement? refDecl = null;
+            for (AstNode? n = assign; n is not null && refDecl is null; n = n.Parent)
+            {
+                if (n is BlockStatement b)
+                    refDecl = b.Statements.OfType<VariableDeclarationStatement>()
+                        .FirstOrDefault(v => v.Variables.Any(vi => vi.Name == refId.Identifier));
+            }
+            if (refDecl?.Parent is not BlockStatement refBlock) continue;
+            var targetVar = refDecl.Variables.Single(v => v.Name == refId.Identifier);
+            if (!IsDroppableDummyInit(targetVar.Initializer)) continue;
+            var uses = AstWalk.Collect<IdentifierExpression>(refBlock)
+                .Where(id => id.Identifier == refId.Identifier && id != refId).ToList();
+            var stmtList = assignBlock.Statements.ToList();
+            var stmtIndex = stmtList.IndexOf(stmt);
+            bool OutsideOrBefore(IdentifierExpression u)
+            {
+                if (!u.AncestorsAndSelf.Contains(assignBlock)) return true;
+                AstNode? top = u;
+                while (top is not null && top.Parent != assignBlock) top = top.Parent;
+                return top is not Statement topStmt || stmtList.IndexOf(topStmt) < stmtIndex;
+            }
+            if (uses.Any(OutsideOrBefore)) continue;
+            if (refDecl is null) continue;
+            refDecl.Remove();
+            stmt.ReplaceWith(new VariableDeclarationStatement(
+                refDecl.Type.Clone(), refId.Identifier, assign.Right.Clone()));
+        }
+
+        static bool IsDroppableDummyInit(Expression? init) => init switch
+        {
+            null => false,
+            DefaultValueExpression => true,
+            DirectionExpression { Expression: { } e } => UnwrapParens(e) is IndexerExpression { Target: { } t }
+                && UnwrapParens(t) is ObjectCreateExpression or ArrayCreateExpression,
+            _ => false,
+        };
     }
 
     private static void HoistRefAssignTargetLocals(SyntaxTree tree)

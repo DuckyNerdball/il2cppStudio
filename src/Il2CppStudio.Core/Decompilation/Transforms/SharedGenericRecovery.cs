@@ -22,9 +22,274 @@ public static class SharedGenericRecovery
         foreach (var td in AstWalk.Collect<TypeDeclaration>(tree))
             if (td.Parent is not TypeDeclaration)
                 VisitType(td);
+        RestoreConstrainedReceiverCasts(tree);
+        RestoreConstructorArgumentTypes(tree);
+        RestoreExplicitGenericArgumentCasts(tree);
+        RestoreErasedArgumentCasts(tree);
         RewriteSharedCallSites(tree);
         RecoverConstrainedInstantiations(tree);
         SplitCoarseTypeArguments(tree);
+    }
+
+    // A printed concrete method type argument determines the exact parameter
+    // type for M<T>(T). The shared body may still box a correctly typed value
+    // into the erased object carrier before passing it to that parameter.
+    private static void RestoreExplicitGenericArgumentCasts(SyntaxTree tree)
+    {
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (call.Target is not MemberReferenceExpression { TypeArguments.Count: 1 } target
+                || !call.Arguments.Any(a => a is InvocationExpression
+                    { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } }))
+                continue;
+            var original = call.Annotation<InvocationResolveResult>()?.Member as IMethod
+                ?? target.GetSymbol() as IMethod
+                ?? call.Annotations.OfType<ICSharpCode.Decompiler.IL.CallInstruction>().FirstOrDefault()?.Method;
+            if (original?.MemberDefinition is not IMethod method || method.TypeParameters.Count != 1
+                || call.Arguments.Count > method.Parameters.Count || call.Arguments.Any(a => a is NamedArgumentExpression))
+                continue;
+            var printedType = target.TypeArguments.Single();
+            foreach (var (argument, index) in call.Arguments.Select((a, i) => (a, i)).ToArray())
+            {
+                if (!Equals(method.Parameters[index].Type, method.TypeParameters[0])
+                    || argument is not InvocationExpression
+                        { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } shim, Arguments.Count: 1 } wrapper
+                    || shim.TypeArguments.Single() is not PrimitiveType { Keyword: "object" }
+                    || shim.Target.ToString() is not ("NativeIntrinsics" or "Il2CppStudio.Native.NativeIntrinsics"))
+                    continue;
+                var value = wrapper.Arguments.Single();
+                if (value.Annotation<ResolveResult>()?.Type is not { } concrete) continue;
+                var equalType = Equals(printedType.Annotation<TypeResolveResult>()?.Type, concrete)
+                    || printedType is PrimitiveType primitive && concrete.GetDefinition() is { } definition
+                        && KnownTypeReference.GetCSharpNameByTypeCode(definition.KnownTypeCode) == primitive.Keyword;
+                if (equalType) wrapper.ReplaceWith(value.Detach());
+            }
+        }
+    }
+
+    // A concrete invariant argument such as Holder<Item> proves T in a call to
+    // Apply<T>(Holder<T>, T). Remove an erased object cast on the companion
+    // argument only when that argument already has the proven type.
+    private static void RestoreErasedArgumentCasts(SyntaxTree tree)
+    {
+        foreach (var invocation in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (invocation.Target is not MemberReferenceExpression target
+                || target.TypeArguments.Count > 1
+                || target.TypeArguments.Count == 1 && !IsObject(target.TypeArguments.Single())
+                || !invocation.Arguments.Any(a => ErasedValue(a) != a))
+                continue;
+            var resolved = invocation.Annotation<InvocationResolveResult>()?.Member as IMethod
+                ?? target.GetSymbol() as IMethod
+                ?? invocation.Annotations.OfType<ICSharpCode.Decompiler.IL.CallInstruction>().FirstOrDefault()?.Method;
+            if (resolved?.MemberDefinition is not IMethod method || method.TypeParameters.Count != 1
+                || method.Parameters.Count != invocation.Arguments.Count
+                || invocation.Arguments.Any(a => a is NamedArgumentExpression))
+                continue;
+
+            var typeParameter = method.TypeParameters[0];
+            var arguments = invocation.Arguments.ToArray();
+            IType? inferred = null;
+            for (var i = 0; i < arguments.Length; i++)
+            {
+                if (method.Parameters[i].Type is not ParameterizedType formal
+                    || formal.GetDefinition() is not { Kind: TypeKind.Class or TypeKind.Struct } owner
+                    || formal.TypeArguments.Count != 1 || !Equals(formal.TypeArguments[0], typeParameter)
+                    || ArgumentType(ErasedValue(arguments[i])) is not ParameterizedType actual
+                    || !Equals(actual.GetDefinition(), owner))
+                    continue;
+                var concrete = actual.TypeArguments[0];
+                if (concrete.Kind is TypeKind.Unknown or TypeKind.TypeParameter || concrete.IsKnownType(KnownTypeCode.Object))
+                    continue;
+                if (inferred is not null && !inferred.Equals(concrete)) { inferred = null; break; }
+                inferred = concrete;
+            }
+            if (inferred is null) continue;
+
+            // Static storage on a shared generic owner can retain its object
+            // instantiation even when the companion value supplies the owner.
+            if (inferred is ParameterizedType shared && shared.TypeArguments.Any(t => t.IsKnownType(KnownTypeCode.Object))
+                && RestoreStaticStorageArgument(method, arguments, typeParameter, shared))
+                continue;
+
+            for (var i = 0; i < arguments.Length; i++)
+            {
+                var argument = arguments[i];
+                var value = ErasedValue(argument);
+                if (value == argument) continue;
+                var formal = method.Parameters[i].Type;
+                var actual = ArgumentType(value);
+                if (Equals(formal, typeParameter) && Equals(actual, inferred)
+                    || formal is ParameterizedType container && actual is ParameterizedType closed
+                    && Equals(container.GetDefinition(), closed.GetDefinition())
+                    && container.TypeArguments.Count == 1 && Equals(container.TypeArguments[0], typeParameter)
+                    && Equals(closed.TypeArguments[0], inferred))
+                    argument.ReplaceWith(value.Detach());
+            }
+        }
+
+        static Expression ErasedValue(Expression argument)
+        {
+            while (argument is CastExpression { Type: PrimitiveType { Keyword: "object" } } boxed)
+                argument = boxed.Expression;
+            if (argument is InvocationExpression
+                { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } shim, Arguments.Count: 1 } read
+                && shim.Target.ToString() is "NativeIntrinsics" or "Il2CppStudio.Native.NativeIntrinsics"
+                && shim.TypeArguments.Single().Annotation<TypeResolveResult>()?.Type is ParameterizedType erased
+                && erased.TypeArguments.Count == 1 && erased.TypeArguments[0].IsKnownType(KnownTypeCode.Object))
+                return read.Arguments.Single();
+            return argument;
+        }
+
+        static IType? ArgumentType(Expression expression)
+        {
+            var type = (expression as CastExpression)?.Type.Annotation<TypeResolveResult>()?.Type
+                ?? expression.Annotation<ResolveResult>()?.Type
+                ?? (expression.GetSymbol() as IMember)?.ReturnType;
+            return type is ByReferenceType br ? br.ElementType : type;
+        }
+    }
+
+    private static bool RestoreStaticStorageArgument(IMethod method, Expression[] arguments,
+        ITypeParameter parameter, ParameterizedType shared)
+    {
+        if (arguments is not
+            [
+                CastExpression { Expression: MemberReferenceExpression { Target: TypeReferenceExpression } access } storage,
+                CastExpression { Type: PrimitiveType { Keyword: "object" } } boxed,
+            ]
+            || !Equals(method.Parameters[1].Type, parameter)
+            || method.Parameters[0].Type is not ParameterizedType formal
+            || formal.TypeArguments.Count != 1 || !Equals(formal.TypeArguments[0], parameter)
+            || access.GetSymbol() is not IField { IsStatic: true } field)
+            return false;
+        var value = boxed.Expression;
+        while (value is CastExpression { Type: PrimitiveType { Keyword: "object" } } inner)
+            value = inner.Expression;
+        if (value.Annotation<ResolveResult>()?.Type is not ParameterizedType closed
+            || !Equals(closed.GetDefinition(), shared.GetDefinition()) || closed.Equals(shared)
+            || !Equals(field.DeclaringType.GetDefinition(), closed.GetDefinition())
+            || !closed.GetFields(f => f.Name == access.MemberName).Any(f =>
+                Equals(f.MemberDefinition, field.MemberDefinition) && f.ReturnType is ParameterizedType type
+                && Equals(type.GetDefinition(), formal.GetDefinition()) && type.TypeArguments.Count == 1
+                && Equals(type.TypeArguments[0], closed)))
+            return false;
+        var builder = new TypeSystemAstBuilder { AlwaysUseGlobal = true, AddResolveResultAnnotations = true };
+        access.Target = new TypeReferenceExpression(builder.ConvertType(closed));
+        storage.ReplaceWith(access.Detach());
+        boxed.ReplaceWith(value.Detach());
+        return true;
+    }
+
+    // A double cast through object sometimes substitutes canonical object type
+    // arguments even in slots whose constraints exclude object. The receiver
+    // still carries the actual closed owner in its declared type hierarchy.
+    internal static void RestoreConstrainedReceiverCasts(SyntaxTree tree)
+    {
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
+        {
+            if (cast.Expression is not CastExpression { Type: PrimitiveType { Keyword: "object" } } boxed
+                || cast.Type.Annotation<TypeResolveResult>()?.Type is not ParameterizedType shared
+                || shared.GetDefinition() is not { } def)
+                continue;
+            // ILSpy flattens the outer parameters into a nested definition's parameter list.
+            if (def.TypeParameters.Count != shared.TypeArguments.Count) continue;
+            if (!def.TypeParameters.Where((_, i) => shared.TypeArguments[i].IsKnownType(KnownTypeCode.Object))
+                .Any(p => p.DirectBaseTypes.Any(b => !b.IsKnownType(KnownTypeCode.Object)))) continue;
+            var source = boxed.Expression.Annotation<ResolveResult>()?.Type;
+            if (source is null)
+            {
+                source = boxed.Expression switch
+                {
+                    InvocationExpression srcInv => (srcInv.Target.GetSymbol() as IMethod)?.ReturnType,
+                    MemberReferenceExpression srcMr => (srcMr.GetSymbol() as IField)?.ReturnType
+                        ?? (srcMr.GetSymbol() as IProperty)?.ReturnType,
+                    _ => null,
+                };
+            }
+            // The closed owner may be the source type itself (GetAllBaseTypes excludes it), and
+            // per-assembly duplicate copies carry different definition identities, so match by
+            // arity-stripped full name as well as by definition.
+            var closed = (source is ParameterizedType self ? new[] { self } : [])
+                .Concat(source?.GetAllBaseTypes().OfType<ParameterizedType>() ?? [])
+                .Where(t => t.GetDefinition()?.Equals(def) == true || SameGenericShape(t, shared, def))
+                .GroupBy(t => t.FullName, StringComparer.Ordinal).Select(g => g.First()).ToArray();
+            if (closed is not [var owner] || owner.Equals(shared)) continue;
+            cast.Type = new TypeSystemAstBuilder { AlwaysUseGlobal = true, AddResolveResultAnnotations = true }.ConvertType(owner);
+            cast.Expression = boxed.Expression.Detach();
+        }
+    }
+
+    // The closed object type fixes the constructor parameter even when the lifted
+    // member reference used a shared outer type for a nested argument type.
+    private static void RestoreConstructorArgumentTypes(SyntaxTree tree)
+    {
+        foreach (var creation in AstWalk.Collect<ObjectCreateExpression>(tree))
+        {
+            if (creation.Arguments.Count != 1
+                || creation.Arguments.Single() is not CastExpression
+                {
+                    Expression: CastExpression { Type: PrimitiveType { Keyword: "object" } } boxed,
+                } cast
+                || cast.Type is not MemberType erasedType
+                || !cast.Type.Descendants.Any(t => t is PrimitiveType { Keyword: "object" })
+                || boxed.Expression is not IdentifierExpression identifier)
+                continue;
+            var local = creation.GetParent<MethodDeclaration>()?.Descendants.OfType<VariableDeclarationStatement>()
+                .Where(d => d.Variables.Any(v => v.Name == identifier.Identifier)).Take(2).ToArray();
+            if (local is not [{ Type: MemberType sourceType }]
+                || sourceType.MemberName != erasedType.MemberName
+                || sourceType.Target.ToString() != creation.Type.ToString()
+                || (sourceType.Annotation<TypeResolveResult>()?.Type
+                    ?? identifier.Annotation<ResolveResult>()?.Type) is not ParameterizedType source
+                || source.GetDefinition()?.DeclaringTypeDefinition is not { } outer
+                || outer.TypeParameterCount == 0 || outer.TypeParameterCount > source.TypeArguments.Count
+                || !source.TypeArguments.Any(t => t.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter)
+                    && !t.IsKnownType(KnownTypeCode.Object)))
+                continue;
+            var constructed = new ParameterizedType(outer, source.TypeArguments.Take(outer.TypeParameterCount));
+            // The creation supplies one argument; trailing constructor parameters
+            // are legal only when optional (e.g. a delegate ctor with a defaulted
+            // second flag parameter).
+            if (constructed.GetConstructors().Count(c => c.Parameters.Count >= creation.Arguments.Count
+                && c.Parameters[0].Type.ReflectionName == source.ReflectionName
+                && c.Parameters.Skip(creation.Arguments.Count).All(p => p.IsOptional)) != 1)
+                continue;
+            cast.ReplaceWith(boxed.Expression.Detach());
+        }
+    }
+
+    private static string? StripArity(string? fullName)
+    {
+        if (fullName is null) return null;
+        var tick = fullName.IndexOf('`');
+        return tick < 0 ? fullName : fullName[..tick] + StripArity(fullName[(tick + 1)..].TrimStart('0', '1', '2', '3', '4', '5', '6', '7', '8', '9'));
+    }
+
+    // Same generic shape under a duplicated-assembly copy: same type name and arity, same
+    // namespace past its first segment, and every non-erased type argument identical.
+    private static bool SameGenericShape(ParameterizedType candidate, ParameterizedType shared, ITypeDefinition sharedDef)
+    {
+        var candDef = candidate.GetDefinition();
+        if (candDef is null || candidate.TypeArguments.Count != shared.TypeArguments.Count) return false;
+        if (!string.Equals(StripArity(candDef.Name), StripArity(sharedDef.Name), StringComparison.Ordinal)) return false;
+        var candNs = StripArity(candDef.Namespace) ?? "";
+        var sharedNs = StripArity(sharedDef.Namespace) ?? "";
+        if (!string.Equals(candNs, sharedNs, StringComparison.Ordinal)
+            && !string.Equals(NamespaceTail(candNs), NamespaceTail(sharedNs), StringComparison.Ordinal))
+            return false;
+        for (var i = 0; i < shared.TypeArguments.Count; i++)
+        {
+            if (shared.TypeArguments[i].IsKnownType(KnownTypeCode.Object)) continue;
+            if (!shared.TypeArguments[i].Equals(candidate.TypeArguments[i])) return false;
+        }
+        return true;
+
+        static string NamespaceTail(string ns)
+        {
+            var dot = ns.IndexOf('.');
+            return dot < 0 ? ns : ns[(dot + 1)..];
+        }
     }
 
     /// <summary>
@@ -122,10 +387,11 @@ public static class SharedGenericRecovery
         // constraint either.
         foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
         {
-            if (inv.Target is not MemberReferenceExpression { TypeArguments.Count: > 0 } mr || !IsAllObject(mr.TypeArguments)) continue;
+            if (inv.Target is not MemberReferenceExpression { TypeArguments.Count: > 0 } mr) continue;
             if (inv.Annotation<InvocationResolveResult>()?.Member is not IMethod method) continue;
             if (method.MemberDefinition is IMethod definition && definition.TypeParameters.Count != mr.TypeArguments.Count) continue;
-            if (DropInferableTypeArguments(inv, mr, method)) continue;
+            if (IsAllObject(mr.TypeArguments) && DropInferableTypeArguments(inv, mr, method)) continue;
+            RecoverFromOwner(inv, mr, method.MemberDefinition as IMethod ?? method, ref builder);
             Recover(mr.TypeArguments, method.TypeParameters, ref builder);
         }
     }
@@ -194,11 +460,124 @@ public static class SharedGenericRecovery
     private static bool IsTypedParameter(MethodDeclaration method, TypeParameterDeclaration tp) =>
         method.Constraints.Any(c => c.TypeParameter.Identifier == tp.Name && c.BaseTypes.Any(t => !IsObject(t)));
 
+    /// <summary>An erased type argument on a call with no inference-bearing arguments
+    /// (<c>Register&lt;T&gt;()</c> on an archetype-like receiver) still has a proof source:
+    /// the closed owner the receiver was obtained through
+    /// (<c>Entity&lt;Concrete&gt;.Archetype.Register&lt;object&gt;()</c>) or the enclosing
+    /// type itself. The constraint bound <see cref="Recover"/> would substitute is wrong
+    /// whenever that bound is abstract/interface (CS0310); a unique candidate satisfying
+    /// every constraint wins instead.</summary>
+    private static void RecoverFromOwner(InvocationExpression inv, MemberReferenceExpression mr, IMethod definition, ref TypeSystemAstBuilder? builder)
+    {
+        if (definition.TypeParameters.Count != mr.TypeArguments.Count) return;
+        var owners = new List<IType?>();
+        if (mr.Target is { } receiverExpr)
+        {
+            var recvMember = receiverExpr.Annotation<MemberResolveResult>()?.Member
+                ?? (receiverExpr as MemberReferenceExpression)?.GetSymbol() as IMember;
+            owners.Add(recvMember?.DeclaringType);
+            owners.Add(receiverExpr.Annotation<ResolveResult>()?.Type);
+        }
+        var enclosing = inv.GetParent<TypeDeclaration>()?.GetSymbol() as IType;
+        var candidates = new List<IType>();
+        foreach (var owner in owners)
+        {
+            if (owner is null) continue;
+            if (owner is ParameterizedType pt) candidates.AddRange(pt.TypeArguments);
+            candidates.Add(owner);
+        }
+        var enclosingCandidates = new List<IType>();
+        if (enclosing is not null) enclosingCandidates.Add(enclosing);
+        for (var i = 0; i < mr.TypeArguments.Count; i++)
+        {
+            var param = definition.TypeParameters[i];
+            var hasConstraint = param.HasDefaultConstructorConstraint || param.HasReferenceTypeConstraint
+                || param.HasValueTypeConstraint || param.DirectBaseTypes.Any(b => !b.IsKnownType(KnownTypeCode.Object));
+            if (!hasConstraint) continue;
+            // The erased argument may already have been substituted with the
+            // constraint bound by an earlier stage; a bound that itself violates
+            // the constraints by kind (abstract or interface under a new()
+            // constraint) is equally in need of the owner proof. A concrete
+            // printed argument is never second-guessed from stub shape checks,
+            // and a symbolic parameter is a legitimate spelling in its own scope.
+            var printed = mr.TypeArguments.ElementAt(i);
+            var printedType = printed.Annotation<TypeResolveResult>()?.Type;
+            var violated = printedType is not null && printedType.Kind != TypeKind.TypeParameter
+                && param.HasDefaultConstructorConstraint
+                && (printedType.GetDefinition()?.IsAbstract == true || printedType.Kind == TypeKind.Interface);
+            if (!IsObject(printed) && !violated) continue;
+            var fitting = candidates
+                .Where(c => SatisfiesConstraints(c, param))
+                .GroupBy(c => c.FullName, StringComparer.Ordinal)
+                .Select(g => g.First()).ToList();
+            // The enclosing type is a proof only when no argument's type mentions
+            // this parameter — otherwise an (erased) argument was meant to decide
+            // it, and the enclosing type would manufacture a mismatch there.
+            if (fitting.Count == 0 && !definition.Parameters.Any(p => MentionsTypeParameter(p.Type, definition, i)))
+                fitting = enclosingCandidates
+                    .Where(c => SatisfiesConstraints(c, param))
+                    .GroupBy(c => c.FullName, StringComparer.Ordinal)
+                    .Select(g => g.First()).ToList();
+            if (fitting.Count != 1) continue;
+            builder ??= new TypeSystemAstBuilder();
+            mr.TypeArguments.ElementAt(i).ReplaceWith(builder.ConvertType(fitting[0]));
+        }
+    }
+
+    private static bool MentionsTypeParameter(IType type, IMethod method, int index)
+    {
+        switch (type)
+        {
+            case ITypeParameter { Owner: IMethod } tp:
+                return tp.Index == index && method.TypeParameters.Any(p => p.Name == tp.Name);
+            case ByReferenceType br:
+                return MentionsTypeParameter(br.ElementType, method, index);
+            case PointerType pt:
+                return MentionsTypeParameter(pt.ElementType, method, index);
+            case ArrayType at:
+                return MentionsTypeParameter(at.ElementType, method, index);
+            default:
+                foreach (var arg in type.TypeArguments)
+                    if (MentionsTypeParameter(arg, method, index)) return true;
+                return false;
+        }
+    }
+
+    private static bool SatisfiesConstraints(IType candidate, ITypeParameter param)
+    {
+        if (candidate.Kind is TypeKind.TypeParameter or TypeKind.Unknown || candidate.IsKnownType(KnownTypeCode.Object))
+            return false;
+        // An uninstantiated generic definition cannot be spelled as a type argument.
+        if (candidate is ITypeDefinition candDef && candDef.TypeParameters.Count > 0)
+            return false;
+        if (param.HasReferenceTypeConstraint && candidate.IsReferenceType != true) return false;
+        if (param.HasValueTypeConstraint && candidate.IsReferenceType != false) return false;
+        if (param.HasDefaultConstructorConstraint)
+        {
+            var def = candidate.GetDefinition();
+            if (def is null || def.IsAbstract || candidate.Kind == TypeKind.Interface) return false;
+            if (!candidate.GetConstructors().Any(c => !c.IsStatic && c.Parameters.Count == 0 && c.Accessibility == Accessibility.Public))
+                return false;
+        }
+        foreach (var b in param.DirectBaseTypes)
+        {
+            if (b.IsKnownType(KnownTypeCode.Object)) continue;
+            if (candidate.Equals(b)) continue;
+            if (!candidate.GetAllBaseTypes().Any(bt => bt.Equals(b)
+                || bt.GetDefinition()?.Equals(b.GetDefinition()) == true
+                || bt.FullName == b.FullName))
+                return false;
+        }
+        return true;
+    }
+
     /// <summary>Replaces every erased <c>object</c> argument with its type parameter's constraint, when it has one.</summary>
     private static void Recover(AstNodeCollection<AstType> args, IReadOnlyList<ITypeParameter> typeParameters, ref TypeSystemAstBuilder? builder)
     {
         for (var i = 0; i < args.Count; i++)
         {
+            // An argument an earlier recovery already filled is no longer erased.
+            if (!IsObject(args.ElementAt(i))) continue;
             var constraint = typeParameters[i].DirectBaseTypes
                 .FirstOrDefault(b => !b.IsKnownType(KnownTypeCode.Object));
             if (constraint is null) continue;

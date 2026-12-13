@@ -114,6 +114,52 @@ internal static class CastFixups
         }
     }
 
+    /// <summary>
+    /// An inlined collection constructor stores an erased <c>object[]</c> into a typed array field through a double
+    /// cast — <c>(list)._items = (object[])(object)items;</c> — which does not convert (CS0029). The native store
+    /// is a plain pointer write, so reinterpret the erased array as the field's array type instead.
+    /// </summary>
+    public static void RetargetArrayStoreCasts(SyntaxTree tree)
+    {
+        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree).ToList())
+        {
+            if (assign.Operator != AssignmentOperatorType.Assign) continue;
+            var left = UnwrapParens(assign.Left);
+            if (left.Annotation<ResolveResult>()?.Type is not { } leftType || leftType.Kind != TypeKind.Array) continue;
+            var right = UnwrapParens(assign.Right);
+            if (right is not CastExpression outer) continue;
+            var inner = UnwrapParens(outer.Expression);
+            if (inner is not CastExpression innerCast || innerCast.Type is not PrimitiveType { Keyword: "object" }) continue;
+            var operand = UnwrapParens(innerCast.Expression);
+            if (operand.Annotation<ResolveResult>()?.Type is { } operandType && operandType.Equals(leftType))
+            {
+                assign.Right.ReplaceWith(operand.Detach());
+                continue;
+            }
+            // The field annotation resolves against the erased shared spec (object[]); the
+            // receiver variable's declared instantiation carries the real element type.
+            AstType astType;
+            var receiver = (left as MemberReferenceExpression) is { } leftMember
+                ? UnwrapParens(leftMember.Target) as IdentifierExpression
+                : null;
+            var receiverType = receiver?.Annotation<ResolveResult>()?.Type
+                ?? receiver?.Annotation<LocalResolveResult>()?.Type;
+            if (receiverType is ParameterizedType pt && pt.TypeArguments.Count == 1
+                && outer.Type.Clone() is ComposedType outerArray && outerArray.ArraySpecifiers.Count > 0)
+            {
+                outerArray.BaseType = new TypeSystemAstBuilder().ConvertType(pt.TypeArguments[0]);
+                astType = outerArray;
+            }
+            else
+                astType = new TypeSystemAstBuilder().ConvertType(leftType);
+            assign.Right.ReplaceWith(new InvocationExpression(
+                new MemberReferenceExpression(
+                    new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
+                    "Reinterpret", astType),
+                operand.Detach()));
+        }
+    }
+
     /// <summary>True for expressions built entirely from native fallbacks (see <see cref="RetargetOpaqueCasts"/>).</summary>
     private static bool IsOpaqueLiftedValue(Expression e, bool underMember = false)
     {
@@ -164,6 +210,8 @@ internal static class CastFixups
         foreach (var cast in AstWalk.Collect<CastExpression>(tree))
         {
             if (cast.Parent is null || cast.Type is ComposedType) continue;
+            // An outer cast to object already boxes; wrapping again only doubles it.
+            if (cast.Type is PrimitiveType { Keyword: "object" }) continue;
             var operand = UnwrapParens(cast.Expression);
             if (operand is CastExpression or ParenthesizedExpression) continue;
             if (operand.Annotation<ResolveResult>()?.Type is not { Kind: TypeKind.TypeParameter }) continue;
