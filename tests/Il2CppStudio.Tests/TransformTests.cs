@@ -426,6 +426,50 @@ public sealed class TransformTests
         return tree;
     }
 
+    [Fact]
+    public void EmptyCastOperandBecomesUnresolvedTokenPlaceholder()
+    {
+        var cast = new CastExpression(new SimpleType("RuntimeFieldHandle"), new ErrorExpression());
+        var tree = TreeWithBody(new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Take"), cast)));
+
+        CompileFixups.Apply(tree);
+
+        Assert.Contains("Reinterpret<RuntimeFieldHandle>(\"unresolved member token\")", Render(tree));
+    }
+
+    [Fact]
+    public void ConstantIntMinValueCastToUintBecomesUintLiteral()
+    {
+        var operand = new BinaryOperatorExpression(new PrimitiveExpression(0), BinaryOperatorType.BitwiseOr,
+            new MemberReferenceExpression(new TypeReferenceExpression(new PrimitiveType("int")), "MinValue"));
+        var tree = TreeWithBody(new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Take"),
+            new CastExpression(new PrimitiveType("uint"), operand))));
+
+        CompileFixups.Apply(tree);
+
+        Assert.Contains("2147483648u", Render(tree));
+    }
+
+    [Fact]
+    public void ObjectCastArgumentToReinterpretReceiverElementBecomesElementCast()
+    {
+        var listType = new SimpleType("WidgetList");
+        listType.AddChild(new PrimitiveType("int"), Roles.TypeArgument);
+        var receiver = new InvocationExpression(
+            new MemberReferenceExpression(
+                new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
+                "Reinterpret", listType),
+            new IdentifierExpression("slot"));
+        var call = new InvocationExpression(
+            new MemberReferenceExpression(receiver, "Add"),
+            new CastExpression(new PrimitiveType("object"), new IdentifierExpression("value")));
+        var tree = TreeWithBody(new ExpressionStatement(call));
+
+        CompileFixups.Apply(tree);
+
+        Assert.Contains(".Add((int)value)", Render(tree));
+    }
+
     private static SyntaxTree TreeWithBody(params Statement[] statements)
     {
         var body = new BlockStatement();

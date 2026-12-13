@@ -38,7 +38,7 @@ public sealed class RefUnwrapTests
             var settings = DecompilerService.CreateSettings();
             var typeSystem = new DecompilerTypeSystem(pe, resolver, settings);
             var decompiler = new CSharpDecompiler(typeSystem, settings);
-            var tree = decompiler.DecompileType(new FullTypeName("Zproto.Caller"));
+            var tree = decompiler.DecompileType(new FullTypeName("Proto.Caller"));
 
             // Sanity: the unmodified decompile carries the ref that the by-value overload cannot accept.
             Assert.Contains("ref container", Render(tree));
@@ -76,18 +76,18 @@ public sealed class RefUnwrapTests
             return td;
         }
 
-        var iBufferMessage = Type("Zproto", "IBufferMessage",
+        var iBufferMessage = Type("Proto", "IBufferMessage",
             TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
-        var node = Type("Zproto", "Node", TypeAttributes.Public | TypeAttributes.Sealed);
-        var cmd = Type("Zproto", "Cmd", TypeAttributes.Public | TypeAttributes.Sealed);
-        var cookBook = Type("Zproto", "CookBook", TypeAttributes.Public | TypeAttributes.Sealed);
+        var node = Type("Proto", "Node", TypeAttributes.Public | TypeAttributes.Sealed);
+        var cmd = Type("Proto", "Cmd", TypeAttributes.Public | TypeAttributes.Sealed);
+        var cookBook = Type("Proto", "CookBook", TypeAttributes.Public | TypeAttributes.Sealed);
         cookBook.Interfaces.Add(new InterfaceImplementation(iBufferMessage));
 
-        var containerDef = Type("Zproto", "ZContainer`1", TypeAttributes.Public | TypeAttributes.Sealed);
+        var containerDef = Type("Proto", "ZContainer`1", TypeAttributes.Public | TypeAttributes.Sealed);
         var containerValue = new GenericParameter("Value");
         containerDef.GenericParameters.Add(containerValue);
 
-        var reader = Type("Zproto", "ZContainerReader",
+        var reader = Type("Proto", "ZContainerReader",
             TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed);
 
         var idictionaryRef = new TypeReference(module, f.CorLibScope, "System.Collections.Generic", "IDictionary`2");
@@ -131,7 +131,7 @@ public sealed class RefUnwrapTests
         _ = MakeInitMap(byRef: false, valueStructConstraint: false);
         var byRefInitMap = MakeInitMap(byRef: true, valueStructConstraint: true);
 
-        var caller = Type("Zproto", "Caller", TypeAttributes.Public | TypeAttributes.Sealed);
+        var caller = Type("Proto", "Caller", TypeAttributes.Public | TypeAttributes.Sealed);
         var infoLocal = new CilLocalVariable(f.String);
         var containerLocal = new CilLocalVariable(new GenericInstanceTypeSignature(containerDef, false, new[] { cookBook.ToTypeSignature(false) }));
         var dictLocal = new CilLocalVariable(new GenericInstanceTypeSignature(

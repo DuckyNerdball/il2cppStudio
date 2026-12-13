@@ -11,7 +11,7 @@ namespace Il2CppStudio.Tests;
 
 /// <summary>
 /// Cover for the x64 lift rules that make a spilled argument resolvable at a join: the callee-save prologue/epilogue
-/// classifier, the entry-frame home-slot carry-over, and its iterator carve-out. These are corpus-verified through the
+/// classifier, the entry-frame home-slot carry-over, and its iterator carve-out. These are export-verified through the
 /// export, but the rules themselves are invisible to the transform tests, so each is pinned here.
 /// </summary>
 public sealed class LifterStateTests

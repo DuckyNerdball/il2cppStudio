@@ -146,8 +146,8 @@ public sealed class CompilePatternTests
     public void MemberOfANonGenericSystemTypeIsNotReplacedByZero()
     {
         // `System.Math.PI` is a public const, but the reference view the pattern pass sees can miss the member (it did
-        // for every Math.PI in the corpus). A non-generic receiver names its members literally, so a miss is not the
-        // unresolved instantiation this repair is for - rewriting it zeroed every camera angle and MoonSharp constant.
+        // for every Math.PI in the export). A non-generic receiver names its members literally, so a miss is not the
+        // unresolved instantiation this repair is for - rewriting it zeroed every camera angle constant.
         var pi = new MemberReferenceExpression(new IdentifierExpression("Math"), "PI");
         pi.Target.AddAnnotation(new ICSharpCode.Decompiler.Semantics.ResolveResult(new ClassStub("Math", "System")));
         var cast = new CastExpression(new PrimitiveType("float"), pi);

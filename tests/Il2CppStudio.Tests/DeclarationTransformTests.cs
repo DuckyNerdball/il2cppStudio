@@ -18,17 +18,17 @@ public sealed class DeclarationTransformTests
     [Fact]
     public void NarrowsLocalWithCastStoreAndNarrowerSlot()
     {
-        // Mono: `Mob mob = getMob(uid) as Mob;` — the slot `Mob mob2 = mob;` is the second, independent signal.
+        // `Widget widget = getWidget(uid) as Widget;` — the slot `Widget widget2 = widget;` is the second, independent signal.
         var tree = Tree(
-            Declare("CharacterBase", "mob", Call("Spawn")),
-            Assign("mob", new CastExpression(new SimpleType("Mob"), new IdentifierExpression("characterBase"))),
-            Declare("Mob", "mob2", new IdentifierExpression("mob")));
+            Declare("BaseWidget", "widget", Call("Spawn")),
+            Assign("widget", new CastExpression(new SimpleType("Widget"), new IdentifierExpression("baseWidget"))),
+            Declare("Widget", "widget2", new IdentifierExpression("widget")));
 
         LocalTypeNarrowing.Apply(tree);
 
         var output = Render(tree);
-        Assert.Contains("Mob mob = ", output);
-        Assert.Contains("Mob mob2 = mob;", output);
+        Assert.Contains("Widget widget = ", output);
+        Assert.Contains("Widget widget2 = widget;", output);
     }
 
     [Fact]
@@ -36,18 +36,18 @@ public sealed class DeclarationTransformTests
     {
         // A single cast store is not enough: it may be a genuine conversion at one site.
         var tree = Tree(
-            Declare("CharacterBase", "mob", Call("Spawn")),
-            Assign("mob", new CastExpression(new SimpleType("Mob"), new IdentifierExpression("characterBase"))));
+            Declare("BaseWidget", "widget", Call("Spawn")),
+            Assign("widget", new CastExpression(new SimpleType("Widget"), new IdentifierExpression("baseWidget"))));
 
         LocalTypeNarrowing.Apply(tree);
 
-        Assert.Contains("CharacterBase mob = ", Render(tree));
+        Assert.Contains("BaseWidget widget = ", Render(tree));
     }
 
     [Fact]
     public void WidensStateMachineLocalToEnumerator()
     {
-        // Mono: `IEnumerator routine = OpenDungeonResultUI(…);` — the slot holds the interface, not the machine.
+        // `IEnumerator routine = OpenSomeMenu(…);` — the slot holds the interface, not the machine.
         var tree = Tree(
             Declare("_OpenUI_d__12", "routine", null),
             Assign("routine", Call("OpenUI")));
@@ -160,20 +160,20 @@ public sealed class DeclarationTransformTests
         // Ambiguous across usings: qualify relative to the enclosing namespace when nested inside it.
         Assert.Equal(["Report", "Event"],
             AmbiguousTypeQualification.QualificationSegments(
-                "Bokura.Plugins.Report.Event", "Event",
-                ["Bokura.Plugins.Report.Event", "UnityEngine.Event"], "Bokura.Plugins")!);
+                "Acme.Plugins.Report.Event", "Event",
+                ["Acme.Plugins.Report.Event", "UnityEngine.Event"], "Acme.Plugins")!);
         // Not nested inside the enclosing namespace: qualify in full.
         Assert.Equal(["UnityEngine", "Vector3"],
             AmbiguousTypeQualification.QualificationSegments(
                 "UnityEngine.Vector3", "Vector3",
-                ["UnityEngine.Vector3", "System.Numerics.Vector3"], "Panda.ZGame")!);
+                ["UnityEngine.Vector3", "System.Numerics.Vector3"], "Game.Test")!);
         // Unambiguous, unresolved-candidate, and global-namespace cases stay bare.
         Assert.Null(AmbiguousTypeQualification.QualificationSegments(
-            "UnityEngine.Vector3", "Vector3", ["UnityEngine.Vector3"], "Panda.ZGame"));
+            "UnityEngine.Vector3", "Vector3", ["UnityEngine.Vector3"], "Game.Test"));
         Assert.Null(AmbiguousTypeQualification.QualificationSegments(
-            "Other.Vector3", "Vector3", ["UnityEngine.Vector3", "System.Numerics.Vector3"], "Panda.ZGame"));
+            "Other.Vector3", "Vector3", ["UnityEngine.Vector3", "System.Numerics.Vector3"], "Game.Test"));
         Assert.Null(AmbiguousTypeQualification.QualificationSegments(
-            "Vector3", "Vector3", ["Vector3", "UnityEngine.Vector3"], "Panda.ZGame"));
+            "Vector3", "Vector3", ["Vector3", "UnityEngine.Vector3"], "Game.Test"));
     }
 
     [Fact]
