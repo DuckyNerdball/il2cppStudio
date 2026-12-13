@@ -43,6 +43,7 @@ public sealed class DecompilerService : IDisposable
     private readonly IDiagnosticSink _sink;
     private readonly ConcurrentDictionary<int, (int LiftedCount, PEFile File)> _images = new();
     private readonly ConcurrentDictionary<string, PEFile?> _bclFiles = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Lazy<IReadOnlySet<string>> _coreReferenceTypeNames;
     private readonly ConcurrentDictionary<(int ImageIndex, bool IsPristine), (MetadataFile File, DecompilerTypeSystem TypeSystem)> _typeSystems = new();
     private readonly ConcurrentDictionary<int, byte> _preLiftedImages = new();
     private readonly ConcurrentDictionary<(int ImageIndex, string TypeFullName), IReadOnlyList<Transforms.CalleeTemplate>> _inlinedTemplateCache = new();
@@ -68,6 +69,11 @@ public sealed class DecompilerService : IDisposable
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MetadataFile, Dictionary<string, TypeDefinitionHandle>> TypeHandleCache = new();
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], HashSet<uint>> _crossTypeTokens = new();
+    // Private members accessed cross-type in lifted reconstructions (invisible to the stub scanner),
+    // accumulated per image with first-seen sequence; declaring types finished earlier are retried.
+    private readonly ConcurrentDictionary<(int Image, uint Token), (string DeclaringType, long FirstSeen)> _astCrossTypeTokens = new();
+    private readonly ConcurrentDictionary<(int Image, string Type), long> _finishedTypeSeq = new();
+    private long _finishSeq;
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], HashSet<string>> _crossTypeNestedTypes = new();
     private readonly ConcurrentDictionary<int, Lock> _stubImageGates = new();
 
@@ -86,6 +92,47 @@ public sealed class DecompilerService : IDisposable
     private HashSet<string> CrossTypeNestedTypes(byte[] image) =>
         _crossTypeNestedTypes.GetValue(image, CrossTypeAccessScanner.ScanCrossTypeNestedTypes);
 
+    // Declaring types finished before a cross-type access to their private members was
+    // collected from another type's tree are re-decompiled once with the union token set,
+    // so the widening lands regardless of per-type processing order.
+    private void RetryStaleAccessDecls(
+        int imageIndex,
+        IEnumerable<TypeModel> typesSource,
+        HashSet<uint>? scannerTokens,
+        Func<TypeModel, HashSet<uint>, (string Cs, string Il)> redecompile,
+        Action<int, TypeModel, string, string> sink)
+    {
+        if (scannerTokens is null || !RelaxInlinedAccess) return;
+        var types = typesSource as IList<TypeModel> ?? typesSource.ToList();
+        var union = new HashSet<uint>(scannerTokens);
+        var staleDecls = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var ((img, token), (declName, firstSeen)) in _astCrossTypeTokens)
+        {
+            if (img != imageIndex) continue;
+            union.Add(token);
+            string? topLevel = null;
+            foreach (var t in types)
+            {
+                if (declName == t.FullName
+                    || declName.StartsWith(t.FullName + "+", StringComparison.Ordinal)
+                    || declName.StartsWith(t.FullName + ".", StringComparison.Ordinal)
+                    || declName.StartsWith(t.FullName + "/", StringComparison.Ordinal))
+                { topLevel = t.FullName; break; }
+            }
+            if (topLevel is not null
+                && _finishedTypeSeq.TryGetValue((imageIndex, topLevel), out var finishedSeq)
+                && firstSeen > finishedSeq)
+                staleDecls.Add(topLevel);
+        }
+        if (staleDecls.Count == 0) return;
+        for (var i = 0; i < types.Count; i++)
+        {
+            if (!staleDecls.Contains(types[i].FullName)) continue;
+            var (cs, il) = redecompile(types[i], union);
+            sink(i, types[i], cs, il);
+        }
+    }
+
     /// <summary>Annotates (stub output only), prints and scrubs a syntax tree.</summary>
     private string Finish(ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree, int image, bool annotate,
         Func<ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree, ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree?>? select = null,
@@ -101,9 +148,14 @@ public sealed class DecompilerService : IDisposable
             // Qualify ambiguous type names and unwrap ref arguments while the decompiler's resolution
             // annotations are still on the original nodes; later passes rebuild nodes and drop them.
             // Both passes are idempotent and run again in the hygiene stage below.
-            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model);
+            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value);
             Transforms.CompileFixups.UnwrapRefArgumentsToValueParameters(tree, compilation);
+            Transforms.CompileFixups.RepairErasedArguments(tree, compilation, _model);
+            Transforms.CompileFixups.RepairErasedAssignments(tree, _model);
+            Transforms.SharedGenericRecovery.RestoreConstrainedReceiverCasts(tree);
+            Transforms.CallBindingRepair.RestoreDirectBaseCalls(tree);
             Transforms.CallBindingRepair.RestorePublicBooleanForwarders(tree, HasPublicBooleanForwarder);
+            Transforms.CallBindingRepair.DropRedundantRefWrappers(tree);
             // Identity reinterpretations of already-long values drop here, while the
             // resolution annotations the gate reads are still on the original nodes.
             Transforms.NativeEscapeSanitizer.DropIdentityReinterprets(tree);
@@ -155,7 +207,20 @@ public sealed class DecompilerService : IDisposable
             if (RelaxInlinedAccess)
             {
                 var tokens = crossTypeTokens ?? (CachedStubBytes(image) is { } stubBytes ? CrossTypeTokens(stubBytes) : null);
-                if (tokens is not null) Transforms.AccessRelaxer.Apply(tree, tokens, in flags);
+                if (tokens is not null)
+                {
+                    // Sequenced before the snapshot below: any token collected after this
+                    // point is newer than this tree's widening pass and makes it stale.
+                    if (declaringTypeFullName is not null)
+                        _finishedTypeSeq[(image, declaringTypeFullName)] = Interlocked.Increment(ref _finishSeq);
+                    var effectiveTokens = new HashSet<uint>(tokens);
+                    foreach (var key in _astCrossTypeTokens.Keys)
+                        if (key.Image == image) effectiveTokens.Add(key.Token);
+                    Transforms.AccessRelaxer.Apply(tree, effectiveTokens, in flags);
+                    var collectSeq = Interlocked.Increment(ref _finishSeq);
+                    foreach (var (token, declName) in Transforms.AccessRelaxer.CollectPrivateCrossTypeAccesses(tree))
+                        _astCrossTypeTokens.TryAdd((image, token), (declName, collectSeq));
+                }
                 Transforms.SignatureAccessibility.Apply(tree);
             }
             ExportProfiler.RecordHygAccessRelax(tSub);
@@ -170,20 +235,21 @@ public sealed class DecompilerService : IDisposable
             tSub = ExportProfiler.Start();
             Transforms.IndirectInterfaceCallRecovery.Apply(tree);
             Transforms.CallBindingRepair.Apply(tree);
-            Transforms.CompileFixups.Apply(tree, in flags, IsVisibleInReference, compilation);
+            Transforms.CompileFixups.Apply(tree, in flags, IsVisibleInReference, compilation, _model);
             // A `value:` label can only come from a property setter the lifter resolved the call through (CS1739).
             Transforms.CompileFixups.DropUnmatchedArgumentLabels(tree);
             Transforms.SharedGenericRecovery.Apply(tree);
             Transforms.LocalTypeNarrowing.Apply(tree);
             Transforms.NestedTypeQualification.Apply(tree);
             Transforms.KeywordNestedTypeQualification.Apply(tree);
-            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model);
+            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value);
             Transforms.StructLambdaThisCopier.Apply(tree);
             Transforms.NullGuardCleaner.CleanNullComparisonCasts(tree);
             ExportProfiler.RecordHygFixups(tSub);
 
             tSub = ExportProfiler.Start();
             Transforms.DefiniteAssignment.Apply(tree, in flags);
+            Transforms.CompileFixups.SinkRefAssignTargetLocals(tree);
             Transforms.StructPropertyStoreHoister.Apply(tree);
             Transforms.LocalDeclarationCleaner.Apply(tree);
             ExportProfiler.RecordHygDefAssign(tSub);
@@ -215,7 +281,23 @@ public sealed class DecompilerService : IDisposable
         // so the temp is materialized again on the tree that is about to be printed.
         Transforms.CompileFixups.MaterializeRefArguments(tree);
         Transforms.CompileFixups.DropHiddenStateMachineCalls(tree);
-        if (annotate) Transforms.CallBindingRepair.RestoreDelegateReceivers(tree);
+        if (annotate)
+        {
+            Transforms.CompileFixups.RestoreBaseConstructorInitializers(tree);
+            Transforms.CallBindingRepair.MarkReturnedOutParameters(tree);
+            Transforms.CallBindingRepair.MarkValueOnlyRefParameters(tree);
+            Transforms.CallBindingRepair.RestoreDelegateReceivers(tree);
+            Transforms.CallBindingRepair.DropRedundantRefWrappers(tree);
+        }
+        // Erased-argument recovery in the later passes can still mint `(T)null` /
+        // numeric-to-reference casts after CompileFixups.Apply has run; the tree
+        // about to be printed gets the final word.
+        Transforms.CompileFixups.FixNumericReferenceCasts(tree, compilation);
+        // Late passes also mint new type references (enum member accesses from
+        // constant casts, restored receivers) after the hygiene qualification
+        // pass has run; qualify those on the printed tree too.
+        if (annotate)
+            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value);
         var writer = new StringWriter();
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(
@@ -305,6 +387,7 @@ public sealed class DecompilerService : IDisposable
     {
         _stubs = stubs; _model = model; _bcl = bcl; SubstituteBcl = substituteBcl; _sink = sink;
         _sharedResolver = new Resolver(this);
+        _coreReferenceTypeNames = new Lazy<IReadOnlySet<string>>(ReadCoreReferenceTypeNames);
     }
 
     private readonly Resolver _sharedResolver;
@@ -336,6 +419,8 @@ public sealed class DecompilerService : IDisposable
     {
         _typeSystems.Clear();
         _stubBytes.Clear();
+        _astCrossTypeTokens.Clear();
+        _finishedTypeSeq.Clear();
         _inlinedTemplateCache.Clear();
         _inlinedTemplateGates.Clear();
         _imageTypesByName.Clear();
@@ -549,6 +634,9 @@ public sealed class DecompilerService : IDisposable
                 return decompiler;
             },
             _ => { });
+
+        RetryStaleAccessDecls(imageIndex, types, crossTypeTokens, (t, union) =>
+            DecompileSingleType(new CSharpDecompiler(typeSystem, settings), file, imageIndex, t, isPristine, includeIl, union, noAstTransforms, templateProvider), sink);
     }
 
     private (string Cs, string Il) DecompileSingleType(
@@ -741,6 +829,15 @@ public sealed class DecompilerService : IDisposable
                     },
                     _ => { });
 
+                RetryStaleAccessDecls(req.ImageIndex, types, crossTypeTokens, (t, union) =>
+                    DecompileSingleType(new CSharpDecompiler(typeSystem, settings), file, req.ImageIndex, t, isPristine, effectiveIl, union, noAstTransforms, templateProvider),
+                    (slot, t, cs, il) =>
+                    {
+                        onTypeDecompiled(reqIdx, t, cs, il);
+                        if (cacheBuf is not null)
+                            cacheBuf[slot] = new CachedDecompiledType(t.Index, Workspace.WorkspaceSerializer.Sanitize(t.Name), cs, il);
+                    });
+
                 if (cacheBuf is not null)
                 {
                     cacheWriteTasks.Add(Task.Run(() =>
@@ -783,6 +880,15 @@ public sealed class DecompilerService : IDisposable
                         if (cacheBuf is not null)
                             cacheBuf[slot] = new CachedDecompiledType(t.Index, Workspace.WorkspaceSerializer.Sanitize(t.Name), cs, il);
                     }
+
+                    RetryStaleAccessDecls(req.ImageIndex, types, crossTypeTokens, (t, union) =>
+                        DecompileSingleType(decompiler, file, req.ImageIndex, t, isPristine, effectiveIl, union, noAstTransforms, templateProvider),
+                        (slot, t, cs, il) =>
+                        {
+                            onTypeDecompiled(reqIdx, t, cs, il);
+                            if (cacheBuf is not null)
+                                cacheBuf[slot] = new CachedDecompiledType(t.Index, Workspace.WorkspaceSerializer.Sanitize(t.Name), cs, il);
+                        });
 
                     if (cacheBuf is not null)
                     {
@@ -927,6 +1033,24 @@ public sealed class DecompilerService : IDisposable
 
     private PEFile? TryPristine(int image) => LoadBcl(_stubs.ImageName(image));
 
+    private IReadOnlySet<string> ReadCoreReferenceTypeNames()
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var assembly in new[] { "mscorlib", "System", "System.Core" })
+        {
+            if (LoadBcl(assembly) is not { Metadata: var metadata }) continue;
+            foreach (var handle in metadata.TypeDefinitions)
+            {
+                var definition = metadata.GetTypeDefinition(handle);
+                if ((definition.Attributes & TypeAttributes.VisibilityMask) != TypeAttributes.Public) continue;
+                var ns = metadata.GetString(definition.Namespace);
+                var name = metadata.GetString(definition.Name);
+                names.Add(ns.Length == 0 ? name : ns + "." + name);
+            }
+        }
+        return names;
+    }
+
     private PEFile? LoadBcl(string name) => _bclFiles.GetOrAdd(name, n =>
     {
         var path = _bcl.Find(n);
@@ -1044,9 +1168,7 @@ public sealed class DecompilerService : IDisposable
     }
 
     /// <summary>Nested type name in AsmResolver's form (<c>Ns.Outer/Inner</c>), matching <c>TypeDefinition.FullName</c>.</summary>
-    private static string AsmResolverName(ITypeDefinition type) => type.DeclaringTypeDefinition is { } outer
-        ? AsmResolverName(outer) + "/" + type.Name
-        : type.Namespace.Length == 0 ? type.Name : type.Namespace + "." + type.Name;
+    private static string AsmResolverName(ITypeDefinition type) => type.ReflectionName.Replace('+', '/');
 
     private bool HasPublicBooleanForwarder(IMethod method)
     {

@@ -10,6 +10,23 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 /// <summary>Preserves the managed call target recorded by ILSpy when shorthand can change C# overload resolution.</summary>
 internal static class CallBindingRepair
 {
+    internal static void RestoreDirectBaseCalls(SyntaxTree tree)
+    {
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (call.Target is not MemberReferenceExpression target) continue;
+            var receiver = target.Target;
+            while (receiver is ParenthesizedExpression parens) receiver = parens.Expression;
+            if (receiver is not CastExpression { Expression: ThisReferenceExpression } cast
+                || call.Annotations.OfType<CallInstruction>().FirstOrDefault() is not { OpCode: OpCode.Call, Method: { IsVirtual: true } method }
+                || method.Name != target.MemberName || cast.Type.Annotation<TypeResolveResult>()?.Type.Equals(method.DeclaringType) != true)
+                continue;
+            var owner = call.GetParent<TypeDeclaration>()?.GetSymbol() as ITypeDefinition;
+            if (owner?.DirectBaseTypes.Any(b => b.Equals(method.DeclaringType)) == true)
+                target.Target = new BaseReferenceExpression();
+        }
+    }
+
     public static void RestorePublicBooleanForwarders(SyntaxTree tree, Func<IMethod, bool> hasForwarder)
     {
         foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
@@ -65,6 +82,108 @@ internal static class CallBindingRepair
         }
     }
 
+    /// <summary>
+    /// A by-ref-returning call used as a member-access target can be printed with an
+    /// explicit ref wrapper, e.g. <c>(ref GetValue(m)).Field</c>, which is not valid
+    /// C# in a value context. Member access through a ref return needs no wrapper — the
+    /// ref return already makes it a variable — so drop the wrapper there.
+    /// </summary>
+    public static void DropRedundantRefWrappers(SyntaxTree tree)
+    {
+        foreach (var member in AstWalk.Collect<MemberReferenceExpression>(tree))
+        {
+            if (member.Target is DirectionExpression { FieldDirection: FieldDirection.Ref, Expression: { } inner })
+                member.Target = inner.Detach();
+        }
+    }
+
+    // Older metadata predates C# 11's implicit scoped lifetime on out parameters.
+    // A method returning that very parameter by reference exposes its caller's storage.
+    internal static void MarkReturnedOutParameters(SyntaxTree tree)
+    {
+        var candidates = AstWalk.Collect<MethodDeclaration>(tree)
+            .Where(m => m.ReturnType is ComposedType { HasRefSpecifier: true }
+                && m.Parameters.Any(p => p.ParameterModifier == ReferenceKind.Out))
+            .Select(m => (Method: m, Returns: AstWalk.Collect<ReturnStatement>(m.Body)
+                .Where(r => r.Ancestors.OfType<EntityDeclaration>().FirstOrDefault() == m
+                    && !r.Ancestors.TakeWhile(n => n != m)
+                        .Any(n => n is LambdaExpression or AnonymousMethodExpression or LocalFunctionDeclarationStatement))
+                .ToArray()))
+            .ToArray();
+        var returned = new HashSet<(IMethod Method, int Index)>();
+        bool changed;
+        do
+        {
+            changed = false;
+            foreach (var (method, returns) in candidates)
+            {
+                foreach (var (parameter, index) in method.Parameters.Select((p, i) => (p, i)))
+                {
+                    if (parameter.ParameterModifier != ReferenceKind.Out) continue;
+                    var marked = parameter.Attributes.SelectMany(s => s.Attributes)
+                        .Any(a => a.Type.ToString().EndsWith("UnscopedRef", StringComparison.Ordinal)
+                            || a.Type.ToString().EndsWith("UnscopedRefAttribute", StringComparison.Ordinal));
+                    if (!marked && !returns.Any(r => Exposes(r, parameter.Name, returned))) continue;
+                    if (!marked)
+                    {
+                        var system = new MemberType(new SimpleType("global"), "System") { IsDoubleColon = true };
+                        var type = new MemberType(new MemberType(new MemberType(system, "Diagnostics"), "CodeAnalysis"), "UnscopedRef");
+                        parameter.Attributes.Add(new AttributeSection(new ICSharpCode.Decompiler.CSharp.Syntax.Attribute { Type = type }));
+                    }
+                    if (method.GetSymbol() is IMethod symbol && returned.Add(((IMethod)symbol.MemberDefinition, index)))
+                        changed = true;
+                }
+            }
+        } while (changed);
+
+        static bool Exposes(ReturnStatement statement, string parameter, HashSet<(IMethod Method, int Index)> returned)
+        {
+            if (statement.Expression is not DirectionExpression { FieldDirection: FieldDirection.Ref } direction)
+                return false;
+            if (direction.Expression is IdentifierExpression local) return local.Identifier == parameter;
+            if (direction.Expression is not InvocationExpression invocation) return false;
+            var callee = invocation.Annotation<InvocationResolveResult>()?.Member as IMethod
+                ?? invocation.Annotations.OfType<CallInstruction>().FirstOrDefault()?.Method
+                ?? invocation.Target.GetSymbol() as IMethod;
+            if (callee?.MemberDefinition is not IMethod definition) return false;
+            foreach (var (argument, index) in invocation.Arguments.Select((a, i) => (a, i)))
+            {
+                if (argument is DirectionExpression
+                    { FieldDirection: FieldDirection.Out, Expression: IdentifierExpression id }
+                    && id.Identifier == parameter && returned.Contains((definition, index)))
+                    return true;
+            }
+            return false;
+        }
+    }
+
+    // A private static method returning a ref-like value can keep the caller's
+    // scalar refs scoped when the body only loads or stores their values.
+    // In particular, a ref offset updated while slicing a span cannot become
+    // part of the returned span.
+    internal static void MarkValueOnlyRefParameters(SyntaxTree tree)
+    {
+        foreach (var method in AstWalk.Collect<MethodDeclaration>(tree))
+        {
+            if (method.GetSymbol() is not IMethod
+                { IsStatic: true, Accessibility: Accessibility.Private, ReturnType: { } returnType }
+                || method.Body.IsNull || returnType.GetDefinition() is not { } definition
+                || !definition.IsByRefLike && definition.ReflectionName is not ("System.Span`1" or "System.ReadOnlySpan`1"))
+                continue;
+            foreach (var parameter in method.Parameters)
+            {
+                if (parameter.ParameterModifier != ReferenceKind.Ref || parameter.IsScopedRef
+                    || !NativeEscapeSanitizer.IsIntegralPrimitive(parameter.Type))
+                    continue;
+                var uses = AstWalk.Collect<IdentifierExpression>(method.Body, id => id.Identifier == parameter.Name);
+                if (uses.Count != 0 && uses.All(id => id.Parent is BinaryOperatorExpression or AssignmentExpression
+                    or CastExpression or UnaryOperatorExpression
+                    { Operator: UnaryOperatorType.Plus or UnaryOperatorType.Minus or UnaryOperatorType.BitNot }))
+                    parameter.IsScopedRef = true;
+            }
+        }
+    }
+
     public static void RestoreDelegateReceivers(SyntaxTree tree)
     {
         var typeBuilder = new TypeSystemAstBuilder { AlwaysUseGlobal = true };
@@ -87,8 +206,51 @@ internal static class CallBindingRepair
     public static void Apply(SyntaxTree tree)
     {
         var typeBuilder = new TypeSystemAstBuilder { AlwaysUseGlobal = true };
+        foreach (var access in AstWalk.Collect<MemberReferenceExpression>(tree))
+        {
+            if (access.Target is not ThisReferenceExpression
+                || access.Annotation<MemberResolveResult>()?.Member is not IField { IsStatic: false } field
+                || access.GetParent<TypeDeclaration>()?.GetSymbol() is not ITypeDefinition owner
+                || Equals(owner, field.DeclaringTypeDefinition))
+                continue;
+            var hiddenByOwner = owner.Fields.Any(f => f.Name == field.Name);
+            var hiddenByBase = false;
+            for (var current = owner.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class);
+                current is not null; current = current.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class))
+            {
+                if (current.GetDefinition() is not { } definition) break;
+                if (Equals(definition, field.DeclaringTypeDefinition))
+                {
+                    if (hiddenByBase && (field.Accessibility == Accessibility.Public
+                        || field.Accessibility is Accessibility.Internal or Accessibility.ProtectedOrInternal
+                            && field.ParentModule?.AssemblyName == owner.ParentModule?.AssemblyName))
+                        access.Target = new CastExpression(typeBuilder.ConvertType(current), new ThisReferenceExpression());
+                    else if (hiddenByOwner && !hiddenByBase)
+                        access.Target = new BaseReferenceExpression();
+                    break;
+                }
+                hiddenByBase |= definition.Fields.Any(f => f.Name == field.Name);
+            }
+        }
+
         foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
         {
+            if (call.Target is PointerReferenceExpression pointer
+                && call.Arguments.Count == 1 && call.Arguments.Single() is NullReferenceExpression nullArgument
+                && (call.Annotation<InvocationResolveResult>()?.Member as IMethod
+                    ?? call.Annotations.OfType<CallInstruction>().FirstOrDefault()?.Method) is { } bound
+                && pointer.MemberName == bound.Name)
+            {
+                var pointerTarget = pointer.Target;
+                while (pointerTarget is ParenthesizedExpression parens) pointerTarget = parens.Expression;
+                var pointerType = pointerTarget.Annotation<ResolveResult>()?.Type as PointerType;
+                if (pointerType?.ElementType.GetMethods(m => m.Name == bound.Name && m.Parameters.Count == 1).ToArray()
+                    is { Length: > 1 } overloads
+                    && overloads.FirstOrDefault(m => Equals(m.MemberDefinition, bound.MemberDefinition)) is { } exact
+                    && exact.Parameters[0] is { ReferenceKind: ReferenceKind.None, Type.IsReferenceType: true } parameter)
+                    nullArgument.ReplaceWith(new CastExpression(typeBuilder.ConvertType(parameter.Type), new NullReferenceExpression()));
+                continue;
+            }
             if (call.Target is not MemberReferenceExpression target
                 || call.Annotation<InvocationResolveResult>()?.Member is not IMethod method
                 || method.Name != target.MemberName)

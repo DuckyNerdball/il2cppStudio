@@ -762,7 +762,12 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
                 || shape.Parameters[0] is ByReferenceTypeSignature || ContainsGenericParameter(shape.Parameters[0])
                 || Expr.KindOf(shape.Parameters[0]) is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8)
                 || !ArgumentLocations.TryReadHelperArg(regs, 3, out var first)
-                || !SignatureComparer.Default.Equals(first.Type, shape.Parameters[0]))
+                // An argument that arrives typed System.Object (its refinement was lost at a
+                // join) still binds: the emitter's conversion to the parameter type restores
+                // the cast the source access had, and a well-typed original call guarantees
+                // the value satisfies it on every path reaching the call.
+                || !(SignatureComparer.Default.Equals(first.Type, shape.Parameters[0])
+                    || (first.Type?.ElementType == ElementType.Object && Expr.KindOf(shape.Parameters[0]) == ValueKind.Ref)))
                 return false;
 
             var second = regs.GetSlot(regs.SlotKey(4 * sizeof(long)));

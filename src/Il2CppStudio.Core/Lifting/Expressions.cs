@@ -507,6 +507,7 @@ public sealed class MarkerExpr(MarkerKind marker, int index, string text, Expr? 
     public int Index => index;
     public Expr? Base => baseExpr;
     public Registration.MetadataUsage? Usage => usage;
+    internal TypeSignature? ResolvedType { get; init; }
     public override bool IsMarker => true;
     public override ValueKind Kind => ValueKind.Native;
     public override void Emit(EmitContext ctx)

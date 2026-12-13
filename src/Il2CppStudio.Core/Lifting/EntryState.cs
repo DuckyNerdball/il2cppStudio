@@ -54,7 +54,11 @@ public sealed class EntryState(MethodDefinition method, MethodShape shape, Regis
         {
             var type = shape.Parameters[i];
             Expr arg = new ArgExpr(method.Parameters[i], type);
-            if (MethodShape.PassedByPointer(type, mem))
+            // Some operator parameters are represented by value in the managed
+            // signature although their native entry register holds an address.
+            if (type is ByReferenceTypeSignature byRef && SignatureComparer.Default.Equals(method.Parameters[i].ParameterType, byRef.BaseType))
+                Assign(position++, new AddressExpr(new ArgExpr(method.Parameters[i], byRef.BaseType)), isFloat: false);
+            else if (MethodShape.PassedByPointer(type, mem))
                 Assign(position++, new AddressExpr(arg), isFloat: false);
             else if (ArgumentLocations.Abi == NativeAbi.SysV && type is not ByReferenceTypeSignature && Expr.KindOf(type) == ValueKind.Struct)
             {
