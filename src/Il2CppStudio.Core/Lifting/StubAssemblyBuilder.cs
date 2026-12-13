@@ -97,25 +97,29 @@ public sealed class StubAssemblyBuilder
     {
         public ResolutionStatus Resolve(AssemblyDescriptor assembly, ModuleDefinition? originModule, out AssemblyDefinition? result)
         {
-            if (assembly.Name?.Value is { } name && owner.FindImage(name) is >= 0 and var img)
+            if (assembly.Name?.Value is { } name)
             {
-                lock (owner._gate)
+                var img = owner.FindImage(name);
+                if (img >= 0)
                 {
-                    var existing = owner._modules[img];
-                    if (existing is not null)
+                    lock (owner._gate)
                     {
-                        var asm = existing.Module.Assembly;
-                        if (asm is { RuntimeContext: null })
+                        var existing = owner._modules[img];
+                        if (existing is not null)
                         {
-                            result = asm;
-                            return ResolutionStatus.Success;
+                            var asm = existing.Module.Assembly;
+                            if (asm is { RuntimeContext: null })
+                            {
+                                result = asm;
+                                return ResolutionStatus.Success;
+                            }
+                            result = null;
+                            return ResolutionStatus.AssemblyNotFound;
                         }
-                        result = null;
-                        return ResolutionStatus.AssemblyNotFound;
+                        var mod = owner._modules[img] = owner.BuildModule(img, addToRuntimeContext: false);
+                        result = mod.Module.Assembly;
+                        return result is not null ? ResolutionStatus.Success : ResolutionStatus.AssemblyNotFound;
                     }
-                    var mod = owner._modules[img] = owner.BuildModule(img, addToRuntimeContext: false);
-                    result = mod.Module.Assembly;
-                    return result is not null ? ResolutionStatus.Success : ResolutionStatus.AssemblyNotFound;
                 }
             }
             result = null;
@@ -1144,7 +1148,17 @@ public sealed class StubAssemblyBuilder
                 return null;
             var tdIdx = v.TypeIndex >= 0 ? TypeDefOfTypeIndex(v.TypeIndex) : -1;
             if ((uint)tdIdx < (uint)_md.TypeDefinitions.Length)
-                return _md.TypeDefinitions[tdIdx].IsEnum ? new CustomAttributeArgument(enumSig, v.Value) : null;
+            {
+                if (!_md.TypeDefinitions[tdIdx].IsEnum) return null;
+                // The PE writer must resolve the enum definition at write time; a
+                // cross-stub enum it cannot resolve fails the whole module write.
+                // Drop the attribute here instead (attach-time validation).
+                if (enumSig is TypeDefOrRefSignature { Type: TypeReference extRef } && extRef.Scope is AssemblyReference extScope
+                    && !string.Equals(extScope.Name?.Value, module.Assembly?.Name?.Value, StringComparison.OrdinalIgnoreCase)
+                    && ((ITypeDescriptor)enumSig).Resolve(module.RuntimeContext, out _) != ResolutionStatus.Success)
+                    return null;
+                return new CustomAttributeArgument(enumSig, v.Value);
+            }
 
             if (expectedType is TypeDefOrRefSignature trs)
             {
@@ -1400,7 +1414,7 @@ public sealed class StubAssemblyBuilder
             if (_typeRefCache.TryGetValue((ctx, typeDefIndex), out var cached)) return cached;
 
             var tm = _model.Types[typeDefIndex];
-            IResolutionScope scope;
+            IResolutionScope? scope;
             if (tm.DeclaringType is { } parent)
             {
                 if (TypeRefFor(ctx, parent.Index) is not TypeReference parentRef)
@@ -1412,6 +1426,7 @@ public sealed class StubAssemblyBuilder
                 var image = ImageOfType(typeDefIndex);
                 if (image < 0) return null;
                 scope = AssemblyRefFor(ctx, image);
+                if (scope is null) return null;
             }
             var tr = new TypeReference(ctx, scope, tm.DeclaringType is null && !string.IsNullOrEmpty(tm.Namespace) ? tm.Namespace : null, tm.Name);
             _typeRefCache[(ctx, typeDefIndex)] = tr;
@@ -1419,14 +1434,22 @@ public sealed class StubAssemblyBuilder
         }
     }
 
-    private AssemblyReference AssemblyRefFor(ModuleDefinition ctx, int imageIndex)
+    private AssemblyReference? AssemblyRefFor(ModuleDefinition ctx, int imageIndex)
     {
         if (_asmRefCache.TryGetValue((ctx, imageIndex), out var r)) return r;
-        var asm = _md.Assemblies.FirstOrDefault(a => a.ImageIndex == imageIndex);
-        var name = _md.GetString(asm.NameIndex);
+        // A stripped assembly (types survive in metadata, assembly record does not)
+        // cannot scope a reference: FirstOrDefault would yield the default record
+        // with an empty name, poisoning the module with a nameless reference that
+        // fails PE writing ("custom attribute argument type ... could not be resolved").
+        Il2CppAssemblyDefinition? asm = null;
+        foreach (var a in _md.Assemblies)
+            if (a.ImageIndex == imageIndex) { asm = a; break; }
+        if (asm is null) return null;
+        var name = _md.GetString(asm.Value.NameIndex);
+        if (name.Length == 0) return null;
         r = name == "mscorlib" && ctx.CorLibTypeFactory.CorLibScope is AssemblyReference corlib
             ? corlib
-            : ctx.AssemblyReferences.FirstOrDefault(a => a.Name == name) ?? MakeAssemblyRef(asm, name);
+            : ctx.AssemblyReferences.FirstOrDefault(a => a.Name == name) ?? MakeAssemblyRef(asm.Value, name);
         if (!ctx.AssemblyReferences.Contains(r)) ctx.AssemblyReferences.Add(r);
         _asmRefCache[(ctx, imageIndex)] = r;
         return r;
