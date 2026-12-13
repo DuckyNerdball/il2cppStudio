@@ -114,10 +114,12 @@ public sealed class RuntimeHelperMap
                         : $"bounds-checked [rcx+0x{arrayLenOff:X}] array element store with write barrier tail jump", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsVirtSlotCall(disasm, va, vtableOff))
                 map.Add(va, RuntimeHelperKind.VirtSlotCall, $"Win32 virtual slot invoker (+0x{vtableOff:X})", s.Sites);
-            else if (s.Sites >= 2 && Ratio(s.RaxUsedAfter, s) < 0.1 && Agrees(s.RdxFromTypeInfo, s, 0.5)
+            else if (s.Sites >= 2 && Agrees(s.RdxFromTypeInfo, s, 0.5)
                      && IsIfaceTailDispatch(disasm, va, ifaceCountOff))
+                // The helper tail-jumps to the resolved implementation, so a used
+                // result (a value-returning interface call) is expected, not excluded.
                 map.Add(va, RuntimeHelperKind.IfaceSlotTailCall,
-                    $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx, no result use ({s.RaxUsedAfter}/{s.Sites}), " +
+                    $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx, result used at {s.RaxUsedAfter}/{s.Sites}, " +
                     $"body scans [klass+0x{ifaceCountOff:X}] and tail-jumps through the invoke data", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsIfaceSlotCall(disasm, va, ifaceCountOff, out var slowLookup))
             {
@@ -401,9 +403,10 @@ public sealed class RuntimeHelperMap
                 && ins.Op0Register == Iced.Intel.Register.EAX && ins.Op1Register == Iced.Intel.Register.EAX)
                 returnsNull = true;
             if (ins.Mnemonic is Iced.Intel.Mnemonic.Ret or Iced.Intel.Mnemonic.Retf) rets++;
-            if (ins.Mnemonic == Iced.Intel.Mnemonic.Mov && ins.Op0Kind == Iced.Intel.OpKind.Register
-                && ins.Op0Register == Iced.Intel.Register.RAX && ins.Op1Kind == Iced.Intel.OpKind.Register
-                && ins.Op1Register is Iced.Intel.Register.RCX or Iced.Intel.Register.RBX)
+            // The object may be saved in any callee-saved register and returned by
+            // mov or cmove depending on the build's allocation.
+            if (ins.Mnemonic is Iced.Intel.Mnemonic.Mov or Iced.Intel.Mnemonic.Cmove && ins.Op0Kind == Iced.Intel.OpKind.Register
+                && ins.Op0Register == Iced.Intel.Register.RAX && ins.Op1Kind == Iced.Intel.OpKind.Register)
                 returnsObject = true;
         }
         return testsObject && readsObjectClass && callsAssignability && returnsNull && returnsObject && rets >= 2;
@@ -572,8 +575,11 @@ public sealed class RuntimeHelperMap
 
     /// <summary>
     /// SysV shape of the reference array-store helper: <c>arr[index] = value</c> in (rcx, edx, r8), bounds-checked
-    /// against <c>[rcx+len]</c>, the element address formed with <c>lea base,[rcx+index*8]</c> and the write barrier
-    /// reached by a tail jump. CIL's <c>stelem</c> performs the same store and barrier, so the call has no CIL of its own.
+    /// against <c>[rcx+len]</c>. Two barrier shapes occur: the element address formed with
+    /// <c>lea base,[rcx+index*8]</c> and the write barrier reached by a tail jump, or the direct
+    /// store <c>[rcx+index*8+data]</c> followed by the inline card-marking loop
+    /// (<c>lock cmpxchg</c> setting the card bit) and a plain return. CIL's <c>stelem</c> performs
+    /// the same store and barrier, so the call has no CIL of its own.
     /// </summary>
     private static bool IsArrayElementStoreSysV(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset)
     {
@@ -583,10 +589,15 @@ public sealed class RuntimeHelperMap
         var leaReg = Iced.Intel.Register.None;
         var hasBounds = false;
         var hasStore = false;
+        var hasDirectStore = false;
         var hasBarrierTail = false;
+        var hasLockCmpxchg = false;
+        var hasRet = false;
         foreach (var ins in fn)
         {
-            if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) return false;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) break;
+            if (ins.HasLockPrefix && ins.Mnemonic == Iced.Intel.Mnemonic.Cmpxchg) hasLockCmpxchg = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Ret) hasRet = true;
             if (!hasBounds)
             {
                 if (ins.Mnemonic == Iced.Intel.Mnemonic.Cmp
@@ -600,6 +611,20 @@ public sealed class RuntimeHelperMap
                 }
                 continue;
             }
+            if (!hasStore && ins.Mnemonic == Iced.Intel.Mnemonic.Mov
+                && ins.Op0Kind == Iced.Intel.OpKind.Memory && ins.Op1Kind == Iced.Intel.OpKind.Register
+                && ins.Op1Register.GetFullRegister() == Iced.Intel.Register.R8
+                && ins.MemoryBase.GetFullRegister() == leaReg && leaReg != Iced.Intel.Register.None
+                && ins.MemoryIndex == Iced.Intel.Register.None
+                && ((long)ins.MemoryDisplacement64 == 0 || (long)ins.MemoryDisplacement64 == arrayDataOffset))
+                hasStore = true;
+            if (!hasDirectStore && ins.Mnemonic == Iced.Intel.Mnemonic.Mov
+                && ins.Op0Kind == Iced.Intel.OpKind.Memory && ins.Op1Kind == Iced.Intel.OpKind.Register
+                && ins.Op1Register.GetFullRegister() == Iced.Intel.Register.R8
+                && ins.MemoryBase.GetFullRegister() == Iced.Intel.Register.RCX
+                && ins.MemoryIndex.GetFullRegister() == indexReg && ins.MemoryIndexScale == 8
+                && (long)ins.MemoryDisplacement64 == arrayDataOffset)
+                hasDirectStore = true;
             if (leaReg == Iced.Intel.Register.None)
             {
                 if (ins.Mnemonic == Iced.Intel.Mnemonic.Lea
@@ -610,19 +635,14 @@ public sealed class RuntimeHelperMap
                     leaReg = ins.Op0Register.GetFullRegister();
                 continue;
             }
-            if (!hasStore && ins.Mnemonic == Iced.Intel.Mnemonic.Mov
-                && ins.Op0Kind == Iced.Intel.OpKind.Memory && ins.Op1Kind == Iced.Intel.OpKind.Register
-                && ins.Op1Register.GetFullRegister() == Iced.Intel.Register.R8
-                && ins.MemoryBase.GetFullRegister() == leaReg && ins.MemoryIndex == Iced.Intel.Register.None
-                && ((long)ins.MemoryDisplacement64 == 0 || (long)ins.MemoryDisplacement64 == arrayDataOffset))
-                hasStore = true;
             if (ins.FlowControl == Iced.Intel.FlowControl.UnconditionalBranch)
             {
                 hasBarrierTail = true;
                 break;
             }
         }
-        return hasBounds && hasStore && hasBarrierTail;
+        return hasBounds
+            && ((hasStore && hasBarrierTail) || (hasDirectStore && hasLockCmpxchg && hasRet));
     }
 
     private static bool IsVirtSlotCall(X64Disassembler disasm, ulong va, int vtableOffset)

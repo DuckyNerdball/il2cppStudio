@@ -217,6 +217,13 @@ public sealed class StubAssemblyBuilder
         var corlib = MakeAssemblyRef(_md.Assemblies.FirstOrDefault(a => _md.GetString(a.NameIndex) == "mscorlib"), "mscorlib");
         var module = new ModuleDefinition(ImageName(imageIndex), corlib);
         var assembly = new AssemblyDefinition(asmName, new Version(Math.Max(0, asmDef.Major), Math.Max(0, asmDef.Minor), Math.Max(0, asmDef.Build), Math.Max(0, asmDef.Revision)));
+        // Unity's own assemblies carry this assembly-level attribute (byte-identical blob).
+        var rsrType = new TypeReference(module, module.CorLibTypeFactory.CorLibScope,
+            "System.Runtime.CompilerServices", "RefSafetyRulesAttribute");
+        var rsrCtor = new MemberReference(rsrType, ".ctor",
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.Int32]));
+        assembly.CustomAttributes.Add(new CustomAttribute(rsrCtor,
+            new CustomAttributeSignature(new CustomAttributeArgument(module.CorLibTypeFactory.Int32, 11))));
         // Keep the synthetic identity used by the lifter's resolution context. The exported project
         // reference can take the original key after the stub's signatures have been resolved and written.
         if (asmDef.PublicKeyToken != 0)
@@ -574,6 +581,53 @@ public sealed class StubAssemblyBuilder
         return false;
     }
 
+    private MethodAttributes? BaseSlotMethodAccess(Il2CppMethodDefinition md, ModuleDefinition module)
+    {
+        if ((uint)md.DeclaringType >= (uint)_md.TypeDefinitions.Length) return null;
+        var parent = TypeDefOfTypeIndex(_md.TypeDefinitions[md.DeclaringType].ParentIndex);
+        var seen = new HashSet<int>();
+        while (parent >= 0 && (uint)parent < (uint)_md.TypeDefinitions.Length && seen.Add(parent))
+        {
+            var pdef = _md.TypeDefinitions[parent];
+            for (var i = pdef.MethodStart; i < pdef.MethodStart + pdef.MethodCount; i++)
+            {
+                var candidate = _md.Methods[i];
+                if (candidate.Slot == md.Slot)
+                    return (MethodAttributes)candidate.Flags & MethodAttributes.MemberAccessMask;
+                // Slot indices do not always line up across the chain in this metadata, and
+                // per-usage type records can duplicate the same type at different indices;
+                // the overridden method is still uniquely identified by name and by resolved
+                // signature type names.
+                if (candidate.ParameterCount == md.ParameterCount
+                    && _md.GetString(candidate.NameIndex) == _md.GetString(md.NameIndex)
+                    && TypeFullName(module, candidate.ReturnType) is { } candRet
+                    && candRet == TypeFullName(module, md.ReturnType)
+                    && ParamsMatch(candidate, md, module))
+                    return (MethodAttributes)candidate.Flags & MethodAttributes.MemberAccessMask;
+            }
+            parent = TypeDefOfTypeIndex(pdef.ParentIndex);
+        }
+        return null;
+    }
+
+    private bool ParamsMatch(Il2CppMethodDefinition a, Il2CppMethodDefinition b, ModuleDefinition module)
+    {
+        for (var p = 0; p < a.ParameterCount; p++)
+        {
+            if (TypeFullName(module, _md.Parameters[a.ParameterStart + p].TypeIndex) is not { } ta
+                || ta != TypeFullName(module, _md.Parameters[b.ParameterStart + p].TypeIndex))
+                return false;
+        }
+        return true;
+    }
+
+    private string? TypeFullName(ModuleDefinition module, int typeIndex)
+    {
+        if (_reg is null || !_reg.TryGetType(typeIndex, out _)) return null;
+        try { return ToSig(module, typeIndex).FullName; }
+        catch (Exception) { return null; }
+    }
+
     private static void AddDefaultMemberAttribute(ModuleDefinition module, TypeDefinition td, string memberName)
     {
         if (td.CustomAttributes.Any(a => a.Constructor?.DeclaringType?.Name == "DefaultMemberAttribute")) return;
@@ -588,14 +642,20 @@ public sealed class StubAssemblyBuilder
     {
         var md = _md.Methods[mi];
         var attrs = (MethodAttributes)md.Flags & ~MethodAttributes.PInvokeImpl;
+        // IL2CPP metadata can encode an override's access differently from its base slot
+        // method (observed with older toolchains), which prints as CS0507. The base slot
+        // method's access is the one the source declaration matched, so align to it.
+        if ((attrs & MethodAttributes.Virtual) != 0 && md.Slot != 0xFFFF
+            && BaseSlotMethodAccess(md, module) is { } baseAccess)
+            attrs = (attrs & ~MethodAttributes.MemberAccessMask) | baseAccess;
         var isStatic = (attrs & MethodAttributes.Static) != 0;
-        var ret = ToSig(module, md.ReturnType);
+        var ret = OperatorValueType(md, ToSig(module, md.ReturnType));
         var paramTypes = new List<TypeSignature>(md.ParameterCount);
         for (var p = 0; p < md.ParameterCount; p++)
-            paramTypes.Add(ConversionOperatorParam(md, p, ToSig(module, _md.Parameters[md.ParameterStart + p].TypeIndex)));
+            paramTypes.Add(OperatorValueType(md, ToSig(module, _md.Parameters[md.ParameterStart + p].TypeIndex)));
         var genericCount = (uint)md.GenericContainerIndex < (uint)_md.GenericContainers.Length ? _md.GenericContainers[md.GenericContainerIndex].TypeArgc : 0;
         var sig = isStatic ? MethodSignature.CreateStatic(ret, genericCount, paramTypes) : MethodSignature.CreateInstance(ret, genericCount, paramTypes);
-        var method = new MethodDefinition(_md.GetString(md.NameIndex), attrs, sig)
+        var method = new MethodDefinition(ExplicitImplKeywordName(_md.GetString(md.NameIndex)), attrs, sig)
         {
             ImplAttributes = (MethodImplAttributes)md.IFlags & ~(MethodImplAttributes.InternalCall | MethodImplAttributes.Runtime),
         };
@@ -937,7 +997,13 @@ public sealed class StubAssemblyBuilder
                     var attrDeclTd = _md.Methods[da.CtorMethodIndex].DeclaringType;
                     if ((uint)attrDeclTd >= (uint)_model.Types.Count) continue;
                     var attrTypeName = _model.Types[attrDeclTd].FullName;
-                    if (SkippedAttributeTypes.Contains(attrTypeName)) continue;
+                    // On an in parameter the compiler attribute is part of the C#
+                    // signature. The In metadata flag alone also occurs on writable refs.
+                    var readonlyParameter = attrTypeName == "System.Runtime.CompilerServices.IsReadOnlyAttribute"
+                        && target is ParameterDefinition { IsIn: true, IsOut: false, Sequence: > 0, Method.Signature: { } signature } parameter
+                        && parameter.Sequence <= signature.ParameterTypes.Count
+                        && signature.ParameterTypes[parameter.Sequence - 1] is ByReferenceTypeSignature;
+                    if (!readonlyParameter && SkippedAttributeTypes.Contains(attrTypeName)) continue;
                     // Compiler-compat guard obsolete: newer compilers mark ref structs obsolete with this text so
                     // older compilers reject them; keeping it makes any reconstructed use of the type an error.
                     if (attrTypeName == "System.ObsoleteAttribute"
@@ -1490,19 +1556,34 @@ public sealed class StubAssemblyBuilder
         return true;
     }
 
-    /// <summary>
-    /// C# conversion operators cannot declare a by-ref parameter, so a stub that keeps one is invisible to Roslyn and
-    /// every use of it is CS0030. IL2CPP records such operators taking the operand by reference, where the by-ref is
-    /// only the metadata shape of a value parameter; exposing it by value keeps the operator usable and agrees between
-    /// the definition and the cross-assembly member references built by <see cref="RebuildSignature"/>.
-    /// </summary>
-    private TypeSignature ConversionOperatorParam(Il2CppMethodDefinition md, int p, TypeSignature sig)
+    // Explicit-implementation names embed full type names ("...IEnumerator<System.Object>.Current");
+    // printed verbatim, a nested type argument like System.Object can resolve against an enclosing
+    // namespace that shadows the System segment (CS0234). Primitive names become keywords, which
+    // always bind to the corlib types.
+    internal static string ExplicitImplKeywordName(string name)
     {
-        if (p != 0 || md.ParameterCount != 1 || (md.Flags & 0x10) == 0) return sig;
-        var name = _md.GetString(md.NameIndex);
-        if (name is not ("op_Implicit" or "op_Explicit")) return sig;
-        return sig is ByReferenceTypeSignature byRef ? byRef.BaseType : sig;
+        if (!name.Contains('<')) return name;
+        foreach (var (full, keyword) in PrimitiveTypeKeywords)
+            name = name.Replace("<" + full + ">", "<" + keyword + ">")
+                       .Replace("," + full + ">", "," + keyword + ">")
+                       .Replace("<" + full + ",", "<" + keyword + ",")
+                       .Replace("," + full + ",", "," + keyword + ",");
+        return name;
     }
+
+    private static readonly (string Full, string Keyword)[] PrimitiveTypeKeywords =
+    [
+        ("System.Object", "object"), ("System.String", "string"), ("System.Boolean", "bool"),
+        ("System.Int32", "int"), ("System.UInt32", "uint"), ("System.Int64", "long"), ("System.UInt64", "ulong"),
+        ("System.Int16", "short"), ("System.UInt16", "ushort"), ("System.Byte", "byte"), ("System.SByte", "sbyte"),
+        ("System.Single", "float"), ("System.Double", "double"), ("System.Char", "char"), ("System.Decimal", "decimal"),
+    ];
+
+    // Keep definitions and cross-module member references consistent when a native
+    // operator's byref operand or return is exposed as a C# value.
+    private TypeSignature OperatorValueType(Il2CppMethodDefinition md, TypeSignature type) =>
+        type is ByReferenceTypeSignature byRef && (md.Flags & (ushort)MethodAttributes.Static) != 0
+            && _md.GetString(md.NameIndex).StartsWith("op_", StringComparison.Ordinal) ? byRef.BaseType : type;
 
     private ModuleDefinition BuildModuleUnlocked(int image) => (_modules[image] = BuildModule(image)).Module;
 
@@ -1510,8 +1591,8 @@ public sealed class StubAssemblyBuilder
     public MethodSignature RebuildSignature(ModuleDefinition ctx, int methodIndex)
     {
         var md = _md.Methods[methodIndex];
-        var ret = ToSig(ctx, md.ReturnType);
-        var ps = Enumerable.Range(0, md.ParameterCount).Select(p => ConversionOperatorParam(md, p, ToSig(ctx, _md.Parameters[md.ParameterStart + p].TypeIndex))).ToList();
+        var ret = OperatorValueType(md, ToSig(ctx, md.ReturnType));
+        var ps = Enumerable.Range(0, md.ParameterCount).Select(p => OperatorValueType(md, ToSig(ctx, _md.Parameters[md.ParameterStart + p].TypeIndex))).ToList();
         var gc = (uint)md.GenericContainerIndex < (uint)_md.GenericContainers.Length ? _md.GenericContainers[md.GenericContainerIndex].TypeArgc : 0;
         return (md.Flags & 0x10) != 0 ? MethodSignature.CreateStatic(ret, gc, ps) : MethodSignature.CreateInstance(ret, gc, ps);
     }

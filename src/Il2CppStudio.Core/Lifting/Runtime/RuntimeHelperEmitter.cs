@@ -156,6 +156,11 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.Set(Register.RAX, rcx);
                 return HelperOutcome.Handled;
             case RuntimeHelperKind.Cast when TypeOf(rdx) is { } t:
+                if (rcx is ConstExpr { Value: 0 })
+                {
+                    ctx.IL.Add(CilOpCodes.Ldnull);
+                    return Result(ctx, t);
+                }
                 CompareExpr.EmitOperand(ctx, rcx, ValueKind.Ref);
                 ctx.IL.Add(resultNullTested ? CilOpCodes.Isinst : CilOpCodes.Castclass, Expr.TypeToken(t));
                 if (t is GenericParameterSignature)
@@ -164,6 +169,11 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
             case RuntimeHelperKind.IsInst when TypeOf(rdx) is { } t && Expr.KindOf(t) == ValueKind.Ref && t is not GenericParameterSignature:
                 // Returns the object itself or null, so the CIL instruction is isinst - emitting castclass here would
                 // throw where the program returns null and continue as if the check had passed.
+                if (rcx is ConstExpr { Value: 0 })
+                {
+                    ctx.IL.Add(CilOpCodes.Ldnull);
+                    return Result(ctx, t);
+                }
                 CompareExpr.EmitOperand(ctx, rcx, ValueKind.Ref);
                 ctx.IL.Add(CilOpCodes.Isinst, Expr.TypeToken(t));
                 return Result(ctx, t);
@@ -177,7 +187,17 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.Set(Register.RAX, new NativeExpr("runtime_exception"));
                 return HelperOutcome.Handled;
             case RuntimeHelperKind.Raise or RuntimeHelperKind.ThrowHelper:
-                if (kind == RuntimeHelperKind.Raise && rcx.Kind == ValueKind.Ref) rcx.Emit(ctx);
+                if (kind == RuntimeHelperKind.Raise && rcx.Kind == ValueKind.Ref)
+                {
+                    rcx.Emit(ctx);
+                    // This helper takes an Il2CppException*. Shared code can spill
+                    // that reference as object even though throw needs its refined type.
+                    if (rcx.Type?.FullName == "System.Object")
+                    {
+                        var corlib = module.CorLibTypeFactory.CorLibScope;
+                        ctx.IL.Add(CilOpCodes.Castclass, new TypeReference(module, corlib, "System", "Exception"));
+                    }
+                }
                 else ctx.IL.Add(CilOpCodes.Ldnull);   // runtime-raised exception (null/bounds/cast) — implicit in CIL
                 ctx.IL.Add(CilOpCodes.Throw);
                 return HelperOutcome.Terminated;
@@ -226,7 +246,9 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
 
     /// <summary>Exact type of a TypeInfo marker, from its runtime-metadata usage (Il2CppType index).</summary>
     private TypeSignature? TypeOf(Expr e) =>
-        e is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } u } ? stubs.ToSig(module, u.Index) : null;
+        e is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } u } marker
+            ? marker.ResolvedType ?? stubs.ToSig(module, u.Index)
+            : null;
 
     private TypeDefinition? TypeDefOf(Expr e) => e is MarkerExpr { Marker: MarkerKind.TypeInfo } m ? stubs.GetTypeDef(m.Index) : null;
 

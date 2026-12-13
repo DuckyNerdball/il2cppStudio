@@ -287,7 +287,7 @@ public static class ProjectReferences
     /// <summary>
     /// The assemblies a generated project needs: the metadata reference closure plus every assembly scope the emitted
     /// stub actually names. IL2CPP builds do not always list statically referenced assemblies in the metadata reference
-    /// table (merged plugin images can reference none while their code still calls into UniTask/MessagePack/…), so the
+    /// table (merged plugin images can reference none while their code still calls into third-party libraries), so the
     /// stub's own assembly references are the authoritative set — missing them leaves the project with CS0246 usings.
     /// </summary>
     internal static List<AssemblyModel> DependenciesOf(Il2CppWorkspace ws, AssemblyModel asm)
@@ -395,7 +395,8 @@ public static class ProjectReferences
         if (image >= 0 && ws.Decompiler.GetStubImage(image) is { } bytes)
         {
             var key = ws.Stubs.GetVerifiedAssemblyPublicKey(image);
-            WriteAtomic(target, referencesDir, ReferencePublicizer.Publicize(bytes, SkipPublicizingFor(ws.Model, dep.Name), key));
+            WriteAtomic(target, referencesDir, ReferencePublicizer.Publicize(bytes,
+                SkipPublicizingFor(ws.Model, dep.Name), key, isIl2CppStub: true));
             return target;
         }
         return File.Exists(target) ? target : null;
