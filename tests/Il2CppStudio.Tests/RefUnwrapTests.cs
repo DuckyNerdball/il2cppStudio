@@ -33,8 +33,8 @@ public sealed class RefUnwrapTests
             var path = Path.Combine(dir.FullName, "Scratch.dll");
             BuildModule(path);
 
-            var pe = new PEFile(path);
-            var resolver = new TestResolver(dir.FullName);
+            using var pe = new PEFile(path);
+            using var resolver = new TestResolver(dir.FullName);
             var settings = DecompilerService.CreateSettings();
             var typeSystem = new DecompilerTypeSystem(pe, resolver, settings);
             var decompiler = new CSharpDecompiler(typeSystem, settings);
@@ -165,16 +165,30 @@ public sealed class RefUnwrapTests
         File.WriteAllBytes(path, ms.ToArray());
     }
 
-    private sealed class TestResolver(string dir) : ICSharpCode.Decompiler.Metadata.IAssemblyResolver
+    private sealed class TestResolver(string dir) : ICSharpCode.Decompiler.Metadata.IAssemblyResolver, IDisposable
     {
+        private readonly List<PEFile> _opened = [];
+
         public MetadataFile? Resolve(ICSharpCode.Decompiler.Metadata.IAssemblyReference reference)
         {
             foreach (var d in new[] { dir, System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory() })
             {
                 var candidate = Path.Combine(d, reference.Name + ".dll");
-                if (File.Exists(candidate)) return new PEFile(candidate);
+                if (File.Exists(candidate))
+                {
+                    var pf = new PEFile(candidate);
+                    _opened.Add(pf);
+                    return pf;
+                }
             }
             return null;
+        }
+
+        public void Dispose()
+        {
+            foreach (var pf in _opened)
+                pf.Dispose();
+            _opened.Clear();
         }
 
         public MetadataFile? ResolveModule(MetadataFile mainModule, string moduleName) => null;

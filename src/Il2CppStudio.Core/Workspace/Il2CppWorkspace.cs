@@ -85,7 +85,7 @@ public sealed partial class Il2CppWorkspace : IDisposable
         if (files.MetadataPath is null)
         {
             files.Archive?.Dispose();
-            throw new MetadataLoadException($"global-metadata.dat not found under '{path}'.");
+            throw new MetadataLoadException(files.LoadError ?? $"global-metadata.dat not found under '{path}'.");
         }
 
         byte[]? metadataXorKey = null;
@@ -109,7 +109,9 @@ public sealed partial class Il2CppWorkspace : IDisposable
             var model = MetadataModel.Build(md, sink);
             if (files.Archive?.Binary is { } binBuf)
             {
-                if (ElfBinaryImage.IsElf(binBuf.Span))
+                if (PeBinaryImage.IsPe(binBuf.Span))
+                    pe = PeBinaryImage.Load(binBuf.VirtualPath, binBuf.ToByteArray(), sink);
+                else if (ElfBinaryImage.IsElf(binBuf.Span))
                     pe = ElfBinaryImage.Load(binBuf.VirtualPath, binBuf.ToByteArray(), sink);
                 else if (MachOBinaryImage.IsMachO(binBuf.Span))
                     pe = MachOBinaryImage.Load(binBuf.VirtualPath, binBuf.ToByteArray(), sink);

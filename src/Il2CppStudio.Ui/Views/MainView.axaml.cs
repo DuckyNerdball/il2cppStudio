@@ -347,7 +347,7 @@ public sealed partial class MainView : UserControl, IUiServices
                 {
                     Patterns =
                     [
-                        "*.apk", "*.xapk", "*.apks", "*.apkm", "*.ipa", "*.pkg", "*.prx", "*.nsp",
+                        "*.apk", "*.xapk", "*.apks", "*.apkm", "*.ipa", "*.appx", "*.msix", "*.appxbundle", "*.msixbundle", "*.xvc", "*.msixvc", "*.pkg", "*.prx", "*.nsp",
                         "GameAssembly.dll", "GameAssembly.so", "GameAssembly.dylib", "libil2cpp.so",
                         "Il2CppUserAssemblies.prx", "UnityFramework", "main", "global-metadata.dat",
                         "*.exe", "*.dll", "*.so", "*.dylib",
@@ -355,9 +355,9 @@ public sealed partial class MainView : UserControl, IUiServices
                         "*.data", "*.data.br", "*.data.gz", "*.data.unityweb", "*.datagz", "*.js", "*.jsgz"
                     ]
                 },
-                new FilePickerFileType("Mobile & Console Packages (APK, IPA, PKG, NSP)")
+                new FilePickerFileType("Mobile, Xbox & Console Packages (APK, IPA, APPX/MSIX/XVC, PKG, NSP)")
                 {
-                    Patterns = ["*.apk", "*.xapk", "*.apks", "*.apkm", "*.ipa", "*.pkg", "*.prx", "*.nsp", "main"]
+                    Patterns = ["*.apk", "*.xapk", "*.apks", "*.apkm", "*.ipa", "*.appx", "*.msix", "*.appxbundle", "*.msixbundle", "*.xvc", "*.msixvc", "*.pkg", "*.prx", "*.nsp", "main"]
                 },
                 new FilePickerFileType("Native & WebGL Binaries (DLL, SO, Mach-O, WASM, asm.js)")
                 {

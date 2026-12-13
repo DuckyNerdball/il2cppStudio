@@ -13,7 +13,8 @@ public sealed record GameFiles(
     string? DataFolder,
     string? BackupFolder,
     string? LegacyAsmJsPath = null,
-    [property: JsonIgnore] VirtualArchiveSession? Archive = null);
+    [property: JsonIgnore] VirtualArchiveSession? Archive = null,
+    string? LoadError = null);
 
 public enum CompanionFileRequirement
 {
@@ -41,6 +42,7 @@ public static class GameFolderLocator
 
         var full = Path.GetFullPath(path);
         if (ApkExtractor.IsApkPath(full) || IpaExtractor.IsIpaPath(full)
+            || AppxExtractor.IsAppxPath(full) || AppxExtractor.IsEncryptedXboxPackagePath(full)
             || Ps4PkgExtractor.IsPkgPath(full) || SwitchNspExtractor.IsNspPath(full)
             || full.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
             || WebDataExtractor.IsDataFilePath(full))
@@ -96,6 +98,36 @@ public static class GameFolderLocator
                 return new GameFiles(
                     path,
                     archive.BinaryFilePathOnDisk ?? archive.BinaryVirtualPath,
+                    archive.MetadataVirtualPath,
+                    DataFolder: null,
+                    BackupFolder: null,
+                    LegacyAsmJsPath: null,
+                    Archive: archive);
+            }
+
+            if (AppxExtractor.IsEncryptedXboxPackageFile(path))
+            {
+                var msg = $"Encrypted Xbox package '{Path.GetFileName(path)}' (.xvc / .msixvc) cannot be read directly. Decrypt or unpack the package into a standard GDK / UWP folder containing GameAssembly.dll and Data/il2cpp_data/Metadata/global-metadata.dat before loading.";
+                sink.Error(DiagnosticCategory.Binary, DiagnosticCodes.BinaryFormatUnsupported, msg, new() { File = path });
+                return new GameFiles(path, null, null, null, null, LoadError: msg);
+            }
+
+            if (explicitBinary is null && AppxExtractor.IsAppxPath(path))
+            {
+                var archive = AppxExtractor.OpenZeroCopy(path, sink);
+                if (archive is null) return new GameFiles(path, null, null, null, null);
+                if (archive.Metadata is null)
+                {
+                    sink.Error(DiagnosticCategory.Workspace, DiagnosticCodes.MetadataNotFound, "global-metadata.dat not found inside UWP package.", new() { File = path });
+                    archive.Dispose();
+                    return new GameFiles(path, null, null, null, null);
+                }
+                if (archive.Binary is null)
+                    sink.Warn(DiagnosticCategory.Workspace, DiagnosticCodes.BinaryNotFound,
+                        "No GameAssembly.dll found inside UWP package.", new() { File = path });
+                return new GameFiles(
+                    path,
+                    archive.BinaryVirtualPath,
                     archive.MetadataVirtualPath,
                     DataFolder: null,
                     BackupFolder: null,
@@ -302,7 +334,7 @@ public static class GameFolderLocator
 
     private static string? FindDataFolder(string path, string searchRoot, string? metadata)
     {
-        if (Directory.EnumerateDirectories(path, "*_Data").FirstOrDefault() is { } pcData)
+        if (Directory.EnumerateDirectories(path, "*_Data").FirstOrDefault(d => !Path.GetFileName(d).Equals("il2cpp_data", StringComparison.OrdinalIgnoreCase)) is { } pcData)
             return pcData;
         var androidData = Path.Combine(path, "assets", "bin", "Data");
         if (Directory.Exists(androidData))
@@ -354,11 +386,8 @@ public static class GameFolderLocator
         {
             foreach (var appDir in Directory.EnumerateDirectories(payloadDir, "*.app"))
             {
-                var uf = Path.Combine(appDir, "Frameworks", "UnityFramework.framework", "UnityFramework");
-                if (File.Exists(uf) && MachOBinaryImage.IsMachO(uf)) return uf;
-                var exeName = Path.GetFileNameWithoutExtension(appDir);
-                var exe = Path.Combine(appDir, exeName);
-                if (File.Exists(exe) && MachOBinaryImage.IsMachO(exe)) return exe;
+                if (FindAppBundleExecutable(appDir) is { } found)
+                    return found;
             }
         }
 
@@ -374,10 +403,51 @@ public static class GameFolderLocator
                 if (MachOBinaryImage.IsMachO(exe)) return exe;
         }
 
-        if (path.EndsWith(".app", StringComparison.OrdinalIgnoreCase))
+        if (path.EndsWith(".app", StringComparison.OrdinalIgnoreCase) && FindAppBundleExecutable(path) is { } directExe)
+            return directExe;
+
+        return null;
+    }
+
+    private static string? FindAppBundleExecutable(string appDir)
+    {
+        var uf = Path.Combine(appDir, "Frameworks", "UnityFramework.framework", "UnityFramework");
+        if (File.Exists(uf) && MachOBinaryImage.IsMachO(uf)) return uf;
+
+        var infoPlist = Path.Combine(appDir, "Info.plist");
+        if (File.Exists(infoPlist))
         {
-            var appExe = Path.Combine(path, Path.GetFileNameWithoutExtension(path));
-            if (File.Exists(appExe) && MachOBinaryImage.IsMachO(appExe)) return appExe;
+            try
+            {
+                if (IpaExtractor.TryReadBundleExecutable(File.ReadAllBytes(infoPlist)) is { Length: > 0 } bundleExe)
+                {
+                    var plistExe = Path.Combine(appDir, bundleExe);
+                    if (File.Exists(plistExe) && MachOBinaryImage.IsMachO(plistExe)) return plistExe;
+                }
+            }
+            catch
+            {
+                // Ignore unreadable Info.plist and continue probing.
+            }
+        }
+
+        var exeName = Path.GetFileNameWithoutExtension(appDir);
+        var stemExe = Path.Combine(appDir, exeName);
+        if (File.Exists(stemExe) && MachOBinaryImage.IsMachO(stemExe)) return stemExe;
+
+        try
+        {
+            foreach (var candidate in Directory.EnumerateFiles(appDir)
+                         .Where(f => IpaExtractor.IsPlausibleTopLevelAppBinary(Path.GetFileName(f)))
+                         .OrderByDescending(f => new FileInfo(f).Length))
+            {
+                if (MachOBinaryImage.IsMachO(candidate))
+                    return candidate;
+            }
+        }
+        catch
+        {
+            // Ignore directory enumeration errors cleanly.
         }
 
         return null;
@@ -460,15 +530,18 @@ public static class GameFolderLocator
         var cur = dir;
         for (var i = 0; i < 5 && cur is not null; i++)
         {
-            if (Directory.EnumerateDirectories(cur, "*_Data").Any()
+            if (Directory.EnumerateDirectories(cur, "*_Data").Any(d => !Path.GetFileName(d).Equals("il2cpp_data", StringComparison.OrdinalIgnoreCase))
                 || Directory.Exists(Path.Combine(cur, "assets", "bin", "Data"))
                 || Directory.Exists(Path.Combine(cur, "romfs", "Data"))
                 || Directory.Exists(Path.Combine(cur, "1", "Data"))
                 || Directory.Exists(Path.Combine(cur, "Media", "Metadata"))
                 || Directory.Exists(Path.Combine(cur, "Data", "Managed", "Metadata"))
+                || Directory.Exists(Path.Combine(cur, "Data", "il2cpp_data", "Metadata"))
                 || Directory.Exists(Path.Combine(cur, "Contents", "Resources", "Data"))
+                || File.Exists(Path.Combine(cur, "Data", "globalgamemanagers"))
                 || File.Exists(Path.Combine(cur, "Media", "globalgamemanagers"))
-                || (i == 0 && FindDiskMetadataFiles(cur).Count > 0))
+                || File.Exists(Path.Combine(cur, "AppxManifest.xml"))
+                || File.Exists(Path.Combine(cur, "MicrosoftGame.config")))
                 return cur;
             cur = Directory.GetParent(cur)?.FullName;
         }

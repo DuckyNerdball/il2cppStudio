@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#161E31"/>
+      <stop offset="100%" stop-color="#0B0F1A"/>
+    </linearGradient>
+    <linearGradient id="border" x1="2" y1="2" x2="62" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#475569" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#A855F7" stop-opacity="0.45"/>
+    </linearGradient>
+    <linearGradient id="nativeGrad" x1="6" y1="13" x2="26.5" y2="51" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="csGrad" x1="37.5" y1="13" x2="58" y2="51" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C084FC"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+    <linearGradient id="arrowGrad" x1="27.5" y1="32" x2="36.5" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="50%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F3E8FF"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="13.25" stroke="url(#border)" stroke-width="1.5"/>
+  <path d="M25.5 13.2 Q26.5 12.6 26.5 13.8 L26.5 50.2 Q26.5 51.4 25.5 50.8 L7.5 42.7 Q6 41.8 6 40.1 L6 23.9 Q6 22.2 7.5 21.3 Z"
+        fill="url(#nativeGrad)"/>
+  <g stroke="#0B0F1A" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12.5 28.2 H10.5 Q8.8 28.2 8.8 30.2 V33.8 Q8.8 35.8 10.5 35.8 H12.5"/>
+    <path d="M15 35.8 V28.2 H17 Q18.4 28.2 18.4 30.1 Q18.4 32 17 32 H15"/>
+    <path d="M20.8 35.8 V28.2 H22.8 Q24.2 28.2 24.2 30.1 Q24.2 32 22.8 32 H20.8"/>
+  </g>
+  <path d="M28.2 32 H35.6 M32.4 28.5 L35.9 32 L32.4 35.5"
+        stroke="url(#arrowGrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M38.5 13.2 Q37.5 12.6 37.5 13.8 L37.5 50.2 Q37.5 51.4 38.5 50.8 L56.5 42.7 Q58 41.8 58 40.1 L58 23.9 Q58 22.2 56.5 21.3 Z"
+        fill="url(#csGrad)"/>
+  <path d="M45.4 27.8 H43.1 Q40.6 27.8 40.6 30.3 V33.7 Q40.6 36.2 43.1 36.2 H45.4"
+        stroke="#0B0F1A" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <g stroke="#0B0F1A" stroke-width="1.65" stroke-linecap="round">
+    <path d="M49.8 28.1 L48.9 35.9"/>
+    <path d="M53.3 28.1 L52.4 35.9"/>
+    <path d="M47.8 30.4 H54.4"/>
+    <path d="M47.4 33.6 H54.0"/>
+  </g>
+</svg>

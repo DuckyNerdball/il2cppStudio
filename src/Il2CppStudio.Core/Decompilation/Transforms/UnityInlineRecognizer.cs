@@ -876,7 +876,7 @@ public static class UnityInlineRecognizer
         {
             if (!TryMatchAssignOrDecl(stmts[i], out var truncVar, out var truncRhs)
                 || !TryMatchMathCall(truncRhs, "Truncate", out var srcExpr)
-                || Unparen(srcExpr) is not IdentifierExpression srcId)
+                || StripDoubleCast(srcExpr) is not IdentifierExpression srcId)
                 continue;
 
             var skippedDecls = new HashSet<string>(StringComparer.Ordinal);
@@ -896,7 +896,7 @@ public static class UnityInlineRecognizer
             var copyRefName = srcId.Identifier;
             if (idx < stmts.Count
                 && TryMatchAssignOrDecl(stmts[idx], out var cVar, out var cRhs)
-                && Unparen(cRhs) is IdentifierExpression cId && cId.Identifier == srcId.Identifier)
+                && StripDoubleCast(cRhs) is IdentifierExpression cId && cId.Identifier == srcId.Identifier)
             {
                 copyStmt = stmts[idx];
                 copyVar = cVar;
@@ -1085,16 +1085,20 @@ public static class UnityInlineRecognizer
     }
 
     private static bool IsEmptyDecl(Statement s) =>
-        s is VariableDeclarationStatement vd && vd.Variables.All(v => v.Initializer.IsNull);
+        s is VariableDeclarationStatement vd && vd.Variables.All(v => IsTrivialZeroInit(v.Initializer));
 
     private static void SkipEmptyDecls(List<Statement> stmts, ref int idx, HashSet<string> deadCandidates)
     {
-        while (idx < stmts.Count && stmts[idx] is VariableDeclarationStatement vd && vd.Variables.All(v => v.Initializer.IsNull))
+        while (idx < stmts.Count && stmts[idx] is VariableDeclarationStatement vd && vd.Variables.All(v => IsTrivialZeroInit(v.Initializer)))
         {
             foreach (var v in vd.Variables) deadCandidates.Add(v.Name);
             idx++;
         }
     }
+
+    private static bool IsTrivialZeroInit(Expression init) =>
+        init.IsNull || init is DefaultValueExpression or NullReferenceExpression
+        || init is PrimitiveExpression { Value: 0 or 0L or 0u or 0UL or 0f or 0.0 or false };
 
     private static bool IsLoopBody(BlockStatement block) =>
         block.Parent is WhileStatement or DoWhileStatement or ForStatement or ForeachStatement;
@@ -1133,7 +1137,8 @@ public static class UnityInlineRecognizer
     {
         if (Unparen(expr) is InvocationExpression { Arguments.Count: 1, Target: MemberReferenceExpression mr } inv
             && mr.MemberName == memberName
-            && mr.Target is TypeReferenceExpression or IdentifierExpression { Identifier: "Math" })
+            && (mr.Target is TypeReferenceExpression or IdentifierExpression { Identifier: "Math" }
+                || (mr.Target is MemberReferenceExpression mrTarget && mrTarget.MemberName == "Math")))
         {
             arg = inv.Arguments.Single();
             return true;
@@ -1208,9 +1213,14 @@ public static class UnityInlineRecognizer
         if (roundStmt?.Expression is not AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression rId, Right: { } callExpr })
             return false;
         if (!TryMatchMathCall(callExpr, isCeiling ? "Ceiling" : "Floor", out var innerArg)) return false;
-        if (Unparen(innerArg) is not BinaryOperatorExpression { Operator: BinaryOperatorType.Add } add
-            || Unparen(add.Left) is not IdentifierExpression cId || cId.Identifier != copyVar
-            || !TryGetDoubleLiteral(add.Right, out var addHalf) || !addHalf.Equals(expectedHalf))
+        if (Unparen(innerArg) is not BinaryOperatorExpression binExpr
+            || StripDoubleCast(binExpr.Left) is not IdentifierExpression cId || cId.Identifier != copyVar
+            || !TryGetDoubleLiteral(binExpr.Right, out var addHalf))
+            return false;
+        var validHalf = binExpr.Operator == BinaryOperatorType.Add
+            ? addHalf.Equals(expectedHalf)
+            : isCeiling && binExpr.Operator == BinaryOperatorType.Subtract && addHalf.Equals(0.5);
+        if (!validHalf)
             return false;
 
         if (inner.FalseStatement is not BlockStatement { Statements.Count: >= 2 } tieBlock) return false;

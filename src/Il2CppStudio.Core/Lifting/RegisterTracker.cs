@@ -570,10 +570,12 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             // some predecessor) with all incoming states present.
             var scalarUniform = first.Kind is ValueKind.I4 or ValueKind.R4 or ValueKind.R8
                 && vals.All(v => v.Kind == first.Kind);
+            var refNonNull = vals.Where(v => v is not ConstExpr).Select(v => v.Type).OfType<TypeSignature>().Distinct(SignatureComparer.Default).Count();
+            var hasNullRefType = vals.Any(v => v is not ConstExpr && v.Type is null);
             var refUniform = KeepHomeSlotsEnabled
                 && vals.Any(v => v.Kind == ValueKind.Ref)
                 && vals.All(v => v.Kind == ValueKind.Ref || v is ConstExpr { Value: 0 })
-                && vals.Where(v => v is not ConstExpr).Select(v => v.Type).Distinct(SignatureComparer.Default).Count() <= 1;
+                && refNonNull + (hasNullRefType ? 1 : 0) <= 1;
             if (ArgumentLocations.Abi != NativeAbi.Win32 && (!allDone || !(scalarUniform || refUniform)))
                 continue;
 

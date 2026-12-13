@@ -5,6 +5,7 @@
     <RootNamespace>Il2CppStudio.Cli</RootNamespace>
     <AssemblyName>il2cppstudio</AssemblyName>
     <IsAotCompatible>true</IsAotCompatible>
+    <ApplicationIcon>..\Il2CppStudio.Gui\Assets\il2cppstudio.ico</ApplicationIcon>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(PublishAot)' == 'true'">

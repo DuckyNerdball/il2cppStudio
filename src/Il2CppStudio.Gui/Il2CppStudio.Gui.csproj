@@ -7,7 +7,13 @@
     <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\il2cppstudio.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <AvaloniaResource Include="Assets\il2cppstudio.ico" />
+    <AvaloniaResource Include="Assets\il2cppstudio.png" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Il2CppStudio.Ui\Il2CppStudio.Ui.csproj" />

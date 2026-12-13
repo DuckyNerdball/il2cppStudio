@@ -23,7 +23,7 @@ public static class DispatchLayout
             if (stmts[i] is VariableDeclarationStatement { Variables.Count: 1 } v)
             {
                 var init = v.Variables.Single().Initializer;
-                if (init.IsNull || init is DefaultValueExpression) { i++; continue; }
+                if (IsTrivialZeroOrNullInit(init)) { i++; continue; }
                 if (IsThisField(init)) { InlineThisAlias(body, v.Variables.Single().Name, v); stmts.RemoveAt(i); continue; }
                 if (!StateEvaluator.IsStateOnly(init, aliases)) break;
                 aliases.Add(v.Variables.Single().Name);
@@ -101,7 +101,7 @@ public static class DispatchLayout
         for (var k = 0; k < beforeIdx; k++)
             if (stmts[k] is VariableDeclarationStatement { Variables.Count: 1 } vd
                 && vd.Variables.Single() is { Name: var vn, Initializer: var init }
-                && vn == name && (init.IsNull || init is DefaultValueExpression))
+                && vn == name && IsTrivialZeroOrNullInit(init))
                 return true;
         return false;
     }
@@ -112,7 +112,7 @@ public static class DispatchLayout
         {
             if (stmts[k] is VariableDeclarationStatement { Variables.Count: 1 } vd
                 && vd.Variables.Single() is { Name: var vn, Initializer: var init }
-                && vn == name && (init.IsNull || init is DefaultValueExpression))
+                && vn == name && IsTrivialZeroOrNullInit(init))
             {
                 vd.Remove();
                 stmts.RemoveAt(k);
@@ -121,6 +121,14 @@ public static class DispatchLayout
             }
         }
     }
+
+    internal static bool IsTrivialZeroOrNullInit(Expression init) =>
+        init.IsNull
+        || init is DefaultValueExpression or NullReferenceExpression
+        || init is PrimitiveExpression
+        {
+            Value: 0 or 0L or 0u or 0UL or 0f or 0.0 or false or (byte)0 or (sbyte)0 or (short)0 or (ushort)0 or '\0'
+        };
 
     private static void LowerStateSwitchDispatch(BlockStatement body, ISet<string> aliases, int start, ref int exitCounter, IReadOnlyCollection<long> resumeStates)
     {
@@ -133,37 +141,44 @@ public static class DispatchLayout
         {
             sw = directSw;
         }
-        else if (stmts[start] is IfElseStatement { FalseStatement.IsNull: true, TrueStatement: BlockStatement gtb } gif
-            && StateEvaluator.IsStateOnly(gif.Condition, aliases))
+        else if (stmts[start] is IfElseStatement gif && StateEvaluator.IsStateOnly(gif.Condition, aliases))
         {
-            var gStmts = gtb.Statements.ToList();
-            var gi = 0;
-            while (gi < gStmts.Count)
+            if (gif.FalseStatement.IsNull && gif.TrueStatement is BlockStatement gtb)
             {
-                if (gStmts[gi] is VariableDeclarationStatement { Variables.Count: 1 } gv)
+                var gStmts = gtb.Statements.ToList();
+                var gi = 0;
+                while (gi < gStmts.Count)
                 {
-                    var gInit = gv.Variables.Single().Initializer;
-                    if (gInit.IsNull || gInit is DefaultValueExpression) { gi++; continue; }
-                    if (IsThisField(gInit)) { InlineThisAlias(body, gv.Variables.Single().Name, gv); gi++; continue; }
+                    if (gStmts[gi] is VariableDeclarationStatement { Variables.Count: 1 } gv)
+                    {
+                        var gInit = gv.Variables.Single().Initializer;
+                        if (IsTrivialZeroOrNullInit(gInit)) { gi++; continue; }
+                        if (IsThisField(gInit)) { InlineThisAlias(body, gv.Variables.Single().Name, gv); gi++; continue; }
+                        if (gInit is ThisReferenceExpression) { InlineSelfAlias(body, gv.Variables.Single().Name, gv); gi++; continue; }
+                        break;
+                    }
+                    if (gStmts[gi] is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression lhsId, Right: var rhs } } ges)
+                    {
+                        if (IsThisField(rhs)) { InlineThisAlias(body, lhsId.Identifier, ges); gi++; continue; }
+                        if (rhs is ThisReferenceExpression) { InlineSelfAlias(body, lhsId.Identifier, ges); gi++; continue; }
+                    }
                     break;
                 }
-                if (gStmts[gi] is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression lhsId, Right: var rhs } } ges
-                    && IsThisField(rhs))
+                if (gi < gStmts.Count && gStmts[gi] is SwitchStatement innerSw && StateEvaluator.IsStateOnly(innerSw.Expression, aliases))
                 {
-                    InlineThisAlias(body, lhsId.Identifier, ges);
-                    gi++;
-                    continue;
+                    // Drop leading decls (ScopeRepair restores needed locals) and trailing no-ops after the switch.
+                    for (var k = 0; k < gi; k++)
+                        if (gStmts[k].Parent == gtb && gStmts[k] is VariableDeclarationStatement vd && IsTrivialZeroOrNullInit(vd.Variables.Single().Initializer))
+                            vd.Remove();
+                    guardIf = gif;
+                    sw = innerSw;
                 }
-                break;
             }
-            if (gi < gStmts.Count && gStmts[gi] is SwitchStatement innerSw && StateEvaluator.IsStateOnly(innerSw.Expression, aliases))
+
+            if (sw is null)
             {
-                // Drop leading decls (ScopeRepair restores needed locals) and trailing no-ops after the switch.
-                for (var k = 0; k < gi; k++)
-                    if (gStmts[k].Parent == gtb && gStmts[k] is VariableDeclarationStatement vd && (vd.Variables.Single().Initializer.IsNull || vd.Variables.Single().Initializer is DefaultValueExpression))
-                        vd.Remove();
-                guardIf = gif;
-                sw = innerSw;
+                LowerSwitchesInStateIfChain(body, gif, aliases, ref exitCounter, resumeStates);
+                return;
             }
         }
         if (sw is null) return;
@@ -317,6 +332,57 @@ public static class DispatchLayout
             sec.Statements.Add(new ReturnStatement(new PrimitiveExpression(value)));
     }
 
+    private static void LowerSwitchesInStateIfChain(
+        BlockStatement rootBody,
+        IfElseStatement ifs,
+        ISet<string> aliases,
+        ref int exitCounter,
+        IReadOnlyCollection<long> resumeStates)
+    {
+        LowerBranch(ifs.TrueStatement, aliases, ref exitCounter, resumeStates, rootBody);
+        if (!ifs.FalseStatement.IsNull)
+            LowerBranch(ifs.FalseStatement, aliases, ref exitCounter, resumeStates, rootBody);
+
+        static void LowerBranch(Statement branch, ISet<string> aliases, ref int exitCounter, IReadOnlyCollection<long> resumeStates, BlockStatement rootBody)
+        {
+            if (branch is IfElseStatement nestedIf && StateEvaluator.IsStateOnly(nestedIf.Condition, aliases))
+            {
+                LowerSwitchesInStateIfChain(rootBody, nestedIf, aliases, ref exitCounter, resumeStates);
+                return;
+            }
+            if (branch is not BlockStatement b) return;
+            var bStmts = b.Statements.ToList();
+            var idx = 0;
+            while (idx < bStmts.Count)
+            {
+                if (bStmts[idx] is VariableDeclarationStatement { Variables.Count: 1 } vd && IsTrivialZeroOrNullInit(vd.Variables.Single().Initializer))
+                {
+                    idx++;
+                    continue;
+                }
+                if (bStmts[idx] is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression lhsId, Right: var rhs } } es
+                    && IsThisField(rhs))
+                {
+                    InlineThisAlias(rootBody, lhsId.Identifier, es);
+                    idx++;
+                    continue;
+                }
+                break;
+            }
+            if (idx < bStmts.Count && bStmts[idx] is SwitchStatement innerSw && StateEvaluator.IsStateOnly(innerSw.Expression, aliases))
+            {
+                for (var k = 0; k < idx; k++)
+                    if (bStmts[k].Parent == b && bStmts[k] is VariableDeclarationStatement vd && IsTrivialZeroOrNullInit(vd.Variables.Single().Initializer))
+                        vd.Remove();
+                LowerStateSwitchDispatch(b, aliases, 0, ref exitCounter, resumeStates);
+            }
+            else if (idx < bStmts.Count && bStmts[idx] is IfElseStatement nestedIfInBlock && StateEvaluator.IsStateOnly(nestedIfInBlock.Condition, aliases))
+            {
+                LowerSwitchesInStateIfChain(rootBody, nestedIfInBlock, aliases, ref exitCounter, resumeStates);
+            }
+        }
+    }
+
     private static bool RewriteSwitchBreaks(SwitchStatement sw, string exitLabel)
     {
         var used = false;
@@ -327,6 +393,11 @@ public static class DispatchLayout
             var n = stack.Pop();
             if (n is BreakStatement bs)
             {
+                if (bs.Parent is SwitchSection && bs.NextSibling is null)
+                {
+                    bs.Remove();
+                    continue;
+                }
                 bs.ReplaceWith(new GotoStatement(exitLabel));
                 used = true;
                 continue;
@@ -485,6 +556,13 @@ public static class DispatchLayout
     {
         foreach (var id in body.Descendants.OfType<IdentifierExpression>().Where(x => x.Identifier == name).ToList())
             id.ReplaceWith(new IdentifierExpression(StateMachineInfo.ThisField));
+        declOrAssign.Remove();
+    }
+
+    private static void InlineSelfAlias(BlockStatement body, string name, Statement declOrAssign)
+    {
+        foreach (var id in body.Descendants.OfType<IdentifierExpression>().Where(x => x.Identifier == name).ToList())
+            id.ReplaceWith(new ThisReferenceExpression());
         declOrAssign.Remove();
     }
 

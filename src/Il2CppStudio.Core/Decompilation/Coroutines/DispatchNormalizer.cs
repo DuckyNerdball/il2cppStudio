@@ -15,20 +15,24 @@ public static class DispatchNormalizer
         var stmts = block.Statements.ToList();
         var k = 0;
         while (k < stmts.Count && stmts[k] is VariableDeclarationStatement) k++;   // alias declarations at the top
+        IfElseStatement? leadIf = null;
+        var ifCount = 0;
         for (; k < stmts.Count; k++)
         {
             if (AliasDelta(stmts[k], aliases) is { } d) { offset += d; stmts[k].Remove(); continue; }
             if (stmts[k] is VariableDeclarationStatement vd
-                && vd.Variables.All(v => v.Initializer.IsNull || v.Initializer is DefaultValueExpression)) continue;
+                && vd.Variables.All(v => DispatchLayout.IsTrivialZeroOrNullInit(v.Initializer))) continue;
             if (stmts[k] is not IfElseStatement ifs || !StateEvaluator.IsStateOnly(ifs.Condition, aliases)) break;
+            leadIf ??= ifs;
+            ifCount++;
             Shift(ifs.Condition, aliases, offset);
             NormalizeArm(ifs.TrueStatement, aliases, offset, rootBody, liftedTails);
             if (!ifs.FalseStatement.IsNull) NormalizeArm(ifs.FalseStatement, aliases, offset, rootBody, liftedTails);
         }
         // Remaining statements may read the alias with the accumulated offset.
         for (var r = k; r < stmts.Count; r++) Shift(stmts[r], aliases, offset);
-        if (nested && liftedTails is not null && k == 1 && stmts.Count > 1 && stmts[0] is IfElseStatement leadIf && StateEvaluator.IsStateOnly(leadIf.Condition, aliases))
-            SplitLeadingStateIfWithTail(block, leadIf, stmts.Skip(1).ToList(), liftedTails);
+        if (nested && liftedTails is not null && ifCount == 1 && leadIf is not null && k < stmts.Count)
+            SplitLeadingStateIfWithTail(block, leadIf, stmts.Skip(k).ToList(), liftedTails);
     }
 
     private static void NormalizeArm(Statement arm, ISet<string> aliases, int offset, BlockStatement? rootBody, List<Statement>? liftedTails)
@@ -39,7 +43,7 @@ public static class DispatchNormalizer
 
     private static void SplitLeadingStateIfWithTail(BlockStatement block, IfElseStatement leadIf, List<Statement> tail, List<Statement> liftedTails)
     {
-        if (tail.Count == 0 || tail.All(s => s is VariableDeclarationStatement vd && vd.Variables.All(v => v.Initializer.IsNull)))
+        if (tail.Count == 0 || tail.All(s => s is VariableDeclarationStatement vd && vd.Variables.All(v => DispatchLayout.IsTrivialZeroOrNullInit(v.Initializer))))
             return;
         if (leadIf.FalseStatement.IsNull && !DispatchLayout.CanFallThrough(Last(leadIf.TrueStatement)))
             return; // MergeNested will fold the remainder into leadIf.FalseStatement cleanly.

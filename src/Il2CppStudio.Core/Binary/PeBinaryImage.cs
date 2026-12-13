@@ -29,24 +29,28 @@ public sealed record PeHeaderInfo(
 /// </summary>
 public sealed class PeBinaryImage : IBinaryImage
 {
-    private readonly MappedFile _file;
+    private readonly MappedFile? _file;
+    private readonly byte[]? _ownedBytes;
     private readonly IDiagnosticSink _sink;
     private readonly Lazy<PEImage?> _image;
 
-    public string Path => _file.Path;
+    public string Path { get; }
     public BinaryFormat Format => BinaryFormat.PE;
     public CpuArchitecture Architecture { get; }
     public bool Is64Bit { get; }
     public ulong ImageBase { get; }
     public IReadOnlyList<BinarySection> Sections { get; }
-    public ReadOnlyMemory<byte> Data => _file.Memory;
+    public ReadOnlyMemory<byte> Data => _file is not null ? _file.Memory : _ownedBytes;
+    private long DataLength => _file?.Length ?? _ownedBytes?.Length ?? 0;
 
     public PEFile PeFile { get; }
     public PeHeaderInfo Headers { get; }
 
-    private PeBinaryImage(MappedFile file, PEFile peFile, IDiagnosticSink sink)
+    private PeBinaryImage(string path, MappedFile? file, byte[]? ownedBytes, PEFile peFile, IDiagnosticSink sink)
     {
+        Path = path;
         _file = file;
+        _ownedBytes = ownedBytes;
         _sink = sink;
         PeFile = peFile;
 
@@ -71,9 +75,9 @@ public sealed class PeBinaryImage : IBinaryImage
         // Sections that reach past the readable bytes make every pointer table read as empty, which surfaces as
         // "registration not found"; say what is actually wrong instead.
         var requiredBytes = Sections.Select(s => s.FileOffset + s.RawSize).DefaultIfEmpty(0).Max();
-        if (requiredBytes > _file.Length)
+        if (requiredBytes > DataLength)
             _sink.Warn(DiagnosticCategory.Binary, DiagnosticCodes.BinaryTruncated,
-                $"Only {_file.Length:N0} of {requiredBytes:N0} bytes described by the section table are readable; " +
+                $"Only {DataLength:N0} of {requiredBytes:N0} bytes described by the section table are readable; " +
                 "registration tables cannot be located in a truncated image.", new() { File = Path });
 
         Headers = new PeHeaderInfo(
@@ -103,7 +107,7 @@ public sealed class PeBinaryImage : IBinaryImage
         try
         {
             var pe = PEFile.FromFile(file.Path);
-            var image = new PeBinaryImage(file, pe, sink);
+            var image = new PeBinaryImage(file.Path, file, null, pe, sink);
             sink.Info(DiagnosticCategory.Binary, DiagnosticCodes.BinaryFormatDetected,
                 $"PE {image.Architecture}, image base 0x{image.ImageBase:X}, {image.Sections.Count} sections.", new() { File = path });
             return image;
@@ -114,6 +118,33 @@ public sealed class PeBinaryImage : IBinaryImage
             sink.Error(DiagnosticCategory.Binary, DiagnosticCodes.PeParseFailed, $"Not a valid PE file: {ex.Message}", new() { File = path }, ex);
             throw;
         }
+    }
+
+    public static PeBinaryImage Load(string path, byte[] data, IDiagnosticSink sink)
+    {
+        try
+        {
+            var pe = PEFile.FromBytes(data);
+            var image = new PeBinaryImage(path, null, data, pe, sink);
+            sink.Info(DiagnosticCategory.Binary, DiagnosticCodes.BinaryFormatDetected,
+                $"PE {image.Architecture}, image base 0x{image.ImageBase:X}, {image.Sections.Count} sections.", new() { File = path });
+            return image;
+        }
+        catch (Exception ex)
+        {
+            sink.Error(DiagnosticCategory.Binary, DiagnosticCodes.PeParseFailed, $"Not a valid PE file: {ex.Message}", new() { File = path }, ex);
+            throw;
+        }
+    }
+
+    public static bool IsPe(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 0x40 || data[0] != (byte)'M' || data[1] != (byte)'Z')
+            return false;
+        var lfanew = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(data.Slice(0x3C, 4));
+        return lfanew >= 0 && lfanew + 4 <= data.Length
+            && data[lfanew] == (byte)'P' && data[lfanew + 1] == (byte)'E'
+            && data[lfanew + 2] == 0 && data[lfanew + 3] == 0;
     }
 
     public bool TryRvaToFileOffset(ulong rva, out long fileOffset) => SectionMath.TryRvaToOffset(Sections, rva, out fileOffset);
@@ -213,7 +244,7 @@ public sealed class PeBinaryImage : IBinaryImage
         }
     }
 
-    public void Dispose() => _file.Dispose();
+    public void Dispose() => _file?.Dispose();
 
     public IReadOnlyList<(string Name, ulong Rva)> GetSymbols() => [.. GetExports().Where(e => e.Name is not null).Select(e => (e.Name!, (ulong)e.Rva))];
 

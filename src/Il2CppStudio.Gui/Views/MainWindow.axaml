@@ -4,7 +4,7 @@
         xmlns:views="using:Il2CppStudio.Gui.Views"
         x:Class="Il2CppStudio.Gui.Views.MainWindow"
         x:DataType="vm:MainViewModel"
-        Title="{Binding Title}" Width="1400" Height="860" MinWidth="800" MinHeight="500"
+        Title="{Binding Title}" Icon="/Assets/il2cppstudio.ico" Width="1400" Height="860" MinWidth="800" MinHeight="500"
         WindowStartupLocation="CenterScreen" WindowDecorations="Full" CanResize="True"
         ExtendClientAreaToDecorationsHint="False"
         DragDrop.AllowDrop="True">
@@ -19,7 +19,7 @@
             BorderThickness="2"
             CornerRadius="8"
             Margin="12">
-      <TextBlock Text="Drop a game folder, APK/XAPK/APKS/APKM, IPA/Mach-O, PKG/PRX, NSP/main, GameAssembly.dll/.so, WebGL .wasm/.unityweb/.br/.gz/asm.js, or global-metadata.dat to load"
+      <TextBlock Text="Drop a game folder, APK/XAPK/APKS/APKM, IPA/Mach-O, APPX/MSIX/XVC, PKG/PRX, NSP/main, GameAssembly.dll/.so, WebGL .wasm/.unityweb/.br/.gz/asm.js, or global-metadata.dat to load"
                  IsHitTestVisible="False"
                  HorizontalAlignment="Center"
                  VerticalAlignment="Center"
