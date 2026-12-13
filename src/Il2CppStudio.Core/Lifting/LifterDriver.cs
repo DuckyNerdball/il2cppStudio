@@ -1,6 +1,8 @@
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
+using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
+using AsmResolver.PE.DotNet.Metadata.Tables;
 using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Diagnostics;
@@ -30,6 +32,17 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
 
     public LiftResult Lift(int methodIndex)
     {
+        var result = LiftCore(methodIndex, optimisticJoins: true, out var deferredValid);
+        // A tentative join decision contradicted by a later-lifted predecessor re-lifts
+        // the method without optimism; the retry is the only sound rollback.
+        return result.Success && !deferredValid
+            ? LiftCore(methodIndex, optimisticJoins: false, out _)
+            : result;
+    }
+
+    private LiftResult LiftCore(int methodIndex, bool optimisticJoins, out bool deferredValid)
+    {
+        deferredValid = true;
         ArgumentLocations.Abi = abi;   // per-thread: argument registers, volatile set, struct passing rules
         var md = sym.Metadata;
         var image = stubs.ImageOfType(md.Methods[methodIndex].DeclaringType);
@@ -79,7 +92,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var f = stub.Module.CorLibTypeFactory;
 
             var isIteratorMoveNext = IsIteratorMoveNext(method);
-            var regs = new RegisterTracker(body, f) { KeepHomeSlotsEnabled = !isIteratorMoveNext };
+            var regs = new RegisterTracker(body, f) { KeepHomeSlotsEnabled = !isIteratorMoveNext, AllowDeferredJoins = optimisticJoins };
             var slots = new StructSlotTable(regs);
             var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex, hasTypeObjectField: sym.HasTypeObjectField)
             {
@@ -175,7 +188,24 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             ConstantArithmeticFolder.Apply(body);
             body.Instructions.OptimizeMacros();
             if (donorSpec >= 0)
+            {
                 GenericBodyReparameterizer.Apply(body, stub.Module, sym.Registration, stubs, donorSpec, method);
+                if (sym.Map.UsesSignatureDependentDonor(methodIndex)
+                    && (HasUnboundGenericParameter(body, method) || HasDelegateConstruction(body, stub.Module)))
+                {
+                    // The reparameterized body references a generic parameter the definition
+                    // does not declare, or constructs a delegate whose captured method group
+                    // no longer matches after reparameterization; printing either would not
+                    // compile. Fall back to the placeholder body instead.
+                    StubAssemblyBuilder.SetPlaceholderBody(method);
+                    // Verbose, not Warn: rejection is the expected fallback for donors that do
+                    // not generalize; the placeholder comment in the printed body is the signal.
+                    sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftFailed,
+                        "Generic donor body rejected: unbound generic parameter after reparameterization", loc(va));
+                    return new LiftResult(methodIndex, false, fn.Instructions.Count, 0, 0, 0, 0,
+                        "unbound generic parameter in donor body");
+                }
+            }
             else if (method.GenericParameters.Count > 0)
                 GenericBodyReparameterizer.ApplyShared(body, method.GenericParameters);   // shared body, own code pointer: still compiled against object
             var repaired = LiftedBodyRepair.AnchorDanglingLabels(body);
@@ -196,6 +226,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted,
                 $"{result.NativeInstructions} native -> {result.CilInstructions} CIL, {result.NativeFallbacks} unsupported, " +
                 $"{result.UnresolvedCalls} unresolved calls, {result.ElidedRuntimeChecks} runtime checks elided.", loc(va));
+            deferredValid = regs.ValidateDeferredJoins();
             return result;
         }
         catch (Exception ex)
@@ -204,6 +235,101 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             sink.Warn(DiagnosticCategory.Lifting, DiagnosticCodes.LiftFailed, $"Lifting failed: {ex.Message}", loc(va), ex);
             return new(methodIndex, false, 0, 0, 0, 0, 0, ex.Message);
         }
+    }
+
+    /// <summary>
+    /// True when a reparameterized donor body references a generic parameter beyond the
+    /// definition's declared parameters (which would print as an unbound generic name).
+    /// Walks locals and instruction operands through signatures and member references,
+    /// stopping at type definitions.
+    /// </summary>
+    private static bool HasUnboundGenericParameter(CilMethodBody body, MethodDefinition method)
+    {
+        var typeParams = (method.DeclaringType as TypeDefinition)?.GenericParameters.Count ?? 0;
+        var methodParams = method.GenericParameters.Count;
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+
+        bool Check(object? node)
+        {
+            switch (node)
+            {
+                case null:
+                    return false;
+                case GenericParameterSignature gp:
+                    // Donor bodies can carry the other kind's parameters (e.g. a lambda on a
+                    // generic type whose body references the outer method's parameter index);
+                    // the printer resolves those by index across both lists. Only an index
+                    // beyond the combined declared parameters is truly unbound.
+                    return gp.Index >= typeParams + methodParams;
+                case CilLocalVariable local:
+                    return Check(local.VariableType);
+                case TypeSignature sig:
+                    if (!seen.Add(sig)) return false;
+                    return sig switch
+                    {
+                        GenericInstanceTypeSignature gi => Check(gi.GenericType) || gi.TypeArguments.Any(Check),
+                        ByReferenceTypeSignature br => Check(br.BaseType),
+                        SzArrayTypeSignature sa => Check(sa.BaseType),
+                        ArrayTypeSignature ar => Check(ar.BaseType),
+                        PointerTypeSignature pt => Check(pt.BaseType),
+                        PinnedTypeSignature pin => Check(pin.BaseType),
+                        _ => false,
+                    };
+                case MemberReference mr:
+                    if (!seen.Add(mr)) return false;
+                    return Check(mr.DeclaringType) || Check(mr.Signature);
+                case MethodSpecification ms:
+                    return Check(ms.Method) || ms.Signature is { } msig && msig.TypeArguments.Any(Check);
+                case MethodDefinition md:
+                    return !seen.Add(md) ? false : Check(md.Signature);
+                case FieldDefinition fd:
+                    return !seen.Add(fd) ? false : Check(fd.Signature);
+                case MethodSignature ms2:
+                    return Check(ms2.ReturnType) || ms2.ParameterTypes.Any(Check);
+                case FieldSignature fs:
+                    return Check(fs.FieldType);
+                case TypeSpecification ts:
+                    return Check(ts.Signature);
+                default:
+                    return false;
+            }
+        }
+
+        if (body.LocalVariables.Any(v => Check(v.VariableType))) return true;
+        foreach (var ins in body.Instructions)
+            if (Check(ins.Operand)) return true;
+        return false;
+    }
+
+    /// <summary>True when a donor body constructs a delegate — after reparameterization the
+    /// captured method group's signature may no longer match the delegate's Invoke, which
+    /// prints as a compile error rather than a faithful body.</summary>
+    private static bool HasDelegateConstruction(CilMethodBody body, ModuleDefinition module) =>
+        body.Instructions.Any(ins => ins.Operand switch
+        {
+            MemberReference mr => IsDelegateCtor(mr, module),
+            MethodSpecification { Method: MemberReference mr } => IsDelegateCtor(mr, module),
+            _ => false,
+        });
+
+    private static bool IsDelegateCtor(MemberReference mr, ModuleDefinition module)
+    {
+        if ((mr.Name?.ToString() ?? "") != ".ctor") return false;
+        var fullName = mr.DeclaringType?.FullName;
+        if (fullName is null) return false;
+        var defName = fullName.Split('<')[0];
+        var def = module.TopLevelTypes.FirstOrDefault(t => t.FullName == defName) ?? FindNestedType(module.TopLevelTypes, defName);
+        return def?.BaseType?.FullName == "System.MulticastDelegate";
+    }
+
+    private static TypeDefinition? FindNestedType(IEnumerable<TypeDefinition> types, string fullName)
+    {
+        foreach (var type in types)
+        {
+            if (type.FullName == fullName) return type;
+            if (FindNestedType(type.NestedTypes, fullName) is { } nested) return nested;
+        }
+        return null;
     }
 
     /// <summary>
