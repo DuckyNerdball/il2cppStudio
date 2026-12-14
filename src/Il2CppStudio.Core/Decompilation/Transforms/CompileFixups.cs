@@ -2638,7 +2638,7 @@ public static class CompileFixups
             {
                 InvocationExpression inv => inv,
                 NamedArgumentExpression nae when nae.Parent is InvocationExpression ninv => ninv,
-                var p when p is not null && p.GetType().Name == "ObjectCreationExpression" => (Expression)p,
+                ObjectCreateExpression oce => oce,
                 _ => null,
             };
             if (host is null)
