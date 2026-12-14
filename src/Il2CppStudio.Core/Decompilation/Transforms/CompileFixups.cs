@@ -225,6 +225,7 @@ public static class CompileFixups
         StripRedundantZeroFieldStores(tree);
         HoistRefAssignTargetLocals(tree);
         DeclareUndeclaredAssignedLocals(tree);
+        SpellStructNegationAsUnaryMinus(tree);
         SinkRefAssignTargetLocals(tree);
         StripImmutableKeyValuePairFieldStores(tree);
         FoldReinterpretFloatLocals(tree);
@@ -547,6 +548,7 @@ public static class CompileFixups
         StripRedundantZeroFieldStores(tree);
         CastFixups.RetargetInvalidValueCasts(tree, compilation);
         DeclareUndeclaredAssignedLocals(tree);
+        SpellStructNegationAsUnaryMinus(tree);
     }
 
     private static void SanitizeInaccessiblePointerAndByRefNodes(SyntaxTree tree)
@@ -4514,6 +4516,31 @@ public static class CompileFixups
                 if (n == root) break;
             }
             return false;
+        }
+    }
+
+    /// <summary>A negated struct operand materializes as <c>0 - x</c> when the lift folds unary
+    /// negation through a zero literal; no subtraction from int exists for it, so spell unary minus
+    /// when the operand's type declares the unary operator.</summary>
+    private static void SpellStructNegationAsUnaryMinus(SyntaxTree tree)
+    {
+        foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree).ToList())
+        {
+            if (bin.Operator != BinaryOperatorType.Subtract
+                || UnwrapParens(bin.Left) is not PrimitiveExpression { Value: 0 }
+                || bin.Right.Annotation<ResolveResult>()?.Type is not { Kind: TypeKind.Struct } operandType
+                || operandType.GetDefinition()?.Methods.Any(m => m.Name == "op_UnaryNegation") != true
+                || operandType.GetDefinition()?.Methods.Any(m => m.Name == "op_Subtraction"
+                    && m.Parameters.Count == 2
+                    && m.Parameters[0].Type.FullName is "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16"
+                        or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64"
+                        or "System.Single" or "System.Double" or "System.Decimal") == true)
+                continue;
+            var right = UnwrapParens(bin.Right).Detach();
+            bin.ReplaceWith(new UnaryOperatorExpression(UnaryOperatorType.Minus,
+                right is BinaryOperatorExpression or UnaryOperatorExpression or ConditionalExpression or AssignmentExpression
+                    ? new ParenthesizedExpression(right)
+                    : right));
         }
     }
 
