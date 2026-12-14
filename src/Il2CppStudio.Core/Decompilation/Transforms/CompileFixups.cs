@@ -188,6 +188,7 @@ public static class CompileFixups
         ReinterpretFixups.Apply(tree);
         RetargetValuePointerCasts(tree);
         CastFixups.RetargetInvalidValueCasts(tree, compilation);
+        CastFixups.RetargetStructPointerCasts(tree);
         CastFixups.RetargetArrayStoreCasts(tree);
         CastFixups.InsertObjectCastsFromTypeParameters(tree);
         DisambiguateMathRound(tree);
