@@ -29,6 +29,16 @@ public static class CoroutineTransform
             if (factory is null) { report?.Invoke(type.Name, "factory method not found"); continue; }
 
             var body = (BlockStatement)info.MoveNext.Body.Clone();
+            var machineType = type.GetSymbol();
+            if (machineType is not null)
+            {
+                NormalizeThisAliases(body, type, machineType);
+                EraseRegisterReuseMachineTemps(body, type.Name, machineType);
+            }
+            // Capture MoveNext's declared locals after register-reuse erasure (so erased machine temps keep `object`
+            // instead of the state-machine class) and before normalization passes mutate or detach statements from `body`.
+            var known = ScopeRepair.KnownLocals(body, info.HoistedLocals.Values);
+            RemovePureDiscards(body);
             YieldRewriter.NormalizeBoolResultReturn(body);
             YieldRewriter.InlineSharedStateReturns(body);
             var labels = new Dictionary<long, string>();
@@ -45,11 +55,15 @@ public static class CoroutineTransform
                 report?.Invoke(type.Name, failure!);
                 continue;
             }
-            if (type.GetSymbol() is { } machineType && newBody.Descendants.OfType<ThisReferenceExpression>()
-                .Any(self => Equals(self.Annotation<ResolveResult>()?.Type.GetDefinition(), machineType)))
+            if (machineType is not null)
             {
-                report?.Invoke(type.Name, "iterator body still uses the state machine instance");
-                continue;
+                EraseRegisterReuseMachineTemps(newBody, type.Name, machineType);
+                if (newBody.Descendants.OfType<ThisReferenceExpression>()
+                    .Any(self => Equals(self.Annotation<ResolveResult>()?.Type.GetDefinition(), machineType)))
+                {
+                    report?.Invoke(type.Name, "iterator body still uses the state machine instance");
+                    continue;
+                }
             }
             LocalCleanup.Run(newBody);
             GotoSimplifier.Simplify(newBody);
@@ -57,7 +71,6 @@ public static class CoroutineTransform
             LocalCleanup.MergeDeclarations(newBody, info.HoistedLocals.Values);
             RemovePureDiscards(newBody);
             TempInliner.Run(newBody);
-            var known = ScopeRepair.KnownLocals(info.MoveNext.Body, info.HoistedLocals.Values);
             foreach (var (n, t) in info.ClosureLocals) known.TryAdd(n, t);
             // A state-machine copy of a parameter is that parameter: declaring it again would shadow the argument the
             // reconstructed method already takes (CS0136).
@@ -86,6 +99,220 @@ public static class CoroutineTransform
             rebuilt++;
         }
         return rebuilt;
+    }
+
+    private static void NormalizeThisAliases(BlockStatement body, TypeDeclaration type, ICSharpCode.Decompiler.TypeSystem.ISymbol machineType)
+    {
+        var machineFields = type.Members.OfType<FieldDeclaration>()
+            .SelectMany(f => f.Variables.Select(v => v.Name))
+            .ToHashSet(StringComparer.Ordinal);
+        if (machineFields.Count == 0) return;
+
+        var machineLocals = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var decl in body.Descendants.OfType<VariableDeclarationStatement>().Where(d => d.Variables.Count == 1))
+        {
+            var dt = decl.Type.Annotation<TypeResolveResult>()?.Type.GetDefinition();
+            if (Equals(dt, machineType) || decl.Type.ToString().EndsWith(type.Name, StringComparison.Ordinal))
+                machineLocals.Add(decl.Variables.Single().Name);
+        }
+        if (machineLocals.Count == 0) return;
+
+        var directThis = new HashSet<string>(StringComparer.Ordinal);
+        var copyEdges = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var disqualified = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var decl in body.Descendants.OfType<VariableDeclarationStatement>().Where(d => d.Variables.Count == 1))
+        {
+            var v = decl.Variables.Single();
+            if (!machineLocals.Contains(v.Name) || v.Initializer.IsNull) continue;
+            ClassifyRhs(v.Name, v.Initializer);
+        }
+
+        foreach (var id in body.Descendants.OfType<IdentifierExpression>())
+        {
+            if (!machineLocals.Contains(id.Identifier)) continue;
+            if (id.Parent is DirectionExpression)
+            {
+                disqualified.Add(id.Identifier);
+                continue;
+            }
+            if (id.Parent is AssignmentExpression ae && ae.Left == id)
+            {
+                if (ae.Operator != AssignmentOperatorType.Assign)
+                    disqualified.Add(id.Identifier);
+                else
+                    ClassifyRhs(id.Identifier, ae.Right);
+            }
+        }
+
+        var aliases = new HashSet<string>(directThis.Where(x => !disqualified.Contains(x)), StringComparer.Ordinal);
+        bool added;
+        do
+        {
+            added = false;
+            foreach (var name in machineLocals)
+            {
+                if (aliases.Contains(name) || disqualified.Contains(name)) continue;
+                if (copyEdges.TryGetValue(name, out var srcs) && srcs.Any(aliases.Contains))
+                    added |= aliases.Add(name);
+            }
+        }
+        while (added);
+
+        if (aliases.Count == 0) return;
+
+        foreach (var m in body.Descendants.OfType<MemberReferenceExpression>().ToList())
+        {
+            if (m.Target is IdentifierExpression id && aliases.Contains(id.Identifier) && machineFields.Contains(m.MemberName))
+                m.Target = new ThisReferenceExpression();
+        }
+
+        // Remove `alias = this;` / `alias2 = alias;` stores if the alias has no remaining non-store reads.
+        bool changed;
+        do
+        {
+            changed = false;
+            var liveReads = body.Descendants.OfType<IdentifierExpression>()
+                .Where(i => aliases.Contains(i.Identifier) && !(i.Parent is AssignmentExpression ae && ae.Left == i && ae.Operator == AssignmentOperatorType.Assign))
+                .Select(i => i.Identifier)
+                .ToHashSet(StringComparer.Ordinal);
+
+            foreach (var es in body.Descendants.OfType<ExpressionStatement>().ToList())
+            {
+                if (es.Parent is null) continue;
+                if (es.Expression is not AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression lhs } ae)
+                    continue;
+                if (!aliases.Contains(lhs.Identifier)) continue;
+                var isPureAliasStore = ae.Right is ThisReferenceExpression or NullReferenceExpression or DefaultValueExpression
+                    || (ae.Right is IdentifierExpression rhsId && aliases.Contains(rhsId.Identifier));
+                if (isPureAliasStore && !liveReads.Contains(lhs.Identifier))
+                {
+                    es.Remove();
+                    changed = true;
+                }
+            }
+        }
+        while (changed);
+
+        var remaining = body.Descendants.OfType<IdentifierExpression>()
+            .Select(i => i.Identifier)
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (var decl in body.Descendants.OfType<VariableDeclarationStatement>().Where(d => d.Variables.Count == 1).ToList())
+        {
+            if (decl.Parent is not null && aliases.Contains(decl.Variables.Single().Name) && !remaining.Contains(decl.Variables.Single().Name))
+                decl.Remove();
+        }
+
+        void ClassifyRhs(string target, Expression rhs)
+        {
+            if (rhs is ThisReferenceExpression tr
+                && (tr.Annotation<ResolveResult>() is null
+                    || Equals(tr.Annotation<ResolveResult>()?.Type.GetDefinition(), machineType))
+                && !tr.Ancestors.TakeWhile(a => a != body).Any(a => a is LambdaExpression or AnonymousMethodExpression or LocalFunctionDeclarationStatement))
+            {
+                directThis.Add(target);
+            }
+            else if (rhs is IdentifierExpression rhsId && machineLocals.Contains(rhsId.Identifier))
+            {
+                if (!copyEdges.TryGetValue(target, out var set))
+                    copyEdges[target] = set = new HashSet<string>(StringComparer.Ordinal);
+                set.Add(rhsId.Identifier);
+            }
+            else if (rhs is DefaultValueExpression or NullReferenceExpression)
+            {
+                // Register-reuse zero-init before real `alias = this;` does not introduce a foreign instance.
+            }
+            else if (rhs is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" or "Asm", Target: var nt } }
+                     && nt.ToString().EndsWith("NativeIntrinsics", StringComparison.Ordinal))
+            {
+                // Register-reuse slot from unrelated native code does not introduce a second managed state machine.
+            }
+            else if (rhs is CastExpression ce && (ce.Type.ToString().EndsWith(type.Name, StringComparison.Ordinal)
+                || Equals(ce.Type.Annotation<TypeResolveResult>()?.Type.GetDefinition(), machineType)))
+            {
+                if (ce.Expression is IdentifierExpression srcId && machineLocals.Contains(srcId.Identifier))
+                {
+                    if (!copyEdges.TryGetValue(target, out var set))
+                        copyEdges[target] = set = new HashSet<string>(StringComparer.Ordinal);
+                    set.Add(srcId.Identifier);
+                }
+            }
+            else
+            {
+                disqualified.Add(target);
+            }
+        }
+    }
+
+    private static void EraseRegisterReuseMachineTemps(BlockStatement body, string machineName, ICSharpCode.Decompiler.TypeSystem.ISymbol machineType)
+    {
+        foreach (var decl in body.Descendants.OfType<VariableDeclarationStatement>().Where(d => d.Variables.Count == 1).ToList())
+        {
+            if (decl.Parent is null) continue;
+            var dt = decl.Type.Annotation<TypeResolveResult>()?.Type.GetDefinition();
+            if (!Equals(dt, machineType) && !decl.Type.ToString().EndsWith(machineName, StringComparison.Ordinal))
+                continue;
+            var v = decl.Variables.Single();
+            var uses = body.Descendants.OfType<IdentifierExpression>().Where(i => i.Identifier == v.Name).ToList();
+
+            var valid = true;
+            foreach (var u in uses)
+            {
+                if (u.Parent is AssignmentExpression ae && ae.Left == u && ae.Operator == AssignmentOperatorType.Assign)
+                {
+                    if (ae.Right is ThisReferenceExpression tr && Equals(tr.Annotation<ResolveResult>()?.Type.GetDefinition(), machineType))
+                        continue;
+                    if (ae.Right is NullReferenceExpression or DefaultValueExpression)
+                        continue;
+                    if (ae.Right is CastExpression ce && (ce.Type.ToString().EndsWith(machineName, StringComparison.Ordinal) || Equals(ce.Type.Annotation<TypeResolveResult>()?.Type.GetDefinition(), machineType)))
+                        continue;
+                    if (ae.Right is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } nt, Arguments.Count: 1 }
+                        && nt.Target.ToString().EndsWith("NativeIntrinsics", StringComparison.Ordinal))
+                        continue;
+                    valid = false;
+                    break;
+                }
+                if (u.Parent is CastExpression readCast && readCast.Expression == u
+                    && (readCast.Type is PrimitiveType { Keyword: "object" } || readCast.Parent is CastExpression or ParenthesizedExpression { Parent: CastExpression }))
+                    continue;
+                if (u.Parent is AssignmentExpression { Left: IdentifierExpression { Identifier: "_" } })
+                    continue;
+                valid = false;
+                break;
+            }
+            if (!valid) continue;
+
+            if (v.Initializer is (ThisReferenceExpression or DefaultValueExpression))
+                v.Initializer = new NullReferenceExpression();
+            decl.Type = new PrimitiveType("object");
+            foreach (var u in uses)
+            {
+                if (u.Parent is AssignmentExpression ae && ae.Left == u)
+                {
+                    if (ae.Right is ThisReferenceExpression rtr && Equals(rtr.Annotation<ResolveResult>()?.Type.GetDefinition(), machineType))
+                    {
+                        if (ae.Parent is ExpressionStatement es)
+                            es.Remove();
+                        else
+                            ae.Right.ReplaceWith(new NullReferenceExpression());
+                    }
+                    else if (ae.Right is DefaultValueExpression)
+                    {
+                        ae.Right.ReplaceWith(new NullReferenceExpression());
+                    }
+                    else if (ae.Right is CastExpression ce)
+                    {
+                        ae.Right = ce.Expression.Detach();
+                    }
+                    else if (ae.Right is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } mt, Arguments.Count: 1 }
+                             && mt.Target.ToString().EndsWith("NativeIntrinsics", StringComparison.Ordinal))
+                    {
+                        mt.TypeArguments.Clear();
+                        mt.TypeArguments.Add(new PrimitiveType("object"));
+                    }
+                }
+            }
+        }
     }
 
     private static void AvoidHoistedLocalCollisions(BlockStatement body, StateMachineInfo info, HashSet<string> parameters)
@@ -160,12 +387,19 @@ public static class CoroutineTransform
     private static bool IsParameterCopyPrefix(string name) =>
         name.StartsWith("<>3__", StringComparison.Ordinal) || name.StartsWith("__3__", StringComparison.Ordinal);
 
-    /// <summary><c>_ = this;</c> / <c>_ = local;</c> have no effect (leftover register reads of the outer instance).</summary>
+    /// <summary><c>_ = this;</c> / <c>_ = local;</c> / <c>_ = ref &lt;&gt;2__current;</c> have no effect.</summary>
     private static void RemovePureDiscards(BlockStatement body)
     {
         foreach (var s in body.Descendants.OfType<ExpressionStatement>().ToList())
-            if (s.Expression is AssignmentExpression { Left: IdentifierExpression { Identifier: "_" }, Right: ThisReferenceExpression or IdentifierExpression })
+        {
+            if (s.Expression is not AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression { Identifier: "_" }, Right: var rhs })
+                continue;
+            if (rhs is ThisReferenceExpression or IdentifierExpression)
                 s.Remove();
+            else if (rhs is DirectionExpression { Expression: ThisReferenceExpression or IdentifierExpression or MemberReferenceExpression { Target: ThisReferenceExpression } } dir
+                     && dir.Expression.DescendantsAndSelf.OfType<IdentifierExpression>().Any(id => StateMachineInfo.IsPlumbing(id.Identifier)))
+                s.Remove();
+        }
     }
 
     /// <summary>True when any type in the tree still names this machine (qualified references are MemberTypes).</summary>

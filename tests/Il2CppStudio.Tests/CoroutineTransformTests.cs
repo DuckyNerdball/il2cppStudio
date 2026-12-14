@@ -627,4 +627,311 @@ public sealed class CoroutineTransformTests
         Assert.Contains("Done();", output);
         Assert.DoesNotContain("return false;", output);
     }
+
+    [Fact]
+    public void Reconstructs_Win64VertexShakeA_And_Benchmark01Shapes()
+    {
+        var tree = new SyntaxTree();
+        var smType = new TypeDeclaration
+        {
+            Name = "<AnimateVertexColors>d__11",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration { ReturnType = new PrimitiveType("int"), Variables = { new VariableInitializer("<>1__state") } },
+                new FieldDeclaration { ReturnType = new PrimitiveType("object"), Variables = { new VariableInitializer("<>2__current") } },
+                new FieldDeclaration { ReturnType = new SimpleType("VertexShakeA"), Variables = { new VariableInitializer("<>4__this") } },
+                new FieldDeclaration { ReturnType = new PrimitiveType("bool"), Variables = { new VariableInitializer("<changed>5__2") } },
+                new MethodDeclaration
+                {
+                    Name = "MoveNext",
+                    ReturnType = new PrimitiveType("bool"),
+                    Body = new BlockStatement
+                    {
+                        new VariableDeclarationStatement(new SimpleType("VertexShakeA"), "self", new IdentifierExpression("<>4__this")),
+                        new VariableDeclarationStatement(new PrimitiveType("int"), "num", new IdentifierExpression("<>1__state")),
+                        new IfElseStatement(
+                            new BinaryOperatorExpression(new IdentifierExpression("<>1__state"), BinaryOperatorType.InEquality, new PrimitiveExpression(0)),
+                            new BlockStatement
+                            {
+                                new ExpressionStatement(new UnaryOperatorExpression(UnaryOperatorType.PostDecrement, new IdentifierExpression("num"))),
+                                new IfElseStatement(
+                                    new BinaryOperatorExpression(
+                                        new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.InEquality, new PrimitiveExpression(0)),
+                                        BinaryOperatorType.ConditionalAnd,
+                                        new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.InEquality, new PrimitiveExpression(1))),
+                                    new BlockStatement { new ReturnStatement(new PrimitiveExpression(false)) }),
+                                new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                            },
+                            new BlockStatement
+                            {
+                                new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                                new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<changed>5__2"), new PrimitiveExpression(true))),
+                            }),
+                        new IfElseStatement(
+                            new IdentifierExpression("<changed>5__2"),
+                            new BlockStatement
+                            {
+                                new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>2__current"), new ObjectCreateExpression(new SimpleType("WaitForSeconds"), new PrimitiveExpression(0.1f)))),
+                                new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(2))),
+                            },
+                            new BlockStatement
+                            {
+                                new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>2__current"), new ObjectCreateExpression(new SimpleType("WaitForSeconds"), new PrimitiveExpression(0.25f)))),
+                                new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(1))),
+                            }),
+                        new ReturnStatement(new PrimitiveExpression(true)),
+                    },
+                },
+            },
+        };
+        var outer = new TypeDeclaration
+        {
+            Name = "VertexShakeA",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                smType,
+                new MethodDeclaration
+                {
+                    Name = "AnimateVertexColors",
+                    ReturnType = new SimpleType("IEnumerator"),
+                    Body = new BlockStatement
+                    {
+                        new ReturnStatement(new ObjectCreateExpression(new SimpleType("<AnimateVertexColors>d__11"), new PrimitiveExpression(0))),
+                    },
+                },
+            },
+        };
+        tree.Members.Add(outer);
+        var reasons = new List<(string Type, string Reason)>();
+        var rebuilt = CoroutineTransform.Apply(tree, (t, r) => reasons.Add((t, r)));
+        Assert.True(rebuilt == 1, $"rebuilt={rebuilt} reasons=[{string.Join(" | ", reasons.Select(r => r.Type + ": " + r.Reason))}]");
+    }
+
+    [Fact]
+    public void Reconstructs_SwitchSectionTrampoline_VarDeclState_And_PreservesMovedArmLocal()
+    {
+        var tree = new SyntaxTree();
+        var smType = new TypeDeclaration
+        {
+            Name = "<Tele>d__4",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration { ReturnType = new PrimitiveType("int"), Variables = { new VariableInitializer("<>1__state") } },
+                new FieldDeclaration { ReturnType = new PrimitiveType("object"), Variables = { new VariableInitializer("<>2__current") } },
+                new FieldDeclaration { ReturnType = new SimpleType("TeleScript"), Variables = { new VariableInitializer("<>4__this") } },
+                new MethodDeclaration
+                {
+                    Name = "MoveNext",
+                    ReturnType = new PrimitiveType("bool"),
+                    Body = new BlockStatement
+                    {
+                        new VariableDeclarationStatement(new SimpleType("TeleScript"), "self", new IdentifierExpression("<>4__this")),
+                        new VariableDeclarationStatement(new PrimitiveType("int"), "num", new IdentifierExpression("<>1__state")),
+                        new SwitchStatement
+                        {
+                            Expression = new IdentifierExpression("num"),
+                            SwitchSections =
+                            {
+                                new SwitchSection
+                                {
+                                    CaseLabels = { new CaseLabel(new PrimitiveExpression(0)) },
+                                    Statements =
+                                    {
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                                        new VariableDeclarationStatement(new PrimitiveType("int"), "count", new PrimitiveExpression(3)),
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>2__current"), new NullReferenceExpression())),
+                                        new VariableDeclarationStatement(new PrimitiveType("int"), "nextState", new PrimitiveExpression(1)),
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new IdentifierExpression("nextState"))),
+                                        new ReturnStatement(new PrimitiveExpression(true)),
+                                    },
+                                },
+                                new SwitchSection
+                                {
+                                    CaseLabels = { new CaseLabel(new PrimitiveExpression(1)) },
+                                    Statements =
+                                    {
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("_"), new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("<>2__current")))),
+                                        new ExpressionStatement(new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("self"), "Step"), new IdentifierExpression("count"))),
+                                        new BreakStatement(),
+                                    },
+                                },
+                            },
+                        },
+                        new ReturnStatement(new PrimitiveExpression(false)),
+                    },
+                },
+            },
+        };
+        var outer = new TypeDeclaration
+        {
+            Name = "TeleScript",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                smType,
+                new MethodDeclaration
+                {
+                    Name = "Tele",
+                    ReturnType = new SimpleType("IEnumerator"),
+                    Body = new BlockStatement
+                    {
+                        new ReturnStatement(new ObjectCreateExpression(new SimpleType("<Tele>d__4"), new PrimitiveExpression(0))),
+                    },
+                },
+            },
+        };
+        tree.Members.Add(outer);
+        var reasons = new List<(string Type, string Reason)>();
+        var rebuilt = CoroutineTransform.Apply(tree, (t, r) => reasons.Add((t, r)));
+
+        Assert.True(rebuilt == 1, $"rebuilt={rebuilt} reasons=[{string.Join(" | ", reasons.Select(r => r.Type + ": " + r.Reason))}]");
+        Assert.Empty(reasons);
+        var output = RenderTree(tree);
+        Assert.Contains("int count", output);
+        Assert.Contains("Step(count);", output);
+        Assert.Contains("yield return null;", output);
+        Assert.DoesNotContain("ref <>2__current", output);
+    }
+
+    [Fact]
+    public void FactoryCallSites_FollowsLocalAliasChain()
+    {
+        var tree = new SyntaxTree();
+        var outer = new TypeDeclaration
+        {
+            Name = "Demo",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new MethodDeclaration
+                {
+                    Name = "Run",
+                    ReturnType = new SimpleType("IEnumerator"),
+                    Body = new BlockStatement
+                    {
+                        new VariableDeclarationStatement(new SimpleType("<Run>d__1"), "d", new ObjectCreateExpression(new SimpleType("<Run>d__1"), new PrimitiveExpression(0))),
+                        new ExpressionStatement(new AssignmentExpression(new MemberReferenceExpression(new IdentifierExpression("d"), "<>4__this"), new ThisReferenceExpression())),
+                        new VariableDeclarationStatement(new SimpleType("<Run>d__1"), "d2", new IdentifierExpression("d")),
+                        new ReturnStatement(new IdentifierExpression("d2")),
+                    },
+                },
+            },
+        };
+        tree.Members.Add(outer);
+        var factory = outer.Members.OfType<MethodDeclaration>().Single();
+
+        var collapsed = FactoryCallSites.Collapse(outer, "<Run>d__1", factory);
+
+        Assert.Equal(1, collapsed);
+        Assert.Contains("return Run();", RenderTree(tree));
+    }
+
+    [Fact]
+    public void Reconstructs_RegisterReuseMachineTemp_HoistsAsObject()
+    {
+        var tree = new SyntaxTree();
+        var smType = new TypeDeclaration
+        {
+            Name = "<WarpText>d__7",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration
+                {
+                    ReturnType = new PrimitiveType("int"),
+                    Variables = { new VariableInitializer("<>1__state") },
+                },
+                new FieldDeclaration
+                {
+                    ReturnType = new PrimitiveType("object"),
+                    Variables = { new VariableInitializer("<>2__current") },
+                },
+                new MethodDeclaration
+                {
+                    Name = "MoveNext",
+                    ReturnType = new PrimitiveType("bool"),
+                    Body = new BlockStatement
+                    {
+                        new VariableDeclarationStatement(
+                            new SimpleType("<WarpText>d__7"),
+                            "_WarpText_d__",
+                            new DefaultValueExpression(new SimpleType("<WarpText>d__7"))),
+                        new VariableDeclarationStatement(
+                            new PrimitiveType("int"),
+                            "num",
+                            new IdentifierExpression("<>1__state")),
+                        new SwitchStatement
+                        {
+                            Expression = new IdentifierExpression("num"),
+                            SwitchSections =
+                            {
+                                new SwitchSection
+                                {
+                                    CaseLabels = { new CaseLabel(new PrimitiveExpression(0)) },
+                                    Statements =
+                                    {
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("_WarpText_d__"), new CastExpression(new SimpleType("<WarpText>d__7"), new NullReferenceExpression()))),
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>2__current"), new NullReferenceExpression())),
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(1))),
+                                        new ReturnStatement(new PrimitiveExpression(true)),
+                                    },
+                                },
+                                new SwitchSection
+                                {
+                                    CaseLabels = { new CaseLabel(new PrimitiveExpression(1)) },
+                                    Statements =
+                                    {
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("_"), new CastExpression(new PrimitiveType("object"), new IdentifierExpression("_WarpText_d__")))),
+                                        new BreakStatement(),
+                                    },
+                                },
+                            },
+                        },
+                        new ReturnStatement(new PrimitiveExpression(false)),
+                    },
+                },
+            },
+        };
+        // Attach a TypeResolveResult symbol so EraseRegisterReuseMachineTemps runs identically to a real decompiler AST.
+        using var corePe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var coreComp = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(corePe, coreResolver);
+        var fakeMachineType = coreComp.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.Object).GetDefinition()!;
+        smType.AddAnnotation(new ICSharpCode.Decompiler.Semantics.TypeResolveResult(fakeMachineType));
+
+        var outer = new TypeDeclaration
+        {
+            Name = "WarpTextExample",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                smType,
+                new MethodDeclaration
+                {
+                    Name = "WarpText",
+                    ReturnType = new SimpleType("IEnumerator"),
+                    Body = new BlockStatement
+                    {
+                        new ReturnStatement(new ObjectCreateExpression(new SimpleType("<WarpText>d__7"), new PrimitiveExpression(0))),
+                    },
+                },
+            },
+        };
+        tree.Members.Add(outer);
+        var reasons = new List<(string Type, string Reason)>();
+        var rebuilt = CoroutineTransform.Apply(tree, (t, r) => reasons.Add((t, r)));
+
+        Assert.True(rebuilt == 1, $"rebuilt={rebuilt} reasons=[{string.Join(" | ", reasons.Select(r => r.Type + ": " + r.Reason))}]");
+        Assert.Empty(reasons);
+        var output = RenderTree(tree);
+        Assert.Contains("object _WarpText_d__ = default(object);", output);
+        Assert.DoesNotContain("<WarpText>d__7 _WarpText_d__", output);
+    }
 }

@@ -21,6 +21,7 @@ public static class CrtMath
         ["exp"] = ("Exp", 1, false), ["expf"] = ("Exp", 1, true), ["log"] = ("Log", 1, false), ["logf"] = ("Log", 1, true),
         ["log10"] = ("Log10", 1, false), ["log10f"] = ("Log10", 1, true), ["floor"] = ("Floor", 1, false), ["floorf"] = ("Floor", 1, true),
         ["ceil"] = ("Ceiling", 1, false), ["ceilf"] = ("Ceiling", 1, true), ["fabs"] = ("Abs", 1, false), ["fabsf"] = ("Abs", 1, true),
+        ["round"] = ("Round", 1, false), ["roundf"] = ("Round", 1, true),
         ["fmod"] = ("IEEERemainder", 2, false),
     };
 

@@ -35,8 +35,16 @@ public static class CrtMathDiscovery
         [("ModF", 2)] = ("modf", "modff"),
     };
 
-    public static void Discover(NativeSymbolizer sym, X64Disassembler disasm, RuntimeHelperMap map)
+    public static void Discover(NativeSymbolizer sym, X64Disassembler disasm, RuntimeHelperMap map, IReadOnlyDictionary<ulong, string>? iatNames = null)
     {
+        if (iatNames is { Count: > 0 })
+        {
+            foreach (var (slotVa, rawSym) in iatNames)
+            {
+                if (NormalizeCrtImportName(rawSym) is { } norm)
+                    map.ExportNames.TryAdd(slotVa, norm);
+            }
+        }
         var reader = sym.Registration.Reader;
         foreach (var type in sym.Model.Types)
         {
@@ -99,6 +107,26 @@ public static class CrtMathDiscovery
             }
             var subFn = disasm.Disassemble(targetVa, 0x180);
             var isWin32 = reader.PointerSize == 4;
+            if (iatNames is { Count: > 0 } && TryMatchCrtIatThunk(subFn.Instructions, reader, iatNames, out var iatCrtName))
+            {
+                map.ExportNames.TryAdd(otherVa, iatCrtName);
+                if (targetVa != otherVa) map.ExportNames.TryAdd(targetVa, iatCrtName);
+                if (isWin32)
+                {
+                    var mAbi = iatCrtName is "_ftol2" or "_ftol2_64" or "_aullshr" or "_allshr" or "_allshl" or "__dtol3"
+                        ? Win32MathAbi.X87ToSt0
+                        : Win32MathAbi.StackToSt0;
+                    map.Win32MathAbis[otherVa] = mAbi;
+                    if (targetVa != otherVa) map.Win32MathAbis[targetVa] = mAbi;
+                }
+                continue;
+            }
+            if (!isWin32 && TryMatchMsvcRoundSingle(subFn.Instructions, map.ExportNames, iatNames))
+            {
+                map.ExportNames.TryAdd(otherVa, "roundf");
+                if (targetVa != otherVa) map.ExportNames.TryAdd(targetVa, "roundf");
+                continue;
+            }
             if (!isWin32 && subFn.Instructions.Any(x => x.Mnemonic == Mnemonic.Sqrtss)
                 && subFn.Instructions.Any(x => x.Mnemonic == Mnemonic.Lea && x.IsIPRelativeMemoryOperand
                     && reader.ReadCString(x.IPRelativeMemoryAddress, 6) == "sqrtf"))
@@ -388,5 +416,88 @@ public static class CrtMathDiscovery
             else if (ins.Mnemonic == Mnemonic.Pop) espDelta -= 4;
         }
         return readsXmm0 ? Win32MathAbi.XmmToXmm : Win32MathAbi.X87ToSt0;
+    }
+
+    private static string? NormalizeCrtImportName(string raw)
+    {
+        var name = raw;
+        if (name.StartsWith("__imp_", StringComparison.Ordinal)) name = name[6..];
+        var at = name.IndexOf('@');
+        if (at > 0) name = name[..at];
+        if (CrtMath.IsKnown(name)) return name;
+        if (name.StartsWith("_o_", StringComparison.Ordinal) && CrtMath.IsKnown(name[3..])) return name[3..];
+        if (name.Length > 1 && name[0] == '_' && CrtMath.IsKnown(name[1..])) return name[1..];
+        return null;
+    }
+
+    private static bool TryMatchCrtIatThunk(
+        IReadOnlyList<Instruction> insns,
+        Core.Binary.VirtualReader reader,
+        IReadOnlyDictionary<ulong, string> iatNames,
+        out string crtName)
+    {
+        crtName = "";
+        if (insns.Count == 0 || insns[0].Mnemonic != Mnemonic.Jmp) return false;
+        var ins = insns[0];
+        var slotVa = TryGetIndirectMemoryTarget(ins, reader);
+        if (slotVa == 0 || !iatNames.TryGetValue(slotVa, out var rawSym)) return false;
+        if (NormalizeCrtImportName(rawSym) is not { } norm) return false;
+        crtName = norm;
+        return true;
+    }
+
+    private static ulong TryGetIndirectMemoryTarget(Instruction ins, Core.Binary.VirtualReader reader)
+    {
+        if (ins.IsIPRelativeMemoryOperand)
+            return ins.IPRelativeMemoryAddress;
+        if (reader.PointerSize == 4 && ins.Op0Kind == OpKind.Memory
+            && ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None)
+            return ins.MemoryDisplacement32;
+        return 0;
+    }
+
+    private static bool TryMatchMsvcRoundSingle(
+        IReadOnlyList<Instruction> insns,
+        IReadOnlyDictionary<ulong, string> exportNames,
+        IReadOnlyDictionary<ulong, string>? iatNames)
+    {
+        if (insns.Count is < 14 or > 80) return false;
+        var hasCvtss2sd = false;
+        var hasCallsModf = false;
+        var hasUcomisd = false;
+        var hasCvttsd2si = false;
+        var hasOddBitTest = false;
+        var hasFloatNarrowOrOp = false;
+        var returnsIntInEax = false;
+        foreach (var x in insns)
+        {
+            if (x.Mnemonic is Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd)
+                hasCvtss2sd = true;
+            else if (x.Mnemonic is Mnemonic.Cvtpd2ps or Mnemonic.Vcvtpd2ps or Mnemonic.Cvtsd2ss or Mnemonic.Vcvtsd2ss
+                or Mnemonic.Addss or Mnemonic.Vaddss or Mnemonic.Subss or Mnemonic.Vsubss)
+                hasFloatNarrowOrOp = true;
+            else if (x.Mnemonic is Mnemonic.Ucomisd or Mnemonic.Vucomisd)
+                hasUcomisd = true;
+            else if (x.Mnemonic is Mnemonic.Cvttsd2si or Mnemonic.Vcvttsd2si)
+            {
+                hasCvttsd2si = true;
+                if (x.Op0Kind == OpKind.Register && x.Op0Register == Register.EAX)
+                    returnsIntInEax = true;
+            }
+            else if (x.Mnemonic == Mnemonic.Test && x.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 && x.GetImmediate(1) == 1)
+                hasOddBitTest = true;
+            else if (x.Mnemonic == Mnemonic.Call)
+            {
+                if (x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+                    && exportNames.TryGetValue(x.NearBranchTarget, out var directName)
+                    && directName is "modf" or "modff")
+                    hasCallsModf = true;
+                else if (x.IsIPRelativeMemoryOperand && iatNames is not null
+                    && iatNames.TryGetValue(x.IPRelativeMemoryAddress, out var rawSym)
+                    && NormalizeCrtImportName(rawSym) is "modf" or "modff")
+                    hasCallsModf = true;
+            }
+        }
+        return hasCvtss2sd && hasCallsModf && hasUcomisd && hasCvttsd2si && hasOddBitTest && hasFloatNarrowOrOp && !returnsIntInEax;
     }
 }

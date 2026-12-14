@@ -1,3 +1,4 @@
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
@@ -177,17 +178,130 @@ internal static class CastFixups
         }
     }
 
-    public static void RetargetInvalidValueCasts(SyntaxTree tree)
+    public static void RetargetInvalidValueCasts(SyntaxTree tree, ICompilation? compilation = null)
     {
-        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
+        var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree).ToList())
         {
             if (cast.Parent is null) continue;
             if (cast.Annotations.OfType<CallInstruction>().Any(call => call.Method is { IsOperator: true, Name: "op_Implicit" or "op_Explicit" }))
                 continue;
-            if (cast.Type is ComposedType or PrimitiveType) continue;
-            var target = cast.Type.Annotation<TypeResolveResult>()?.Type;
+            if (cast.Type is ComposedType) continue;
+            var operand = UnwrapParens(cast.Expression);
+            var target = cast.Type.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } tt
+                ? tt
+                : CompileFixups.TypeFromPrinted(cast.Type, compilation, enclosingNs);
+            var source = operand.Annotation<ResolveResult>()?.Type
+                ?? operand.Annotation<LocalResolveResult>()?.Type
+                ?? (operand as MemberReferenceExpression)?.GetSymbol() switch
+                {
+                    IField f => f.ReturnType,
+                    IProperty p => p.ReturnType,
+                    _ => null,
+                }
+                ?? (operand is DefaultValueExpression dve
+                    ? dve.Type.Annotation<TypeResolveResult>()?.Type ?? CompileFixups.TypeFromPrinted(dve.Type, compilation, enclosingNs)
+                    : null)
+                ?? (operand is PrimitiveExpression pe ? ResolvePrimitiveLiteralType(pe.Value, compilation) : null)
+                ?? FindDeclaredMemberOrLocalType(operand, compilation, enclosingNs);
+            if (operand is InvocationExpression
+                && (source is null || source.IsKnownType(KnownTypeCode.Object) || source.Kind is TypeKind.Unknown or TypeKind.TypeParameter)
+                && ResolveInvocationReturnType(operand, compilation, enclosingNs) is { Kind: not TypeKind.Unknown } invokedSource)
+            {
+                source = invokedSource;
+            }
+
+            // Round-trip `(string)(int)(stringExpr)` -> `stringExpr`: native code passed the managed string pointer
+            // through a 32-bit int slot and cast back to string.
+            var roundTripOp = operand is UncheckedExpression uoe ? UnwrapParens(uoe.Expression) : operand;
+            if ((cast.Type is PrimitiveType { Keyword: "string" } || target?.IsKnownType(KnownTypeCode.String) == true)
+                && roundTripOp is CastExpression innerCast
+                && innerCast.Type is PrimitiveType { Keyword: "sbyte" or "byte" or "short" or "ushort" or "int" or "uint" or "long" or "ulong" or "nint" or "nuint" })
+            {
+                var innerExpr = UnwrapParens(innerCast.Expression);
+                var innerType = innerExpr.Annotation<ResolveResult>()?.Type ?? innerExpr.Annotation<LocalResolveResult>()?.Type;
+                if (innerType?.IsKnownType(KnownTypeCode.String) == true || IsKnownStringExpr(innerExpr) || IsStringAddition(innerExpr))
+                {
+                    cast.ReplaceWith(innerExpr.Detach());
+                    continue;
+                }
+            }
+
+            // Cast from a concrete non-object class (e.g. `(KeyCode)this`, `(int)(text + ch)`) to a value/enum/primitive
+            // has no C# conversion (CS0030). Wait until object/ValueType/Enum are excluded (unboxing is legal).
+            var targetIsScalarOrValue = target is { Kind: TypeKind.Struct or TypeKind.Enum }
+                && !(target.Namespace == "System" && target.Name == "Nullable`1")
+                || cast.Type is PrimitiveType { Keyword: not ("object" or "string" or "dynamic" or "void") };
+            if (targetIsScalarOrValue
+                && source is { IsReferenceType: true, Kind: TypeKind.Class or TypeKind.Array or TypeKind.Delegate }
+                && !source.IsKnownType(KnownTypeCode.Object)
+                && source.FullName is not ("System.ValueType" or "System.Enum")
+                && !HasUserConversion(source, target))
+            {
+                cast.ReplaceWith(new InvocationExpression(
+                    new MemberReferenceExpression(
+                        new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
+                        "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                continue;
+            }
+
+            // Cast from a non-literal primitive scalar/integer to a concrete non-object reference type (e.g. `(TMP_TextSelector_B)num10`):
+            // literals are handled as null/default by FixNumericReferenceCasts, while non-literal raw bits must Reinterpret.
+            if (target is { IsReferenceType: true, Kind: TypeKind.Class or TypeKind.Interface or TypeKind.Delegate }
+                && !target.IsKnownType(KnownTypeCode.Object)
+                && operand is not (PrimitiveExpression or DefaultValueExpression or NullReferenceExpression)
+                && source is not null
+                && source.Kind is TypeKind.Struct or TypeKind.Enum
+                && (source.FullName is "System.IntPtr" or "System.UIntPtr" || source.GetDefinition()?.KnownTypeCode is >= KnownTypeCode.Boolean and <= KnownTypeCode.Double)
+                && !HasUserConversion(source, target))
+            {
+                cast.ReplaceWith(new InvocationExpression(
+                    new MemberReferenceExpression(
+                        new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
+                        "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                continue;
+            }
+
+            // Disjoint concrete classes (e.g. `(TMP_TextSelector_B)rectTransform`) cannot convert directly in C# (CS0030).
+            if (target is { Kind: TypeKind.Class } && !target.IsKnownType(KnownTypeCode.Object)
+                && source is { Kind: TypeKind.Class } && !source.IsKnownType(KnownTypeCode.Object)
+                && target.TypeArguments.Count == 0 && source.TypeArguments.Count == 0
+                && !source.GetAllBaseTypes().Any(b => b.Equals(target) || b.FullName == target.FullName)
+                && !target.GetAllBaseTypes().Any(b => b.Equals(source) || b.FullName == source.FullName)
+                && !HasUserConversion(source, target))
+            {
+                cast.ReplaceWith(new InvocationExpression(
+                    new MemberReferenceExpression(
+                        new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
+                        "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                continue;
+            }
+
+            // Non-primitive struct <-> numeric/bool primitive cast has no built-in C# conversion (CS0030).
+            if (IsNonPrimitiveStruct(source)
+                && (cast.Type is PrimitiveType { Keyword: not ("object" or "string" or "dynamic" or "void") } || IsNumericOrBoolPrimitive(target))
+                && !HasUserConversion(source, target))
+            {
+                cast.ReplaceWith(new InvocationExpression(
+                    new MemberReferenceExpression(
+                        new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
+                        "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                continue;
+            }
+            if (IsNonPrimitiveStruct(target) && IsNumericOrBoolPrimitive(source) && !HasUserConversion(source, target))
+            {
+                if (IsZeroLiteral(operand))
+                    cast.ReplaceWith(new DefaultValueExpression(cast.Type.Clone()));
+                else
+                    cast.ReplaceWith(new InvocationExpression(
+                        new MemberReferenceExpression(
+                            new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
+                            "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                continue;
+            }
+
+            if (cast.Type is PrimitiveType) continue;
             if (target is null || target.Kind is not (TypeKind.Struct or TypeKind.Enum)) continue;
-            var source = UnwrapParens(cast.Expression).Annotation<ResolveResult>()?.Type;
             if (source is null || source.Kind is not (TypeKind.Struct or TypeKind.TypeParameter)) continue;
             if (target.Kind == TypeKind.Enum || source.Kind == TypeKind.Enum) continue;
             if (source.TypeArguments.Count > 0 || target.TypeArguments.Count > 0) continue;
@@ -197,6 +311,116 @@ internal static class CastFixups
                     new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
                     "Reinterpret", cast.Type.Clone()), cast.Expression.Detach());
             cast.ReplaceWith(repl);
+        }
+
+        static bool IsStringAddition(Expression e) => UnwrapParens(e) is BinaryOperatorExpression { Operator: BinaryOperatorType.Add } b
+            && (IsKnownStringExpr(b.Left) || IsKnownStringExpr(b.Right));
+
+        static bool IsKnownStringExpr(Expression e) => UnwrapParens(e) switch
+        {
+            PrimitiveExpression { Value: string } => true,
+            var other => (other.Annotation<ResolveResult>()?.Type ?? other.Annotation<LocalResolveResult>()?.Type)?.IsKnownType(KnownTypeCode.String) == true,
+        };
+
+        static bool HasUserConversion(IType? source, IType? target)
+        {
+            if (source is null || target is null) return false;
+            static bool DeclaresConversion(IType owner, IType other) => owner.GetMembers(m => m.Name is "op_Implicit" or "op_Explicit")
+                .OfType<IMethod>().Any(op => op.IsOperator && op.Parameters.Count == 1
+                    && (op.Parameters[0].Type.Equals(owner) || op.Parameters[0].Type.Equals(other))
+                    && (op.ReturnType.Equals(owner) || op.ReturnType.Equals(other)));
+            return DeclaresConversion(source, target) || DeclaresConversion(target, source);
+        }
+
+        static bool IsNonPrimitiveStruct(IType? t) =>
+            t is { Kind: TypeKind.Struct }
+            && t.TypeArguments.Count == 0
+            && !(t.Namespace == "System" && t.Name == "Nullable`1")
+            && t.FullName is not ("System.IntPtr" or "System.UIntPtr")
+            && t.GetDefinition()?.KnownTypeCode is not (>= KnownTypeCode.Boolean and <= KnownTypeCode.Decimal);
+
+        static bool IsNumericOrBoolPrimitive(IType? t) =>
+            t is not null && t.GetDefinition()?.KnownTypeCode is >= KnownTypeCode.Boolean and <= KnownTypeCode.Double;
+
+        static bool IsZeroLiteral(Expression e) => e switch
+        {
+            DefaultValueExpression => true,
+            PrimitiveExpression { Value: 0 or 0L or 0u or 0UL or 0f or 0d or false or (byte)0 or (sbyte)0 or (short)0 or (ushort)0 } => true,
+            _ => false,
+        };
+
+        static IType? ResolvePrimitiveLiteralType(object? value, ICompilation? comp) => comp is null ? null : value switch
+        {
+            bool => comp.FindType(KnownTypeCode.Boolean),
+            char => comp.FindType(KnownTypeCode.Char),
+            sbyte => comp.FindType(KnownTypeCode.SByte),
+            byte => comp.FindType(KnownTypeCode.Byte),
+            short => comp.FindType(KnownTypeCode.Int16),
+            ushort => comp.FindType(KnownTypeCode.UInt16),
+            int => comp.FindType(KnownTypeCode.Int32),
+            uint => comp.FindType(KnownTypeCode.UInt32),
+            long => comp.FindType(KnownTypeCode.Int64),
+            ulong => comp.FindType(KnownTypeCode.UInt64),
+            float => comp.FindType(KnownTypeCode.Single),
+            double => comp.FindType(KnownTypeCode.Double),
+            decimal => comp.FindType(KnownTypeCode.Decimal),
+            string => comp.FindType(KnownTypeCode.String),
+            _ => null,
+        };
+
+        static IType? ResolveInvocationReturnType(Expression expr, ICompilation? comp, string ns)
+        {
+            if (expr is not InvocationExpression inv) return null;
+            var method = (inv.Target.GetSymbol() as IMethod)
+                ?? (inv.Annotation<InvocationResolveResult>()?.Member as IMethod);
+            if (inv.Target is MemberReferenceExpression { TypeArguments.Count: > 0 } mr
+                && (method?.MemberDefinition as IMethod)?.ReturnType is ITypeParameter rtp
+                && rtp.Owner is IMethod
+                && rtp.Index < mr.TypeArguments.Count)
+            {
+                var argTypeAst = mr.TypeArguments.ElementAt(rtp.Index);
+                var mapped = argTypeAst.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } at
+                    ? at
+                    : CompileFixups.TypeFromPrinted(argTypeAst, comp, ns);
+                if (mapped is { Kind: not TypeKind.Unknown })
+                    return mapped;
+            }
+            var ret = method?.ReturnType;
+            if ((ret is null || ret.Kind is TypeKind.TypeParameter or TypeKind.Unknown || ret.IsKnownType(KnownTypeCode.Object))
+                && inv.Target is MemberReferenceExpression
+                {
+                    MemberName: "AddComponent" or "GetComponent" or "GetComponentInChildren" or "GetComponentInParent",
+                    TypeArguments.Count: 1
+                } gm)
+            {
+                var argTypeAst = gm.TypeArguments.First();
+                ret = argTypeAst.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } at
+                    ? at
+                    : CompileFixups.TypeFromPrinted(argTypeAst, comp, ns);
+            }
+            return ret;
+        }
+
+        static IType? FindDeclaredMemberOrLocalType(Expression expr, ICompilation? comp, string ns)
+        {
+            if (expr is not IdentifierExpression id) return null;
+            AstType? astType = null;
+            if (expr.GetParent<MethodDeclaration>() is { } md)
+            {
+                astType = md.Parameters.FirstOrDefault(p => p.Name == id.Identifier)?.Type
+                    ?? md.Body.Descendants.OfType<VariableDeclarationStatement>()
+                        .FirstOrDefault(v => v.Variables.Any(vi => vi.Name == id.Identifier))?.Type;
+            }
+            if (astType is null && expr.GetParent<TypeDeclaration>() is { } td)
+            {
+                astType = td.Members.OfType<FieldDeclaration>()
+                        .FirstOrDefault(f => f.Variables.Any(v => v.Name == id.Identifier))?.ReturnType
+                    ?? td.Members.OfType<PropertyDeclaration>()
+                        .FirstOrDefault(p => p.Name == id.Identifier)?.ReturnType;
+            }
+            return astType is null ? null
+                : astType.Annotation<TypeResolveResult>()?.Type
+                  ?? CompileFixups.TypeFromPrinted(astType, comp, ns);
         }
     }
 

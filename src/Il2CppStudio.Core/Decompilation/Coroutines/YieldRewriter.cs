@@ -1,5 +1,6 @@
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using Il2CppStudio.Core.Decompilation.Transforms;
 
 namespace Il2CppStudio.Core.Decompilation.Coroutines;
 
@@ -29,48 +30,136 @@ public static class YieldRewriter
             }
             var siblings = block.Statements.ToList();
             var at = siblings.IndexOf(ret);
-            var stateIdx = siblings.FindLastIndex(at, s => StateStore(s) is not null);
+            var stateIdx = -1;
+            long state = 0;
+            Statement? stateAssign = null;
+            for (var si = at - 1; si >= 0; si--)
+            {
+                if (TryResolveStateStore(siblings[si], out state, out stateAssign))
+                {
+                    stateIdx = si;
+                    break;
+                }
+            }
             var currentIdx = stateIdx < 0 ? -1 : siblings.FindLastIndex(at, s => IsFieldStore(s, StateMachineInfo.CurrentField, out _));
-            if (stateIdx < 0 || currentIdx < 0)
+            Expression? fallbackYielded = null;
+            Statement? fallbackStmtToRemove = null;
+            Statement? fallbackStmtToRemove2 = null;
+            if (stateIdx >= 0 && currentIdx < 0)
+            {
+                // SysV/Clang register reuse can leave `<>2__current` either as a raw `mov [...+18h], reg`
+                // after an `ObjectCreateExpression` statement, or as `((MonoBehaviour)alias).m_CancellationTokenSource = expr`
+                // (colliding at offset 0x18).
+                for (var ci = at - 1; ci >= 0; ci--)
+                {
+                    if (siblings[ci] is LabelStatement or IfElseStatement or SwitchStatement or WhileStatement
+                        or DoWhileStatement or ForStatement or ForeachStatement or GotoStatement or ReturnStatement)
+                        break;
+                    if (siblings[ci] is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: MemberReferenceExpression { MemberName: "m_CancellationTokenSource" } } ctsAssign }
+                        && ctsAssign.Right is NullReferenceExpression or ObjectCreateExpression)
+                    {
+                        fallbackYielded = ctsAssign.Right.Detach();
+                        fallbackStmtToRemove = siblings[ci];
+                        break;
+                    }
+                    if (siblings[ci] is ExpressionStatement { Expression: InvocationExpression { Target: MemberReferenceExpression { MemberName: "Stmt" }, Arguments.Count: 1 } stmtInv }
+                        && stmtInv.Arguments.Single() is PrimitiveExpression { Value: string asmText }
+                        && asmText.Contains("+18h]", StringComparison.Ordinal))
+                    {
+                        for (var oi = ci - 1; oi >= 0; oi--)
+                        {
+                            if (siblings[oi] is LabelStatement or IfElseStatement or SwitchStatement or WhileStatement
+                                or DoWhileStatement or ForStatement or ForeachStatement or GotoStatement or ReturnStatement)
+                                break;
+                            if (siblings[oi] is ExpressionStatement { Expression: ObjectCreateExpression oce })
+                            {
+                                fallbackYielded = oce.Detach();
+                                fallbackStmtToRemove = siblings[oi];
+                                fallbackStmtToRemove2 = siblings[ci];
+                                break;
+                            }
+                        }
+                        if (fallbackYielded is not null) break;
+                    }
+                }
+            }
+            if (stateIdx < 0 || (currentIdx < 0 && fallbackYielded is null))
             {
                 failure = stateIdx < 0
                     ? "return true has no preceding resume-state store in its block"
                     : "return true has no preceding current-value store in its block";
                 return false;
             }
-            var state = StateStore(siblings[stateIdx])!.Value;
             if (!labels.TryGetValue(state, out var label))
             {
                 failure = $"yield has no dispatch target for resume state {state}";
                 return false;
             }
 
-            IsFieldStore(siblings[currentIdx], StateMachineInfo.CurrentField, out var value);
-            var checkUntil = currentIdx < stateIdx ? stateIdx : at;
-            var intervening = siblings.Skip(currentIdx + 1).Take(checkUntil - currentIdx - 1).Any();
             Expression yielded;
-            if (!intervening || value is PrimitiveExpression or NullReferenceExpression or IdentifierExpression)
+            if (fallbackYielded is not null)
             {
-                yielded = value!.Detach();
-                siblings[currentIdx].Remove();
+                yielded = fallbackYielded;
+                fallbackStmtToRemove?.Remove();
+                fallbackStmtToRemove2?.Remove();
             }
             else
             {
-                // Keep evaluation order: compute the yielded value where the original stored it.
-                var temp = new VariableDeclarationStatement(new PrimitiveType("object"), "current", value!.Detach());
-                siblings[currentIdx].ReplaceWith(temp);
-                yielded = new IdentifierExpression("current");
+                IsFieldStore(siblings[currentIdx], StateMachineInfo.CurrentField, out var value);
+                var checkUntil = currentIdx < stateIdx ? stateIdx : at;
+                var intervening = siblings.Skip(currentIdx + 1).Take(checkUntil - currentIdx - 1).Any(s => s != stateAssign);
+                if (!intervening || value is PrimitiveExpression or NullReferenceExpression or IdentifierExpression)
+                {
+                    yielded = value!.Detach();
+                    siblings[currentIdx].Remove();
+                }
+                else
+                {
+                    // Keep evaluation order: compute the yielded value where the original stored it.
+                    var temp = new VariableDeclarationStatement(new PrimitiveType("object"), "current", value!.Detach());
+                    siblings[currentIdx].ReplaceWith(temp);
+                    yielded = new IdentifierExpression("current");
+                }
+            }
+            if (stateAssign is not null && stateAssign.Parent == block)
+            {
+                var assignIdx = siblings.IndexOf(stateAssign);
+                var stateVarName = stateAssign switch
+                {
+                    ExpressionStatement { Expression: AssignmentExpression { Left: IdentifierExpression stateVarId } } => stateVarId.Identifier,
+                    VariableDeclarationStatement { Variables.Count: 1 } svd => svd.Variables.First().Name,
+                    _ => null,
+                };
+                if (assignIdx >= 0 && stateVarName is not null
+                    && !siblings.Skip(assignIdx + 1).Take(at - assignIdx - 1)
+                        .Where(s => s != siblings[stateIdx] && s.Parent is not null)
+                        .Any(s => s.DescendantsAndSelf.OfType<IdentifierExpression>().Any(id => id.Identifier == stateVarName)))
+                {
+                    ClearOrRemoveAssign(stateAssign);
+                }
             }
             siblings[stateIdx].Remove();
             var yr = new YieldReturnStatement { Expression = yielded };
             ret.ReplaceWith(yr);
             block.Statements.InsertAfter(yr, new GotoStatement(label));
         }
-        foreach (var s in OwnNodes<ExpressionStatement>(body).Where(s => StateStore(s) is not null || IsFieldStore(s, StateMachineInfo.StateField, out _)).ToList())
-            s.Remove();
-        var unresolvedField = RewriteFields(body, info, parameters);
-        if (unresolvedField is null) return true;
-        failure = $"iterator body still reads the state-machine field {unresolvedField}";
+        foreach (var s in OwnNodes<ExpressionStatement>(body).ToList())
+        {
+            if (StateStore(s) is not null || IsFieldStore(s, StateMachineInfo.StateField, out _))
+            {
+                s.Remove();
+            }
+            else if (s.Expression is AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression { Identifier: "_" }, Right: var discRhs }
+                && (discRhs is DirectionExpression { Expression: var dirInner } ? dirInner : discRhs)
+                    .DescendantsAndSelf.OfType<IdentifierExpression>().Any(id => StateMachineInfo.IsPlumbing(id.Identifier))
+                && (discRhs is DirectionExpression || ConditionTools.IsPure(discRhs)))
+            {
+                s.Remove();
+            }
+        }
+        var unresolvedNode = RewriteFields(body, info, parameters);
+        if (unresolvedNode is null) return true;
+        failure = $"iterator body still reads the state-machine field {unresolvedNode}";
         return false;
     }
 
@@ -84,22 +173,40 @@ public static class YieldRewriter
             var name = resId.Identifier;
             if (finalRet.PrevSibling is LabelStatement retLbl)
             {
+                InlineSharedStateTrampolinesBeforeReturn(body, retLbl, name);
                 foreach (var g in OwnNodes<GotoStatement>(body).Where(g => g.Label == retLbl.Label).ToList())
                 {
                     if (FindPrecedingConstAssign(g, name, out var s1, out var gv))
                     {
-                        s1.Remove();
+                        ClearOrRemoveAssign(s1);
                         g.ReplaceWith(new ReturnStatement(new PrimitiveExpression(gv != 0)));
                     }
                     else if (g.PrevSibling is IfElseStatement gotoIf)
                     {
+                        var fallback = FindPrecedingConstAssign(gotoIf, name, out var fallbackAssign, out var fv);
                         RewriteFallthroughResultAssigns(gotoIf, name);
-                        g.Remove();
+                        if (fallback && DispatchLayout.CanFallThrough(gotoIf))
+                        {
+                            ClearOrRemoveAssign(fallbackAssign);
+                            g.ReplaceWith(new ReturnStatement(new PrimitiveExpression(fv != 0)));
+                        }
+                        else
+                        {
+                            g.Remove();
+                        }
                     }
                     else g.ReplaceWith(new ReturnStatement(new PrimitiveExpression(false)));
                 }
-                if (FindPrecedingConstAssign(retLbl, name, out var fallAssign, out var fv))
-                    fallAssign.ReplaceWith(new ReturnStatement(new PrimitiveExpression(fv != 0)));
+                if (FindPrecedingConstAssign(retLbl, name, out var fallAssign, out var fv2))
+                {
+                    if (fallAssign is ExpressionStatement)
+                        fallAssign.ReplaceWith(new ReturnStatement(new PrimitiveExpression(fv2 != 0)));
+                    else
+                    {
+                        ClearOrRemoveAssign(fallAssign);
+                        InsertBeforeStmt(retLbl, new ReturnStatement(new PrimitiveExpression(fv2 != 0)));
+                    }
+                }
                 else if (retLbl.PrevSibling is Statement fallStmt)
                     RewriteFallthroughResultAssigns(fallStmt, name);
                 retLbl.Remove();
@@ -107,7 +214,15 @@ public static class YieldRewriter
             if (finalRet.PrevSibling is IfElseStatement prevIf)
                 RewriteFallthroughResultAssigns(prevIf, name);
             else if (FindPrecedingConstAssign(finalRet, name, out var directAssign, out var dv))
-                directAssign.ReplaceWith(new ReturnStatement(new PrimitiveExpression(dv != 0)));
+            {
+                if (directAssign is ExpressionStatement)
+                    directAssign.ReplaceWith(new ReturnStatement(new PrimitiveExpression(dv != 0)));
+                else
+                {
+                    ClearOrRemoveAssign(directAssign);
+                    InsertBeforeStmt(finalRet, new ReturnStatement(new PrimitiveExpression(dv != 0)));
+                }
+            }
             foreach (var s in OwnNodes<ExpressionStatement>(body).Where(s => s.Expression is AssignmentExpression { Left: IdentifierExpression l } && l.Identifier == name).ToList()) s.Remove();
             foreach (var d in OwnNodes<VariableDeclarationStatement>(body).Where(d => d.Variables.Count == 1 && d.Variables.Single().Name == name).ToList()) d.Remove();
             if (finalRet.NextSibling is ThrowStatement { Expression: NullReferenceExpression } unreachableThrow)
@@ -116,7 +231,7 @@ public static class YieldRewriter
         }
     }
 
-    private static bool FindPrecedingConstAssign(AstNode before, string varName, out ExpressionStatement assignStmt, out int value)
+    private static bool FindPrecedingConstAssign(AstNode before, string varName, out Statement assignStmt, out int value)
     {
         assignStmt = null!;
         value = 0;
@@ -128,6 +243,15 @@ public static class YieldRewriter
                 or ForStatement or ForeachStatement or GotoStatement or ReturnStatement or ThrowStatement
                 or BreakStatement or ContinueStatement)
                 return false;
+
+            if (cur is VariableDeclarationStatement { Variables.Count: 1 } vd
+                && vd.Variables.First() is { Name: var vdName, Initializer: PrimitiveExpression { Value: int dk } }
+                && vdName == varName)
+            {
+                assignStmt = vd;
+                value = dk;
+                return true;
+            }
 
             if (cur is ExpressionStatement
                 {
@@ -150,6 +274,14 @@ public static class YieldRewriter
         return false;
     }
 
+    private static void ClearOrRemoveAssign(Statement assignStmt)
+    {
+        if (assignStmt is VariableDeclarationStatement vd && vd.Variables.Count == 1)
+            vd.Variables.First().Initializer = Expression.Null;
+        else
+            assignStmt.Remove();
+    }
+
     private static void RewriteFallthroughResultAssigns(Statement stmt, string resultName)
     {
         switch (stmt)
@@ -162,6 +294,23 @@ public static class YieldRewriter
                 var last = b.Statements.LastOrDefault(s => s is not LabelStatement);
                 if (last is not null)
                     RewriteFallthroughResultAssigns(last, resultName);
+                if (b.Statements.LastOrDefault(s => s is not LabelStatement) is IfElseStatement trailingGuard
+                    && trailingGuard.FalseStatement.IsNull
+                    && !DispatchLayout.CanFallThrough(trailingGuard.TrueStatement))
+                {
+                    var probe = (Statement)trailingGuard;
+                    while (probe.GetPrevSibling(s => s is Statement) is IfElseStatement { FalseStatement.IsNull: true } earlierGuard
+                           && !DispatchLayout.CanFallThrough(earlierGuard.TrueStatement)
+                           && !earlierGuard.DescendantsAndSelf.OfType<IdentifierExpression>().Any(id => id.Identifier == resultName))
+                        probe = earlierGuard;
+
+                    if (!trailingGuard.DescendantsAndSelf.OfType<IdentifierExpression>().Any(id => id.Identifier == resultName)
+                        && FindPrecedingConstAssign(probe, resultName, out var guardAssign, out var gpv))
+                    {
+                        guardAssign.Remove();
+                        b.Statements.Add(new ReturnStatement(new PrimitiveExpression(gpv != 0)));
+                    }
+                }
                 break;
             case IfElseStatement ifs:
                 RewriteFallthroughResultAssigns(ifs.TrueStatement, resultName);
@@ -176,13 +325,39 @@ public static class YieldRewriter
         foreach (var lbl in OwnNodes<LabelStatement>(body).ToList())
         {
             if (lbl.NextSibling is not ExpressionStatement s1
-                || !IsFieldStore(s1, StateMachineInfo.StateField, out var rhs)
-                || rhs is not IdentifierExpression stateVar
-                || s1.NextSibling is not ReturnStatement { Expression: PrimitiveExpression { Value: true } } ret)
+                || !IsFieldStore(s1, StateMachineInfo.StateField, out var rhs))
                 continue;
             var gotos = OwnNodes<GotoStatement>(body).Where(g => g.Label == lbl.Label).ToList();
-            if (gotos.Count == 0) continue;
-            var pairs = new List<(ExpressionStatement Assign, GotoStatement Goto, int StateVal)>(gotos.Count);
+            if (gotos.Count == 0)
+            {
+                if (DispatchLayout.CanFallThrough(lbl.PrevSibling as Statement))
+                    lbl.Remove();
+                continue;
+            }
+            if (s1.NextSibling is not ReturnStatement { Expression: PrimitiveExpression { Value: true } } ret)
+                continue;
+            if (rhs is PrimitiveExpression { Value: int constKv } && constKv >= 0)
+            {
+                var fallsInConst = DispatchLayout.CanFallThrough(lbl.PrevSibling as Statement);
+                foreach (var g in gotos)
+                {
+                    var stateAssign = new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression(StateMachineInfo.StateField),
+                        new PrimitiveExpression(constKv)));
+                    InsertBeforeStmt(g, stateAssign);
+                    g.ReplaceWith(new ReturnStatement(new PrimitiveExpression(true)));
+                }
+                lbl.Remove();
+                if (!fallsInConst)
+                {
+                    s1.Remove();
+                    ret.Remove();
+                }
+                continue;
+            }
+            if (rhs is not IdentifierExpression stateVar)
+                continue;
+            var pairs = new List<(Statement Assign, GotoStatement Goto, int StateVal)>(gotos.Count);
             var ok = true;
             foreach (var g in gotos)
             {
@@ -203,15 +378,244 @@ public static class YieldRewriter
                 var stateAssign = new ExpressionStatement(new AssignmentExpression(
                     new IdentifierExpression(StateMachineInfo.StateField),
                     new PrimitiveExpression(kv)));
-                assign.Remove();
-                g.Parent!.InsertChildBefore(g, stateAssign, BlockStatement.StatementRole);
+                ClearOrRemoveAssign(assign);
+                InsertBeforeStmt(g, stateAssign);
                 g.ReplaceWith(new ReturnStatement(new PrimitiveExpression(true)));
             }
+            lbl.Remove();
             if (!fallsIn)
             {
-                lbl.Remove();
                 s1.Remove();
                 ret.Remove();
+            }
+        }
+        ExpandWhileLoopStateReturns(body);
+        ExpandIfElseStateReturns(body);
+    }
+
+    private static void InsertBeforeStmt(Statement target, Statement inserted)
+    {
+        if (target.Parent is SwitchSection sec)
+            sec.Statements.InsertBefore(target, inserted);
+        else
+            target.Parent!.InsertChildBefore(target, inserted, BlockStatement.StatementRole);
+    }
+
+    private static void InlineSharedStateTrampolinesBeforeReturn(BlockStatement body, LabelStatement retLbl, string resultName)
+    {
+        var trampolineExits = OwnNodes<GotoStatement>(body).Where(g => g.Label == retLbl.Label).Cast<Statement>().ToList();
+        if (DispatchLayout.CanFallThrough(retLbl.PrevSibling as Statement)
+            && retLbl.GetPrevSibling(n => n is Statement) is Statement fallTail)
+        {
+            trampolineExits.Add(fallTail);
+        }
+
+        foreach (var g in trampolineExits)
+        {
+            if (g.Parent is null) continue;
+            var isFallthrough = g is not GotoStatement;
+            var s1 = isFallthrough ? g as ExpressionStatement : g.PrevSibling as ExpressionStatement;
+            if (s1 is null
+                || !IsFieldStore(s1, StateMachineInfo.StateField, out var rhs)
+                || rhs is not IdentifierExpression stateVar
+                || s1.PrevSibling is not LabelStatement midLbl
+                || DispatchLayout.CanFallThrough(midLbl.PrevSibling as Statement))
+                continue;
+
+            // Push trailing `goto midLbl;` into trailing `if/else` arms when both arms set the result.
+            foreach (var mg in OwnNodes<GotoStatement>(body).Where(x => x.Label == midLbl.Label).ToList())
+            {
+                if (mg.PrevSibling is IfElseStatement { FalseStatement.IsNull: false, TrueStatement: BlockStatement tb, FalseStatement: BlockStatement fb } ifs
+                    && DispatchLayout.CanFallThrough(tb) && DispatchLayout.CanFallThrough(fb))
+                {
+                    tb.Statements.Add(mg.Clone());
+                    fb.Statements.Add(mg.Clone());
+                    mg.Remove();
+                }
+            }
+
+            var midGotos = OwnNodes<GotoStatement>(body).Where(x => x.Label == midLbl.Label).ToList();
+            if (midGotos.Count == 0) continue;
+            var items = new List<(GotoStatement Goto, Statement ResultAssign, int ResultVal, Statement? StateAssign, int? StateVal)>(midGotos.Count);
+            var ok = true;
+            foreach (var mg in midGotos)
+            {
+                if (!FindPrecedingConstAssign(mg, resultName, out var rAssign, out var rv))
+                {
+                    ok = false;
+                    break;
+                }
+                if (FindPrecedingConstAssign(mg, stateVar.Identifier, out var sAssign, out var sv))
+                    items.Add((mg, rAssign, rv, sAssign, sv));
+                else
+                    items.Add((mg, rAssign, rv, null, null));
+            }
+            if (!ok) continue;
+
+            foreach (var (mg, rAssign, rv, sAssign, sv) in items)
+            {
+                if (mg.Parent is null) continue;
+                var stateExpr = sv is { } k
+                    ? (Expression)new PrimitiveExpression(k)
+                    : new IdentifierExpression(stateVar.Identifier);
+                var stateStore = new ExpressionStatement(new AssignmentExpression(
+                    new IdentifierExpression(StateMachineInfo.StateField), stateExpr));
+                if (sAssign is not null) ClearOrRemoveAssign(sAssign);
+                ClearOrRemoveAssign(rAssign);
+                InsertBeforeStmt(mg, stateStore);
+                mg.ReplaceWith(new ReturnStatement(new PrimitiveExpression(rv != 0)));
+            }
+            midLbl.Remove();
+            s1.Remove();
+            if (!isFallthrough)
+                g.Remove();
+        }
+    }
+
+    private static void ExpandWhileLoopStateReturns(BlockStatement body)
+    {
+        foreach (var ret in OwnNodes<ReturnStatement>(body).Where(r => r.Expression is PrimitiveExpression { Value: true }).ToList())
+        {
+            if (ret.Parent is null || ret.PrevSibling is not ExpressionStatement s1) continue;
+            if (!IsFieldStore(s1, StateMachineInfo.StateField, out var rhs)) continue;
+            if (s1.PrevSibling is not WhileStatement { Condition: PrimitiveExpression { Value: true }, EmbeddedStatement: BlockStatement wb })
+                continue;
+            var breaks = OwnNodes<BreakStatement>(wb)
+                .Where(b => b.Ancestors.First(a => a is WhileStatement or DoWhileStatement or ForStatement or ForeachStatement or SwitchStatement) == wb.Parent)
+                .ToList();
+            if (breaks.Count == 0) continue;
+
+            if (rhs is PrimitiveExpression { Value: int directK } && directK >= 0)
+            {
+                foreach (var b in breaks)
+                {
+                    if (b.Parent is not BlockStatement bb) continue;
+                    bb.InsertChildBefore(b, new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression(StateMachineInfo.StateField), new PrimitiveExpression(directK))), BlockStatement.StatementRole);
+                    b.ReplaceWith(new ReturnStatement(new PrimitiveExpression(true)));
+                }
+                s1.Remove();
+                ret.Remove();
+            }
+            else if (rhs is IdentifierExpression stateVar)
+            {
+                var resolved = new List<(BreakStatement Brk, Statement Assign, int K)>(breaks.Count);
+                var ok = true;
+                foreach (var b in breaks)
+                {
+                    if (FindPrecedingConstAssign(b, stateVar.Identifier, out var assign, out var kv) && kv >= 0)
+                        resolved.Add((b, assign, kv));
+                    else { ok = false; break; }
+                }
+                if (!ok) continue;
+                foreach (var (b, assign, kv) in resolved)
+                {
+                    if (b.Parent is not BlockStatement bb) continue;
+                    ClearOrRemoveAssign(assign);
+                    bb.InsertChildBefore(b, new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression(StateMachineInfo.StateField), new PrimitiveExpression(kv))), BlockStatement.StatementRole);
+                    b.ReplaceWith(new ReturnStatement(new PrimitiveExpression(true)));
+                }
+                s1.Remove();
+                ret.Remove();
+            }
+        }
+    }
+
+    private static void ExpandIfElseStateReturns(BlockStatement body)
+    {
+        foreach (var ret in OwnNodes<ReturnStatement>(body).Where(r => r.Expression is PrimitiveExpression { Value: true }).ToList())
+        {
+            if (ret.Parent is null || ret.PrevSibling is not ExpressionStatement s1) continue;
+            if (!IsFieldStore(s1, StateMachineInfo.StateField, out var rhs)) continue;
+            if (s1.PrevSibling is not IfElseStatement { FalseStatement.IsNull: false } ifs) continue;
+
+            var leaves = new List<BlockStatement>();
+            if (!CollectFallthroughBlocks(ifs, leaves) || leaves.Count == 0) continue;
+
+            if (rhs is PrimitiveExpression { Value: int directK } && directK >= 0)
+            {
+                foreach (var leaf in leaves)
+                {
+                    leaf.Statements.Add(new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression(StateMachineInfo.StateField), new PrimitiveExpression(directK))));
+                    leaf.Statements.Add(new ReturnStatement(new PrimitiveExpression(true)));
+                }
+                s1.Remove();
+                ret.Remove();
+            }
+            else if (rhs is IdentifierExpression stateVar)
+            {
+                var resolved = new List<(BlockStatement Leaf, Statement Assign, int K)>(leaves.Count);
+                var ok = true;
+                foreach (var leaf in leaves)
+                {
+                    var lastStmt = leaf.Statements.LastOrDefault();
+                    if (lastStmt is null) { ok = false; break; }
+                    if (TryMatchConstAssignStmt(lastStmt, stateVar.Identifier, out var kv) && kv >= 0)
+                    {
+                        resolved.Add((leaf, lastStmt, kv));
+                    }
+                    else if (FindPrecedingConstAssign(lastStmt, stateVar.Identifier, out var assign, out kv) && kv >= 0
+                        && !lastStmt.DescendantsAndSelf.OfType<IdentifierExpression>().Any(id => id.Identifier == stateVar.Identifier))
+                    {
+                        resolved.Add((leaf, assign, kv));
+                    }
+                    else
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) continue;
+                foreach (var (leaf, assign, kv) in resolved)
+                {
+                    ClearOrRemoveAssign(assign);
+                    leaf.Statements.Add(new ExpressionStatement(new AssignmentExpression(
+                        new IdentifierExpression(StateMachineInfo.StateField), new PrimitiveExpression(kv))));
+                    leaf.Statements.Add(new ReturnStatement(new PrimitiveExpression(true)));
+                }
+                s1.Remove();
+                ret.Remove();
+            }
+        }
+
+        static bool TryMatchConstAssignStmt(Statement stmt, string varName, out int value)
+        {
+            value = 0;
+            if (stmt is ExpressionStatement
+                {
+                    Expression: AssignmentExpression
+                    {
+                        Operator: AssignmentOperatorType.Assign,
+                        Left: IdentifierExpression lid,
+                        Right: PrimitiveExpression { Value: int kv }
+                    }
+                } && lid.Identifier == varName)
+            {
+                value = kv;
+                return true;
+            }
+            return false;
+        }
+
+        static bool CollectFallthroughBlocks(Statement stmt, List<BlockStatement> leaves)
+        {
+            switch (stmt)
+            {
+                case IfElseStatement ifs:
+                    if (ifs.FalseStatement.IsNull) return false;
+                    return CollectFallthroughBlocks(ifs.TrueStatement, leaves)
+                        && CollectFallthroughBlocks(ifs.FalseStatement, leaves);
+                case BlockStatement b:
+                    if (!DispatchLayout.CanFallThrough(b.Statements.LastOrDefault()))
+                        return true;
+                    if (b.Statements.LastOrDefault() is IfElseStatement innerIf && !innerIf.FalseStatement.IsNull)
+                        return CollectFallthroughBlocks(innerIf, leaves);
+                    leaves.Add(b);
+                    return true;
+                default:
+                    return false;
             }
         }
     }
@@ -227,18 +631,6 @@ public static class YieldRewriter
             foreach (var g in gotos) g.ReplaceWith(ret.Clone());
             lbl.Remove();
             if (!fallsIn) ret.Remove();
-        }
-        foreach (var s in OwnNodes<ExpressionStatement>(body).Where(s => IsFieldStore(s, StateMachineInfo.CurrentField, out _)).ToList())
-        {
-            if (s.NextSibling is not IfElseStatement ifs) continue;
-            foreach (var b in new[] { ifs.TrueStatement as BlockStatement, ifs.FalseStatement as BlockStatement })
-            {
-                if (b is not null
-                    && b.Statements.Count > 0
-                    && OwnNodes<ReturnStatement>(b).Any(r => r.Expression is PrimitiveExpression { Value: true })
-                    && !OwnNodes<ExpressionStatement>(b).Any(x => IsFieldStore(x, StateMachineInfo.CurrentField, out _)))
-                    b.Statements.InsertBefore(b.Statements.First(), s.Clone());
-            }
         }
         foreach (var ret in OwnNodes<ReturnStatement>(body).Where(r => r.Expression is PrimitiveExpression { Value: true }).ToList())
         {
@@ -256,9 +648,34 @@ public static class YieldRewriter
                 if (breaks.Count > 0) { foreach (var b in breaks) b.ReplaceWith(ret.Clone()); ret.Remove(); }
             }
         }
+        foreach (var s in OwnNodes<ExpressionStatement>(body).Where(s => IsFieldStore(s, StateMachineInfo.CurrentField, out _)).ToList())
+        {
+            if (s.NextSibling is not IfElseStatement ifs) continue;
+            IsFieldStore(s, StateMachineInfo.CurrentField, out var currentExpr);
+            var safeMove = currentExpr is PrimitiveExpression or NullReferenceExpression
+                || ConditionTools.IsPure(ifs.Condition);
+            if (!safeMove) continue;
+            var pushedAll = true;
+            foreach (var b in new[] { ifs.TrueStatement as BlockStatement, ifs.FalseStatement as BlockStatement })
+            {
+                if (b is null) { pushedAll = false; continue; }
+                if (b.Statements.Count > 0
+                    && OwnNodes<ReturnStatement>(b).Any(r => r.Expression is PrimitiveExpression { Value: true }))
+                {
+                    if (!OwnNodes<ExpressionStatement>(b).Any(x => IsFieldStore(x, StateMachineInfo.CurrentField, out _)))
+                        b.Statements.InsertBefore(b.Statements.First(), s.Clone());
+                }
+                else if (DispatchLayout.CanFallThrough(b))
+                {
+                    pushedAll = false;
+                }
+            }
+            if (pushedAll && !ifs.FalseStatement.IsNull && ifs.TrueStatement is BlockStatement && ifs.FalseStatement is BlockStatement)
+                s.Remove();
+        }
     }
 
-    private static string? RewriteFields(BlockStatement body, StateMachineInfo info, ISet<string> parameters)
+    private static AstNode? RewriteFields(BlockStatement body, StateMachineInfo info, ISet<string> parameters)
     {
         foreach (var node in body.Descendants.Where(n => n is IdentifierExpression or MemberReferenceExpression { Target: ThisReferenceExpression }).ToList())
         {
@@ -273,13 +690,34 @@ public static class YieldRewriter
             else if (info.HoistedLocals.TryGetValue(name, out var local)) node.ReplaceWith(new IdentifierExpression(local.Name));
             else if (name.StartsWith("<>3__", StringComparison.Ordinal) && parameters.Contains(name[5..])) node.ReplaceWith(new IdentifierExpression(name[5..]));
             else if (node is MemberReferenceExpression && parameters.Contains(name)) node.ReplaceWith(new IdentifierExpression(name));
-            else if (StateMachineInfo.IsPlumbing(name)) return name;
+            else if (StateMachineInfo.IsPlumbing(name)) return node;
         }
         return null;
     }
 
     private static long? StateStore(Statement s) =>
         IsFieldStore(s, StateMachineInfo.StateField, out var v) && v is PrimitiveExpression { Value: int k } && k >= 0 ? k : null;
+
+    private static bool TryResolveStateStore(Statement s, out long state, out Statement? constAssign)
+    {
+        if (StateStore(s) is { } direct)
+        {
+            state = direct;
+            constAssign = null;
+            return true;
+        }
+        if (IsFieldStore(s, StateMachineInfo.StateField, out var rhs)
+            && rhs is IdentifierExpression stateVar
+            && FindPrecedingConstAssign(s, stateVar.Identifier, out constAssign, out var kv)
+            && kv >= 0)
+        {
+            state = kv;
+            return true;
+        }
+        state = 0;
+        constAssign = null;
+        return false;
+    }
 
     private static bool IsFieldStore(Statement s, string field, out Expression? value)
     {
@@ -298,7 +736,10 @@ public static class YieldRewriter
 
     /// <summary>All non-negative states the iterator suspends in.</summary>
     public static IReadOnlyCollection<long> ResumeStates(BlockStatement moveNext) =>
-        [.. moveNext.Descendants.OfType<ExpressionStatement>().Select(StateStore).OfType<long>().Distinct()];
+        [.. OwnNodes<ExpressionStatement>(moveNext)
+            .Select(s => TryResolveStateStore(s, out var state, out _) ? (long?)state : null)
+            .OfType<long>()
+            .Distinct()];
 
     // The delegate bodies are moved with MoveNext, but their labels and returns belong to the delegate.
     private static IEnumerable<T> OwnNodes<T>(BlockStatement body) where T : AstNode =>

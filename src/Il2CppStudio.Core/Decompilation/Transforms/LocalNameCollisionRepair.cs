@@ -83,29 +83,62 @@ public static class LocalNameCollisionRepair
                 OperatorDeclaration o => o.Parameters.ToList(),
                 _ => [],
             };
-            if (parameters.Count == 0) continue;
+            if (parameters.Count > 0)
+            {
+                var parameterTypes = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var p in parameters) parameterTypes[p.Name] = p.Type.ToString();
 
-            var parameterTypes = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var p in parameters) parameterTypes[p.Name] = p.Type.ToString();
+                foreach (var declaration in AstWalk.Collect<VariableDeclarationStatement>(body))
+                {
+                    if (!AstWalk.IsAttachedTo(declaration, body)) continue;
+                    if (declaration.Variables.Count != 1) continue;
+                    var variable = declaration.Variables.Single();
+                    if (!parameterTypes.TryGetValue(variable.Name, out var parameterType)) continue;
+                    if (declaration.Type.ToString() != parameterType) continue;
 
+                    if (variable.Initializer.IsNull || variable.Initializer is DefaultValueExpression)
+                    {
+                        declaration.Remove();
+                    }
+                    else
+                    {
+                        declaration.ReplaceWith(new ExpressionStatement(new AssignmentExpression(
+                            new IdentifierExpression(variable.Name), variable.Initializer.Detach())));
+                    }
+                    repaired++;
+                }
+            }
+
+            // Also collapse nested block declarations whose name already exists in a covering outer block (CS0136).
+            var outerDecls = new Dictionary<string, List<(BlockStatement Block, string Type)>>(StringComparer.Ordinal);
             foreach (var declaration in AstWalk.Collect<VariableDeclarationStatement>(body))
             {
                 if (!AstWalk.IsAttachedTo(declaration, body)) continue;
-                if (declaration.Variables.Count != 1) continue;
-                var variable = declaration.Variables.Single();
-                if (!parameterTypes.TryGetValue(variable.Name, out var parameterType)) continue;
-                if (declaration.Type.ToString() != parameterType) continue;
-
-                if (variable.Initializer.IsNull || variable.Initializer is DefaultValueExpression)
+                var block = EnclosingBlock(declaration, body);
+                var declType = declaration.Type.ToString();
+                if (declaration.Variables.Count == 1)
                 {
-                    declaration.Remove();
+                    var variable = declaration.Variables.Single();
+                    if (outerDecls.TryGetValue(variable.Name, out var prevs)
+                        && prevs.FirstOrDefault(p => p.Block != block && Covers(p.Block, block, body)) is { Block: not null } covering)
+                    {
+                        if (covering.Type == declType)
+                        {
+                            if (variable.Initializer.IsNull || variable.Initializer is DefaultValueExpression)
+                                declaration.Remove();
+                            else
+                                declaration.ReplaceWith(new ExpressionStatement(new AssignmentExpression(
+                                    new IdentifierExpression(variable.Name), variable.Initializer.Detach())));
+                            repaired++;
+                            continue;
+                        }
+                    }
                 }
-                else
+                foreach (var variable in declaration.Variables)
                 {
-                    declaration.ReplaceWith(new ExpressionStatement(new AssignmentExpression(
-                        new IdentifierExpression(variable.Name), variable.Initializer.Detach())));
+                    if (!outerDecls.TryGetValue(variable.Name, out var list)) outerDecls[variable.Name] = list = [];
+                    list.Add((block, declType));
                 }
-                repaired++;
             }
 
             repaired += RetargetDuplicateOutDeclarations(body, parameters);
@@ -182,10 +215,10 @@ public static class LocalNameCollisionRepair
     /// <summary>True when <paramref name="declaring"/> is <paramref name="use"/> or an ancestor of it.</summary>
     private static bool Covers(BlockStatement declaring, BlockStatement use, BlockStatement body)
     {
-        for (var block = use; block is not null; block = block.Parent as BlockStatement)
+        for (AstNode? node = use; node is not null; node = node.Parent)
         {
-            if (block == declaring) return true;
-            if (block == body) break;
+            if (node == declaring) return true;
+            if (node == body) break;
         }
         return false;
     }

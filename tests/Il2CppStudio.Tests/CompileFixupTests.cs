@@ -1,7 +1,11 @@
 using System.Text;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Metadata;
+using ICSharpCode.Decompiler.Semantics;
+using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation.Transforms;
+using Il2CppStudio.Core.Decompilation.Transforms.Casts;
 
 namespace Il2CppStudio.Tests;
 
@@ -91,6 +95,353 @@ public sealed class CompileFixupTests
         var output = Render(tree);
         Assert.Contains("TryParse(ref value)", output);
         Assert.DoesNotContain("= 0f;\n\t\tfloat", output);
+    }
+
+    [Fact]
+    public void DisambiguateMathRound_CastsIntegerArgsForCeilingAndFloor()
+    {
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("int"), "n", new PrimitiveExpression(5)),
+            new ExpressionStatement(new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Math"), "Ceiling"), new IdentifierExpression("n"))),
+            new ExpressionStatement(new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Math"), "Floor"), new IdentifierExpression("n"))));
+
+        CompileFixups.Apply(tree);
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Math.Ceiling((double)n)", output);
+        Assert.Contains("Math.Floor((double)n)", output);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_RemovesZeroByteCopyBlockUnaligned_And_FoldsINumberBase()
+    {
+        var tree = Tree(
+            new VariableDeclarationStatement(new ComposedType { BaseType = new PrimitiveType("int"), ArraySpecifiers = { new ArraySpecifier() } }, "arr",
+                new ArrayCreateExpression { Type = new PrimitiveType("int"), Arguments = { new PrimitiveExpression(4) } }),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "byteCount",
+                new BinaryOperatorExpression(new PrimitiveExpression(0), BinaryOperatorType.Multiply, new MemberReferenceExpression(new IdentifierExpression("arr"), "Length"))),
+            new VariableDeclarationStatement(new PrimitiveType("byte"), "s1", new PrimitiveExpression((byte)0)),
+            new VariableDeclarationStatement(new PrimitiveType("byte"), "s2", new PrimitiveExpression((byte)0)),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("Unsafe"), "CopyBlockUnaligned"),
+                new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("s1")),
+                new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("s2")),
+                new CastExpression(new PrimitiveType("uint"), new IdentifierExpression("byteCount")))),
+            new VariableDeclarationStatement(new PrimitiveType("long"), "z1",
+                new InvocationExpression(new MemberReferenceExpression(
+                    new ParenthesizedExpression(new CastExpression(new SimpleType("global::System.Numerics.INumberBase<long>"), new TypeReferenceExpression(new PrimitiveType("long")))),
+                    "get_Zero"))),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "o1",
+                new MemberReferenceExpression(
+                    new ParenthesizedExpression(new CastExpression(
+                        new MemberType(new SimpleType("System.Numerics"), "INumberBase") { TypeArguments = { new PrimitiveType("int") } },
+                        new TypeReferenceExpression(new PrimitiveType("int")))),
+                    "One")));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("CopyBlockUnaligned", output);
+        Assert.Contains("long z1 = 0L;", output);
+        Assert.Contains("int o1 = 1;", output);
+    }
+
+    [Fact]
+    public void Apply_FixesOverflowEnumCast_UnityEventDelegateMismatch_And_Canon()
+    {
+        var tree = Tree(
+            new VariableDeclarationStatement(
+                new MemberType(new SimpleType("System"), "__Canon"),
+                "c",
+                new PrimitiveExpression(null)),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("k"),
+                new CastExpression(new SimpleType("KeyCode"), new PrimitiveExpression(1387274436608L)))),
+            new VariableDeclarationStatement(
+                new SimpleType("UnityAction") { TypeArguments = { new PrimitiveType("char"), new PrimitiveType("int") } },
+                "cb",
+                new NullReferenceExpression()),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(
+                    new ParenthesizedExpression(new CastExpression(
+                        new SimpleType("UnityEvent") { TypeArguments = { new PrimitiveType("object") } },
+                        new NullReferenceExpression())),
+                    "RemoveListener"),
+                new IdentifierExpression("cb"))));
+
+        CompileFixups.Apply(tree);
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("__Canon", output);
+        Assert.Contains("unchecked((KeyCode)1387274436608L)", output);
+        Assert.Contains("UnityEvent<char, int>", output);
+    }
+
+    [Fact]
+    public void Apply_RetargetsManagedPointerCasts_And_StringIntRoundTrip()
+    {
+        var tree = Tree(
+            new ExpressionStatement(new InvocationExpression(
+                new PointerReferenceExpression
+                {
+                    Target = new ParenthesizedExpression(new CastExpression(
+                        new ComposedType { BaseType = new SimpleType("MeshInfo"), PointerRank = 1 },
+                        new ParenthesizedExpression(new UnaryOperatorExpression(UnaryOperatorType.AddressOf, new MemberReferenceExpression(new IdentifierExpression("info"), "meshInfo"))))),
+                    MemberName = "SortGeometry",
+                })),
+            new VariableDeclarationStatement(new PrimitiveType("string"), "s",
+                new CastExpression(new PrimitiveType("string"),
+                    new CastExpression(new PrimitiveType("int"), new PrimitiveExpression("ok")))),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("deg"),
+                new MemberReferenceExpression(
+                    new ParenthesizedExpression(new UnaryOperatorExpression(
+                        UnaryOperatorType.Dereference,
+                        new CastExpression(new ComposedType { BaseType = new SimpleType("Quaternion"), PointerRank = 1 }, new ThisReferenceExpression()))),
+                    "eulerAngles"))));
+
+        CompileFixups.Apply(tree);
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("NativeIntrinsics.AsRef<MeshInfo>(info.meshInfo).SortGeometry()", output);
+        Assert.Contains("string s = \"ok\";", output);
+        Assert.Contains("NativeIntrinsics.Reinterpret<Quaternion>(this)", output);
+        Assert.Contains(".eulerAngles", output);
+        Assert.DoesNotContain("Quaternion*", output);
+    }
+
+    [Fact]
+    public void DropParameterShadowingDeclarations_CollapsesNestedAncestorBlockShadowing()
+    {
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("string"), "text2", new NullReferenceExpression()),
+            new SwitchStatement
+            {
+                Expression = new IdentifierExpression("state"),
+                SwitchSections =
+                {
+                    new SwitchSection
+                    {
+                        CaseLabels = { new CaseLabel(new PrimitiveExpression(1)) },
+                        Statements =
+                        {
+                            new IfElseStatement(
+                                new IdentifierExpression("flag"),
+                                new BlockStatement
+                                {
+                                    new VariableDeclarationStatement(new PrimitiveType("string"), "text2", new IdentifierExpression("text")),
+                                }),
+                            new BreakStatement(),
+                        },
+                    },
+                },
+            });
+
+        var repaired = LocalNameCollisionRepair.DropParameterShadowingDeclarations(tree);
+
+        Assert.Equal(1, repaired);
+        var output = Render(tree);
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(output, @"string text2\b"));
+        Assert.Contains("text2 = text;", output);
+    }
+
+    [Fact]
+    public void BoolNormalizer_ReducesBitwiseNotLowBitCondition()
+    {
+        var cond = new BinaryOperatorExpression(
+            new BinaryOperatorExpression(
+                new UnaryOperatorExpression(UnaryOperatorType.BitNot,
+                    new ConditionalExpression(
+                        new IdentifierExpression("flag"),
+                        new PrimitiveExpression(1u),
+                        new PrimitiveExpression(0u))),
+                BinaryOperatorType.BitwiseAnd,
+                new PrimitiveExpression(1)),
+            BinaryOperatorType.InEquality,
+            new PrimitiveExpression(0));
+        var tree = Tree(new IfElseStatement(cond, new BlockStatement { new ReturnStatement() }));
+
+        BoolNormalizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("!flag", output);
+        Assert.DoesNotContain("~", output);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_StripsDeadPreOverwriteStructFieldStores_And_KeepsDependentOverwrite()
+    {
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Handler"), "handler", new DefaultValueExpression(new SimpleType("Handler"))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("handler"), "_provider"),
+                new NullReferenceExpression())),
+            new UnsafeStatement
+            {
+                Body = new BlockStatement
+                {
+                    new ExpressionStatement(new AssignmentExpression(
+                        new MemberReferenceExpression(
+                            new MemberReferenceExpression(new IdentifierExpression("handler"), "_chars"),
+                            "_reference"),
+                        new IdentifierExpression("slot"))),
+                },
+            },
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("handler"), "_pos"),
+                new PrimitiveExpression(0))),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("handler"),
+                new ObjectCreateExpression(new SimpleType("Handler"), new PrimitiveExpression(53), new PrimitiveExpression(3)))),
+            new VariableDeclarationStatement(new SimpleType("Handler"), "kept", new DefaultValueExpression(new SimpleType("Handler"))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("kept"), "_pos"),
+                new PrimitiveExpression(7))),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("kept"),
+                new ObjectCreateExpression(new SimpleType("Handler"), new MemberReferenceExpression(new IdentifierExpression("kept"), "_pos")))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("_provider", output);
+        Assert.DoesNotContain("_reference", output);
+        Assert.DoesNotContain("handler._pos", output);
+        Assert.Contains("handler = new Handler(53, 3);", output);
+        Assert.Contains("kept._pos = 7;", output);
+    }
+
+    [Fact]
+    public void RetargetInvalidValueCasts_DisjointCastOnGenericAddComponent()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("floatingText"),
+                new CastExpression(
+                    new MemberType(new MemberType(new SimpleType("System"), "Text"), "StringBuilder"),
+                    new InvocationExpression(
+                        new MemberReferenceExpression(
+                            new IdentifierExpression("go"),
+                            "AddComponent",
+                            new MemberType(new SimpleType("System"), "Exception")))))));
+
+        CastFixups.RetargetInvalidValueCasts(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("NativeIntrinsics.Reinterpret<System.Text.StringBuilder>(go.AddComponent<System.Exception>())", output);
+    }
+
+    [Fact]
+    public void RetargetDisjointFieldReceivers_RewritesArrayAndAssignmentReceiverToDeclaringType()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+
+        var listDef = compilation.FindType(typeof(List<>)).GetDefinition()!;
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var listInt = new ParameterizedType(listDef, [intType]);
+        var versionField = listInt.GetFields(f => !f.IsStatic && !f.DeclaringType.IsKnownType(KnownTypeCode.Object)).First();
+        var exArray = new ArrayType(compilation, compilation.FindType(KnownTypeCode.Object).GetDefinition()!
+            .Equals(compilation.FindType(typeof(Exception))) ? intType : compilation.FindType(typeof(Exception)));
+
+        var readTarget = new IdentifierExpression("arr");
+        readTarget.AddAnnotation(new ResolveResult(exArray));
+        var readMember = new MemberReferenceExpression(readTarget, versionField.Name);
+        readMember.AddAnnotation(new MemberResolveResult(null, versionField));
+
+        var writeTarget = new IdentifierExpression("arr");
+        writeTarget.AddAnnotation(new ResolveResult(exArray));
+        var writeMember = new MemberReferenceExpression(writeTarget, versionField.Name);
+        writeMember.AddAnnotation(new MemberResolveResult(null, versionField));
+
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("int"), "v", readMember),
+            new ExpressionStatement(new AssignmentExpression(writeMember, new PrimitiveExpression(1))));
+
+        CompileFixups.RetargetDisjointFieldReceivers(tree);
+
+        var output = Render(tree);
+        Assert.Contains($"NativeIntrinsics.Reinterpret<System.Collections.Generic.List<int>>(arr).{versionField.Name}", output);
+        Assert.Contains($"NativeIntrinsics.AsRef<System.Collections.Generic.List<int>>(arr).{versionField.Name} = 1;", output);
+    }
+
+    [Fact]
+    public void RetargetDisjointFieldReceivers_MaterializesObjectTypeArgsForUnparameterizedGeneric()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+
+        var listDef = compilation.FindType(typeof(List<>)).GetDefinition()!;
+        var unboundField = listDef.GetFields(f => !f.IsStatic && f.DeclaringTypeDefinition == listDef).First();
+        var exArray = new ArrayType(compilation, compilation.FindType(typeof(Exception)));
+
+        var target = new IdentifierExpression("arr");
+        target.AddAnnotation(new ResolveResult(exArray));
+        var member = new MemberReferenceExpression(target, unboundField.Name);
+        member.AddAnnotation(new MemberResolveResult(null, unboundField));
+
+        var tree = Tree(new VariableDeclarationStatement(new PrimitiveType("int"), "v", member));
+
+        CompileFixups.RetargetDisjointFieldReceivers(tree);
+
+        var output = Render(tree);
+        Assert.Contains($"NativeIntrinsics.Reinterpret<System.Collections.Generic.List<object>>(arr).{unboundField.Name}", output);
+        Assert.DoesNotContain("<>", output);
+    }
+
+    [Fact]
+    public void RetargetInvalidValueCasts_OverridesStaleObjectAnnotation_And_StructPrimitiveCasts()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+
+        var addComp = new InvocationExpression(
+            new MemberReferenceExpression(
+                new IdentifierExpression("go"),
+                "AddComponent",
+                new MemberType(new SimpleType("System"), "Exception")));
+        var genericMethod = compilation.FindType(typeof(Interlocked))
+            .GetMethods(m => m.Name == "Exchange" && m.TypeParameters.Count == 1)
+            .First()
+            .Specialize(new TypeParameterSubstitution(null, [compilation.FindType(KnownTypeCode.Object)]));
+        addComp.AddAnnotation(new InvocationResolveResult(null, genericMethod));
+
+        var guidTypeAst = new MemberType(new SimpleType("System"), "Guid");
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("floatingText"),
+                new CastExpression(
+                    new MemberType(new MemberType(new SimpleType("System"), "Text"), "StringBuilder"),
+                    addComp))),
+            new VariableDeclarationStatement(
+                new PrimitiveType("double"),
+                "d",
+                new CastExpression(new PrimitiveType("double"), new DefaultValueExpression(guidTypeAst.Clone()))),
+            new VariableDeclarationStatement(
+                guidTypeAst.Clone(),
+                "g",
+                new CastExpression(guidTypeAst, new PrimitiveExpression(0.0))));
+
+        CastFixups.RetargetInvalidValueCasts(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("NativeIntrinsics.Reinterpret<System.Text.StringBuilder>(go.AddComponent<System.Exception>())", output);
+        Assert.Contains("NativeIntrinsics.Reinterpret<double>(default(System.Guid))", output);
+        Assert.Contains("System.Guid g = default(System.Guid);", output);
     }
 
     private static InvocationExpression Invoke(string name, params Expression[] arguments)

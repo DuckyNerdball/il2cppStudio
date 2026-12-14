@@ -55,10 +55,10 @@ public static class BoolNormalizer
                 return new BinaryOperatorExpression(c.Condition.Clone(), BinaryOperatorType.ConditionalAnd, t);
             case BinaryOperatorExpression { Operator: BinaryOperatorType.ExclusiveOr } x when IsOne(x.Right) && TryBool(x.Left) is { } l: return Not(l);
             case BinaryOperatorExpression { Operator: BinaryOperatorType.BitwiseAnd } maskAnd
-                when TryBool(maskAnd.Left) is { } bLeft && IsMaskWithLowBitSet(maskAnd.Right):
+                when IsMaskWithLowBitSet(maskAnd.Right) && TryBoolLowBit(maskAnd.Left) is { } bLeft:
                 return bLeft;
             case BinaryOperatorExpression { Operator: BinaryOperatorType.BitwiseAnd } maskAnd
-                when TryBool(maskAnd.Right) is { } bRight && IsMaskWithLowBitSet(maskAnd.Left):
+                when IsMaskWithLowBitSet(maskAnd.Left) && TryBoolLowBit(maskAnd.Right) is { } bRight:
                 return bRight;
             case BinaryOperatorExpression { Operator: BinaryOperatorType.BitwiseAnd or BinaryOperatorType.BitwiseOr } a
                 when TryBool(a.Left) is { } l && TryBool(a.Right) is { } r:
@@ -69,6 +69,25 @@ public static class BoolNormalizer
                 return new BinaryOperatorExpression(l, op, r);
             default: return null;
         }
+    }
+
+    private static Expression? TryBoolLowBit(Expression e)
+    {
+        if (TryBool(e) is { } direct) return direct;
+        return e switch
+        {
+            ParenthesizedExpression p => TryBoolLowBit(p.Expression),
+            CastExpression { Type: PrimitiveType { Keyword: "uint" or "int" or "byte" } } cast => TryBoolLowBit(cast.Expression),
+            UnaryOperatorExpression { Operator: UnaryOperatorType.BitNot } not when TryBoolLowBit(not.Expression) is { } inner => Not(inner),
+            BinaryOperatorExpression { Operator: BinaryOperatorType.BitwiseAnd or BinaryOperatorType.BitwiseOr } a
+                when TryBoolLowBit(a.Left) is { } l && TryBoolLowBit(a.Right) is { } r =>
+                new BinaryOperatorExpression(l,
+                    a.Operator == BinaryOperatorType.BitwiseAnd
+                        ? (EmptyIfRemover.IsPure(a.Right) ? BinaryOperatorType.ConditionalAnd : BinaryOperatorType.BitwiseAnd)
+                        : (EmptyIfRemover.IsPure(a.Right) ? BinaryOperatorType.ConditionalOr : BinaryOperatorType.BitwiseOr),
+                    r),
+            _ => null,
+        };
     }
 
     public static Expression Not(Expression e) => e switch

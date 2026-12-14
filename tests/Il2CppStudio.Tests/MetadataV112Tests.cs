@@ -152,4 +152,48 @@ public sealed class MetadataV112Tests
         Assert.True(ws.Registration!.IsComplete);
         Assert.Contains(ws.Model.Assemblies, a => a.Name == "Assembly-CSharp-firstpass");
     }
+
+    [Fact]
+    public void Unity6000_7_Win64_CrtMathAndCoroutines_MatchGroundTruth()
+    {
+        var path = RequireTarget("6000700f1\\windows\\64");
+        var sink = Sink();
+        using var ws = Il2CppWorkspace.Load(path, sink, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+
+        var spinCs = ws.Render(Assert.Single(ws.FindTypes("ObjectSpin")), null, CodeView.CSharp);
+        Assert.Contains("Math.Cos", spinCs, StringComparison.Ordinal);
+        Assert.Contains("Math.Sin", spinCs, StringComparison.Ordinal);
+        Assert.Contains("Math.Round", spinCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("CallNative", spinCs, StringComparison.Ordinal);
+
+        var ctrlCs = ws.Render(Assert.Single(ws.FindTypes("ControlsMenu")), null, CodeView.CSharp);
+        Assert.Contains("IEnumerator RebindCoroutine(", ctrlCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("_RebindCoroutine_d__", ctrlCs, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Unity6000_7_WinArm64_And_AndroidArm64_RecoverVectorAndRoundingHelpers()
+    {
+        var winArmPath = RequireTarget("6000700f1\\windows\\arm");
+        var sink1 = Sink();
+        using (var wsArm = Il2CppWorkspace.Load(winArmPath, sink1, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true }))
+        {
+            WorkspaceSetup.Attach(wsArm);
+            var aiCs = wsArm.Render(Assert.Single(wsArm.FindTypes("AILocationSelectorScript")), null, CodeView.CSharp);
+            Assert.Contains("Mathf.RoundToInt(Random.Range(", aiCs, StringComparison.Ordinal);
+        }
+
+        var apkPath = RequireTarget("6000700f1\\android\\arm64Release.apk");
+        var sink2 = Sink();
+        using var wsApk = Il2CppWorkspace.Load(apkPath, sink2, new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(wsApk);
+
+        var pickupCs = wsApk.Render(Assert.Single(wsApk.FindTypes("PickupScript")), null, CodeView.CSharp);
+        Assert.Contains("Vector3.Distance(", pickupCs, StringComparison.Ordinal);
+
+        var gcCs = wsApk.Render(Assert.Single(wsApk.FindTypes("GameControllerScript")), null, CodeView.CSharp);
+        Assert.Contains("IEnumerator BootAnimation(", gcCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("_BootAnimation_d__", gcCs, StringComparison.Ordinal);
+    }
 }

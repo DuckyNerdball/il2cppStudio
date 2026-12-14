@@ -25,7 +25,8 @@ public sealed partial class Il2CppWorkspace
                 if (_runtimeHelpers is not null) return _runtimeHelpers;
                 var exports = Binary.GetSymbols().Select(e => (e.Name, Binary.ImageBase + e.Rva));
                 var map = RuntimeHelperMap.Build(Symbolizer, Disassembler, exports, Sink, Abi);
-                CrtMathDiscovery.Discover(Symbolizer, Disassembler, map);
+                var iatNames = Binary is Binary.PeBinaryImage pe ? pe.GetImportSlotNames() : null;
+                CrtMathDiscovery.Discover(Symbolizer, Disassembler, map, iatNames);
 
                 // Out-of-line copies of managed methods (_inline functions) become aliases of the original method.
                 var unknownTargets = map.Stats.Keys.Where(va => map.KindOf(va) == RuntimeHelperKind.Unknown && !map.ExportNames.ContainsKey(va));

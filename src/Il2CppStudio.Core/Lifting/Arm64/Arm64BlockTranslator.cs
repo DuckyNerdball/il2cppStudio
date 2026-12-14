@@ -12,7 +12,7 @@ using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Core.Lifting.Arm64;
 
-internal enum Arm64HelperKind { Unknown, NoReturn, WriteBarrier, ClassInit, ObjectNew, ArrayCheck, Unbox }
+internal enum Arm64HelperKind { Unknown, NoReturn, WriteBarrier, ClassInit, ObjectNew, ArrayCheck, Unbox, MathfRoundToInt, Vector3Distance }
 
 internal sealed class Arm64BlockTranslator
 {
@@ -1741,6 +1741,52 @@ internal sealed class Arm64BlockTranslator
                 _regs[0] = a0k;
             return;
         }
+        if (detectedKind == Arm64HelperKind.MathfRoundToInt)
+        {
+            var mIdx = FindStaticMethodIndex(_sym.Model, "UnityEngine.Mathf", "RoundToInt", 1);
+            if (mIdx >= 0 && EmitManagedCall(ctx, mIdx, -1, null))
+            {
+                Elided++;
+                return;
+            }
+            Elided++;
+            var rounded = new ConvExpr(
+                new MathCallExpr("Round", _f.Double, new ConvExpr(GetRegRaw(32), _f.Double)),
+                _f.Int32);
+            var loc = NewLocal(_f.Int32);
+            rounded.Emit(ctx);
+            ctx.IL.Add(CilOpCodes.Stloc, loc);
+            ClobberVolatiles();
+            _regs[0] = new LocalExpr(loc);
+            return;
+        }
+        if (detectedKind == Arm64HelperKind.Vector3Distance)
+        {
+            var mIdx = FindStaticMethodIndex(_sym.Model, "UnityEngine.Vector3", "Distance", 2);
+            if (mIdx >= 0 && EmitManagedCall(ctx, mIdx, -1, null))
+            {
+                Elided++;
+                return;
+            }
+            Elided++;
+            var dx = new BinaryExpr(CilOpCodes.Sub, GetRegRaw(32), GetRegRaw(35), ValueKind.R4);
+            var dy = new BinaryExpr(CilOpCodes.Sub, GetRegRaw(33), GetRegRaw(36), ValueKind.R4);
+            var dz = new BinaryExpr(CilOpCodes.Sub, GetRegRaw(34), GetRegRaw(37), ValueKind.R4);
+            var d2 = new BinaryExpr(CilOpCodes.Add,
+                new BinaryExpr(CilOpCodes.Add,
+                    new BinaryExpr(CilOpCodes.Mul, dx, dx, ValueKind.R4),
+                    new BinaryExpr(CilOpCodes.Mul, dy, dy, ValueKind.R4),
+                    ValueKind.R4),
+                new BinaryExpr(CilOpCodes.Mul, dz, dz, ValueKind.R4),
+                ValueKind.R4);
+            var dist = new ConvExpr(new MathCallExpr("Sqrt", _f.Double, new ConvExpr(d2, _f.Double)), _f.Single);
+            var loc = NewLocal(_f.Single);
+            dist.Emit(ctx);
+            ctx.IL.Add(CilOpCodes.Stloc, loc);
+            ClobberVolatiles();
+            _regs[32] = new LocalExpr(loc);
+            return;
+        }
         if (GetRegRaw(1) is MarkerExpr { Marker: MarkerKind.ElementClass })
         {
             Elided++;
@@ -2003,7 +2049,7 @@ internal sealed class Arm64BlockTranslator
         }
         if (depth > 0) return Arm64HelperKind.Unknown;
 
-        var body = reader.Slice(impl, 112);
+        var body = reader.Slice(impl, 224);
         if (body.Length < 8) return Arm64HelperKind.Unknown;
 
         var hasAtomicLoad = false;
@@ -2020,12 +2066,76 @@ internal sealed class Arm64BlockTranslator
         var cbzCount = 0;
         var hasRetInBody = false;
 
+        var preRetInsns = 0;
+        var fsubSingle = 0;
+        var fmulSingle = 0;
+        var faddSingle = 0;
+        var fmaddSingle = 0;
+        var hasFsqrtSingle = false;
+        var hasFcvtStoD = false;
+        var hasFcmp = false;
+        var fcvtzsCount = 0;
+        var hasTst1 = false;
+        var hasFcsel = false;
+        var hasFrintm = false;
+        var stoppedByPrologue = false;
+
         for (var off = 0; off + 4 <= body.Length; off += 4)
         {
             var raw = BinaryPrimitives.ReadUInt32LittleEndian(body.Slice(off, 4));
             if (raw == 0) break;
             var ins = Arm64Instruction.Decode(raw);
             if (ins.Id == Arm64InstructionId.Invalid) break;
+            if (hasRetInBody && !stoppedByPrologue && IsFunctionPrologueAfterCall(ins))
+                stoppedByPrologue = true;
+            if (!stoppedByPrologue)
+            {
+                if (!hasRetInBody)
+                    preRetInsns++;
+                switch (ins.Mnemonic)
+                {
+                    case Arm64Mnemonic.FRINTM:
+                        hasFrintm = true; break;
+                }
+            }
+            if (!hasRetInBody)
+            {
+                switch (ins.Mnemonic)
+                {
+                    case Arm64Mnemonic.FSUB when ins.OperandCount >= 1 && ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                        && ((Arm64RegisterOperand)ins.GetOperand(0)).Value.VKind == Arm64RegisterVKind.S:
+                        fsubSingle++; break;
+                    case Arm64Mnemonic.FMUL when ins.OperandCount >= 1 && ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                        && ((Arm64RegisterOperand)ins.GetOperand(0)).Value.VKind == Arm64RegisterVKind.S:
+                        fmulSingle++; break;
+                    case Arm64Mnemonic.FADD when ins.OperandCount >= 1 && ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                        && ((Arm64RegisterOperand)ins.GetOperand(0)).Value.VKind == Arm64RegisterVKind.S:
+                        faddSingle++; break;
+                    case Arm64Mnemonic.FMADD when ins.OperandCount >= 1 && ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                        && ((Arm64RegisterOperand)ins.GetOperand(0)).Value.VKind == Arm64RegisterVKind.S:
+                        fmaddSingle++; break;
+                    case Arm64Mnemonic.FSQRT when ins.OperandCount >= 1 && ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                        && ((Arm64RegisterOperand)ins.GetOperand(0)).Value.VKind == Arm64RegisterVKind.S:
+                        hasFsqrtSingle = true; break;
+                    case Arm64Mnemonic.FCVT when ins.OperandCount >= 2
+                        && ins.GetOperand(0).Kind == Arm64OperandKind.Register && ((Arm64RegisterOperand)ins.GetOperand(0)).Value.VKind == Arm64RegisterVKind.D
+                        && ins.GetOperand(1).Kind == Arm64OperandKind.Register && ((Arm64RegisterOperand)ins.GetOperand(1)).Value.VKind == Arm64RegisterVKind.S:
+                        hasFcvtStoD = true; break;
+                    case Arm64Mnemonic.FCMP or Arm64Mnemonic.FCMPE:
+                        hasFcmp = true; break;
+                    case Arm64Mnemonic.FCVTZS:
+                        fcvtzsCount++; break;
+                    case Arm64Mnemonic.TST when ins.OperandCount >= 2
+                        && ins.GetOperand(1).Kind == Arm64OperandKind.Immediate && ((Arm64ImmediateOperand)ins.GetOperand(1)).Value == 1:
+                        hasTst1 = true; break;
+                    case Arm64Mnemonic.ANDS when ins.OperandCount >= 3
+                        && ins.GetOperand(0).Kind == Arm64OperandKind.Register && ((Arm64RegisterOperand)ins.GetOperand(0)).IsZeroRegister
+                        && ins.GetOperand(2).Kind == Arm64OperandKind.Immediate && ((Arm64ImmediateOperand)ins.GetOperand(2)).Value == 1:
+                        hasTst1 = true; break;
+                    case Arm64Mnemonic.FCSEL:
+                        hasFcsel = true; break;
+                }
+            }
             switch (ins.Mnemonic)
             {
                 case Arm64Mnemonic.LDXR or Arm64Mnemonic.LDAXR: hasAtomicLoad = true; break;
@@ -2093,7 +2203,25 @@ internal sealed class Arm64BlockTranslator
             return Arm64HelperKind.ClassInit;
         if (storesKlassPtr && hasCall && !checksCctorFlag)
             return Arm64HelperKind.ObjectNew;
+        if (hasRetInBody && !storesKlassPtr && !checksCctorFlag && !hasAtomicLoad && !hasMetadataTagDecode
+            && preRetInsns <= 48 && fsubSingle == 3 && fmulSingle + fmaddSingle == 3 && faddSingle + fmaddSingle == 2 && hasFsqrtSingle)
+            return Arm64HelperKind.Vector3Distance;
+        if (hasRetInBody && hasCall && hasFcvtStoD && hasFcmp && fcvtzsCount >= 2 && hasTst1 && hasFcsel && hasFrintm
+            && !storesKlassPtr && !checksCctorFlag)
+            return Arm64HelperKind.MathfRoundToInt;
         return Arm64HelperKind.Unknown;
+    }
+
+    private static int FindStaticMethodIndex(MetadataModel md, string typeFullName, string methodName, int paramCount)
+    {
+        foreach (var t in md.Types)
+        {
+            if (t.FullName != typeFullName) continue;
+            foreach (var m in t.Methods)
+                if (m.Name == methodName && m.ParameterTypeIndices.Count == paramCount)
+                    return m.Index;
+        }
+        return -1;
     }
 
     private static ulong FollowBThunks(Binary.VirtualReader reader, ulong va)

@@ -901,7 +901,7 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         private readonly Dictionary<long, NewObjExpr> _pendingNewObjAtSlot = [];
         private readonly Dictionary<long, ConstExpr> _constSlotValues = [];
         private readonly Dictionary<long, Expr> _blockLocalSlotValues = [];
-        private readonly Dictionary<(string Reg, ValueKind Kind), CilLocalVariable> _spill = [];
+        private readonly Dictionary<(string Reg, ValueKind Kind, string TypeName), CilLocalVariable> _spill = [];
         private readonly Dictionary<Block, Dictionary<string, Expr>> _exit = [];
         private readonly Dictionary<Block, (EmitContext Ctx, CilInstruction? Anchor)> _exitAnchors = [];
         private readonly Dictionary<Block, Dictionary<string, CilLocalVariable>> _entryLocals = [];
@@ -989,16 +989,35 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 var wasTentative = _promotedZeroOnly.GetValueOrDefault(key);
                 var hintKind = Expr.KindOf(hintType);
                 var curKind = Expr.KindOf(loc.VariableType);
-                // Refine tentative Int32 local (from prologue zero init) to concrete float/double/long/ref/typed local
-                var shouldUpgrade = wasTentative
-                    || (curKind == ValueKind.I4 && hintKind is ValueKind.Ref or ValueKind.R4 or ValueKind.R8 or ValueKind.I8)
+                // Refine tentative zero-only local to concrete type, or safe same-family upgrades.
+                // Never upgrade a concrete non-tentative I4 local to Ref (e.g. stack-slot reuse between int counter and a class).
+                var hasNonZeroI4Use = !wasTentative && curKind == ValueKind.I4
+                    || (curKind == ValueKind.I4 && _body.Instructions.Any(ins => Equals(ins.Operand, loc) && ins.OpCode != CilOpCodes.Stloc));
+                var shouldUpgrade = (wasTentative && !(hasNonZeroI4Use && hintKind == ValueKind.Ref))
+                    || (!hasNonZeroI4Use && curKind == ValueKind.I4 && hintKind is ValueKind.R4 or ValueKind.R8 or ValueKind.I8)
+                    || (curKind == ValueKind.R4 && hintKind == ValueKind.Struct)
                     || (loc.VariableType.FullName == "System.Object" && hintKind == ValueKind.Ref && hintType.FullName != "System.Object")
                     || (loc.VariableType.FullName == "System.Int32" && hintType.FullName == "System.Boolean");
                 if (shouldUpgrade && !(curKind == ValueKind.Ref && hintKind == ValueKind.I4))
                 {
+                    var wasR4ToStruct = curKind == ValueKind.R4 && hintKind == ValueKind.Struct;
                     loc.VariableType = hintType;
                     _promotedZeroOnly[key] = false;
                     RewriteZeroPushesForLocal(loc, hintType);
+                    if (wasR4ToStruct && _mem.TypeDefOf(hintType) is >= 0 and var sTd
+                        && _mem.StructField(new LocalExpr(loc), sTd, 0) is FieldExpr fe0)
+                    {
+                        for (var i = 0; i < _body.Instructions.Count; i++)
+                        {
+                            var ins = _body.Instructions[i];
+                            if (ins.OpCode == CilOpCodes.Ldloc && ReferenceEquals(ins.Operand, loc))
+                            {
+                                ins.OpCode = CilOpCodes.Ldloca;
+                                _body.Instructions.Insert(i + 1, new CilInstruction(CilOpCodes.Ldfld, fe0.Field));
+                                i++;
+                            }
+                        }
+                    }
                 }
             }
             return loc;
@@ -1197,9 +1216,16 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                     (_entryLocals[b] = _entryLocals.TryGetValue(b, out var m0) ? m0 : [])[r] = sameLocal;
                     continue;
                 }
-                var phiType = JoinPhiHelpers.ChooseSlotPhiType(vals, _f, _mem)
-                    ?? first.Type
-                    ?? (first.Kind == ValueKind.R8 ? _f.Double : first.Kind == ValueKind.R4 ? _f.Single : first.Kind == ValueKind.I8 ? _f.Int64 : first.Kind == ValueKind.Ref ? _f.Object : _f.Int32);
+                var phiType = JoinPhiHelpers.ChooseSlotPhiType(vals, _f, _mem);
+                if (phiType is null)
+                {
+                    if (vals.Any(v => v.Kind == ValueKind.I4) && vals.All(v => v.Kind is ValueKind.I4 or ValueKind.Ref))
+                        phiType = _f.Int32;
+                    else if (vals.All(v => v.Kind == ValueKind.Ref))
+                        phiType = _f.Object;
+                    else
+                        phiType = first.Kind == ValueKind.R8 ? _f.Double : first.Kind == ValueKind.R4 ? _f.Single : first.Kind == ValueKind.I8 ? _f.Int64 : first.Kind == ValueKind.Ref ? _f.Object : _f.Int32;
+                }
                 var phiLocal = NewLocal(phiType);
                 (_entryLocals[b] = _entryLocals.TryGetValue(b, out var m) ? m : [])[r] = phiLocal;
                 foreach (var p in donePreds)
@@ -2049,7 +2075,7 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 return isF ? new FloatExpr(BitConverter.Int32BitsToSingle((int)val), true) : new ConstExpr(unchecked((int)val), ValueKind.I4);
             }
             if (baseReg == "sp")
-                return ReadFrameOrSlot(disp - _spDelta, isD ? ValueKind.R8 : isF ? ValueKind.R4 : ValueKind.I4);
+                return ProjectScalarFromStruct(ReadFrameOrSlot(disp - _spDelta, isD ? ValueKind.R8 : isF ? ValueKind.R4 : ValueKind.I4), size, isF, isD);
 
             var baseExpr = ReadReg(baseReg);
             if (baseExpr is ConstExpr cb)
@@ -2086,10 +2112,22 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             if (baseExpr is Array2DElementPtrExpr ptr2d && idxReg is null && disp == 0)
                 return new Array2DGetExpr(ptr2d.Array, ptr2d.Idx0, ptr2d.Idx1, ptr2d.ElemType);
             if (baseExpr is StackAddrPlaceholder sp && idxReg is null)
-                return ReadFrameOrSlot(sp.Key + disp, isD ? ValueKind.R8 : isF ? ValueKind.R4 : ValueKind.I4);
+                return ProjectScalarFromStruct(ReadFrameOrSlot(sp.Key + disp, isD ? ValueKind.R8 : isF ? ValueKind.R4 : ValueKind.I4), size, isF, isD);
             var idx = idxReg is null ? null : ReadReg(idxReg);
             return _mem.Load(baseExpr, idx, 1, disp, size)
                    ?? new NativeExpr($"*({baseExpr.Describe()}+0x{disp:X})", isD ? ValueKind.R8 : isF ? ValueKind.R4 : ValueKind.I4);
+        }
+
+        private Expr ProjectScalarFromStruct(Expr val, int size, bool isF, bool isD)
+        {
+            if (val.Kind == ValueKind.Struct && val.Type is not null
+                && (size <= 4 || (size == 8 && (isD || isF)))
+                && _mem.TypeDefOf(val.Type) is >= 0 and var td
+                && _mem.StructField(val, td, 0) is { } fieldExpr)
+            {
+                return fieldExpr;
+            }
+            return val;
         }
 
         private void WriteFrameOrSlot(EmitContext ctx, long key, Expr value, int size)
@@ -2119,6 +2157,8 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 else if (hintType is null && value.Kind == ValueKind.R4) hintType = _f.Single;
                 else if (hintType is null && value.Kind == ValueKind.R8) hintType = _f.Double;
                 else if (hintType is null && value.Kind == ValueKind.I8) hintType = _f.Int64;
+                else if (hintType is null && value is not ConstExpr { Value: 0 })
+                    hintType = value.Kind == ValueKind.Ref ? _f.Object : _f.Int32;
                 var loc = GetOrCreatePromotedLocal(key, hintType, value.Kind);
                 if (value is ConstExpr { Value: 0 })
                 {
@@ -3055,7 +3095,7 @@ public sealed class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
                 }
                 if (!RegisterTracker.IsStorable(e) || e is ArgExpr or ConstExpr or FloatExpr or StringExpr or StackAddrPlaceholder) { ex[r] = e; continue; }
                 var t = e.Type ?? (e.Kind == ValueKind.R8 ? _f.Double : e.Kind == ValueKind.R4 ? _f.Single : e.Kind == ValueKind.I8 ? _f.Int64 : e.Kind == ValueKind.Ref ? _f.Object : _f.Int32);
-                var spillKey = (r, e.Kind);
+                var spillKey = (r, e.Kind, t.FullName ?? "");
                 if (!_spill.TryGetValue(spillKey, out var l)) { l = NewLocal(t); _spill[spillKey] = l; }
                 if (e is LocalExpr le && le.Local == l) { ex[r] = e; continue; }
                 if (!JoinPhiHelpers.AreCompatiblePhiTypes(l.VariableType, t, e, _mem))

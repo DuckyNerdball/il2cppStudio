@@ -179,6 +179,30 @@ public sealed class PeBinaryImage : IBinaryImage
         }
     }
 
+    public IReadOnlyDictionary<ulong, string> GetImportSlotNames()
+    {
+        var map = new Dictionary<ulong, string>();
+        try
+        {
+            var imports = _image.Value?.Imports;
+            if (imports is null) return map;
+            var imageBase = ImageBase;
+            foreach (var mod in imports)
+            {
+                foreach (var sym in mod.Symbols)
+                {
+                    if (sym.AddressTableEntry is { Rva: > 0 } entry && !string.IsNullOrEmpty(sym.Name))
+                        map[imageBase + entry.Rva] = sym.Name;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _sink.Warn(DiagnosticCategory.Binary, DiagnosticCodes.ImportsParseFailed, $"Import directory unreadable: {ex.Message}", new() { File = Path }, ex);
+        }
+        return map;
+    }
+
     public PeCodeViewInfo? GetCodeView()
     {
         try

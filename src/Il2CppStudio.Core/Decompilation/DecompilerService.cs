@@ -273,10 +273,10 @@ public sealed class DecompilerService : IDisposable
         // these members through the concrete type.
         Transforms.ExplicitInterfaceFlattening.Apply(tree);
         Transforms.NonAssignableStoreDropper.Apply(tree);
-        // After the drops above: both work on the statements that survived to the printed form.
-        Transforms.LocalNameCollisionRepair.DropParameterShadowingDeclarations(tree);
         // Reads can precede the declaration the lift placed at the first store; hoisting is the last word on layout.
         Transforms.LocalHoistRepair.Apply(tree);
+        // After the drops and hoisting above: catch any parameter or outer-local shadowing introduced by hoisted declarations.
+        Transforms.LocalNameCollisionRepair.DropParameterShadowingDeclarations(tree);
         // Inlining a write-once temp is not valid where it read: a by-ref argument handed the literal back (`ref 0f`),
         // so the temp is materialized again on the tree that is about to be printed.
         Transforms.CompileFixups.MaterializeRefArguments(tree, materializeAllNonAssignable: true);
@@ -298,6 +298,8 @@ public sealed class DecompilerService : IDisposable
         // pass has run; qualify those on the printed tree too.
         if (annotate)
             Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName);
+        if (annotate)
+            Transforms.CompileFixups.ApplyLateCleanups(tree, compilation);
         var writer = new StringWriter();
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(

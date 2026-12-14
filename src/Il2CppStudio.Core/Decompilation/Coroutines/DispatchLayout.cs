@@ -30,6 +30,19 @@ public static class DispatchLayout
                 i++;
                 continue;
             }
+            if (stmts[i] is ExpressionStatement { Expression: InvocationExpression { Target: MemberReferenceExpression { MemberName: "Stmt" } } } stmtEsc)
+            {
+                stmtEsc.Remove();
+                stmts.RemoveAt(i);
+                continue;
+            }
+            if (stmts[i] is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression { Identifier: "_" }, Right: var discRhs } } discStmt
+                && (StateEvaluator.IsStateOnly(discRhs, aliases) || IsThisField(discRhs) || discRhs is ThisReferenceExpression or IdentifierExpression))
+            {
+                discStmt.Remove();
+                stmts.RemoveAt(i);
+                continue;
+            }
             if (stmts[i] is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression lhsId, Right: var rhs } } es)
             {
                 if (IsThisField(rhs))
@@ -447,17 +460,41 @@ public static class DispatchLayout
             var idx = 0;
             while (idx < bStmts.Count)
             {
-                if (bStmts[idx] is VariableDeclarationStatement { Variables.Count: 1 } vd && IsTrivialZeroOrNullInit(vd.Variables.Single().Initializer))
+                if (bStmts[idx] is VariableDeclarationStatement { Variables.Count: 1 } vd)
                 {
-                    idx++;
-                    continue;
+                    var vInit = vd.Variables.Single().Initializer;
+                    if (IsTrivialZeroOrNullInit(vInit))
+                    {
+                        idx++;
+                        continue;
+                    }
+                    if (IsThisField(vInit))
+                    {
+                        InlineThisAlias(rootBody, vd.Variables.Single().Name, vd);
+                        idx++;
+                        continue;
+                    }
+                    if (vInit is ThisReferenceExpression)
+                    {
+                        InlineSelfAlias(rootBody, vd.Variables.Single().Name, vd);
+                        idx++;
+                        continue;
+                    }
                 }
-                if (bStmts[idx] is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression lhsId, Right: var rhs } } es
-                    && IsThisField(rhs))
+                if (bStmts[idx] is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression lhsId, Right: var rhs } } es)
                 {
-                    InlineThisAlias(rootBody, lhsId.Identifier, es);
-                    idx++;
-                    continue;
+                    if (IsThisField(rhs))
+                    {
+                        InlineThisAlias(rootBody, lhsId.Identifier, es);
+                        idx++;
+                        continue;
+                    }
+                    if (rhs is ThisReferenceExpression)
+                    {
+                        InlineSelfAlias(rootBody, lhsId.Identifier, es);
+                        idx++;
+                        continue;
+                    }
                 }
                 break;
             }

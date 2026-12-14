@@ -15,23 +15,72 @@ public static class FactoryCallSites
     {
         var parameters = factory.Parameters.Select(p => p.Name).ToList();
         var count = 0;
+
         foreach (var decl in outer.Descendants.OfType<VariableDeclarationStatement>().ToList())
         {
-            if (decl.Ancestors.Contains(factory) || decl.Parent is not BlockStatement block) continue;
+            if (decl.Parent is not BlockStatement block) continue;
             if (decl.Variables.Count != 1 || decl.Variables.First() is not { } v
                 || v.Initializer is not ObjectCreateExpression oce || !oce.Type.ToString().Contains(machineName, StringComparison.Ordinal)) continue;
+            if (TryCollapseAt(outer, factory, parameters, block, decl, v.Name, oce))
+                count++;
+        }
 
-            var args = new Dictionary<string, Expression>();
-            var setup = new List<Statement>();
-            var siblings = block.Statements.ToList();
-            var declIndex = siblings.IndexOf(decl);
-            var index = declIndex + 1;
-            Statement? Next() => index < siblings.Count ? siblings[index++] : null;
-            Expression? receiver = null;
-            var capturedLocal = false;
-            var cursor = Next();
-            while (cursor is ExpressionStatement { Expression: AssignmentExpression { Left: MemberReferenceExpression { Target: IdentifierExpression id } m } a }
-                   && id.Identifier == v.Name)
+        // Also collapse hoisted allocations: `StateMachine d = default; ... d = new StateMachine(0);`
+        // including recursive StartCoroutine(SelfCoroutine()) inside the reconstructed factory itself.
+        foreach (var assignStmt in outer.Descendants.OfType<ExpressionStatement>().ToList())
+        {
+            if (assignStmt.Parent is not BlockStatement block) continue;
+            if (assignStmt.Expression is not AssignmentExpression
+                {
+                    Operator: AssignmentOperatorType.Assign,
+                    Left: IdentifierExpression lhs,
+                    Right: ObjectCreateExpression oce,
+                }
+                || !oce.Type.ToString().Contains(machineName, StringComparison.Ordinal))
+                continue;
+            if (!TryCollapseAt(outer, factory, parameters, block, assignStmt, lhs.Identifier, oce))
+                continue;
+            count++;
+
+            var ownerBody = assignStmt.Ancestors.OfType<EntityDeclaration>().FirstOrDefault()?.GetChildByRole(Roles.Body) ?? block;
+            if (ownerBody.Descendants.OfType<IdentifierExpression>().Any(i => i.Identifier == lhs.Identifier))
+                continue;
+            foreach (var d in ownerBody.Descendants.OfType<VariableDeclarationStatement>().Where(d => d.Variables.Count == 1).ToList())
+            {
+                var dv = d.Variables.Single();
+                if (dv.Name == lhs.Identifier && DispatchLayout.IsTrivialZeroOrNullInit(dv.Initializer))
+                    d.Remove();
+            }
+        }
+
+        return count;
+    }
+
+    private static bool TryCollapseAt(
+        TypeDeclaration outer,
+        MethodDeclaration factory,
+        List<string> parameters,
+        BlockStatement block,
+        Statement allocStmt,
+        string varName,
+        ObjectCreateExpression oce)
+    {
+        var args = new Dictionary<string, Expression>();
+        var setup = new List<Statement>();
+        var siblings = block.Statements.ToList();
+        var declIndex = siblings.IndexOf(allocStmt);
+        if (declIndex < 0) return false;
+        var index = declIndex + 1;
+        Statement? Next() => index < siblings.Count ? siblings[index++] : null;
+        Expression? receiver = null;
+        var capturedLocal = false;
+        var activeVar = varName;
+        var aliases = new HashSet<string>(StringComparer.Ordinal) { varName };
+        var cursor = Next();
+        while (cursor is not null)
+        {
+            if (cursor is ExpressionStatement { Expression: AssignmentExpression { Left: MemberReferenceExpression { Target: IdentifierExpression id } m } a }
+                && id.Identifier == activeVar)
             {
                 var param = m.MemberName.StartsWith("<>3__", StringComparison.Ordinal) ? m.MemberName[5..] : m.MemberName;
                 if (m.MemberName is StateMachineInfo.StateField) { }
@@ -47,67 +96,105 @@ public static class FactoryCallSites
                 else break;
                 setup.Add(cursor);
                 cursor = Next();
-            }
-            if (!parameters.All(args.ContainsKey)) continue;
-
-            var factoryIsStatic = factory.Modifiers.HasFlag(Modifiers.Static);
-            if (receiver is null && !factoryIsStatic)
-            {
-                // The compiler elides the <>4__this store when MoveNext never reads it; the receiver
-                // value is then a dead local of the factory's type computed just before the allocation.
-                var candidates = siblings.Take(declIndex).OfType<VariableDeclarationStatement>()
-                    .Where(d => d.Variables.Count == 1
-                        && (d.Type.ToString() == outer.Name || d.Type.ToString().EndsWith("." + outer.Name, StringComparison.Ordinal))
-                        && !block.Descendants.OfType<IdentifierExpression>().Any(i => i.Identifier == d.Variables.First().Name))
-                    .ToList();
-                if (candidates.Count == 1)
-                {
-                    receiver = new IdentifierExpression(candidates[0].Variables.First().Name);
-                }
-                else
-                {
-                    // The load may survive only as a discard assignment (`_ = Singleton<X>.Instance;`)
-                    // whose value the elided <>4__this store would have carried.
-                    var outerDef = outer.GetSymbol() as ICSharpCode.Decompiler.TypeSystem.ITypeDefinition;
-                    var discards = siblings.Take(declIndex).OfType<ExpressionStatement>()
-                        .Where(s => s.Expression is AssignmentExpression { Left: IdentifierExpression { Identifier: "_" }, Right: var rhs }
-                            && outerDef is not null
-                            && rhs.Annotation<ResolveResult>()?.Type?.GetDefinition()?.Equals(outerDef) == true)
-                        .ToList();
-                    if (discards.Count == 1 && discards[0].Expression is AssignmentExpression { Right: var discardRhs })
-                    {
-                        receiver = discardRhs;
-                        discards[0].Remove();
-                    }
-                    else if (decl.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Modifiers.HasFlag(Modifiers.Static) == true)
-                        continue;
-                }
-            }
-
-            var uses = block.Descendants.OfType<IdentifierExpression>().Where(i => i.Identifier == v.Name && !setup.Any(s => i.Ancestors.Contains(s))).ToList();
-            if (uses.Count == 0 && cursor is ExpressionStatement { Expression: InvocationExpression { Arguments.Count: 1 } inv }
-                && inv.Arguments.Single() is IdentifierExpression orphan
-                && !block.Descendants.OfType<AssignmentExpression>().Any(a => a.Left is IdentifierExpression l && l.Identifier == orphan.Identifier))
-                uses.Add(orphan);
-            if (uses.Count != 1) continue;
-            // A local can hold a different value when the iterator eventually gets used. An
-            // immediately yielded machine uses the receiver captured in its setup above.
-            if (capturedLocal && (cursor is not YieldReturnStatement yield || yield.Expression != uses[0]
-                || oce.Arguments.Count != 1 || oce.Arguments.Single() is not PrimitiveExpression { Value: 0 }
-                || setup.Any(s => s is ExpressionStatement { Expression: AssignmentExpression
-                    { Left: MemberReferenceExpression { MemberName: StateMachineInfo.StateField }, Right: not PrimitiveExpression { Value: 0 } } })
-                || args.Values.Any(a => a is not (IdentifierExpression or PrimitiveExpression or NullReferenceExpression))))
                 continue;
+            }
 
-            Expression target = receiver is null or ThisReferenceExpression
-                ? new IdentifierExpression(factory.Name)
-                : new MemberReferenceExpression(receiver.Clone(), factory.Name);
-            var call = new InvocationExpression(target, parameters.Select(p => args[p].Clone()));
-            uses[0].ReplaceWith(call);
-            foreach (var s in setup) s.Remove();
-            decl.Remove();
-            count++;
+            string? newAlias = null;
+            if (cursor is VariableDeclarationStatement { Variables.Count: 1 } aliasDecl
+                && aliasDecl.Variables.First() is { Initializer: IdentifierExpression initId } av
+                && initId.Identifier == activeVar)
+            {
+                newAlias = av.Name;
+            }
+            else if (cursor is ExpressionStatement
+                {
+                    Expression: AssignmentExpression
+                    {
+                        Operator: AssignmentOperatorType.Assign,
+                        Left: IdentifierExpression lhsAlias,
+                        Right: IdentifierExpression rhsId
+                    }
+                }
+                && rhsId.Identifier == activeVar
+                && !siblings.Take(declIndex).Any(s => s.DescendantsAndSelf.OfType<IdentifierExpression>().Any(i => i.Identifier == lhsAlias.Identifier)))
+            {
+                newAlias = lhsAlias.Identifier;
+            }
+
+            if (newAlias is not null
+                && !block.Descendants.OfType<IdentifierExpression>().Any(i =>
+                    i.Identifier == activeVar
+                    && !allocStmt.Descendants.Contains(i)
+                    && !setup.Any(s => i.Ancestors.Contains(s))
+                    && !i.Ancestors.Contains(cursor)))
+            {
+                aliases.Add(newAlias);
+                activeVar = newAlias;
+                setup.Add(cursor);
+                cursor = Next();
+                continue;
+            }
+
+            break;
         }
-        return count;
+        if (!parameters.All(args.ContainsKey)) return false;
+
+        var factoryIsStatic = factory.Modifiers.HasFlag(Modifiers.Static);
+        if (receiver is null && !factoryIsStatic)
+        {
+            var candidates = siblings.Take(declIndex).OfType<VariableDeclarationStatement>()
+                .Where(d => d.Variables.Count == 1
+                    && (d.Type.ToString() == outer.Name || d.Type.ToString().EndsWith("." + outer.Name, StringComparison.Ordinal))
+                    && !block.Descendants.OfType<IdentifierExpression>().Any(i => i.Identifier == d.Variables.First().Name))
+                .ToList();
+            if (candidates.Count == 1)
+            {
+                receiver = new IdentifierExpression(candidates[0].Variables.First().Name);
+            }
+            else
+            {
+                var outerDef = outer.GetSymbol() as ICSharpCode.Decompiler.TypeSystem.ITypeDefinition;
+                var discards = siblings.Take(declIndex).OfType<ExpressionStatement>()
+                    .Where(s => s.Expression is AssignmentExpression { Left: IdentifierExpression { Identifier: "_" }, Right: var rhs }
+                        && outerDef is not null
+                        && rhs.Annotation<ResolveResult>()?.Type?.GetDefinition()?.Equals(outerDef) == true)
+                    .ToList();
+                if (discards.Count == 1 && discards[0].Expression is AssignmentExpression { Right: var discardRhs })
+                {
+                    receiver = discardRhs;
+                    discards[0].Remove();
+                }
+                else if (allocStmt.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Modifiers.HasFlag(Modifiers.Static) == true)
+                    return false;
+            }
+        }
+
+        var uses = block.Descendants.OfType<IdentifierExpression>()
+            .Where(i => i.Identifier == activeVar && !allocStmt.Descendants.Contains(i) && !setup.Any(s => i.Ancestors.Contains(s)))
+            .ToList();
+        if (uses.Count == 0 && cursor is ExpressionStatement { Expression: InvocationExpression { Arguments.Count: 1 } inv }
+            && inv.Arguments.Single() is IdentifierExpression orphan
+            && !block.Descendants.OfType<AssignmentExpression>().Any(a => a.Left is IdentifierExpression l && l.Identifier == orphan.Identifier))
+            uses.Add(orphan);
+        if (uses.Count != 1) return false;
+        if (aliases.Any(an => an != activeVar
+            && block.Descendants.OfType<IdentifierExpression>().Any(i => i.Identifier == an && !allocStmt.Descendants.Contains(i) && !setup.Any(s => i.Ancestors.Contains(s)))))
+            return false;
+
+        if (capturedLocal && (cursor is not YieldReturnStatement yield || yield.Expression != uses[0]
+            || oce.Arguments.Count != 1 || oce.Arguments.Single() is not PrimitiveExpression { Value: 0 }
+            || setup.Any(s => s is ExpressionStatement { Expression: AssignmentExpression
+                { Left: MemberReferenceExpression { MemberName: StateMachineInfo.StateField }, Right: not PrimitiveExpression { Value: 0 } } })
+            || args.Values.Any(a => a is not (IdentifierExpression or PrimitiveExpression or NullReferenceExpression))))
+            return false;
+
+        Expression target = receiver is null or ThisReferenceExpression
+            ? new IdentifierExpression(factory.Name)
+            : new MemberReferenceExpression(receiver.Clone(), factory.Name);
+        var call = new InvocationExpression(target, parameters.Select(p => args[p].Clone()));
+        uses[0].ReplaceWith(call);
+        foreach (var s in setup) s.Remove();
+        allocStmt.Remove();
+        return true;
     }
 }

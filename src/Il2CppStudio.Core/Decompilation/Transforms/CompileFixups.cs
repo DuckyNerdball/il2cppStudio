@@ -131,6 +131,7 @@ public static class CompileFixups
         RestoreDeadVectorDistance(distBlocks);
 
         NativeEscapeSanitizer.Apply(tree, in flags);
+        DropZeroByteCopyBlockUnaligned(tree);
         IteratorFixups.DropUnrecoveredArrayInitializers(tree);
         PurgeDiscardsAndDeadStatements(tree);
         FixLeakedAndConstantPatterns(tree);
@@ -186,7 +187,7 @@ public static class CompileFixups
         CastFixups.RetargetOpaqueCasts(tree);
         ReinterpretFixups.Apply(tree);
         RetargetValuePointerCasts(tree);
-        CastFixups.RetargetInvalidValueCasts(tree);
+        CastFixups.RetargetInvalidValueCasts(tree, compilation);
         CastFixups.RetargetArrayStoreCasts(tree);
         CastFixups.InsertObjectCastsFromTypeParameters(tree);
         DisambiguateMathRound(tree);
@@ -200,11 +201,14 @@ public static class CompileFixups
         UnwrapRefArgumentsToValueParameters(tree, compilation);
         DropProvenObjectReinterpretWrappers(tree);
         RepairErasedArguments(tree, compilation, model);
+        AlignErasedDelegateReceiverCasts(tree);
         FoldIteratorFactoryStores(tree);
         FoldBaseConstructorStores(tree);
         TrimExcessBaseConstructorArguments(tree);
         DropBaseCastThisReceivers(tree);
         QualifyHiddenMemberReceivers(tree);
+        CastFixups.RetargetInvalidValueCasts(tree, compilation);
+        RetargetDisjointFieldReceivers(tree);
         MaterializeRefArguments(tree);
         FixNullCastToStructTypeParameter(tree);
         RestoreNullableFieldReads(tree, model);
@@ -280,8 +284,32 @@ public static class CompileFixups
                 else call.ReplaceWith(new PrimitiveExpression(0));
                 continue;
             }
+            if (call.Target is IdentifierExpression { Identifier: "ILSpyHelper_AsRefReadOnly" } && call.Arguments.Count == 1)
+            {
+                call.ReplaceWith(call.Arguments.Single().Detach());
+                continue;
+            }
             if (call.Target is not MemberReferenceExpression target) continue;
             var args = call.Arguments.ToList();
+            if ((target.MemberName is "get_Zero" or "get_One" or "Zero" or "One") && args.Count == 0
+                && UnwrapParens(target.Target) is CastExpression { Type: var numInterfaceType }
+                && TryCreateINumberBaseLiteral(numInterfaceType, target.MemberName.EndsWith("One", StringComparison.Ordinal), out var numLiteral))
+            {
+                call.ReplaceWith(numLiteral);
+                continue;
+            }
+            if (args.Count == 0
+                && target.MemberName.Contains("INumberBase<", StringComparison.Ordinal)
+                && (target.MemberName.EndsWith(".get_Zero", StringComparison.Ordinal)
+                    || target.MemberName.EndsWith(".get_One", StringComparison.Ordinal)
+                    || target.MemberName.EndsWith(".Zero", StringComparison.Ordinal)
+                    || target.MemberName.EndsWith(".One", StringComparison.Ordinal))
+                && TryCreateINumberBaseLiteralFromExplicitName(target.Target, target.MemberName,
+                    target.MemberName.EndsWith("One", StringComparison.Ordinal), out var explicitNumLiteral))
+            {
+                call.ReplaceWith(explicitNumLiteral);
+                continue;
+            }
             if (target.MemberName == "get_Item" && args.Count >= 1 && call.Annotation<InvocationResolveResult>()?.Member is IMethod { IsAccessor: true })
             {
                 Expression rep = new IndexerExpression(target.Target.Detach(), args.Select(a => a.Detach()));
@@ -389,6 +417,11 @@ public static class CompileFixups
                 }
                 else call.ReplaceWith(args[1].Detach());
             }
+            else if (target.MemberName == "CopyBlockUnaligned" && args.Count == 3 && IsUnsafeTarget(target.Target)
+                && call.Parent is ExpressionStatement copyEs && IsZeroByteCount(args[2], copyEs))
+            {
+                copyEs.Remove();
+            }
             else if (target.MemberName == "CallNative" && args.Any(a => a is NamedArgumentExpression))
             {
                 var ordered = args.Select((a, idx) => (a, key: CallNativeOrder(a, idx))).OrderBy(x => x.key)
@@ -416,6 +449,245 @@ public static class CompileFixups
     private static int CallNativeOrder(Expression a, int idx) => a is NamedArgumentExpression na
         ? na.Name switch { "native" => 0, "arg1" => 1, "arg2" => 2, "arg3" => 3, "arg4" => 4, _ => 10 + idx }
         : idx;
+
+    private static bool TryCreateINumberBaseLiteralFromExplicitName(Expression targetExpr, string memberName, bool isOne, out Expression literal)
+    {
+        literal = null!;
+        if (targetExpr is TypeReferenceExpression tre)
+        {
+            var tAst = tre.Type;
+            literal = CreateTypedNumericLiteral(tAst, (tAst as PrimitiveType)?.Keyword ?? DottedName(tAst), isOne);
+            return true;
+        }
+        var lt = memberName.IndexOf('<');
+        var gt = lt >= 0 ? memberName.LastIndexOf('>') : -1;
+        if (lt >= 0 && gt > lt)
+        {
+            var inner = memberName[(lt + 1)..gt].Trim();
+            literal = CreateTypedNumericLiteral(new SimpleType(inner), inner, isOne);
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryCreateINumberBaseLiteral(AstType castType, bool isOne, out Expression literal)
+    {
+        literal = null!;
+        static bool MatchesINumberBase(string name) =>
+            name == "INumberBase"
+            || name.EndsWith(".INumberBase", StringComparison.Ordinal)
+            || name.EndsWith("::INumberBase", StringComparison.Ordinal);
+
+        if (castType is SimpleType { Identifier: var rawId, TypeArguments.Count: 0 }
+            && rawId.Contains("INumberBase<", StringComparison.Ordinal))
+        {
+            var lt = rawId.IndexOf('<');
+            var gt = lt >= 0 ? rawId.LastIndexOf('>') : -1;
+            if (lt >= 0 && gt > lt)
+            {
+                var inner = rawId[(lt + 1)..gt].Trim();
+                literal = CreateTypedNumericLiteral(new SimpleType(inner), inner, isOne);
+                return true;
+            }
+        }
+
+        AstType? elem = castType switch
+        {
+            SimpleType { Identifier: var id, TypeArguments.Count: 1 } st when MatchesINumberBase(id) => st.TypeArguments.First(),
+            MemberType { MemberName: var mn, TypeArguments.Count: 1 } mt when MatchesINumberBase(mn) => mt.TypeArguments.First(),
+            _ => null,
+        };
+        if (elem is null) return false;
+        var kw = (elem as PrimitiveType)?.Keyword
+            ?? (elem as SimpleType)?.Identifier
+            ?? (elem as MemberType)?.MemberName;
+        literal = CreateTypedNumericLiteral(elem, kw, isOne);
+        return true;
+    }
+
+    private static Expression CreateTypedNumericLiteral(AstType elem, string? typeName, bool isOne)
+    {
+        var v = isOne ? 1 : 0;
+        var kw = typeName switch
+        {
+            "long" or "Int64" or "System.Int64" => "long",
+            "ulong" or "UInt64" or "System.UInt64" => "ulong",
+            "int" or "Int32" or "System.Int32" => "int",
+            "uint" or "UInt32" or "System.UInt32" => "uint",
+            "float" or "Single" or "System.Single" => "float",
+            "double" or "Double" or "System.Double" => "double",
+            "decimal" or "Decimal" or "System.Decimal" => "decimal",
+            "short" or "Int16" or "System.Int16" => "short",
+            "ushort" or "UInt16" or "System.UInt16" => "ushort",
+            "byte" or "Byte" or "System.Byte" => "byte",
+            "sbyte" or "SByte" or "System.SByte" => "sbyte",
+            _ => null,
+        };
+        return kw switch
+        {
+            "long" => new PrimitiveExpression((long)v),
+            "ulong" => new PrimitiveExpression((ulong)v),
+            "int" => new PrimitiveExpression(v),
+            "uint" => new PrimitiveExpression((uint)v),
+            "float" => new PrimitiveExpression((float)v),
+            "double" => new PrimitiveExpression((double)v),
+            "decimal" => new PrimitiveExpression((decimal)v),
+            "short" or "ushort" or "byte" or "sbyte" => new CastExpression(elem.Clone(), new PrimitiveExpression(v)),
+            _ => isOne ? new CastExpression(elem.Clone(), new PrimitiveExpression(1)) : new DefaultValueExpression(elem.Clone()),
+        };
+    }
+
+    internal static void ApplyLateCleanups(SyntaxTree tree, ICompilation? compilation = null)
+    {
+        RewriteINumberBaseStaticCalls(tree);
+        DropZeroByteCopyBlockUnaligned(tree);
+        SanitizeInaccessiblePointerAndByRefNodes(tree);
+        StripRedundantZeroFieldStores(tree);
+        CastFixups.RetargetInvalidValueCasts(tree, compilation);
+    }
+
+    private static void SanitizeInaccessiblePointerAndByRefNodes(SyntaxTree tree)
+    {
+        foreach (var ct in AstWalk.Collect<ComposedType>(tree).ToList())
+        {
+            if (ct.Parent is null || ct.PointerRank == 0) continue;
+            var baseStr = ct.BaseType.ToString();
+            if (baseStr.StartsWith("global::Interop.", StringComparison.Ordinal)
+                || baseStr.StartsWith("Interop.", StringComparison.Ordinal))
+            {
+                if (ct.Parent is CastExpression ce && ce.Parent is AssignmentExpression)
+                    ce.ReplaceWith(new NullReferenceExpression());
+                else
+                    ct.BaseType = new PrimitiveType("void");
+            }
+        }
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree).ToList())
+        {
+            if (call.Parent is null || call.Arguments.Count != 1) continue;
+            if (call.Target is not MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } mr) continue;
+            var arg = UnwrapParens(call.Arguments.Single());
+            var t = arg.Annotation<ResolveResult>()?.Type ?? arg.Annotation<LocalResolveResult>()?.Type;
+            var isByRefLike = t?.FullName == "System.ByReference" || t?.Name == "ByReference" || t?.Name == "ByReference`1";
+            if (!isByRefLike && arg is MemberReferenceExpression argMr)
+            {
+                var ft = (argMr.GetSymbol() as IField)?.ReturnType ?? (argMr.GetSymbol() as IProperty)?.ReturnType;
+                isByRefLike = ft?.Name is "ByReference" or "ByReference`1";
+            }
+            if (isByRefLike)
+                call.ReplaceWith(new DefaultValueExpression(mr.TypeArguments.First().Clone()));
+        }
+    }
+
+    private static void RewriteINumberBaseStaticCalls(SyntaxTree tree)
+    {
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree).ToList())
+        {
+            if (call.Parent is null || call.Arguments.Count != 0) continue;
+            if (call.Target is IdentifierExpression { Identifier: "ILSpyHelper_AsRefReadOnly" } && call.Arguments.Count == 1)
+            {
+                call.ReplaceWith(call.Arguments.Single().Detach());
+                continue;
+            }
+            if (call.Target is not MemberReferenceExpression target) continue;
+            if ((target.MemberName is "get_Zero" or "get_One" or "Zero" or "One")
+                && UnwrapParens(target.Target) is CastExpression { Type: var numInterfaceType }
+                && TryCreateINumberBaseLiteral(numInterfaceType, target.MemberName.EndsWith("One", StringComparison.Ordinal), out var numLiteral))
+            {
+                call.ReplaceWith(numLiteral);
+                continue;
+            }
+            if (target.MemberName.Contains("INumberBase<", StringComparison.Ordinal)
+                && (target.MemberName.EndsWith(".get_Zero", StringComparison.Ordinal)
+                    || target.MemberName.EndsWith(".get_One", StringComparison.Ordinal)
+                    || target.MemberName.EndsWith(".Zero", StringComparison.Ordinal)
+                    || target.MemberName.EndsWith(".One", StringComparison.Ordinal))
+                && TryCreateINumberBaseLiteralFromExplicitName(target.Target, target.MemberName,
+                    target.MemberName.EndsWith("One", StringComparison.Ordinal), out var explicitNumLiteral))
+            {
+                call.ReplaceWith(explicitNumLiteral);
+            }
+        }
+        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree).ToList())
+        {
+            if (mr.Parent is null or InvocationExpression) continue;
+            if (mr.MemberName is "Zero" or "One"
+                && UnwrapParens(mr.Target) is CastExpression { Type: var numInterfaceType }
+                && TryCreateINumberBaseLiteral(numInterfaceType, mr.MemberName == "One", out var numLiteral))
+            {
+                mr.ReplaceWith(numLiteral);
+            }
+        }
+        FixCanonMemberTypes(tree);
+    }
+
+    private static void FixCanonMemberTypes(SyntaxTree tree)
+    {
+        foreach (var mt in AstWalk.Collect<MemberType>(tree).ToList())
+        {
+            if (mt.Parent is null || mt.MemberName != "__Canon") continue;
+            mt.ReplaceWith(new PrimitiveType("object"));
+        }
+        foreach (var st in AstWalk.Collect<SimpleType>(tree).ToList())
+        {
+            if (st.Parent is null || st.Identifier != "__Canon") continue;
+            st.ReplaceWith(st.Role == Roles.TypeArgument ? ReplacementForTypeArgument(st) : new PrimitiveType("object"));
+        }
+    }
+
+    private static void DropZeroByteCopyBlockUnaligned(SyntaxTree tree)
+    {
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree).ToList())
+        {
+            if (call.Parent is not ExpressionStatement copyEs) continue;
+            if (call.Target is not MemberReferenceExpression { MemberName: "CopyBlockUnaligned" } target) continue;
+            if (call.Arguments.Count != 3 || !IsUnsafeTarget(target.Target)) continue;
+            if (IsZeroByteCount(call.Arguments.ElementAt(2), copyEs))
+                copyEs.Remove();
+        }
+    }
+
+    private static bool IsZeroByteCount(Expression sizeArg, Statement atStmt)
+    {
+        static Expression UnwrapCasts(Expression e)
+        {
+            while (true)
+            {
+                e = UnwrapParens(e);
+                if (e is CastExpression ce) { e = ce.Expression; continue; }
+                return e;
+            }
+        }
+        static bool IsZeroExpr(Expression e)
+        {
+            e = UnwrapCasts(e);
+            return e switch
+            {
+                PrimitiveExpression { Value: 0 or 0u or 0L or 0UL or (byte)0 or (sbyte)0 or (short)0 or (ushort)0 } => true,
+                BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply } m => IsZeroExpr(m.Left) || IsZeroExpr(m.Right),
+                _ => false,
+            };
+        }
+        var unwrapped = UnwrapCasts(sizeArg);
+        if (IsZeroExpr(unwrapped)) return true;
+        if (unwrapped is not IdentifierExpression id) return false;
+        for (var prev = atStmt.PrevSibling; prev is not null; prev = prev.PrevSibling)
+        {
+            if (prev is VariableDeclarationStatement vds)
+            {
+                foreach (var v in vds.Variables)
+                {
+                    if (v.Name == id.Identifier)
+                        return !v.Initializer.IsNull && IsZeroExpr(v.Initializer);
+                }
+            }
+            else if (prev is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression lhs } assign }
+                && lhs.Identifier == id.Identifier)
+            {
+                return IsZeroExpr(assign.Right);
+            }
+        }
+        return false;
+    }
 
     private static void CollapseCrossTypeCoroutineFactories(List<VariableDeclarationStatement> candidates)
     {
@@ -853,7 +1125,7 @@ public static class CompileFixups
         var leaked = new List<SimpleType>();
         AstWalk.Collect<SimpleType>(tree, static st =>
             st.Identifier.Length > 0 && !(st.Role == Roles.TypeArgument && st.Identifier.Length == 0)
-            && (st.Identifier[0] == '!' || st.Identifier is "_0" or "_1" or "_2" or "_3" or "__0" or "__1" or "__2" or "__3" or "TKey" or "TValue" or "T"),
+            && (st.Identifier[0] == '!' || st.Identifier is "_0" or "_1" or "_2" or "_3" or "__0" or "__1" or "__2" or "__3" or "TKey" or "TValue" or "T" or "__Canon"),
             leaked);
         FixLeakedTypeParametersCore(leaked);
     }
@@ -864,7 +1136,7 @@ public static class CompileFixups
         {
             if (st.Parent is null) continue;
             var rt = st.Annotation<TypeResolveResult>()?.Type;
-            if (rt is not null && rt.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter)) continue;
+            if (st.Identifier != "__Canon" && rt is not null && rt.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter)) continue;
             var isDeclared = false;
             for (AstNode? a = st.Parent; a is not null && !isDeclared; a = a.Parent)
             {
@@ -897,7 +1169,7 @@ public static class CompileFixups
             switch (n)
             {
                 case SimpleType st when st.Parent is not null && st.Identifier.Length > 0
-                    && (st.Identifier[0] == '!' || st.Identifier is "_0" or "_1" or "_2" or "_3" or "__0" or "__1" or "__2" or "__3" or "TKey" or "TValue" or "T"):
+                    && (st.Identifier[0] == '!' || st.Identifier is "_0" or "_1" or "_2" or "_3" or "__0" or "__1" or "__2" or "__3" or "TKey" or "TValue" or "T" or "__Canon"):
                     leaked.Add(st);
                     break;
                 case ArrayCreateExpression ace when ace.Arguments.Count > 0:
@@ -1583,7 +1855,8 @@ public static class CompileFixups
         foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
         {
             if (inv.Arguments.Count is < 1 or > 3) continue;
-            if (inv.Target is not MemberReferenceExpression { MemberName: "Round" } rounding) continue;
+            if (inv.Target is not MemberReferenceExpression { MemberName: "Round" or "Ceiling" or "Floor" } rounding) continue;
+            if (rounding.MemberName is "Ceiling" or "Floor" && inv.Arguments.Count != 1) continue;
             var callee = UnwrapParens(rounding.Target);
             if (callee is not (IdentifierExpression { Identifier: "Math" }
                 or MemberReferenceExpression { MemberName: "Math" }
@@ -1727,6 +2000,19 @@ public static class CompileFixups
                 un.ReplaceWith(new UncheckedExpression((Expression)un.Clone()));
         }
 
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree).ToList())
+        {
+            if (cast.Parent is null || IsInsideExplicitCheckedContext(cast)) continue;
+            if (cast.Type is not (SimpleType or MemberType)) continue;
+            if (TryEvalCheckedConst(cast.Expression, out var cval, out var overflowed)
+                && (overflowed
+                    || (cval is long lv && (lv < int.MinValue || lv > int.MaxValue))
+                    || (cval is ulong uv && uv > uint.MaxValue)))
+            {
+                cast.ReplaceWith(new UncheckedExpression((Expression)cast.Clone()));
+            }
+        }
+
         static bool IsInsideExplicitCheckedContext(AstNode node)
         {
             for (var p = node.Parent; p is not null; p = p.Parent)
@@ -1866,6 +2152,37 @@ public static class CompileFixups
         {
             if (cast.Type is not ComposedType { PointerRank: 1, BaseType: not PrimitiveType { Keyword: "void" } } pointer) continue;
             var operand = UnwrapParens(cast.Expression);
+            if (operand is UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf, Expression: var rawAddr })
+            {
+                var addrInner = UnwrapParens(rawAddr);
+                if (addrInner is MemberReferenceExpression or IndexerExpression
+                    && (addrInner is MemberReferenceExpression mrAddr ? mrAddr.Target : ((IndexerExpression)addrInner).Target)
+                        .Annotation<ResolveResult>()?.Type is not PointerType)
+                {
+                    AstNode castAnchor = cast;
+                    while (castAnchor.Parent is ParenthesizedExpression) castAnchor = castAnchor.Parent;
+                    if (castAnchor.Parent is PointerReferenceExpression pre && pre.Target == castAnchor)
+                    {
+                        var asRef = new InvocationExpression(
+                            new MemberReferenceExpression(IntrinsicsTypeReference(), "AsRef", pointer.BaseType.Clone()),
+                            addrInner.Detach());
+                        pre.ReplaceWith(new MemberReferenceExpression(asRef, pre.MemberName, pre.TypeArguments.Select(t => (AstType)t.Clone()).ToArray()));
+                    }
+                    else if (castAnchor.Parent is UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference } deref)
+                    {
+                        deref.ReplaceWith(new InvocationExpression(
+                            new MemberReferenceExpression(IntrinsicsTypeReference(), "Reinterpret", pointer.BaseType.Clone()),
+                            addrInner.Detach()));
+                    }
+                    else
+                    {
+                        cast.ReplaceWith(new InvocationExpression(
+                            new MemberReferenceExpression(IntrinsicsTypeReference(), "AsPointer", pointer.BaseType.Clone()),
+                            addrInner.Detach()));
+                    }
+                }
+                continue;
+            }
             if (operand is not InvocationExpression inv)
             {
                 var member = cast.Parent is ParenthesizedExpression paren ? paren.Parent : cast.Parent;
@@ -1880,6 +2197,35 @@ public static class CompileFixups
                     // The framework's List<T>.Enumerator.Dispose is empty. A folded call can inherit
                     // a stale reference register as this, which cannot address an enumerator.
                     statement.Remove();
+                    continue;
+                }
+                if (operand is ThisReferenceExpression
+                    || (operand.Annotation<ResolveResult>()?.Type ?? operand.Annotation<LocalResolveResult>()?.Type)
+                        is { IsReferenceType: true, Kind: not (TypeKind.Pointer or TypeKind.ByReference) })
+                {
+                    AstNode castAnchor = cast;
+                    while (castAnchor.Parent is ParenthesizedExpression) castAnchor = castAnchor.Parent;
+                    if (castAnchor.Parent is PointerReferenceExpression pre && pre.Target == castAnchor)
+                    {
+                        var asRef = new InvocationExpression(
+                            new MemberReferenceExpression(IntrinsicsTypeReference(), "AsRef", pointer.BaseType.Clone()),
+                            operand.Detach());
+                        pre.ReplaceWith(new MemberReferenceExpression(asRef, pre.MemberName, pre.TypeArguments.Select(t => (AstType)t.Clone()).ToArray()));
+                    }
+                    else if (castAnchor.Parent is UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference } deref)
+                    {
+                        var isLValue = deref.Parent is DirectionExpression
+                            || (deref.Parent is AssignmentExpression ae && ae.Left == deref);
+                        deref.ReplaceWith(new InvocationExpression(
+                            new MemberReferenceExpression(IntrinsicsTypeReference(), isLValue ? "AsRef" : "Reinterpret", pointer.BaseType.Clone()),
+                            operand.Detach()));
+                    }
+                    else
+                    {
+                        cast.ReplaceWith(new InvocationExpression(
+                            new MemberReferenceExpression(IntrinsicsTypeReference(), "AsPointer", pointer.BaseType.Clone()),
+                            operand.Detach()));
+                    }
                 }
                 continue;
             }
@@ -2853,6 +3199,72 @@ public static class CompileFixups
         _ => null,
     };
 
+    private static void AlignErasedDelegateReceiverCasts(SyntaxTree tree)
+    {
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (inv.Parent is null || inv.Arguments.Count != 1) continue;
+            if (inv.Target is not MemberReferenceExpression { MemberName: "AddListener" or "RemoveListener", TypeArguments.Count: 0 } mre) continue;
+            if (UnwrapParens(mre.Target) is not CastExpression cast) continue;
+            AstNodeCollection<AstType>? recvTypeArgs = cast.Type switch
+            {
+                SimpleType { Identifier: var rn, TypeArguments.Count: 1 } st when rn.EndsWith("UnityEvent", StringComparison.Ordinal) => st.TypeArguments,
+                MemberType { MemberName: var rn, TypeArguments.Count: 1 } mt when rn.EndsWith("UnityEvent", StringComparison.Ordinal) => mt.TypeArguments,
+                _ => null,
+            };
+            if (recvTypeArgs is null) continue;
+            var singleRecvArg = recvTypeArgs.Single();
+            if (singleRecvArg is not PrimitiveType { Keyword: "object" }
+                && DottedName(singleRecvArg) is not ("System.Object" or "Object" or "global::System.Object"))
+                continue;
+
+            var arg = UnwrapParens(inv.Arguments.Single());
+            if (arg is NamedArgumentExpression na) arg = UnwrapParens(na.Expression);
+            var delAstType = FindDelegateAstType(arg, inv);
+            var delArgs = delAstType switch
+            {
+                SimpleType { TypeArguments.Count: >= 1 and <= 4 } dst => dst.TypeArguments.ToList(),
+                MemberType { TypeArguments.Count: >= 1 and <= 4 } dmt => dmt.TypeArguments.ToList(),
+                _ => null,
+            };
+            if (delArgs is null) continue;
+            recvTypeArgs.Clear();
+            foreach (var da in delArgs) recvTypeArgs.Add(da.Clone());
+        }
+
+        static AstType? FindDelegateAstType(Expression arg, InvocationExpression inv)
+        {
+            switch (arg)
+            {
+                case CastExpression ce:
+                    return ce.Type;
+                case ObjectCreateExpression oce:
+                    return oce.Type;
+                case InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } ri }:
+                    return ri.TypeArguments.First();
+                case IdentifierExpression id:
+                    var method = inv.GetParent<MethodDeclaration>();
+                    if (method is not null)
+                    {
+                        foreach (var vds in method.Descendants.OfType<VariableDeclarationStatement>())
+                        {
+                            if (vds.Variables.Any(v => v.Name == id.Identifier))
+                                return vds.Type;
+                        }
+                        foreach (var pd in method.Parameters)
+                        {
+                            if (pd.Name == id.Identifier) return pd.Type;
+                        }
+                    }
+                    break;
+            }
+            var t = arg.Annotation<ResolveResult>()?.Type ?? arg.Annotation<LocalResolveResult>()?.Type;
+            return t is ParameterizedType { Kind: TypeKind.Delegate, TypeArguments.Count: >= 1 and <= 4 }
+                ? new TypeSystemAstBuilder().ConvertType(t)
+                : null;
+        }
+    }
+
     /// <summary>
     /// A <c>ref</c>/<c>out</c>/<c>in</c> argument with an explicit direction keyword must be an assignable variable,
     /// but a lifted native fallback hands over a value (<c>ref NativeIntrinsics.Reinterpret&lt;T&gt;(this)</c>,
@@ -3206,19 +3618,21 @@ public static class CompileFixups
     private static bool IsZeroConstant(Expression e) =>
         UnwrapParens(e) is PrimitiveExpression { Value: 0 };
 
-    private static IType? TypeFromPrinted(AstType printed, ICompilation? compilation, string enclosingNs)
+    internal static IType? TypeFromPrinted(AstType printed, ICompilation? compilation, string enclosingNs)
     {
         if (compilation is null) return null;
-        if (printed.Annotation<TypeResolveResult>()?.Type is { } ann) return ann;
+        if (printed.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } ann) return ann;
         var dotted = DottedName(printed);
         if (dotted is null) return null;
+        if (dotted.StartsWith("global::", StringComparison.Ordinal))
+            dotted = dotted["global::".Length..];
         var segments = dotted.Split('.');
         for (var split = segments.Length - 1; split >= 1; split--)
         {
-            if (compilation.FindType(new TopLevelTypeName(string.Join(".", segments.Take(split)), segments[^1])) is { } found)
+            if (compilation.FindType(new TopLevelTypeName(string.Join(".", segments.Take(split)), segments[^1])) is { Kind: not TypeKind.Unknown } found)
                 return found;
         }
-        if (compilation.FindType(new TopLevelTypeName(enclosingNs, dotted)) is { } inNs) return inNs;
+        if (compilation.FindType(new TopLevelTypeName(enclosingNs, dotted)) is { Kind: not TypeKind.Unknown } inNs) return inNs;
         if (segments.Length == 1)
         {
             // An unqualified type usually arrives through a using directive.
@@ -3227,7 +3641,7 @@ public static class CompileFixups
             foreach (var u in AstWalk.Collect<UsingDeclaration>(root))
             {
                 if (u.Namespace is { Length: > 0 } uns
-                    && compilation.FindType(new TopLevelTypeName(uns, dotted)) is { } found)
+                    && compilation.FindType(new TopLevelTypeName(uns, dotted)) is { Kind: not TypeKind.Unknown } found)
                     return found;
             }
             for (var ns = enclosingNs; ns.Length > 0;)
@@ -3235,11 +3649,12 @@ public static class CompileFixups
                 var cut = ns.LastIndexOf('.');
                 ns = cut < 0 ? "" : ns[..cut];
                 if (ns.Length > 0
-                    && compilation.FindType(new TopLevelTypeName(ns, dotted)) is { } found)
+                    && compilation.FindType(new TopLevelTypeName(ns, dotted)) is { Kind: not TypeKind.Unknown } found)
                     return found;
             }
         }
-        return compilation.FindType(new TopLevelTypeName("", dotted));
+        var fallback = compilation.FindType(new TopLevelTypeName("", dotted));
+        return fallback.Kind == TypeKind.Unknown ? null : fallback;
     }
 
     internal static void RepairErasedAssignments(SyntaxTree tree, Il2CppStudio.Core.Metadata.MetadataModel? model = null)
@@ -3484,7 +3899,7 @@ public static class CompileFixups
     {
         foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree).ToList())
         {
-            if (UnwrapParens(mr.Target) is not CastExpression { Expression: ThisReferenceExpression } cast) continue;
+            if (UnwrapParens(mr.Target) is not CastExpression cast) continue;
             if (cast.Type.Annotation<TypeResolveResult>()?.Type?.GetDefinition() is not { } castDef) continue;
             var enclosing = mr.GetParent<TypeDeclaration>()?.GetSymbol() as ITypeDefinition;
             if (enclosing is null) continue;
@@ -3500,7 +3915,10 @@ public static class CompileFixups
                     || member.Accessibility is Accessibility.Internal or Accessibility.ProtectedOrInternal
                         && member.ParentModule?.AssemblyName == enclosing.ParentModule?.AssemblyName))
                 continue;
-            mr.Target = new ThisReferenceExpression();
+            if (cast.Expression is ThisReferenceExpression)
+                mr.Target = new ThisReferenceExpression();
+            else
+                cast.Type = new TypeSystemAstBuilder().ConvertType(enclosing);
         }
     }
 
@@ -3556,6 +3974,58 @@ public static class CompileFixups
             var castType = new TypeSystemAstBuilder { AlwaysUseGlobal = true, AddResolveResultAnnotations = true }
                 .ConvertType(member.DeclaringType);
             mr.Target = new CastExpression(castType, castSource.Detach());
+        }
+    }
+
+    internal static void RetargetDisjointFieldReceivers(SyntaxTree tree)
+    {
+        foreach (var m in AstWalk.Collect<MemberReferenceExpression>(tree).ToList())
+        {
+            if (m.Parent is null || m.Target is null) continue;
+            if (UnwrapParens(m.Target) is TypeReferenceExpression or BaseReferenceExpression) continue;
+            if (m.Annotation<MemberResolveResult>()?.Member is not IField { IsStatic: false } field) continue;
+            var declType = field.DeclaringType;
+            if (declType is null || declType.Kind is not (TypeKind.Class or TypeKind.Struct)) continue;
+            if (declType.IsByRefLike || declType is PointerType) continue;
+            if (declType.FullName is "System.Object" or "System.ValueType" or "System.Array" or "System.__Canon") continue;
+            if (HasForeignTypeParameter(declType, m)) continue;
+
+            var target = UnwrapParens(m.Target);
+            var recvType = target.Annotation<ResolveResult>()?.Type
+                ?? target.Annotation<LocalResolveResult>()?.Type
+                ?? ((target as MemberReferenceExpression)?.GetSymbol() switch
+                {
+                    IField rf => rf.ReturnType,
+                    IProperty rp => rp.ReturnType,
+                    _ => null,
+                });
+            if (recvType is null || recvType.Kind is not (TypeKind.Array or TypeKind.Class or TypeKind.Struct or TypeKind.Delegate))
+                continue;
+            if (recvType.IsKnownType(KnownTypeCode.Object)) continue;
+            if (recvType.Equals(declType) || string.Equals(recvType.FullName, declType.FullName, StringComparison.Ordinal))
+                continue;
+            if (recvType.GetAllBaseTypes().Any(b => b.Equals(declType) || string.Equals(b.FullName, declType.FullName, StringComparison.Ordinal)))
+                continue;
+            if (recvType.GetMembers(mem => mem.Name == m.MemberName).Any())
+                continue;
+
+            IType resolvedDeclType = declType is ITypeDefinition { TypeParameterCount: > 0 } declDef
+                ? new ParameterizedType(declDef, Enumerable.Repeat(declDef.Compilation.FindType(KnownTypeCode.Object), declDef.TypeParameterCount).ToArray())
+                : declType;
+            var astDeclType = new TypeSystemAstBuilder().ConvertType(resolvedDeclType);
+            var printedDecl = astDeclType.ToString();
+            if (printedDecl.Contains("__Canon", StringComparison.Ordinal)
+                || printedDecl.Contains("<>", StringComparison.Ordinal)
+                || printedDecl.Contains("<,", StringComparison.Ordinal)
+                || printedDecl.Contains(",>", StringComparison.Ordinal)
+                || AstWalk.HasAny(astDeclType, static n => n is ComposedType { PointerRank: > 0 }))
+                continue;
+
+            var isMutableSlot = (m.Parent is AssignmentExpression a && a.Left == m) || m.Parent is DirectionExpression;
+            var helperName = isMutableSlot ? "AsRef" : "Reinterpret";
+            m.Target = new InvocationExpression(
+                new MemberReferenceExpression(IntrinsicsTypeReference(), helperName, astDeclType),
+                target.Detach());
         }
     }
 
@@ -3692,6 +4162,22 @@ public static class CompileFixups
                         for (var k = i; k < end; k++)
                             stmts[k].Remove();
                         i = end - 1;
+                        continue;
+                    }
+                }
+
+                // Case C: contiguous run of pure field stores on local `x` immediately before `x = new T(...)` / `default(T)`
+                // (with an RHS that does not read `x`). Covers MSVC pre-.ctor struct field clears across unsafe/multi-field chains.
+                if (TryGetPureFieldStoreTarget(stmts[i], out var targetNameC))
+                {
+                    var end = i + 1;
+                    while (end < stmts.Count && TryGetPureFieldStoreTarget(stmts[end], out var nextTarget) && nextTarget == targetNameC)
+                        end++;
+                    if (end < stmts.Count && IsUnconditionalOverwriteOfLocal(stmts[end], targetNameC))
+                    {
+                        for (var k = i; k < end; k++)
+                            stmts[k].Remove();
+                        i = end - 1;
                     }
                 }
             }
@@ -3716,6 +4202,63 @@ public static class CompileFixups
             localName = rootId.Identifier;
             return true;
         }
+
+        static bool TryGetPureFieldStoreTarget(Statement s, out string localName)
+        {
+            localName = "";
+            var inner = s switch
+            {
+                ExpressionStatement es => es,
+                UnsafeStatement { Body.Statements.Count: 1 } us when us.Body.Statements.FirstOrDefault() is ExpressionStatement innerEs => innerEs,
+                _ => null,
+            };
+            if (inner?.Expression is not AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: MemberReferenceExpression mr, Right: var rhs })
+                return false;
+            Expression cur = mr;
+            while (cur is MemberReferenceExpression m)
+            {
+                if (m.Annotation<MemberResolveResult>()?.Member is IProperty) return false;
+                cur = m.Target;
+            }
+            if (cur is not IdentifierExpression rootId) return false;
+            var target = rootId.Identifier;
+            localName = target;
+            if (!IsSideEffectFreeForDeadStore(rhs)) return false;
+            if (AstWalk.HasAny(rhs, id => id is IdentifierExpression ie && ie.Identifier == target))
+                return false;
+            return true;
+        }
+
+        static bool IsSideEffectFreeForDeadStore(Expression e)
+        {
+            e = UnwrapParens(e);
+            return e switch
+            {
+                PrimitiveExpression or NullReferenceExpression or DefaultValueExpression or ThisReferenceExpression or IdentifierExpression => true,
+                CastExpression c => IsSideEffectFreeForDeadStore(c.Expression),
+                UncheckedExpression u => IsSideEffectFreeForDeadStore(u.Expression),
+                UnaryOperatorExpression { Operator: UnaryOperatorType.Plus or UnaryOperatorType.Minus or UnaryOperatorType.Not or UnaryOperatorType.BitNot } u
+                    => IsSideEffectFreeForDeadStore(u.Expression),
+                MemberReferenceExpression mr when mr.Annotation<MemberResolveResult>()?.Member is not IProperty
+                    => mr.Target is TypeReferenceExpression || IsSideEffectFreeForDeadStore(mr.Target),
+                InvocationExpression { Target: MemberReferenceExpression { MemberName: "NullRef" }, Arguments.Count: 0 } => true,
+                _ => false,
+            };
+        }
+
+        static bool IsUnconditionalOverwriteOfLocal(Statement stmt, string localName) =>
+            stmt is ExpressionStatement
+            {
+                Expression: AssignmentExpression
+                {
+                    Operator: AssignmentOperatorType.Assign,
+                    Left: IdentifierExpression lid,
+                    Right: var rhs
+                }
+            }
+            && lid.Identifier == localName
+            && UnwrapParens(rhs) is ObjectCreateExpression or DefaultValueExpression
+            && !AstWalk.HasAny(rhs, n => n is IdentifierExpression ie && ie.Identifier == localName);
 
         static bool IsZeroLiteralExpr(Expression e)
         {
