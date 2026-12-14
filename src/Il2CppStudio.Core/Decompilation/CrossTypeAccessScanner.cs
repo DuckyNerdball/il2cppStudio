@@ -102,9 +102,14 @@ public static class CrossTypeAccessScanner
                     };
                     if (parentTd is null && mr.Parent is TypeReference tr)
                     {
-                        var status = tr.Resolve(module.RuntimeContext, out TypeDefinition? resolvedTd);
-                        if (status == ResolutionStatus.Success)
-                            parentTd = resolvedTd;
+                        // Resolution is best-effort widening evidence: a context whose resolver loads a fresh
+                        // PE instance per call can throw on duplicate registration instead of returning a status.
+                        try
+                        {
+                            if (tr.Resolve(module.RuntimeContext, out TypeDefinition? resolvedTd) == ResolutionStatus.Success)
+                                parentTd = resolvedTd;
+                        }
+                        catch (ArgumentException) { }
                     }
                     if (parentTd is not null)
                     {
