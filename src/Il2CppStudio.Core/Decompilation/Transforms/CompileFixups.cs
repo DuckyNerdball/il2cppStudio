@@ -4450,14 +4450,26 @@ public static class CompileFixups
 
         foreach (var root in roots)
         {
-            var candidates = new Dictionary<string, VariableDeclarationStatement>(StringComparer.Ordinal);
-            foreach (var init in root.Descendants.OfType<VariableInitializer>())
-            {
-                if (init.Name is not { } n || n == "_") continue;
-                if (init.GetParent<VariableDeclarationStatement>() is { } decl && !candidates.ContainsKey(n))
-                    candidates[n] = decl;
-            }
+            // Only loop-scoped declarations (for-initializer, foreach variable) can strand a later
+            // assignment outside their scope; other sibling declarations are not proof of reuse.
+            var candidates = new Dictionary<string, (AstType Type, AstNode Node)>(StringComparer.Ordinal);
+            foreach (var f in root.Descendants.OfType<ForStatement>())
+                foreach (var decl in f.Initializers.OfType<VariableDeclarationStatement>())
+                    foreach (var vi in decl.Variables)
+                        if (vi.Name is { } n && n != "_" && !candidates.ContainsKey(n))
+                            candidates[n] = (decl.Type, decl);
+            foreach (var f in root.Descendants.OfType<ForeachStatement>())
+                if (f.VariableDesignation is SingleVariableDesignation svd && svd.Identifier != "_" && !candidates.ContainsKey(svd.Identifier))
+                    candidates[svd.Identifier] = (f.VariableType, f);
             if (candidates.Count == 0) continue;
+
+            // Names introduced by declaration expressions (out/ref variables) are declared by
+            // those expressions; never redeclare them.
+            var expressionDeclared = new HashSet<string>(
+                root.Descendants.OfType<DeclarationExpression>()
+                    .Select(d => d.Designation)
+                    .OfType<SingleVariableDesignation>()
+                    .Select(d => d.Identifier));
 
             foreach (var assign in root.Descendants.OfType<AssignmentExpression>().ToList())
             {
@@ -4466,14 +4478,15 @@ public static class CompileFixups
                     || assign.Parent is not ExpressionStatement stmt
                     || id.Identifier == "_"
                     || id.Annotation<MemberResolveResult>() is not null
-                    || !candidates.TryGetValue(id.Identifier, out var decl)
+                    || expressionDeclared.Contains(id.Identifier)
+                    || !candidates.TryGetValue(id.Identifier, out var candidate)
                     || IsDeclaredAt(assign, id.Identifier, root))
                     continue;
                 // A declaration inside a lambda body does not declare the name outside it.
-                if (decl.Ancestors.OfType<LambdaExpression>().Any(l => !assign.Ancestors.Contains(l))
-                    || decl.Ancestors.OfType<AnonymousMethodExpression>().Any(l => !assign.Ancestors.Contains(l)))
+                if (candidate.Node.Ancestors.OfType<LambdaExpression>().Any(l => !assign.Ancestors.Contains(l))
+                    || candidate.Node.Ancestors.OfType<AnonymousMethodExpression>().Any(l => !assign.Ancestors.Contains(l)))
                     continue;
-                stmt.ReplaceWith(new VariableDeclarationStatement(decl.Type.Clone(), id.Identifier, assign.Right.Detach()));
+                stmt.ReplaceWith(new VariableDeclarationStatement(candidate.Type.Clone(), id.Identifier, assign.Right.Detach()));
             }
         }
 
