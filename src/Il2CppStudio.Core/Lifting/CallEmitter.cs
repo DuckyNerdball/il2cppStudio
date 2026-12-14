@@ -495,6 +495,9 @@ public sealed class CallEmitter(
         {
             NewObjExpr n => mem.TypeDefOf(n.Type),
             AddressExpr a => mem.TypeDefOf(a.Target.Type),
+            StackAddrPlaceholder sp when slots.TryFind(sp.Key, out var slotLocal, out var fieldOff) && fieldOff == 0 => mem.TypeDefOf(slotLocal.VariableType),
+            StackAddrPlaceholder sp when regs.GetSlot(sp.Key) is { Type: { } slotType } => mem.TypeDefOf(slotType),
+            StackAddrPlaceholder sp when regs.GetSlot(sp.Key) is StructChunkExpr { Offset: 0, Source.Type: { } chunkType } => mem.TypeDefOf(chunkType),
             var e => mem.TypeDefOf(e.Type),
         };
     }

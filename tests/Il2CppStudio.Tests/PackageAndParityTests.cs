@@ -439,4 +439,134 @@ public sealed class PackageAndParityTests
         Assert.DoesNotContain("Math.Truncate", csWithoutBcl);
         Assert.Equal(csWithBcl, csWithoutBcl);
     }
+
+    [Fact]
+    public void UnityInlineRecognizer_CollapsesSimpleMathRound_SingleUseLocalAndDirect()
+    {
+        var methodBody = new BlockStatement
+        {
+            new VariableDeclarationStatement(
+                new PrimitiveType("double"),
+                "num4",
+                new InvocationExpression(
+                    new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("Math")), "Round"),
+                    new InvocationExpression(
+                        new MemberReferenceExpression(new MemberReferenceExpression(new IdentifierExpression("UnityEngine"), "Random"), "Range"),
+                        new PrimitiveExpression(0f),
+                        new PrimitiveExpression(28f)))),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("id"),
+                new CastExpression(new PrimitiveType("int"), new IdentifierExpression("num4")))),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("id2"),
+                new CastExpression(
+                    new PrimitiveType("int"),
+                    new InvocationExpression(
+                        new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("Math")), "Round"),
+                        new InvocationExpression(
+                            new MemberReferenceExpression(new MemberReferenceExpression(new IdentifierExpression("UnityEngine"), "Random"), "Range"),
+                            new PrimitiveExpression(1f),
+                            new PrimitiveExpression(15f)))))),
+        };
+
+        var type = new TypeDeclaration
+        {
+            Name = "AILocationSelectorScript",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration { ReturnType = new PrimitiveType("int"), Variables = { new VariableInitializer("id") } },
+                new FieldDeclaration { ReturnType = new PrimitiveType("int"), Variables = { new VariableInitializer("id2") } },
+                new MethodDeclaration
+                {
+                    Name = "GetNewTarget",
+                    Modifiers = Modifiers.Public,
+                    ReturnType = new PrimitiveType("void"),
+                    Body = methodBody,
+                },
+            },
+        };
+        var tree = new SyntaxTree();
+        tree.AddChild(new UsingDeclaration("UnityEngine"), SyntaxTree.MemberRole);
+        tree.Members.Add(type);
+
+        UnityInlineRecognizer.Apply(tree);
+
+        using var sw = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        var output = sw.ToString();
+
+        Assert.Contains("id = Mathf.RoundToInt(UnityEngine.Random.Range(0f, 28f));", output);
+        Assert.Contains("id2 = Mathf.RoundToInt(UnityEngine.Random.Range(1f, 15f));", output);
+        Assert.DoesNotContain("Math.Round", output);
+    }
+
+    [Fact]
+    public void ProjectFileWriter_DisablesTargetFrameworkAttributeGeneration()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"il2cppstudio-csproj-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var path = ProjectFileWriter.Write(tmp, "Assembly-CSharp", []);
+            var csproj = File.ReadAllText(path);
+            Assert.Contains("<GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>", csproj);
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void CompileFixups_MaterializeRefArguments_HandlesNestedNonAssignableRefs()
+    {
+        var innerDiff = new BinaryOperatorExpression(
+            new IdentifierExpression("position5"),
+            BinaryOperatorType.Subtract,
+            new IdentifierExpression("position6"));
+        var lookRot = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("Quaternion"), "Internal_LookRotation"),
+            new DirectionExpression(FieldDirection.Ref, innerDiff),
+            new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("current")));
+        var lerp = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("Quaternion"), "Internal_Lerp"),
+            new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("rotation")),
+            new DirectionExpression(FieldDirection.Ref, lookRot),
+            new IdentifierExpression("dt"));
+
+        var tree = new SyntaxTree
+        {
+            Members =
+            {
+                new TypeDeclaration
+                {
+                    Name = "CamTest",
+                    ClassType = ClassType.Class,
+                    Members =
+                    {
+                        new MethodDeclaration
+                        {
+                            Name = "UpdateRot",
+                            ReturnType = new PrimitiveType("void"),
+                            Body = new BlockStatement
+                            {
+                                new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("rot"), lerp)),
+                            },
+                        },
+                    },
+                },
+            },
+        };
+
+        CompileFixups.MaterializeRefArguments(tree, materializeAllNonAssignable: true);
+
+        using var sw = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        var output = sw.ToString();
+
+        Assert.Contains("var __ref1 = position5 - position6;", output);
+        Assert.Contains("var __ref2 = Quaternion.Internal_LookRotation(ref __ref1, ref current);", output);
+        Assert.Contains("rot = Quaternion.Internal_Lerp(ref rotation, ref __ref2, dt);", output);
+    }
 }

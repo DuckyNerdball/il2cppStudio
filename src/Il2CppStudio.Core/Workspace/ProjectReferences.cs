@@ -365,6 +365,8 @@ public static class ProjectReferences
     /// </summary>
     private static bool SkipDuplicateUnsafe(string name, BclReferenceProvider bcl)
     {
+        if (name.Equals("System.Private.CoreLib", StringComparison.OrdinalIgnoreCase))
+            return bcl.Find("mscorlib") is not null;
         if (!name.Equals("System.Runtime.CompilerServices.Unsafe", StringComparison.OrdinalIgnoreCase)) return false;
         if (bcl.Find("mscorlib") is not { } mscorlib) return false;
         return MscorlibHasUnsafe.GetOrAdd(Path.GetFullPath(mscorlib), static path =>

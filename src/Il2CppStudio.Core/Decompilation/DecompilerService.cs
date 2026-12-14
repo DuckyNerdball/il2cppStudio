@@ -279,7 +279,7 @@ public sealed class DecompilerService : IDisposable
         Transforms.LocalHoistRepair.Apply(tree);
         // Inlining a write-once temp is not valid where it read: a by-ref argument handed the literal back (`ref 0f`),
         // so the temp is materialized again on the tree that is about to be printed.
-        Transforms.CompileFixups.MaterializeRefArguments(tree);
+        Transforms.CompileFixups.MaterializeRefArguments(tree, materializeAllNonAssignable: true);
         Transforms.CompileFixups.DropHiddenStateMachineCalls(tree);
         if (annotate)
         {

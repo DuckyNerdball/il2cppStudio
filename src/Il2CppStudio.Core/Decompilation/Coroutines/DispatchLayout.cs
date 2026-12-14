@@ -184,6 +184,7 @@ public static class DispatchLayout
         if (sw is null) return;
 
         TryInlineTrailingStateReturn(sw, guardIf, aliases, resumeStates);
+        LowerGotoCases(sw, ref exitCounter);
 
         var exitLabel = $"switch_exit_{exitCounter++}";
         var usedExit = RewriteSwitchBreaks(sw, exitLabel);
@@ -264,8 +265,22 @@ public static class DispatchLayout
             || !StateEvaluator.IsStateOnly(trailingRet.Expression, aliases))
             return;
 
-        if (sw.SwitchSections.Any(sec => sec.Descendants.OfType<IdentifierExpression>().Any(id => aliases.Contains(id.Identifier) && IsAliasWrite(id))))
-            return;
+        var breakAliases = new Dictionary<BreakStatement, (ExpressionStatement Assign, long StateVal)>();
+        foreach (var sec in sw.SwitchSections)
+        {
+            foreach (var id in sec.Descendants.OfType<IdentifierExpression>())
+            {
+                if (!aliases.Contains(id.Identifier) || !IsAliasWrite(id)) continue;
+                if (id.Parent is not AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: var lhs, Right: PrimitiveExpression { Value: IConvertible raw } } assign
+                    || !ReferenceEquals(lhs, id) || raw is bool
+                    || assign.Parent is not ExpressionStatement assignStmt
+                    || !ReferenceEquals(assignStmt.Expression, assign)
+                    || assignStmt.GetNextSibling(n => n is Statement) is not BreakStatement bs
+                    || bs.Ancestors.TakeWhile(a => a != sec).Any(a => a is SwitchStatement or WhileStatement or DoWhileStatement or ForStatement or ForeachStatement))
+                    return;
+                breakAliases[bs] = (assignStmt, Convert.ToInt64(raw));
+            }
+        }
 
         var sectionReturns = new List<(SwitchSection Section, bool Value)>();
         SwitchSection? defaultSection = null;
@@ -304,14 +319,19 @@ public static class DispatchLayout
         var defaultBool = defaultEval != 0;
 
         foreach (var (sec, val) in sectionReturns)
-            ReplaceSwitchBreaksWithReturn(sec, val);
+            ReplaceSwitchBreaksWithReturn(sec, val, trailingRet.Expression, aliases, breakAliases);
         if (defaultSection is not null)
-            ReplaceSwitchBreaksWithReturn(defaultSection, defaultBool);
+            ReplaceSwitchBreaksWithReturn(defaultSection, defaultBool, trailingRet.Expression, aliases, breakAliases);
 
         trailingRet.Expression = new PrimitiveExpression(defaultBool);
     }
 
-    private static void ReplaceSwitchBreaksWithReturn(SwitchSection sec, bool value)
+    private static void ReplaceSwitchBreaksWithReturn(
+        SwitchSection sec,
+        bool value,
+        Expression trailingExpr,
+        ISet<string> aliases,
+        IReadOnlyDictionary<BreakStatement, (ExpressionStatement Assign, long StateVal)> breakAliases)
     {
         var stack = new Stack<AstNode>();
         stack.Push(sec);
@@ -320,7 +340,15 @@ public static class DispatchLayout
             var n = stack.Pop();
             if (n is BreakStatement bs)
             {
-                bs.ReplaceWith(new ReturnStatement(new PrimitiveExpression(value)));
+                var breakVal = value;
+                if (breakAliases.TryGetValue(bs, out var info))
+                {
+                    if (StateEvaluator.Eval(trailingExpr, info.StateVal, aliases) is not { } overrideEval)
+                        continue;
+                    breakVal = overrideEval != 0;
+                    info.Assign.Remove();
+                }
+                bs.ReplaceWith(new ReturnStatement(new PrimitiveExpression(breakVal)));
                 continue;
             }
             if (n is SwitchStatement or WhileStatement or DoWhileStatement or ForStatement or ForeachStatement)
@@ -330,6 +358,70 @@ public static class DispatchLayout
         }
         if (CanFallThrough(sec.Statements.LastOrDefault()))
             sec.Statements.Add(new ReturnStatement(new PrimitiveExpression(value)));
+    }
+
+    private static void LowerGotoCases(SwitchStatement sw, ref int exitCounter)
+    {
+        var gotos = new List<Statement>();
+        var stack = new Stack<AstNode>();
+        foreach (var sec in sw.SwitchSections) stack.Push(sec);
+        while (stack.Count > 0)
+        {
+            var n = stack.Pop();
+            if (n is GotoCaseStatement or GotoDefaultStatement)
+            {
+                gotos.Add((Statement)n);
+                continue;
+            }
+            if (n is SwitchStatement) continue;
+            for (var ch = n.LastChild; ch is not null; ch = ch.PrevSibling)
+                stack.Push(ch);
+        }
+        if (gotos.Count == 0) return;
+
+        var caseMap = new Dictionary<long, (SwitchSection Sec, string Label)>();
+        (SwitchSection Sec, string Label)? defaultTarget = null;
+        var sectionLabels = new Dictionary<SwitchSection, string>();
+        var prefix = exitCounter++;
+
+        foreach (var sec in sw.SwitchSections)
+        {
+            var label = $"switch_case_{prefix}_{sectionLabels.Count}";
+            sectionLabels[sec] = label;
+            foreach (var cl in sec.CaseLabels)
+            {
+                if (cl.Expression.IsNull)
+                {
+                    defaultTarget = (sec, label);
+                }
+                else if (cl.Expression is PrimitiveExpression { Value: IConvertible raw } && raw is not bool)
+                {
+                    caseMap[Convert.ToInt64(raw)] = (sec, label);
+                }
+            }
+        }
+
+        var inserted = new HashSet<SwitchSection>();
+        foreach (var g in gotos)
+        {
+            (SwitchSection Sec, string Label)? target = g switch
+            {
+                GotoDefaultStatement => defaultTarget,
+                GotoCaseStatement { LabelExpression: PrimitiveExpression { Value: IConvertible raw } } when raw is not bool
+                    && caseMap.TryGetValue(Convert.ToInt64(raw), out var found) => found,
+                _ => null,
+            };
+            if (target is not { } t) continue;
+            if (inserted.Add(t.Sec))
+            {
+                var first = t.Sec.Statements.FirstOrDefault();
+                if (first is not null)
+                    t.Sec.Statements.InsertBefore(first, new LabelStatement { Label = t.Label });
+                else
+                    t.Sec.Statements.Add(new LabelStatement { Label = t.Label });
+            }
+            g.ReplaceWith(new GotoStatement(t.Label));
+        }
     }
 
     private static void LowerSwitchesInStateIfChain(

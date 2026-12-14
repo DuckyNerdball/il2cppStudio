@@ -534,4 +534,97 @@ public sealed class CoroutineTransformTests
         Assert.Contains("yield return null;", output);
         Assert.Contains("yield return 1;", output);
     }
+
+    [Fact]
+    public void Reconstructs_SwitchWithGotoCase_And_AliasAssignBeforeBreak()
+    {
+        var tree = new SyntaxTree();
+        var smType = new TypeDeclaration
+        {
+            Name = "<CloseOptions>d__1",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration { ReturnType = new PrimitiveType("int"), Variables = { new VariableInitializer("<>1__state") } },
+                new FieldDeclaration { ReturnType = new PrimitiveType("object"), Variables = { new VariableInitializer("<>2__current") } },
+                new FieldDeclaration { ReturnType = new SimpleType("DemoScript"), Variables = { new VariableInitializer("<>4__this") } },
+                new MethodDeclaration
+                {
+                    Name = "MoveNext",
+                    ReturnType = new PrimitiveType("bool"),
+                    Body = new BlockStatement
+                    {
+                        new VariableDeclarationStatement(new PrimitiveType("int"), "num", new IdentifierExpression("<>1__state")),
+                        new SwitchStatement
+                        {
+                            Expression = new IdentifierExpression("num"),
+                            SwitchSections =
+                            {
+                                new SwitchSection
+                                {
+                                    CaseLabels = { new CaseLabel(new PrimitiveExpression(0)) },
+                                    Statements =
+                                    {
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                                        new IfElseStatement(
+                                            new BinaryOperatorExpression(
+                                                new MemberReferenceExpression(new IdentifierExpression("<>4__this"), "flag"),
+                                                BinaryOperatorType.Equality,
+                                                new PrimitiveExpression(true)),
+                                            new BlockStatement { new GotoCaseStatement { LabelExpression = new PrimitiveExpression(1) } }),
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>2__current"), new ObjectCreateExpression(new SimpleType("WaitForEndOfFrame")))),
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(1))),
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num"), new PrimitiveExpression(0))),
+                                        new BreakStatement(),
+                                    },
+                                },
+                                new SwitchSection
+                                {
+                                    CaseLabels = { new CaseLabel(new PrimitiveExpression(1)) },
+                                    Statements =
+                                    {
+                                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                                        new ExpressionStatement(new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("<>4__this"), "Done"))),
+                                        new BreakStatement(),
+                                    },
+                                },
+                            },
+                        },
+                        new ReturnStatement(new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.Equality, new PrimitiveExpression(0))),
+                    },
+                },
+            },
+        };
+
+        var outer = new TypeDeclaration
+        {
+            Name = "DemoScript",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                smType,
+                new MethodDeclaration
+                {
+                    Name = "CloseOptions",
+                    ReturnType = new SimpleType("IEnumerator"),
+                    Body = new BlockStatement
+                    {
+                        new ReturnStatement(new ObjectCreateExpression(new SimpleType("<CloseOptions>d__1"), new PrimitiveExpression(0))),
+                    },
+                },
+            },
+        };
+
+        tree.Members.Add(outer);
+        var reasons = new List<(string Type, string Reason)>();
+        var rebuilt = CoroutineTransform.Apply(tree, (t, r) => reasons.Add((t, r)));
+
+        Assert.True(rebuilt == 1, $"rebuilt={rebuilt} reasons=[{string.Join(" | ", reasons.Select(r => r.Type + ": " + r.Reason))}]");
+        Assert.Empty(reasons);
+        var output = RenderTree(tree);
+        Assert.DoesNotContain("goto case", output);
+        Assert.Contains("yield return new WaitForEndOfFrame();", output);
+        Assert.Contains("Done();", output);
+        Assert.DoesNotContain("return false;", output);
+    }
 }

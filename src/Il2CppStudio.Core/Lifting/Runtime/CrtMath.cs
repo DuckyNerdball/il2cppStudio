@@ -73,7 +73,9 @@ public static class CrtMath
         var isWin32 = ArgumentLocations.Abi == NativeAbi.Win32;
         var x = isWin32 ? (regs.GetSlot(regs.SlotKey(0)) ?? regs.Get(Register.ST0)) : regs.Get(Register.XMM0);
         var xDbl = single || x.Kind != ValueKind.R8 ? new ConvExpr(x, f.Double) : x;
-        var outPtr = isWin32 ? ArgumentLocations.ReadHelperArg(regs, single ? 1 : 2) : ArgumentLocations.ReadHelperArg(regs, 1);
+        var outPtr = isWin32
+            ? ArgumentLocations.ReadHelperArg(regs, single ? 1 : 2)
+            : ArgumentLocations.ReadHelperArg(regs, ArgumentLocations.Abi == NativeAbi.SysV ? 0 : 1);
 
         Expr truncExpr = new MathCallExpr("Truncate", f.Double, xDbl);
         if (single) truncExpr = new ConvExpr(truncExpr, f.Single);

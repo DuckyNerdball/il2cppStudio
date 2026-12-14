@@ -25,10 +25,11 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 if ((r.IsGPR8() || r.IsGPR16() || r.IsGPR32()) && r is not (Register.AH or Register.BH or Register.CH or Register.DH))
                 {
                     var width = r.GetSize();
-                    var inner = v is ConvExpr ce ? ce.Operand : v;
+                    var isSubRegister = width < ArgumentLocations.PointerSize;
+                    var inner = isSubRegister && v is ConvExpr ce ? ce.Operand : v;
                     // A struct returned in a register is tracked as the address of the buffer it was stored in; its
                     // sub-registers hold the value's bytes, never the pointer.
-                    if (inner is AddressExpr { Target: { Kind: ValueKind.Struct } addrTarget })
+                    if (isSubRegister && inner is AddressExpr { Target: { Kind: ValueKind.Struct } addrTarget })
                         inner = addrTarget;
                     if (inner.Kind == ValueKind.Struct && inner.Type is not null && mem.TypeDefOf(inner.Type) is var std and >= 0)
                     {

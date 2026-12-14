@@ -2621,7 +2621,7 @@ public static class CompileFixups
     /// <c>in new Vector3(...)</c>). Materialize it in a local so the callee still sees a reference; only for a call
     /// that is a statement of its own, where the local has a scope to live in.
     /// </summary>
-    internal static void MaterializeRefArguments(SyntaxTree tree)
+    internal static void MaterializeRefArguments(SyntaxTree tree, bool materializeAllNonAssignable = false)
     {
         var dirs = new List<DirectionExpression>();
         AstWalk.Collect(tree, static (DirectionExpression d) => d.FieldDirection is FieldDirection.Ref or FieldDirection.Out or FieldDirection.In, dirs);
@@ -2632,8 +2632,10 @@ public static class CompileFixups
             if (n is IdentifierExpression id) used.Add(id.Identifier);
         });
         var seq = 0;
-        foreach (var dir in dirs)
+        for (var i = dirs.Count - 1; i >= 0; i--)
         {
+            var dir = dirs[i];
+            if (dir.Parent is null) continue;
             Expression? host = dir.Parent switch
             {
                 InvocationExpression inv => inv,
@@ -2662,7 +2664,8 @@ public static class CompileFixups
             // into the temp either way, and the declaration lands before the enclosing statement.
             var nestedStaticRef = dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out
                 && UnwrapParens(dir.Expression) is MemberReferenceExpression { Target: TypeReferenceExpression };
-            if (!wholeStatement && dir.Expression is not PrimitiveExpression && !nestedStaticRef && !inParamRef)
+            if (!wholeStatement && dir.Expression is not PrimitiveExpression && !nestedStaticRef && !inParamRef
+                && !(materializeAllNonAssignable && dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out && dir.Expression is not NullReferenceExpression))
             {
                 // An `in` parameter accepts a plain expression (the compiler makes its own
                 // temporary), so where no hoisted local can be declared the wrapper is dropped.
@@ -2822,6 +2825,7 @@ public static class CompileFixups
                     ?? recvType?.GetMembers(m => m.Name == leftMember.MemberName).OfType<IProperty>().FirstOrDefault()?.ReturnType;
             }
             leftType ??= UnwrapParens(assign.Left).Annotation<ResolveResult>()?.Type;
+            if (leftType is ByReferenceType brLeft) leftType = brLeft.ElementType;
             if (leftType is not null && leftType.Kind != TypeKind.TypeParameter)
                 cast.Type = new TypeSystemAstBuilder().ConvertType(leftType);
         }
@@ -3006,11 +3010,12 @@ public static class CompileFixups
         {
             if (assign.Operator != AssignmentOperatorType.Assign) continue;
             var leftType = UnwrapParens(assign.Left).Annotation<ResolveResult>()?.Type;
+            if (leftType is ByReferenceType brLeft) leftType = brLeft.ElementType;
             var right = UnwrapParens(assign.Right);
             if (right is DirectionExpression) continue;
             var rightType = right.Annotation<ResolveResult>()?.Type ?? right.Annotation<LocalResolveResult>()?.Type
                 ?? (right is InvocationExpression ri ? (ri.Target.GetSymbol() as IMethod)?.ReturnType : null);
-            if (leftType is null || rightType is null || leftType.Equals(rightType)) continue;
+            if (leftType is null or ByReferenceType || rightType is null || leftType.Equals(rightType)) continue;
             var erased = rightType.IsKnownType(KnownTypeCode.Object);
             var floatToIntegral = (rightType.IsKnownType(KnownTypeCode.Single) || rightType.IsKnownType(KnownTypeCode.Double))
                 && IsIntegralType(leftType);
@@ -3041,7 +3046,7 @@ public static class CompileFixups
             if (right is DirectionExpression) continue;
             var rightType = right.Annotation<ResolveResult>()?.Type ?? right.Annotation<LocalResolveResult>()?.Type
                 ?? (right is InvocationExpression ri2 ? (ri2.Target.GetSymbol() as IMethod)?.ReturnType : null);
-            if (leftType is null || rightType is null || leftType.Equals(rightType)) continue;
+            if (leftType is null or ByReferenceType || rightType is null || leftType.Equals(rightType)) continue;
             if (SameLayout(leftType, rightType))
             {
                 variable.Initializer = ReinterpretAs(leftType, variable.Initializer);

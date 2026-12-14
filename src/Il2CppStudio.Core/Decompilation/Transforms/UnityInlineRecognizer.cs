@@ -1,6 +1,7 @@
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.CSharp.Syntax.PatternMatching;
 using ICSharpCode.Decompiler.Semantics;
+using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
@@ -29,6 +30,8 @@ public static class UnityInlineRecognizer
         }
         if (flags.HasTruncate)
             CollapseBankersRound(tree);
+        else if (flags.HasRound)
+            CollapseSimpleMathRound(tree);
         RemoveRepeatedDefault(tree);
         if (flags.HasVectorOps)
         {
@@ -859,6 +862,9 @@ public static class UnityInlineRecognizer
                     }
                 }
             }
+
+            if (useMathf)
+                CollapseSimpleMathRound(entity, methodBody);
         }
     }
 
@@ -1079,6 +1085,142 @@ public static class UnityInlineRecognizer
         }
         return false;
     }
+
+    private static void CollapseSimpleMathRound(SyntaxTree tree)
+    {
+        if (!HasUnityEngineContext(tree)) return;
+        foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
+        {
+            var methodBody = entity switch
+            {
+                MethodDeclaration m => m.Body,
+                ConstructorDeclaration c => c.Body,
+                Accessor a => a.Body,
+                _ => BlockStatement.Null,
+            };
+            if (!methodBody.IsNull)
+                CollapseSimpleMathRound(entity, methodBody);
+        }
+    }
+
+    private static void CollapseSimpleMathRound(EntityDeclaration entity, BlockStatement methodBody)
+    {
+        var floatNames = CollectFloatLocalAndParamNames(entity, methodBody);
+
+        // 1. Direct (int)Math.Round(floatExpr) -> Mathf.RoundToInt(floatExpr)
+        foreach (var cast in AstWalk.Collect<CastExpression>(methodBody).ToList())
+        {
+            if (cast.Parent is null || !IsInt32Type(cast.Type)) continue;
+            if (!TryMatchMathCall(cast.Expression, "Round", out var roundArg)) continue;
+            var floatExpr = StripDoubleCast(roundArg);
+            if (!IsSingleTyped(floatExpr, floatNames)) continue;
+            cast.ReplaceWith(MakeRoundToInt(floatExpr.Detach()));
+        }
+
+        // 2. Single-use local: double tmp = Math.Round(floatExpr); ... (int)tmp ...
+        var deadVars = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var block in new[] { methodBody }.Concat(AstWalk.Collect<BlockStatement>(methodBody)).ToList())
+        {
+            if (!ReferenceEquals(block, methodBody) && !AstWalk.IsAttachedTo(block, methodBody)) continue;
+            var stmts = block.Statements.ToList();
+            for (var i = 0; i < stmts.Count; i++)
+            {
+                if (stmts[i].Parent is null) continue;
+                if (!TryMatchAssignOrDecl(stmts[i], out var roundVar, out var roundRhs)
+                    || !TryMatchMathCall(roundRhs, "Round", out var roundArg))
+                    continue;
+                var floatExpr = StripDoubleCast(roundArg);
+                if (!IsSingleTyped(floatExpr, floatNames)) continue;
+
+                var isDecl = stmts[i] is VariableDeclarationStatement;
+                var refs = AstWalk.Collect<IdentifierExpression>(methodBody, id => id.Identifier == roundVar).ToList();
+                var writes = 0;
+                IdentifierExpression? soleRead = null;
+                foreach (var r in refs)
+                {
+                    if (IsIdentifierWrite(r))
+                        writes++;
+                    else
+                        soleRead = soleRead is null ? r : null;
+                }
+                if (writes != (isDecl ? 0 : 1) || refs.Count != (isDecl ? 1 : 2) || soleRead is null) continue;
+
+                AstNode castNode = soleRead.Parent is ParenthesizedExpression ? soleRead.Parent : soleRead;
+                while (castNode.Parent is ParenthesizedExpression p) castNode = p;
+                if (castNode.Parent is not CastExpression cast || !IsInt32Type(cast.Type)) continue;
+
+                Statement? useStmt = null;
+                for (AstNode? a = cast.Parent; a is not null; a = a.Parent)
+                    if (a is Statement st && st.Parent == block) { useStmt = st; break; }
+                if (useStmt is null) continue;
+
+                var argIsPureOrLocal = floatExpr is IdentifierExpression or PrimitiveExpression
+                    || (floatExpr is InvocationExpression && ReferenceEquals(stmts[i].GetNextSibling(n => n is Statement), useStmt));
+                if (!argIsPureOrLocal) continue;
+
+                var safe = true;
+                var floatUsesCall = AstWalk.HasAny(floatExpr, static n => n is InvocationExpression or MemberReferenceExpression);
+                for (var j = i + 1; j < stmts.Count && !ReferenceEquals(stmts[j], useStmt); j++)
+                {
+                    var cur = stmts[j];
+                    if (cur is LabelStatement or GotoStatement) { safe = false; break; }
+                    if (floatUsesCall && !IsEmptyDecl(cur)) { safe = false; break; }
+                }
+                if (!safe) continue;
+
+                cast.ReplaceWith(MakeRoundToInt(floatExpr.Detach()));
+                stmts[i].Remove();
+                deadVars.Add(roundVar);
+            }
+        }
+
+        if (deadVars.Count > 0)
+            PruneDeadLocalsAndLabels(methodBody, deadVars);
+    }
+
+    private static InvocationExpression MakeRoundToInt(Expression arg) =>
+        new(new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("Mathf")), "RoundToInt"), arg);
+
+    private static bool IsInt32Type(AstType type) =>
+        type is PrimitiveType { Keyword: "int" } or SimpleType { Identifier: "Int32" };
+
+    private static bool IsSingleTyped(Expression expr, HashSet<string> floatNames)
+    {
+        var unwrapped = Unparen(expr);
+        if (unwrapped.Annotation<ResolveResult>()?.Type is { } t)
+            return t.IsKnownType(KnownTypeCode.Single);
+        return unwrapped switch
+        {
+            IdentifierExpression id => floatNames.Contains(id.Identifier),
+            PrimitiveExpression { Value: float } => true,
+            InvocationExpression { Target: MemberReferenceExpression { MemberName: "Range", Target: IdentifierExpression { Identifier: "Random" } or MemberReferenceExpression { MemberName: "Random" } } } inv
+                => inv.Arguments.Any(a => a is PrimitiveExpression { Value: float } || (a.Annotation<ResolveResult>()?.Type?.IsKnownType(KnownTypeCode.Single) == true)),
+            _ => false,
+        };
+    }
+
+    private static HashSet<string> CollectFloatLocalAndParamNames(EntityDeclaration entity, BlockStatement methodBody)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        if (entity is MethodDeclaration md)
+            foreach (var p in md.Parameters)
+                if (p.Type is PrimitiveType { Keyword: "float" } || p.Type.Annotation<TypeResolveResult>()?.Type?.IsKnownType(KnownTypeCode.Single) == true)
+                    set.Add(p.Name);
+        foreach (var vd in AstWalk.Collect<VariableDeclarationStatement>(methodBody))
+            if (vd.Type is PrimitiveType { Keyword: "float" } || vd.Type.Annotation<TypeResolveResult>()?.Type?.IsKnownType(KnownTypeCode.Single) == true)
+                foreach (var v in vd.Variables)
+                    set.Add(v.Name);
+        return set;
+    }
+
+    private static bool IsIdentifierWrite(IdentifierExpression id) => id.Parent switch
+    {
+        VariableInitializer => true,
+        AssignmentExpression a => ReferenceEquals(a.Left, id),
+        DirectionExpression d => d.FieldDirection is FieldDirection.Out or FieldDirection.Ref,
+        UnaryOperatorExpression u => u.Operator is UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement,
+        _ => false,
+    };
 
     private static Expression Unparen(Expression e)
     {

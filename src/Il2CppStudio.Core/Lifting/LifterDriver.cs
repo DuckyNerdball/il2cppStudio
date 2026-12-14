@@ -429,7 +429,9 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                         _ => [],
                     };
                 }
-                return name is "modf" or "modff" ? [Register.XMM0, ArgumentLocations.IntArg(1)] : n == 1 ? [Register.XMM0] : [Register.XMM0, Register.XMM1];
+                return name is "modf" or "modff"
+                    ? [Register.XMM0, ArgumentLocations.IntArg(abi == NativeAbi.SysV ? 0 : 1)]
+                    : n == 1 ? [Register.XMM0] : [Register.XMM0, Register.XMM1];
             }
         }
         return AllCallArgs;

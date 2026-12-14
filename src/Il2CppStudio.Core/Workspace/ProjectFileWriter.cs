@@ -26,6 +26,7 @@ public static class ProjectFileWriter
                 <Nullable>disable</Nullable>
                 <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
                 <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+                <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
                 <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
                 <NoWarn>$(NoWarn);CS0108;CS0114;CS0162;CS0168;CS0169;CS0219;CS0414;CS0649;CS1998</NoWarn>
               </PropertyGroup>
