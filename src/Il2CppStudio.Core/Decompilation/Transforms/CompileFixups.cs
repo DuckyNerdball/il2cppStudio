@@ -1773,6 +1773,58 @@ public static class CompileFixups
             // An (object)/Reinterpret<object> wrapper at a T position still carries
             // the concrete inner type; that fixes T for the whole call, and the
             // other arguments' erased generic spellings are rewritten to match.
+            IType? OperandStaticType(Expression operand)
+            {
+                var t = StaticTypeOfExpr(UnwrapParens(operand));
+                if (t is not null && t.Kind is not (TypeKind.TypeParameter or TypeKind.Unknown)
+                    && !t.IsKnownType(KnownTypeCode.Object)) return t;
+                if (UnwrapParens(operand) is IdentifierExpression oid)
+                {
+                    // Erased shared code annotates the local with a dummy type
+                    // parameter; its declaration in this method carries the type.
+                    var decl = inv.GetParent<MethodDeclaration>()?.Descendants.OfType<VariableDeclarationStatement>()
+                        .FirstOrDefault(v => v.Variables.Any(x => x.Name == oid.Identifier));
+                    var dt = decl?.Type.Annotation<TypeResolveResult>()?.Type;
+                    if (dt is not null && dt.Kind is not (TypeKind.TypeParameter or TypeKind.Unknown)) return dt;
+                    dt = decl is not null ? TypeFromPrinted(decl.Type, compilation, enclosingNs) : null;
+                    if (dt is not null && dt.Kind is not (TypeKind.TypeParameter or TypeKind.Unknown)) return dt;
+                }
+                return t;
+            }
+
+            bool OperandIsIntegral(Expression operand)
+            {
+                if (UnwrapParens(operand) is PrimitiveExpression lit
+                    && lit.Value is sbyte or byte or short or ushort or int or uint or long or ulong or char) return true;
+                var t = OperandStaticType(operand);
+                return t is not null && IsIntegral(t);
+            }
+
+            // Only a numeric (or enum) operand converts to an integral element
+            // type: a whole struct boxed through object has no such conversion,
+            // and casting it spells CS0030 where the erased form was CS1503.
+            bool OperandCastableToIntegral(Expression operand)
+            {
+                if (OperandIsIntegral(operand)) return true;
+                var t = OperandStaticType(operand);
+                if (t is null || t.Kind is TypeKind.TypeParameter or TypeKind.Unknown) return true;
+                if (t.IsKnownType(KnownTypeCode.Object)) return true;
+                if (t.Kind == TypeKind.Enum) return true;
+                return t.IsKnownType(KnownTypeCode.Single) || t.IsKnownType(KnownTypeCode.Double)
+                    || t.IsKnownType(KnownTypeCode.Decimal);
+            }
+
+            Expression CastToElementType(AstType elemAst, IType? elemType, Expression operandClone, Expression operandSource)
+            {
+                // An integral operand has no explicit conversion to bool (`(bool)1`
+                // is CS0030); its boolean spelling is the `!= 0` test.
+                if ((elemType?.IsKnownType(KnownTypeCode.Boolean) == true
+                        || elemAst is PrimitiveType { Keyword: "bool" })
+                    && OperandIsIntegral(operandSource))
+                    return new BinaryOperatorExpression(operandClone, BinaryOperatorType.InEquality, new PrimitiveExpression(0));
+                return new CastExpression(elemAst, operandClone);
+            }
+
             var defMethod = method?.MemberDefinition as IMethod ?? method;
             if (defMethod is not null && defMethod.TypeParameters.Count > 0
                 && !inv.Arguments.Any(a => a is NamedArgumentExpression))
@@ -1952,7 +2004,8 @@ public static class CompileFixups
                         }
                         if (argI is CastExpression castI)
                         {
-                            castI.Type.ReplaceWith(new TypeSystemAstBuilder().ConvertType(substituted));
+                            if (!(IsIntegral(substituted) && !OperandCastableToIntegral(castI.Expression)))
+                                castI.Type.ReplaceWith(new TypeSystemAstBuilder().ConvertType(substituted));
                             if (substituted is ParameterizedType { TypeArguments.Count: 1 } singleArg
                                 && singleArg.TypeArguments[0] is ParameterizedType innerConcrete
                                 && innerConcrete.GetDefinition() is { } innerDef)
@@ -2099,8 +2152,13 @@ public static class CompileFixups
                 {
                     // The method did not resolve (Reinterpret/pointer receiver), but the
                     // receiver's concrete element type names the parameter type directly.
-                    var recvCast = new CastExpression(recvElemAst,
-                        (inner is CastExpression ocRecv ? ocRecv.Expression : inner).Clone());
+                    var recvOperand = inner is CastExpression ocRecv ? ocRecv.Expression : inner;
+                    var recvElemType = recvElemAst.Annotation<TypeResolveResult>()?.Type;
+                    var recvIntegral = recvElemType is not null ? IsIntegral(recvElemType)
+                        : recvElemAst is PrimitiveType { Keyword: var recvKw }
+                            && recvKw is "sbyte" or "byte" or "short" or "ushort" or "int" or "uint" or "long" or "ulong";
+                    if (recvIntegral && !OperandCastableToIntegral(recvOperand)) continue;
+                    var recvCast = CastToElementType(recvElemAst, recvElemType, recvOperand.Clone(), recvOperand);
                     if (named is not null) named.Expression = recvCast;
                     else if (dir is not null && dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out)
                         dir.Expression = recvCast;
@@ -2168,13 +2226,17 @@ public static class CompileFixups
                 var replacementOperand = objectCastWrapper && inner is CastExpression ocCast
                     ? ocCast.Expression
                     : inner;
+                var elemIsIntegralPrinted = elementAst is PrimitiveType { Keyword: var ekw }
+                    && ekw is "sbyte" or "byte" or "short" or "ushort" or "int" or "uint" or "long" or "ulong" or "char";
+                if (!layoutCast && (IsIntegral(elementType) || elemIsIntegralPrinted)
+                    && !OperandCastableToIntegral(replacementOperand)) continue;
                 Expression replacement = layoutCast
                     ? new InvocationExpression(
                         new MemberReferenceExpression(IntrinsicsTypeReference(), "Reinterpret", elementAst),
                         inner.Clone())
                     : (inner is DefaultValueExpression || IsNullLiteralCast(inner)) && erased
                         ? new DefaultValueExpression(elementAst)
-                        : new CastExpression(elementAst, replacementOperand.Clone());
+                        : CastToElementType(elementAst, elementType, replacementOperand.Clone(), replacementOperand);
                 if (named is not null) named.Expression = replacement;
                 else if (dir is not null && dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out)
                     dir.Expression = replacement;

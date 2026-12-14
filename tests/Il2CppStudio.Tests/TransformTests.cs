@@ -232,6 +232,84 @@ public sealed class TransformTests
     }
 
     [Fact]
+    public void GivesMissingTrueBranchAnEmptyBlock()
+    {
+        // `if (flag) else { }` does not parse; the missing true branch gets its block.
+        var ifs = new IfElseStatement
+        {
+            Condition = new IdentifierExpression("flag"),
+            FalseStatement = new BlockStatement(),
+        };
+        var tree = TreeWithBody(ifs);
+
+        EmptyIfRemover.Apply(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("flag)\n\t\telse", output);
+        Assert.Contains("else", output);
+    }
+
+    [Fact]
+    public void DropsStoreToComputedExpressionOnlyWhenSideEffectFree()
+    {
+        // `(value - 1) = 0;` names no storage (CS0131) and records nothing observable;
+        // the same store with a call on the right still evaluates that call, so it stays.
+        ExpressionStatement Store(Expression right) => new(new AssignmentExpression(
+            new ParenthesizedExpression(new BinaryOperatorExpression(
+                new IdentifierExpression("value"), BinaryOperatorType.Subtract, new PrimitiveExpression(1))),
+            AssignmentOperatorType.Assign, right));
+        var tree = TreeWithBody(
+            Store(new PrimitiveExpression(0)),
+            Store(new InvocationExpression(new IdentifierExpression("Take"))));
+
+        NonAssignableStoreDropper.Apply(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("(value - 1) = 0", output);
+        Assert.Contains("(value - 1) = Take()", output);
+    }
+
+    [Fact]
+    public void KeepsDeconstructionDeclarationWithDiscardElement()
+    {
+        // `var (num, _) = tuple;` declares num: the discard element stores nothing, but
+        // the declaration is storage, so the statement is not a store to nowhere.
+        var decl = new DeclarationExpression
+        {
+            Designation = new SingleVariableDesignation { Identifier = "num" },
+        };
+        var tree = TreeWithBody(new ExpressionStatement(new AssignmentExpression(
+            decl, AssignmentOperatorType.Assign, new IdentifierExpression("tuple"))));
+
+        NonAssignableStoreDropper.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("num", output);
+        Assert.Contains("tuple", output);
+    }
+
+    [Fact]
+    public void RenamesCollidingParameterButNotReceiverTypeReference()
+    {
+        // A parameter named like a type used in the body is renamed so the type stops
+        // being hidden; a receiver spelled as a type reference is a genuine type access
+        // and keeps the type name (renaming it would rebind the access to the local).
+        var access = new MemberReferenceExpression(
+            new TypeReferenceExpression(new SimpleType("Point")), "y");
+        var tree = TreeWithMethod(new PrimitiveType("void"), [Parameter("Vec", "Point")],
+            new VariableDeclarationStatement(new SimpleType("Point"), "other",
+                new DefaultValueExpression(new SimpleType("Point"))),
+            new ExpressionStatement(access));
+
+        LocalNameCollisionRepair.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Vec Point2", output);
+        Assert.Contains("Point.y;", output);
+        Assert.Contains("Point other", output);
+    }
+
+    [Fact]
     public void UnaddressesAddressOfInsideAnIterator()
     {
         // An iterator frame lives on the heap, so `&local` cannot compile there (CS9239); the struct's stack address
@@ -468,6 +546,59 @@ public sealed class TransformTests
         CompileFixups.Apply(tree);
 
         Assert.Contains(".Add((int)value)", Render(tree));
+    }
+
+    /// <summary>A struct type with no metadata behind it, for operand-type annotations.</summary>
+    private sealed class StructStub(string name) :
+        ICSharpCode.Decompiler.TypeSystem.Implementation.UnknownType(name, "Tests", 0, false)
+    {
+        public override ICSharpCode.Decompiler.TypeSystem.TypeKind Kind =>
+            ICSharpCode.Decompiler.TypeSystem.TypeKind.Struct;
+    }
+
+    private static InvocationExpression AddToReinterpretedList(string element, Expression argument)
+    {
+        var listType = new SimpleType("WidgetList");
+        listType.AddChild(new PrimitiveType(element), Roles.TypeArgument);
+        var receiver = new InvocationExpression(
+            new MemberReferenceExpression(
+                new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
+                "Reinterpret", listType),
+            new IdentifierExpression("slot"));
+        return new InvocationExpression(
+            new MemberReferenceExpression(receiver, "Add"), argument);
+    }
+
+    [Fact]
+    public void StructOperandKeepsErasedObjectCastToIntegralReceiver()
+    {
+        // `(object)structValue` bound to an int element has no whole-value conversion to
+        // int (CS0030); the erased argument stays instead of gaining an illegal cast,
+        // while an operand of unknown type still takes the element cast (previous test).
+        var operand = new IdentifierExpression("value");
+        operand.AddAnnotation(new ICSharpCode.Decompiler.Semantics.ResolveResult(new StructStub("MyStruct")));
+        var tree = TreeWithBody(new ExpressionStatement(
+            AddToReinterpretedList("int", new CastExpression(new PrimitiveType("object"), operand))));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains(".Add((object)value)", output);
+        Assert.DoesNotContain("(int)value", output);
+    }
+
+    [Fact]
+    public void IntegralLiteralToBoolReceiverBecomesNotEqualZero()
+    {
+        // `(object)1` bound to a bool element: `(bool)1` is CS0030, `1 != 0` is its spelling.
+        var tree = TreeWithBody(new ExpressionStatement(
+            AddToReinterpretedList("bool", new CastExpression(new PrimitiveType("object"), new PrimitiveExpression(1)))));
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains(".Add(1 != 0)", output);
+        Assert.DoesNotContain("(bool)1", output);
     }
 
     private static SyntaxTree TreeWithBody(params Statement[] statements)

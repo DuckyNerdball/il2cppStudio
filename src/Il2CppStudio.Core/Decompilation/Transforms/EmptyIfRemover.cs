@@ -10,6 +10,11 @@ public static class EmptyIfRemover
 {
     public static void Apply(SyntaxTree tree)
     {
+        // `if (cond) else { ... }` does not parse: a missing true branch still needs its block.
+        foreach (var ifs in AstWalk.Collect<IfElseStatement>(tree, static i =>
+            i.TrueStatement.IsNull && !i.FalseStatement.IsNull))
+            ifs.TrueStatement = new BlockStatement();
+
         foreach (var ifs in AstWalk.Collect<IfElseStatement>(tree, static i =>
             i.FalseStatement.IsNull && i.TrueStatement is BlockStatement { Statements.Count: 0 } && i.Parent is BlockStatement))
         {

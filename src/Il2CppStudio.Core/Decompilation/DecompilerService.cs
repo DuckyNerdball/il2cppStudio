@@ -148,7 +148,7 @@ public sealed class DecompilerService : IDisposable
             // Qualify ambiguous type names and unwrap ref arguments while the decompiler's resolution
             // annotations are still on the original nodes; later passes rebuild nodes and drop them.
             // Both passes are idempotent and run again in the hygiene stage below.
-            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value);
+            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName);
             Transforms.CompileFixups.UnwrapRefArgumentsToValueParameters(tree, compilation);
             Transforms.CompileFixups.RepairErasedArguments(tree, compilation, _model);
             Transforms.CompileFixups.RepairErasedAssignments(tree, _model);
@@ -242,7 +242,7 @@ public sealed class DecompilerService : IDisposable
             Transforms.LocalTypeNarrowing.Apply(tree);
             Transforms.NestedTypeQualification.Apply(tree);
             Transforms.KeywordNestedTypeQualification.Apply(tree);
-            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value);
+            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName);
             Transforms.StructLambdaThisCopier.Apply(tree);
             Transforms.NullGuardCleaner.CleanNullComparisonCasts(tree);
             ExportProfiler.RecordHygFixups(tSub);
@@ -297,7 +297,7 @@ public sealed class DecompilerService : IDisposable
         // constant casts, restored receivers) after the hygiene qualification
         // pass has run; qualify those on the printed tree too.
         if (annotate)
-            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value);
+            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName);
         var writer = new StringWriter();
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(

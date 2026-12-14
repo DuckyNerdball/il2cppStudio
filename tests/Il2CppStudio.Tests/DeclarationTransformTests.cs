@@ -112,6 +112,47 @@ public sealed class DeclarationTransformTests
     }
 
     [Fact]
+    public void ReceiverBoundToInstanceMemberIsAValueName()
+    {
+        // `Value.Recycle()` where `Value` is an instance property: the receiver binds
+        // to the property, so qualifying the same-named type would spell a CS0120. A local
+        // of the same name binds the same way.
+        var subject = new TypeDeclaration { Name = "Subject", ClassType = ClassType.Class };
+        subject.Members.Add(new PropertyDeclaration { Name = "Value", ReturnType = new SimpleType("Value") });
+        var access = new MemberReferenceExpression(new IdentifierExpression("Value"), "Recycle");
+        subject.Members.Add(Method("Use", Statement(access)));
+        var tree = new SyntaxTree();
+        tree.Members.Add(subject);
+
+        Assert.True(AmbiguousTypeQualification.IsValueBoundName(access, "Value"));
+        Assert.False(AmbiguousTypeQualification.IsValueBoundName(access, "Other"));
+
+        // A field binds the same way (its name lives on the variable, not the declaration).
+        var fieldAccess = new MemberReferenceExpression(new IdentifierExpression("Value"), "Recycle");
+        var fieldSubject = new TypeDeclaration { Name = "Subject", ClassType = ClassType.Class };
+        fieldSubject.Members.Add(new FieldDeclaration
+        {
+            ReturnType = new SimpleType("Value"),
+            Variables = { new VariableInitializer("Value") },
+        });
+        fieldSubject.Members.Add(Method("Use", Statement(fieldAccess)));
+        var fieldTree = new SyntaxTree();
+        fieldTree.Members.Add(fieldSubject);
+
+        Assert.True(AmbiguousTypeQualification.IsValueBoundName(fieldAccess, "Value"));
+
+        var localAccess = new MemberReferenceExpression(new IdentifierExpression("Value"), "Recycle");
+        var localSubject = new TypeDeclaration { Name = "Subject", ClassType = ClassType.Class };
+        localSubject.Members.Add(Method("Use",
+            new VariableDeclarationStatement(new SimpleType("Value"), "Value", new NullReferenceExpression()),
+            Statement(localAccess)));
+        var localTree = new SyntaxTree();
+        localTree.Members.Add(localSubject);
+
+        Assert.True(AmbiguousTypeQualification.IsValueBoundName(localAccess, "Value"));
+    }
+
+    [Fact]
     public void QualifiesKeywordAliasedNestedTypeInTypePosition()
     {
         // ILSpy prints a nested type of a keyword-aliased type through the alias (`decimal.DecCalc`),

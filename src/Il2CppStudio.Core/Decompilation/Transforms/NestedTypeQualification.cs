@@ -80,12 +80,16 @@ public static class NestedTypeQualification
         }
     }
 
-    private static bool IsValueName(MemberReferenceExpression member, List<TypeDeclaration> scopes, string name)
+    internal static bool IsValueName(MemberReferenceExpression member, List<TypeDeclaration> scopes, string name)
     {
         foreach (var scope in scopes)
             foreach (var memberNode in scope.Members)
+            {
+                if (memberNode is FieldDeclaration fd && fd.Variables.Any(v => v.Name == name))
+                    return true;
                 if (memberNode is EntityDeclaration { Name: var memberName } && memberName == name)
                     return true;
+            }
 
         for (AstNode? node = member.Parent; node is not null; node = node.Parent)
         {
@@ -94,6 +98,19 @@ public static class NestedTypeQualification
                 case VariableInitializer v when v.Name == name:
                 case ParameterDeclaration p when p.Name == name:
                     return true;
+                case MethodDeclaration md:
+                    // Parameters and locals of the enclosing method bind the name as a
+                    // value throughout its body (scanning the whole body is the
+                    // conservative direction: it can only skip a qualification).
+                    if (md.Parameters.Any(p => p.Name == name)) return true;
+                    if (md.Body is not null && md.Body.Descendants.OfType<VariableDeclarationStatement>()
+                        .Any(v => v.Variables.Any(x => x.Name == name))) return true;
+                    return false;
+                case ConstructorDeclaration cd:
+                    if (cd.Parameters.Any(p => p.Name == name)) return true;
+                    if (cd.Body is not null && cd.Body.Descendants.OfType<VariableDeclarationStatement>()
+                        .Any(v => v.Variables.Any(x => x.Name == name))) return true;
+                    return false;
                 case EntityDeclaration:
                     return false;
             }
@@ -173,6 +190,17 @@ public static class AmbiguousTypeQualification
             .SelectMany(EnclosingNamespaces)
             .Where(ns => ns.EndsWith(".System", StringComparison.Ordinal))
             .Select(ns => ns[..^7]).ToHashSet(StringComparer.Ordinal);
+        internal readonly Dictionary<string, TypeModel> ByFullName = BuildByFullName(model);
+        internal readonly HashSet<string> Namespaces = model.Types
+            .Select(t => t.Namespace).Where(ns => ns.Length > 0).ToHashSet(StringComparer.Ordinal);
+
+        private static Dictionary<string, TypeModel> BuildByFullName(MetadataModel model)
+        {
+            var byFullName = new Dictionary<string, TypeModel>(StringComparer.Ordinal);
+            foreach (var t in model.Types)
+                byFullName.TryAdd(t.FullName, t);
+            return byFullName;
+        }
     }
 
     private static IEnumerable<string> EnclosingNamespaces(string ns)
@@ -184,7 +212,7 @@ public static class AmbiguousTypeQualification
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MetadataModel, NameIndex> Names = new();
 
     public static void Apply(SyntaxTree tree, ICompilation? compilation, MetadataModel model,
-        IReadOnlySet<string>? coreReferenceTypeNames = null)
+        IReadOnlySet<string>? coreReferenceTypeNames = null, string? declaringTypeFullName = null)
     {
         var scope = new HashSet<string>(StringComparer.Ordinal) { "" };
         foreach (var u in AstWalk.Collect<UsingDeclaration>(tree))
@@ -204,6 +232,12 @@ public static class AmbiguousTypeQualification
         {
             var name = simple.Identifier;
             if (name.Length == 0 || !byName.TryGetValue(name, out var sameName)) continue;
+            // A receiver that binds to an in-scope member, local or parameter is an
+            // instance access, not a type reference, even when a type shares the name
+            // (a property named like its own type): qualifying it is CS0120.
+            if (simple.Parent is TypeReferenceExpression guardTre
+                && guardTre.Parent is MemberReferenceExpression guardMr
+                && guardMr.Target == guardTre && IsValueBoundName(guardMr, name, model, declaringTypeFullName)) continue;
             var candidates = sameName
                 .Where(t => scope.Contains(t.Namespace))
                 .Select(t => t.FullName)
@@ -290,9 +324,7 @@ public static class AmbiguousTypeQualification
                 segments = segs;
             else continue;
 
-            AstType qualified = new SimpleType(segments[0]);
-            for (var i = 1; i < segments.Length; i++)
-                qualified = new MemberType { Target = qualified, MemberName = segments[i] };
+            AstType qualified = QualifiedChain(segments, byName, scope);
             foreach (var ta in simple.TypeArguments.ToList())
             {
                 ta.Detach();
@@ -311,6 +343,7 @@ public static class AmbiguousTypeQualification
             if (mr.Target is not IdentifierExpression idExpr) continue;
             var idName = idExpr.Identifier;
             if (idName.Length == 0 || !byName.TryGetValue(idName, out var sameNamed)) continue;
+            if (IsValueBoundName(mr, idName, model, declaringTypeFullName)) continue;
             if (sameNamed.Any(t => scope.Contains(t.Namespace))) continue;
             var declaring = sameNamed
                 .Where(t => t.Fields.Any(f => f.Name == mr.MemberName)
@@ -327,9 +360,7 @@ public static class AmbiguousTypeQualification
             var segs = enclosing.Length > 0 && resolvedNs.StartsWith(enclosing + ".", StringComparison.Ordinal)
                 ? resolvedNs[(enclosing.Length + 1)..].Split('.').Concat([idName]).ToArray()
                 : resolvedNs.Split('.').Concat([idName]).ToArray();
-            AstType qualifiedType = new SimpleType(segs[0]);
-            for (var i = 1; i < segs.Length; i++)
-                qualifiedType = new MemberType { Target = qualifiedType, MemberName = segs[i] };
+            AstType qualifiedType = QualifiedChain(segs, byName, scope);
             mr.Target = new TypeReferenceExpression(qualifiedType);
         }
 
@@ -366,6 +397,47 @@ public static class AmbiguousTypeQualification
                     rootMember.Target = new MemberType { Target = new SimpleType("global"), IsDoubleColon = true, MemberName = "System" };
             }
         }
+
+        // Chains printed from metadata type references bind their root segment to a
+        // same-named type in scope instead of the namespace when a type shadows the
+        // namespace root (CS0426). Root those at global:: when the chain resolves as
+        // namespace + type in the model and not as a nested-type chain.
+        foreach (var memberType in AstWalk.Collect<MemberType>(tree).ToList())
+        {
+            if (memberType.Parent is MemberType parentMt && parentMt.Target == memberType) continue;
+            var segments = new List<string>();
+            AstType? cursor = memberType;
+            while (cursor is MemberType mt)
+            {
+                segments.Add(mt.MemberName);
+                cursor = mt.Target;
+            }
+            if (cursor is not SimpleType rootSimple || rootSimple.Identifier.Length == 0) continue;
+            segments.Reverse();
+            var chain = new List<string> { rootSimple.Identifier };
+            chain.AddRange(segments);
+            if (chain.Count < 2) continue;
+            if (!byName.TryGetValue(chain[0], out var rootTypes)
+                || !rootTypes.Any(t => scope.Contains(t.Namespace))) continue;
+            var ns = string.Join(".", chain.Take(chain.Count - 1));
+            if (!index.Namespaces.Contains(ns)) continue;
+            if (!byName.TryGetValue(chain[^1], out var leafTypes)
+                || !leafTypes.Any(t => t.Namespace == ns && t.DeclaringType is null)) continue;
+            if (rootTypes.Any(rootType => HasNestedChain(rootType, chain.Skip(1)))) continue;
+            rootSimple.ReplaceWith(new MemberType { Target = new SimpleType("global"), IsDoubleColon = true, MemberName = chain[0] });
+        }
+    }
+
+    private static bool HasNestedChain(TypeModel root, IEnumerable<string> segments)
+    {
+        var current = root;
+        foreach (var segment in segments)
+        {
+            var next = current.NestedTypes.FirstOrDefault(t => t.Name == segment);
+            if (next is null) return false;
+            current = next;
+        }
+        return true;
     }
 
     private static void ReplacePrimitiveTypeArguments(AstNodeCollection<AstType> args)
@@ -391,6 +463,53 @@ public static class AmbiguousTypeQualification
         ["System.Int16"] = "short", ["System.UInt16"] = "ushort", ["System.Byte"] = "byte", ["System.SByte"] = "sbyte",
         ["System.Single"] = "float", ["System.Double"] = "double", ["System.Char"] = "char", ["System.Decimal"] = "decimal",
     };
+
+    /// <summary>
+    /// True when the receiver name binds to a value in scope — a member of an enclosing
+    /// type declared in this tree, or a local/parameter — rather than to a type. Shared
+    /// with <see cref="NestedTypeQualification.IsValueName"/> so both qualification
+    /// passes leave instance receivers named like their type alone.
+    /// </summary>
+    internal static bool IsValueBoundName(MemberReferenceExpression member, string name,
+        MetadataModel? model = null, string? declaringTypeFullName = null)
+    {
+        var scopes = new List<TypeDeclaration>();
+        for (AstNode? node = member.Parent; node is not null; node = node.Parent)
+            if (node is TypeDeclaration scope) scopes.Add(scope);
+        if (NestedTypeQualification.IsValueName(member, scopes, name)) return true;
+        // A method-sliced tree (single-method decompilation) has no enclosing type
+        // declaration to read members from; the metadata model still names them,
+        // including members inherited from base types.
+        if (model is null || declaringTypeFullName is null) return false;
+        var index = Names.GetValue(model, static m => new NameIndex(m));
+        if (!index.ByFullName.TryGetValue(declaringTypeFullName, out var type)) return false;
+        var seen = new HashSet<int>();
+        for (TypeModel? t = type; t is not null && seen.Add(t.Index);)
+        {
+            if (t.Fields.Any(f => f.Name == name) || t.Properties.Any(p => p.Name == name)
+                || t.Events.Any(e => e.Name == name) || t.Methods.Any(m => m.Name == name))
+                return true;
+            var parent = t.Raw.ParentIndex;
+            t = parent >= 0 && (uint)parent < (uint)model.Types.Count ? model.Types[parent] : null;
+        }
+        return false;
+    }
+
+    private static AstType QualifiedChain(string[] segments,
+        Dictionary<string, List<TypeModel>> byName, HashSet<string> scope)
+    {
+        // A chain rooted at a name that is also a type in scope binds to the type, not
+        // the namespace (a qualified name inside that namespace then reads its second
+        // segment as a nested type): root such chains at global::.
+        AstType qualified = segments.Length > 1
+            && byName.TryGetValue(segments[0], out var rootTypes)
+            && rootTypes.Any(t => scope.Contains(t.Namespace))
+            ? new MemberType { Target = new SimpleType("global"), IsDoubleColon = true, MemberName = segments[0] }
+            : new SimpleType(segments[0]);
+        for (var i = 1; i < segments.Length; i++)
+            qualified = new MemberType { Target = qualified, MemberName = segments[i] };
+        return qualified;
+    }
 
     /// <summary>
     /// The namespace segments to prefix <paramref name="simpleName"/> with, or null when no
