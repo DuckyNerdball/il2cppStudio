@@ -4,6 +4,7 @@ using AsmResolver.PE.DotNet.Cil;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Registration;
+using ElementType = AsmResolver.PE.DotNet.Metadata.Tables.ElementType;
 
 namespace Il2CppStudio.Core.Lifting;
 
@@ -877,6 +878,12 @@ public sealed class MemoryResolver
             int elemSize = ValueSize(arr.BaseType);
             if (index is not null && scale == elemSize && disp >= 0 && (disp - ArrayDataOffset) % elemSize == 0)
                 return new ArrayElementExpr(baseExpr, OffsetIndex(index, (disp - ArrayDataOffset) / elemSize), arr.BaseType);
+            if (size == 1 && arr.BaseType.ElementType is ElementType.U1 or ElementType.I1
+                && index is { Kind: ValueKind.I4 or ValueKind.I8 } && scale > 1 && disp >= ArrayDataOffset)
+            {
+                var scaledIndex = new BinaryExpr(CilOpCodes.Mul, index, new ConstExpr(scale, index.Kind), index.Kind);
+                return new ArrayElementExpr(baseExpr, OffsetIndex(scaledIndex, disp - ArrayDataOffset), arr.BaseType);
+            }
             if (index is null && disp >= ArrayDataOffset && (disp - ArrayDataOffset) % elemSize == 0)
                 return new ArrayElementExpr(baseExpr, new ConstExpr((disp - ArrayDataOffset) / elemSize, ValueKind.I4), arr.BaseType);
             if (index is null && disp >= ArrayDataOffset && Expr.KindOf(arr.BaseType) == ValueKind.Struct && TypeDefOf(arr.BaseType) is >= 0)

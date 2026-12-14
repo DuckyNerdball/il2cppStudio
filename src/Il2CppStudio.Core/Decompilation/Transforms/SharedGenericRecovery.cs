@@ -419,8 +419,55 @@ public static class SharedGenericRecovery
         }
         if (!inferred) return false;
 
+        RemoveErasedNullInference(inv, method);
         foreach (var typeArg in mr.TypeArguments.ToList()) typeArg.Remove();
         return true;
+    }
+
+    private static void RemoveErasedNullInference(InvocationExpression invocation, IMethod method)
+    {
+        if (method.TypeParameters is not [{ HasReferenceTypeConstraint: true } parameter]
+            || invocation.Arguments.Any(arg => arg is NamedArgumentExpression))
+            return;
+
+        var defaults = new List<DefaultValueExpression>();
+        var hasConstructedArgument = false;
+        foreach (var (argument, index) in invocation.Arguments.Select((arg, index) => (arg, index)))
+        {
+            if (index >= method.Parameters.Count) return;
+            var formal = method.Parameters[index].Type;
+            if (formal is ITypeParameter { Owner: IMethod, Index: 0 }
+                && argument is DefaultValueExpression erased && IsObject(erased.Type))
+                defaults.Add(erased);
+
+            if (formal is not ParameterizedType { TypeArguments: [ITypeParameter { Owner: IMethod, Index: 0 }] }
+                || formal.GetDefinition() is not { Kind: TypeKind.Class } container
+                || !Equals(formal.TypeArguments[0], parameter))
+                continue;
+            var printedType = argument switch
+            {
+                CastExpression cast => cast.Type,
+                DefaultValueExpression dv => dv.Type,
+                InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } shim }
+                    when shim.Target.ToString() is "NativeIntrinsics" or "Il2CppStudio.Native.NativeIntrinsics"
+                    => shim.TypeArguments.First(),
+                _ => null,
+            };
+            var typeArguments = printedType switch
+            {
+                SimpleType simple when simple.Identifier == container.Name => simple.TypeArguments,
+                MemberType member when member.MemberName == container.Name => member.TypeArguments,
+                _ => null,
+            };
+            if (typeArguments?.Count == 1 && !IsObject(typeArguments.First()))
+                hasConstructedArgument = true;
+        }
+
+        // The constructed parameter supplies T. A typed null would also infer object
+        // for the value parameter and conflict with that evidence.
+        if (hasConstructedArgument)
+            foreach (var erased in defaults)
+                erased.ReplaceWith(new NullReferenceExpression());
     }
 
     /// <summary>True when <paramref name="type"/> mentions one of <paramref name="method"/>'s own type parameters.</summary>

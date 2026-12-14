@@ -6,7 +6,7 @@ namespace Il2CppStudio.Core.Lifting;
 /// <summary>Flag state produced by cmp / test / comiss / flag-setting arithmetic.</summary>
 public enum FlagSource { None, Compare, Test, FloatCompare, FloatAhMask, Result }
 
-public readonly record struct FlagState(FlagSource Source, Expr? Left, Expr? Right, byte AhMask = 0);
+public readonly record struct FlagState(FlagSource Source, Expr? Left, Expr? Right, byte AhMask = 0, int ResultSignBit = 0);
 
 /// <summary>
 /// Maps x86 condition codes to <see cref="CompareExpr"/> conditions given the current flag state.
@@ -31,6 +31,12 @@ public static class ConditionMapper
                 return ZeroTest(cc, value, zero32);
             }
             case FlagSource.Result when flags.Left is { } r:
+                // Word arithmetic sets SF from bit 15, even when the tracked result lives in an int.
+                if (flags.ResultSignBit != 0 && cc is ConditionCode.s or ConditionCode.ns)
+                {
+                    var sign = new BinaryExpr(CilOpCodes.And, r, new ConstExpr(flags.ResultSignBit, ValueKind.I4), ValueKind.I4);
+                    return new CompareExpr(cc == ConditionCode.s ? Condition.Ne : Condition.Eq, sign, zero32);
+                }
                 if (cc == ConditionCode.b)
                     return CarryFromResult(r, zero32);
                 return ZeroTest(cc, r, zero32);

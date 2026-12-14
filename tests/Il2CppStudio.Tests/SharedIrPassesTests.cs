@@ -242,6 +242,47 @@ public sealed class SharedIrPassesTests
     }
 
     [Fact]
+    public void WordArithmeticSignChecksUseTheWordSignBit()
+    {
+        var result = new ConstExpr(0xFC00, ValueKind.I4);
+        var flags = new FlagState(FlagSource.Result, result, null, ResultSignBit: 0x8000);
+
+        var condition = Assert.IsType<CompareExpr>(ConditionMapper.Map(flags, ConditionCode.ns));
+        var masked = Assert.IsType<BinaryExpr>(condition.Left);
+        Assert.Equal(Condition.Eq, condition.Condition);
+        Assert.Equal(CilOpCodes.And, masked.Op);
+        Assert.Same(result, masked.Left);
+        Assert.Equal(0x8000, Assert.IsType<ConstExpr>(masked.Right).Value);
+    }
+
+    [Fact]
+    public void Win64InternalCallResolverRequiresMoreThanTheStringLengthLoop()
+    {
+        var code = Convert.FromHexString(
+            "48895C2408488974241848897C2420554154415541564157488D6C24C94881EC90000000"
+            + "488BD933C00F57C00F11450F4889451F4889452749C7C0FFFFFFFF9049FFC04238040175F7"
+            + "488BD3488D4D0FE8010203044C8D450F488D55D7E8111213144C8B3D21222324"
+            + "4C8B6D27488B7D0F488B75E7807E19007550");
+
+        Assert.True(RuntimeHelperMap.IsWin64InternalCallResolver(code));
+        Assert.False(RuntimeHelperMap.IsWin64InternalCallResolver(code.AsSpan(0, 0x50)));
+        code[0x76] = 0x90;
+        Assert.False(RuntimeHelperMap.IsWin64InternalCallResolver(code));
+    }
+
+    [Fact]
+    public void Win64MemZeroThunkRequiresTheZeroValueAndTheMemsetTarget()
+    {
+        var thunk = Convert.FromHexString("4C8BC233D2E9F6000000");
+        var target = Convert.FromHexString("488BC14C8BC94C8D15010203040FB6D249BB01010101010101014C0FAFDA66490F6EC34983F80F");
+
+        Assert.True(RuntimeHelperMap.IsWin64MemZeroThunk(thunk, target, 0x1000, 0x1100));
+        Assert.False(RuntimeHelperMap.IsWin64MemZeroThunk(thunk, target, 0x1000, 0x1101));
+        thunk[4] = 0xC9;
+        Assert.False(RuntimeHelperMap.IsWin64MemZeroThunk(thunk, target, 0x1000, 0x1100));
+    }
+
+    [Fact]
     public void Win64InterfaceInvokeDataLookup_ReturnsTheRecord()
     {
         var code = Convert.FromHexString(

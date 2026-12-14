@@ -1700,10 +1700,13 @@ public static class CompileFixups
     internal static void UnwrapRefArgumentsToValueParameters(SyntaxTree tree, ICompilation? compilation = null)
     {
         var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
+        var usings = compilation is null ? [] : AstWalk.Collect<UsingDeclaration>(tree);
         foreach (var inv in AstWalk.Collect<InvocationExpression>(tree).ToList())
         {
+            if (!inv.Arguments.Any(arg => arg is DirectionExpression { FieldDirection: FieldDirection.Ref or FieldDirection.In }))
+                continue;
             var method = (inv.Target.Annotation<MemberResolveResult>()?.Member ?? inv.Target.GetSymbol()) as IMethod
-                ?? ResolveMethodFallback(inv, compilation, enclosingNs);
+                ?? ResolveMethodFallback(inv, compilation, enclosingNs, usings);
             if (method is null) continue;
             if (method.Parameters.Count != inv.Arguments.Count) continue;
             for (var i = 0; i < inv.Arguments.Count; i++)
@@ -1756,10 +1759,11 @@ public static class CompileFixups
     internal static void RepairErasedArguments(SyntaxTree tree, ICompilation? compilation = null, Il2CppStudio.Core.Metadata.MetadataModel? model = null)
     {
         var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
+        var usings = compilation is null ? [] : AstWalk.Collect<UsingDeclaration>(tree);
         foreach (var inv in AstWalk.Collect<InvocationExpression>(tree).ToList())
         {
             var method = (inv.Target.Annotation<MemberResolveResult>()?.Member ?? inv.Target.GetSymbol()) as IMethod
-                ?? ResolveMethodFallback(inv, compilation, enclosingNs);
+                ?? ResolveMethodFallback(inv, compilation, enclosingNs, usings);
             var candidates = method is null
                 ? ReceiverTypeCandidates(inv).Where(c => c.Parameters.Count >= inv.Arguments.Count
                     && c.Parameters.Skip(inv.Arguments.Count).All(p => p.IsOptional)).ToList()
@@ -2538,7 +2542,8 @@ public static class CompileFixups
         }
     }
 
-    private static IMethod? ResolveMethodFallback(InvocationExpression inv, ICompilation? compilation, string enclosingNs)
+    private static IMethod? ResolveMethodFallback(InvocationExpression inv, ICompilation? compilation, string enclosingNs,
+        IReadOnlyList<UsingDeclaration> usings)
     {
         if (compilation is null || inv.Target is not MemberReferenceExpression mrt) return null;
         var typeName = mrt.Target switch
@@ -2562,9 +2567,7 @@ public static class CompileFixups
             if (def is null)
             {
                 // An unqualified static type usually arrives through a using directive.
-                var root = (AstNode)inv;
-                while (root.Parent is not null) root = root.Parent;
-                foreach (var u in AstWalk.Collect<UsingDeclaration>(root))
+                foreach (var u in usings)
                 {
                     if (u.Namespace is { Length: > 0 } uns
                         && compilation.FindType(new TopLevelTypeName(uns, typeName))?.GetDefinition() is { } found)

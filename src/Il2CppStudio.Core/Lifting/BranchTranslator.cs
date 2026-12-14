@@ -101,12 +101,13 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
     public void NoteResult(Register destination = Register.None)
     {
         ZeroTestRegister = Register.None;
+        var resultSignBit = destination.IsGPR16() ? 0x8000 : 0;
         // The flags come from the value in <paramref name="destination"/>, so a literal result only means the lifter lost
         // the register (a stale constant). Branching on the register keeps the condition true to the code instead of
         // asserting a literal comparison the program never made.
         _flags = arith.LastResult is ConstExpr or FloatExpr && destination.IsGPR()
-            ? new(FlagSource.Result, new NativeExpr(destination.ToString().ToLowerInvariant()), null)
-            : new(FlagSource.Result, arith.LastResult, null);
+            ? new(FlagSource.Result, new NativeExpr(destination.ToString().ToLowerInvariant()), null, ResultSignBit: resultSignBit)
+            : new(FlagSource.Result, arith.LastResult, null, ResultSignBit: resultSignBit);
         _resultRegister = destination;
         if (destination is Register.RAX or Register.EAX or Register.AX or Register.AH)
             _ahFloatFlags = default;

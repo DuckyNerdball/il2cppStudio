@@ -70,6 +70,29 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
             case RuntimeHelperKind.ReferenceCompareExchange when TryCompareExchange(ctx, rcx, rdx,
                 ArgumentLocations.ReadHelperArg(regs, 2)) is { } exchangedType:
                 return Result(ctx, exchangedType);
+            case RuntimeHelperKind.MemZeroThunk when mem is not null && rdx is ConstExpr { Value: > 0 and <= int.MaxValue } byteCount:
+            {
+                var local = rcx switch
+                {
+                    AddressExpr { Target: LocalExpr value } => value.Local,
+                    StackAddrPlaceholder p when slots is not null && slots.TryFind(p.Key, out var stackLocal, out var offset)
+                        && offset == 0 => stackLocal,
+                    _ => null,
+                };
+                if (local is null || Expr.KindOf(local.VariableType) != ValueKind.Struct
+                    || mem.ValueSize(local.VariableType) != byteCount.Value)
+                {
+                    Handled--;
+                    return HelperOutcome.NotHandled;
+                }
+                if (rcx is StackAddrPlaceholder stack)
+                    for (var i = 0; i < byteCount.Value; i++) regs.ClearSlot(stack.Key + i);
+                ctx.IL.Add(CilOpCodes.Ldloca, local);
+                ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(local.VariableType));
+                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.Set(Register.RAX, new AddressExpr(new LocalExpr(local)));
+                return HelperOutcome.Handled;
+            }
             case RuntimeHelperKind.MemZero:
             {
                 var sz = ArgumentLocations.ReadHelperArg(regs, 2) is ConstExpr { Value: > 0 and var n } ? (int)n : 0;

@@ -64,6 +64,10 @@ public enum RuntimeHelperKind
     InterfaceMethodInfo,
     /// <summary>A Win64 stack probe that takes its size in RAX, preserves registers and returns with the original RSP.</summary>
     Win64StackProbe,
+    /// <summary>Looks up a native internal call by its managed method name and returns the function pointer.</summary>
+    ResolveInternalCall,
+    /// <summary>A two-argument wrapper around <c>memset(dst, 0, byteCount)</c>.</summary>
+    MemZeroThunk,
 }
 
 /// <summary>Classification of one helper address with the evidence used (logged for verification).</summary>
