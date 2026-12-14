@@ -601,6 +601,49 @@ public sealed class TransformTests
         Assert.DoesNotContain("(bool)1", output);
     }
 
+    [Fact]
+    public void SimplifiesSelfAndOfIntegralCast()
+    {
+        // `(int)num & (int)num` is the folded residue of a mask test whose mask was lost;
+        // the self-and of an identical integral cast operand is an identity.
+        static CastExpression IntCast(string name) =>
+            new(new PrimitiveType("int"), new IdentifierExpression(name));
+        var expr = new BinaryOperatorExpression(
+            new BinaryOperatorExpression(IntCast("num"), BinaryOperatorType.BitwiseAnd, IntCast("num")),
+            BinaryOperatorType.InEquality, new PrimitiveExpression(0));
+        var tree = TreeWithBody(new ExpressionStatement(expr));
+
+        ComparisonNormalizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("(int)num != 0", output);
+        Assert.DoesNotContain("&", output);
+    }
+
+    [Fact]
+    public void KeepsAndOfDifferingOrNonTrivialOperands()
+    {
+        // Different operands keep the operator (a real mask test), and so do call
+        // operands even when both sides spell the same: only a plain integral cast
+        // of an identifier is simplified.
+        static CastExpression IntCast(string name) =>
+            new(new PrimitiveType("int"), new IdentifierExpression(name));
+        var differing = new BinaryOperatorExpression(
+            new BinaryOperatorExpression(IntCast("num"), BinaryOperatorType.BitwiseAnd, IntCast("other")),
+            BinaryOperatorType.InEquality, new PrimitiveExpression(0));
+        var calls = new BinaryOperatorExpression(
+            new BinaryOperatorExpression(new InvocationExpression(new IdentifierExpression("Take")),
+                BinaryOperatorType.BitwiseAnd, new InvocationExpression(new IdentifierExpression("Take"))),
+            BinaryOperatorType.InEquality, new PrimitiveExpression(0));
+        var tree = TreeWithBody(new ExpressionStatement(differing), new ExpressionStatement(calls));
+
+        ComparisonNormalizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("(int)num & (int)other", output);
+        Assert.Contains("Take() & Take()", output);
+    }
+
     private static SyntaxTree TreeWithBody(params Statement[] statements)
     {
         var body = new BlockStatement();
