@@ -47,8 +47,15 @@ public sealed class DecompilerService : IDisposable
     private readonly Lazy<IReadOnlySet<string>> _allReferenceTypeNames;
     private readonly ConcurrentDictionary<(int ImageIndex, bool IsPristine), (MetadataFile File, DecompilerTypeSystem TypeSystem)> _typeSystems = new();
     private readonly ConcurrentDictionary<int, byte> _preLiftedImages = new();
-    private readonly ConcurrentDictionary<(int ImageIndex, string TypeFullName), IReadOnlyList<Transforms.CalleeTemplate>> _inlinedTemplateCache = new();
+    private sealed class TemplateCacheEntry(IReadOnlyList<Transforms.CalleeTemplate> templates)
+    {
+        public IReadOnlyList<Transforms.CalleeTemplate> Templates { get; } = templates;
+        public int Uses;
+    }
+
+    private readonly ConcurrentDictionary<(int ImageIndex, string TypeFullName), TemplateCacheEntry> _inlinedTemplateCache = new();
     private readonly ConcurrentDictionary<(int ImageIndex, string TypeFullName), Lock> _inlinedTemplateGates = new();
+    private readonly ConcurrentQueue<(int ImageIndex, string TypeFullName)> _inlinedTemplateOrder = new();
     private readonly ConcurrentDictionary<int, Dictionary<string, TypeModel>> _imageTypesByName = new();
     [ThreadStatic] private static HashSet<string>? t_inProgressTemplateTypes;
 
@@ -428,6 +435,7 @@ public sealed class DecompilerService : IDisposable
         _finishedTypeSeq.Clear();
         _inlinedTemplateCache.Clear();
         _inlinedTemplateGates.Clear();
+        _inlinedTemplateOrder.Clear();
         _imageTypesByName.Clear();
         foreach (var kv in _images)
             kv.Value.File.Dispose();
@@ -439,6 +447,44 @@ public sealed class DecompilerService : IDisposable
     }
 
     public void Dispose() => ClearCache();
+
+    // Inlined-call templates are keyed by image and only ever consumed by that image's own
+    // decompilation, so entries can be dropped when the image finishes without changing output:
+    // a miss recomputes the same templates. Mid-image, cold entries are trimmed above a cap so
+    // very large assemblies stay bounded; gate locks are never removed mid-image.
+    // Without this the cache retains AST statement lists for every callee type in the export and
+    // peaks at many GB on large assemblies.
+    private void ClearInlinedTemplateCacheForImage(int imageIndex)
+    {
+        foreach (var key in _inlinedTemplateCache.Keys)
+            if (key.ImageIndex == imageIndex)
+                _inlinedTemplateCache.TryRemove(key, out _);
+        foreach (var key in _inlinedTemplateGates.Keys)
+            if (key.ImageIndex == imageIndex)
+                _inlinedTemplateGates.TryRemove(key, out _);
+    }
+
+    // Mid-image trimming evicts cold entries oldest-first (by insertion, skipping entries used
+    // more than twice) and never touches the gate locks: removing a lock while another thread
+    // holds it would allow duplicate concurrent extraction of the same type. Evicted entries
+    // recompute on next use; hot templates stay cached so extraction does not cascade.
+    private void TrimInlinedTemplateCache(int imageIndex)
+    {
+        if (_inlinedTemplateCache.Count <= 4096) return;
+        var removed = 0;
+        var examined = 0;
+        while (removed < 1024 && examined < 16384 && _inlinedTemplateOrder.TryDequeue(out var oldKey))
+        {
+            examined++;
+            if (!_inlinedTemplateCache.TryGetValue(oldKey, out var entry)) continue;
+            if (entry.Uses > 2)
+            {
+                _inlinedTemplateOrder.Enqueue(oldKey);
+                continue;
+            }
+            if (_inlinedTemplateCache.TryRemove(oldKey, out _)) removed++;
+        }
+    }
 
     public string DecompileType(TypeModel type, CancellationToken ct = default)
     {
@@ -843,6 +889,7 @@ public sealed class DecompilerService : IDisposable
                             cacheBuf[slot] = new CachedDecompiledType(t.Index, Workspace.WorkspaceSerializer.Sanitize(t.Name), cs, il);
                     });
 
+                ClearInlinedTemplateCacheForImage(req.ImageIndex);
                 if (cacheBuf is not null)
                 {
                     cacheWriteTasks.Add(Task.Run(() =>
@@ -904,6 +951,7 @@ public sealed class DecompilerService : IDisposable
                             finally { cacheWriteGate.Release(); }
                         }, CancellationToken.None));
                     }
+                    ClearInlinedTemplateCacheForImage(req.ImageIndex);
                 });
             }
         }
@@ -949,7 +997,10 @@ public sealed class DecompilerService : IDisposable
         {
             var key = (imageIndex, typeFullName);
             if (owner._inlinedTemplateCache.TryGetValue(key, out var cached))
-                return cached;
+            {
+                Interlocked.Increment(ref cached.Uses);
+                return cached.Templates;
+            }
 
             var inProg = t_inProgressTemplateTypes ??= new HashSet<string>(StringComparer.Ordinal);
             if (!inProg.Add(typeFullName))
@@ -960,7 +1011,8 @@ public sealed class DecompilerService : IDisposable
                 var tm = owner.FindImageType(imageIndex, typeFullName);
                 if (tm is null || tm.Name.Contains('<') || tm.GenericParameters.Count > 0)
                 {
-                    owner._inlinedTemplateCache[key] = [];
+                    owner._inlinedTemplateCache[key] = new TemplateCacheEntry([]);
+                    owner._inlinedTemplateOrder.Enqueue(key);
                     return [];
                 }
 
@@ -982,7 +1034,10 @@ public sealed class DecompilerService : IDisposable
                 lock (owner._inlinedTemplateGates.GetOrAdd(key, static _ => new Lock()))
                 {
                     if (owner._inlinedTemplateCache.TryGetValue(key, out cached))
-                        return cached;
+                    {
+                        Interlocked.Increment(ref cached.Uses);
+                        return cached.Templates;
+                    }
 
                     var ts = sharedTypeSystem;
                     if (liftedNow > 0)
@@ -1008,13 +1063,16 @@ public sealed class DecompilerService : IDisposable
                         var extracted = preTemplates.Count > 0
                             ? Transforms.TemplateExtractor.MergeTemplates(postTemplates, preTemplates)
                             : postTemplates;
-                        owner._inlinedTemplateCache[key] = extracted;
+                        owner._inlinedTemplateCache[key] = new TemplateCacheEntry(extracted);
+                        owner._inlinedTemplateOrder.Enqueue(key);
+                        owner.TrimInlinedTemplateCache(imageIndex);
                         return extracted;
                     }
                     catch (OperationCanceledException) { throw; }
                     catch
                     {
-                        owner._inlinedTemplateCache[key] = [];
+                        owner._inlinedTemplateCache[key] = new TemplateCacheEntry([]);
+                        owner._inlinedTemplateOrder.Enqueue(key);
                         return [];
                     }
                 }
