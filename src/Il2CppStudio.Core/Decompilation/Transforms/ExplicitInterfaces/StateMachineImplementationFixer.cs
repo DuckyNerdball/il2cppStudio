@@ -26,7 +26,7 @@ internal static class StateMachineImplementationFixer
                 if (!(isAsync && m.Name == "SetStateMachine") || !m.PrivateImplementationType.IsNull
                     || (m.Modifiers & Modifiers.Public) != 0) continue;
                 m.Modifiers = Modifiers.None;
-                m.PrivateImplementationType = new SimpleType(ExplicitMemberNames.Qualified(iface));
+                m.PrivateImplementationType = ExplicitMemberNames.QualifiedType(iface);
             }
         }
     }

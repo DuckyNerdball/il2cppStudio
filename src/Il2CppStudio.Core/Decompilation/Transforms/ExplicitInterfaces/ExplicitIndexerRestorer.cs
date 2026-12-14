@@ -18,7 +18,7 @@ internal static class ExplicitIndexerRestorer
         var indexer = new IndexerDeclaration
         {
             ReturnType = builder.ConvertType(metadata.ReturnType),
-            PrivateImplementationType = new SimpleType(ExplicitMemberNames.Qualified(iface)),
+            PrivateImplementationType = ExplicitMemberNames.QualifiedType(iface),
         };
         foreach (var parameter in metadata.Parameters)
             indexer.Parameters.Add(new ParameterDeclaration { Type = builder.ConvertType(parameter.Type), Name = parameter.Name });

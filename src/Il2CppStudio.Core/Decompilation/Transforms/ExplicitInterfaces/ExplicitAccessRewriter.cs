@@ -22,7 +22,7 @@ internal static class ExplicitAccessRewriter
                 access.MemberName = name;
                 continue;
             }
-            access.Target = new ParenthesizedExpression(new CastExpression(new SimpleType(ExplicitMemberNames.Qualified(iface)), target));
+            access.Target = new ParenthesizedExpression(new CastExpression(ExplicitMemberNames.QualifiedType(iface), target));
             access.MemberName = name;
         }
     }
