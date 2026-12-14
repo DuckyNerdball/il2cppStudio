@@ -1,7 +1,9 @@
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
+using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using AsmResolver.PE.DotNet.Metadata.Tables;
+using Il2CppStudio.Core.Decompilation.Transforms;
 
 namespace Il2CppStudio.Core.Workspace;
 
@@ -13,9 +15,20 @@ namespace Il2CppStudio.Core.Workspace;
 /// </summary>
 public static class ReferencePublicizer
 {
-    public static byte[] Publicize(byte[] image, ISet<string>? skipTypeFullNames = null)
+    public static byte[] Publicize(byte[] image, ISet<string>? skipTypeFullNames = null) =>
+        Publicize(image, skipTypeFullNames, null, isIl2CppStub: false);
+
+    internal static byte[] Publicize(byte[] image, ISet<string>? skipTypeFullNames, byte[]? publicKey,
+        bool isIl2CppStub = false)
     {
         var module = ModuleDefinition.FromBytes(image);
+        // The compiler must see the same identity as the AssemblyRefs in other libraries. The
+        // key carries that identity in a compile-only reference without a strong-name signature.
+        if (publicKey is not null && module.Assembly is { } assembly)
+        {
+            assembly.PublicKey = publicKey;
+            assembly.HasPublicKey = true;
+        }
         // A reference assembly is only ever read for signatures, so its method bodies can go. They have to go before
         // the helper type below: a lifted body calls that type, and a body whose declaring type was removed from the
         // module cannot be serialized (AsmResolver: "Member … was not imported into the module").
@@ -23,6 +36,8 @@ public static class ReferencePublicizer
         {
             foreach (var m in type.Methods)
             {
+                if (isIl2CppStub && (m.IsVirtual || type.BaseType?.FullName == "System.MulticastDelegate"))
+                    RestoreInModifiers(module, m);
                 if (m.CilMethodBody is null) continue;
                 var body = new CilMethodBody();
                 body.Instructions.Add(CilOpCodes.Ldnull);
@@ -48,6 +63,17 @@ public static class ReferencePublicizer
                 foreach (var gp in m.GenericParameters) gp.HasAllowByRefLike = true;
             }
         }
+        // Unity's own assemblies carry this assembly-level attribute (byte-identical blob);
+        // keep publicized copies shaped the same way. (Inert for Roslyn's CS0570 check.)
+        if (module.Assembly is { } rsrAsm
+            && !rsrAsm.CustomAttributes.Any(a => a.Constructor?.DeclaringType?.FullName == "System.Runtime.CompilerServices.RefSafetyRulesAttribute"))
+        {
+            var f = module.CorLibTypeFactory;
+            var rsrType = new TypeReference(module, f.CorLibScope, "System.Runtime.CompilerServices", "RefSafetyRulesAttribute");
+            var rsrCtor = new MemberReference(rsrType, ".ctor", MethodSignature.CreateInstance(f.Void, [f.Int32]));
+            rsrAsm.CustomAttributes.Add(new CustomAttribute(rsrCtor,
+                new CustomAttributeSignature(new CustomAttributeArgument(f.Int32, 11))));
+        }
         foreach (var type in module.GetAllTypes())
         {
             if (type.IsModuleType) continue;
@@ -64,8 +90,26 @@ public static class ReferencePublicizer
             }
             type.Attributes = (type.Attributes & ~TypeAttributes.VisibilityMask) |
                               (type.DeclaringType is null ? TypeAttributes.Public : TypeAttributes.NestedPublic);
+            // Compiler-generated nested types carry metadata-only names (state
+            // machines, burst wrappers); generated C# references them by their
+            // escaped spelling, so the compiler reference must use the same
+            // spelling or the nested name does not resolve (CS0426).
+            if (isIl2CppStub && type.DeclaringType is { } owner
+                && type.Name?.Value is { } name && !IsCanonicalGenericMetadataName(name))
+            {
+                var escaped = IdentifierEscaper.Escape(name);
+                if (escaped != name && !owner.NestedTypes.Any(sibling => sibling != type && sibling.Name?.Value == escaped))
+                    type.Name = escaped;
+            }
             foreach (var f in type.Fields)
+            {
                 f.Attributes = (f.Attributes & ~(FieldAttributes.FieldAccessMask | FieldAttributes.InitOnly)) | FieldAttributes.Public;
+                EscapeMemberName(f.Name, type.Fields.Select(x => x.Name?.Value), n => f.Name = n);
+            }
+            foreach (var p in type.Properties)
+                EscapeMemberName(p.Name, type.Properties.Select(x => x.Name?.Value), n => p.Name = n);
+            foreach (var e in type.Events)
+                EscapeMemberName(e.Name, type.Events.Select(x => x.Name?.Value), n => e.Name = n);
             foreach (var m in type.Methods)
             {
                 // protected / protected internal stay as they are: overrides in the compiled project must match them.
@@ -74,9 +118,53 @@ public static class ReferencePublicizer
                     && m.Name != "GetTextContainerLocalCorners") continue;
                 m.Attributes = (m.Attributes & ~MethodAttributes.MemberAccessMask) | MethodAttributes.Public;
             }
+            foreach (var m in type.Methods)
+                EscapeMemberName(m.Name, type.Methods.Select(x => x.Name?.Value), n => m.Name = n);
         }
         using var ms = new MemoryStream();
         module.Write(ms);
         return ms.ToArray();
+    }
+
+    // Compiler-generated member names (state-machine fields like <>1__state) are
+    // referenced from generated C# by their escaped spelling, in source and in
+    // stub references alike; the compiler reference must use the same spelling.
+    private static void EscapeMemberName(AsmResolver.Utf8String? current, IEnumerable<string?> siblingNames, Action<AsmResolver.Utf8String> rename)
+    {
+        if (current?.Value is not { } name) return;
+        if (!name.Contains('<') && !name.Contains('>') && !name.Contains('$')) return;
+        var escaped = IdentifierEscaper.Escape(name);
+        if (escaped != name && !siblingNames.Any(s => s == escaped)) rename(escaped);
+    }
+
+    // Canonical .NET generic metadata names ("Storage`1") resolve from source
+    // arity spellings as-is; only non-canonical names need the escaped form.
+    private static bool IsCanonicalGenericMetadataName(string name)
+    {
+        var tick = name.IndexOf('`');
+        if (tick <= 0 || name.IndexOf('`', tick + 1) >= 0) return false;
+        if (!name[(tick + 1)..].All(char.IsDigit)) return false;
+        return name[..tick].All(c => char.IsLetterOrDigit(c) || c == '_');
+    }
+
+    // IL2CPP drops the C# required modifier on virtual and delegate in parameters. The
+    // readonly attribute proves the original signature. Restore it in compiler references
+    // after lifting, where the modifier cannot affect ILSpy's method comparisons.
+    private static void RestoreInModifiers(ModuleDefinition module, MethodDefinition method)
+    {
+        if (method.Signature is not { } signature) return;
+        foreach (var parameter in method.ParameterDefinitions)
+        {
+            var index = parameter.Sequence - 1;
+            if ((uint)index >= (uint)signature.ParameterTypes.Count
+                || !parameter.IsIn || parameter.IsOut
+                || signature.ParameterTypes[index] is not ByReferenceTypeSignature byRef
+                || !parameter.CustomAttributes.Any(a => a.Constructor?.DeclaringType?.FullName
+                    == "System.Runtime.CompilerServices.IsReadOnlyAttribute"))
+                continue;
+            var inAttribute = new TypeReference(module, module.CorLibTypeFactory.CorLibScope,
+                "System.Runtime.InteropServices", "InAttribute");
+            signature.ParameterTypes[index] = new CustomModifierTypeSignature(inAttribute, true, byRef);
+        }
     }
 }

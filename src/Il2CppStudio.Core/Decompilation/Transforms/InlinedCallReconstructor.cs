@@ -386,9 +386,18 @@ public static class InlinedCallReconstructor
     /// drop the parameter name and leave a named argument ahead of an unnamed one (CS8323) — the name is what makes
     /// the call legal when the callee's parameters are not in call order.
     /// </summary>
+    internal sealed class OutlinedReference;
+
     private static void ReplaceMatchedNode(Expression node, Expression replacement)
     {
         if (node is NamedArgumentExpression named) named.Expression = replacement;
+        else if (node is DirectionExpression direction)
+        {
+            // The getter returns a reference. Keep the caller's direction both in
+            // the syntax and on the synthesized call for later ref materialization.
+            replacement.AddAnnotation(new OutlinedReference());
+            direction.Expression = replacement;
+        }
         else node.ReplaceWith(replacement);
     }
 
@@ -1415,7 +1424,15 @@ public static class InlinedCallReconstructor
             && cExpr is MemberReferenceExpression cStaticMember
             && tStaticMember.MemberName == cStaticMember.MemberName)
         {
-            return TypesMatch(tStaticMember.Target.ToString(), cStaticMember.Target.ToString(), tmpl.DeclaringTypeName);
+            // The same field name can occur on different classes. The template's
+            // short owner name alone says nothing about the caller's field.
+            if (tStaticMember.GetSymbol() is IField original && cStaticMember.GetSymbol() is IField actual)
+                return original.MemberDefinition.Equals(actual.MemberDefinition) && original.DeclaringType.Equals(actual.DeclaringType);
+            var expected = tStaticMember.Target.ToString();
+            var candidate = cStaticMember.Target.Annotation<TypeResolveResult>()?.Type.FullName
+                ?? (cStaticMember.GetSymbol() as IField)?.DeclaringType.FullName
+                ?? cStaticMember.Target.ToString();
+            return expected == candidate || expected == tmpl.DeclaringTypeName && candidate == tmpl.DeclaringTypeFullName;
         }
 
         // Subtract(x, C) in caller <-> Add(ArgExpr, x) in template (e.g. `baldiAnger - 1f` <-> `value + baldiAnger`).
@@ -1908,6 +1925,11 @@ public static class InlinedCallReconstructor
     {
         var returnType = tmpl.ReturnTypeFullName;
         if (string.IsNullOrEmpty(returnType) || tmpl.IsVoid) return true;
+        // A numeric cast may be the only conversion consumed by the caller.
+        // A template whose declared return widens that cast cannot replace it.
+        if (Unparen(node) is CastExpression cast && ExpressionTypeFullName(cast) is null
+            && tmpl.PureReturnExpression is CastExpression)
+            return false;
         var nodeType = ExpressionTypeFullName(node);
         if (node.Parent is ReturnStatement { Parent.Parent: MethodDeclaration method }
             && method.GetSymbol() is IMethod { ReturnType: { } expected }
@@ -1926,6 +1948,9 @@ public static class InlinedCallReconstructor
         if (OutlinedType.TryGetValue(expr, out var recorded)) return recorded;
         try
         {
+            if (expr is CastExpression cast)
+                return cast.Type.Annotation<TypeResolveResult>()?.Type.FullName
+                    ?? cast.Annotation<ConversionResolveResult>()?.Type.FullName;
             // A member access whose own symbol is missing (the decompiler does not resolve every cross-type
             // access) can still be typed through its receiver's symbol.
             if (expr is MemberReferenceExpression mre && mre.Target.GetSymbol() is { } receiverSymbol)
@@ -1966,7 +1991,44 @@ public static class InlinedCallReconstructor
         Expression target;
         if (tmpl.IsStatic)
         {
-            target = new MemberReferenceExpression(new TypeReferenceExpression(ParseAstType(tmpl.DeclaringTypeName)), tmpl.Name);
+            var type = ParseAstType(tmpl.DeclaringTypeName);
+            ITypeDefinition? owner = null;
+            if (caller.OwnerTypeDef?.ParentModule?.Compilation is { } compilation)
+            {
+                // Template full names strip arity, so FindType needs the arity candidates;
+                // the caller's own declaring chain usually holds the owner definition.
+                for (var o = caller.OwnerTypeDef; o is not null && owner is null; o = o.DeclaringTypeDefinition)
+                    if (string.Equals(StripGenericArity(o.FullName), StripGenericArity(tmpl.DeclaringTypeFullName), StringComparison.Ordinal))
+                        owner = o;
+                for (var arity = 0; owner is null && arity <= 3; arity++)
+                {
+                    var candidate = arity == 0 ? tmpl.DeclaringTypeFullName : tmpl.DeclaringTypeFullName + "`" + arity;
+                    if (compilation.FindType(new FullTypeName(candidate)).GetDefinition() is { } found)
+                        owner = found;
+                }
+            }
+            if (owner is not null)
+                type.AddAnnotation(new TypeResolveResult(owner));
+            if (owner is not null && owner.TypeParameters.Count > 0)
+            {
+                // The bare declaring name does not compile for a generic type (CS0305). Supply
+                // the owner's own type parameters when the caller is nested inside the owner;
+                // otherwise the spelling needs a closed instantiation this site cannot name,
+                // so leave the original expression untouched.
+                var nested = false;
+                for (var o = caller.OwnerTypeDef; o is not null; o = o.DeclaringTypeDefinition)
+                    if (o.Equals(owner)) { nested = true; break; }
+                if (!nested || owner.DeclaringTypeDefinition is not null) return null;
+                foreach (var tp in owner.TypeParameters)
+                {
+                    if (type is SimpleType simpleType) simpleType.TypeArguments.Add(new SimpleType(tp.Name));
+                    else if (type is MemberType memberType) memberType.TypeArguments.Add(new SimpleType(tp.Name));
+                    else return null;
+                }
+            }
+            else if (owner is null && tmpl.DeclaringTypeFullName.Contains('`'))
+                return null;
+            target = new MemberReferenceExpression(new TypeReferenceExpression(type), tmpl.Name);
         }
         else if (recvThis || receiver is ThisReferenceExpression)
         {

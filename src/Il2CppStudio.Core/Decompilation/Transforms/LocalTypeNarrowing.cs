@@ -6,12 +6,12 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 /// A local whose declared type is wider than the type the body uses it as. The lifter types the slot from the
 /// register (or from the first store), while the source narrowed the *declaration*; the narrowing then survives only
 /// as a cast at one store, so every member access on the local is CS1061 and every assignment into a narrower slot
-/// (<c>Mob mob2 = mob;</c>) is CS0266.
+/// (<c>Widget widget2 = widget;</c>) is CS0266.
 ///
 /// Two independent signals prove the narrower type, and both are required:
 /// <list type="bullet">
 /// <item>a store that explicitly casts to it (<c>mob = (Mob)characterBase;</c>),</item>
-/// <item>a slot that requires it (<c>Mob mob2 = mob;</c>) — the source could not have compiled that from the wide type.</item>
+/// <item>a slot that requires it (<c>Widget widget2 = widget;</c>) — the source could not have compiled that from the wide type.</item>
 /// </list>
 /// Every write is then either the declaration's initializer or a cast to that same type, so the declaration is
 /// narrowed and the remaining stores take the cast the source must have had. Nothing is rewritten when a name is
@@ -43,7 +43,7 @@ public static class LocalTypeNarrowing
 
     /// <summary>
     /// Local declarations of a compiler-generated enumerator state-machine type. The source held the interface
-    /// (<c>IEnumerator routine = OpenDungeonResultUI(…);</c>), but the lifter typed the slot from the machine it
+    /// (<c>IEnumerator routine = OpenSomeMenu(…);</c>), but the lifter typed the slot from the machine it
     /// materialised, so every store of an <c>IEnumerator</c> value into it is CS0266.
     /// </summary>
     private static HashSet<string> EnumeratorMachineTypes(SyntaxTree tree)

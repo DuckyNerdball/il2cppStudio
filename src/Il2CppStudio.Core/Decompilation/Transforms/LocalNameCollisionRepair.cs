@@ -6,8 +6,9 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 /// A local variable (or parameter) whose name is also a type name used in the same body hides that type for the whole
 /// enclosing scope: every earlier <c>eCharacterType.Player</c> then reads as a use of the local (CS0841 "cannot use
 /// local variable before it is declared") and every later one binds to the value. The lifter names an otherwise
-/// unnamed local after its type, which is exactly how such a collision appears. Renaming the local (never the type
-/// reference — ILSpy renders those as <c>TypeReferenceExpression</c>) restores both meanings.
+/// unnamed local after its type, which is exactly how such a collision appears. Renaming the local restores both
+/// meanings. Receiver type references are not renamed: they spell genuine type accesses (a nested enum member
+/// access stays a type access once the local stops hiding the type).
 /// </summary>
 public static class LocalNameCollisionRepair
 {

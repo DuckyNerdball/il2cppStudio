@@ -8,7 +8,7 @@ namespace Il2CppStudio.Core.Workspace;
 /// </summary>
 public static class ProjectFileWriter
 {
-    public static string Write(string assemblyDir, string assemblyName, IEnumerable<string> referencePaths)
+    public static string Write(string assemblyDir, string assemblyName, IEnumerable<string> referencePaths, bool defineUnscopedRef = false)
     {
         var refs = string.Join(Environment.NewLine, referencePaths.Distinct(StringComparer.OrdinalIgnoreCase).Select(p =>
             $"    <Reference Include=\"{Path.GetFileNameWithoutExtension(p)}\"><HintPath>{p}</HintPath><Private>false</Private></Reference>"));
@@ -40,9 +40,19 @@ public static class ProjectFileWriter
             """;
         var path = Path.Combine(assemblyDir, assemblyName + ".csproj");
         File.WriteAllText(path, csproj);
-        File.WriteAllText(Path.Combine(assemblyDir, "Il2CppStudio.Native.cs"), NativeShim);
+        File.WriteAllText(Path.Combine(assemblyDir, "Il2CppStudio.Native.cs"), defineUnscopedRef ? NativeShim + Environment.NewLine + UnscopedRefDefinition : NativeShim);
         return path;
     }
+
+    internal const string UnscopedRefUsage = "global::System.Diagnostics.CodeAnalysis.UnscopedRef";
+
+    private const string UnscopedRefDefinition = """
+        namespace System.Diagnostics.CodeAnalysis
+        {
+            [global::System.AttributeUsage(global::System.AttributeTargets.Parameter)]
+            internal sealed class UnscopedRefAttribute : global::System.Attribute { }
+        }
+        """;
 
     /// <summary>Source twin of the stub modules' NativeIntrinsics type (same names and signatures).</summary>
     public const string NativeShim = """

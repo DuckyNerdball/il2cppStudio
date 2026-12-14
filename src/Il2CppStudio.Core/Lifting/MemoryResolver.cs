@@ -199,10 +199,13 @@ public sealed class MemoryResolver
     /// </summary>
     private IFieldDescriptor? FieldRefForLoadedBase(ResolvedField f, TypeSignature? ownerSig)
     {
-        if (ownerSig is GenericInstanceTypeSignature generic && HasConcreteFieldLayout(generic))
-            return FieldRef(f, ownerSig);
         if (_md.Version.Major < 21) return FieldRef(f, ownerSig);
         var field = FieldRef(f);
+        if (ownerSig is GenericInstanceTypeSignature generic
+            && (HasConcreteFieldLayout(generic)
+                || field?.Signature is { FieldType: var fieldType } && ContainsGenericTypeParam(fieldType)
+                    && !ContainsGenericTypeParam(generic) && f.DeclaringTypeDef == TypeDefOf(generic)))
+            return FieldRef(f, ownerSig);
         if (field?.Signature is FieldSignature signature && ContainsGenericTypeParam(signature.FieldType)
             && TypeDefOf(ownerSig) != f.DeclaringTypeDef
             && DeclaringSignature(f.DeclaringTypeDef, ownerSig) is GenericInstanceTypeSignature declaring)
@@ -585,22 +588,36 @@ public sealed class MemoryResolver
         var (instance, offset) = receiver switch
         {
             AddressExpr { Target: ThisStructExpr self } => (self, 0L),
+            // A bare struct-this receiver already is the address at offset zero;
+            // the field address differs only in the type it names.
+            ThisStructExpr self => (self, 0L),
             BinaryExpr
             {
                 Op.Code: CilCode.Add, Kind: ValueKind.I8,
                 Left: AddressExpr { Target: ThisStructExpr self },
-                Right: ConstExpr { Value: > 0 and var displacement },
+                Right: ConstExpr { Value: >= 0 and var displacement },
             } => (self, displacement),
             _ => (null, 0L),
         };
-        if (instance?.Type is not TypeDefOrRefSignature { IsValueType: true } owner
+        if (instance?.Type is not { IsValueType: true } owner
             || SignatureComparer.Default.Equals(owner, expectedType))
             return null;
 
         var td = TypeDefOf(owner);
         if (td < 0 || _md.TypeDefinitions[td].IsEnum) return null;
         var (fields, needsNaturalLayout) = DeclaredFields(td);
-        if (needsNaturalLayout) return null;
+        if (needsNaturalLayout)
+        {
+            // An open generic definition reports an unusable offset table (zero for
+            // every instance field); sequential layout still puts the first declared
+            // instance field at offset zero, which is all a bare-this receiver needs.
+            if (offset != 0) return null;
+            var first = fields.FirstOrDefault(f => !f.IsStatic);
+            if (first == default || !SignatureComparer.Default.Equals(FieldType(first, owner), expectedType)
+                || FieldRef(first, owner) is not { } firstMember)
+                return null;
+            return new AddressExpr(new FieldExpr(instance, firstMember, expectedType));
+        }
         var field = fields.FirstOrDefault(f => !f.IsStatic && f.Offset == offset);
         if (field == default || !SignatureComparer.Default.Equals(FieldType(field, owner), expectedType)
             || FieldRef(field, owner) is not { } member)
@@ -759,6 +776,9 @@ public sealed class MemoryResolver
         {
             switch (m.Marker)
             {
+                case MarkerKind.MethodInfo when disp == 0 && index is null && size == _ptr
+                    && m.Base is MarkerExpr { Marker: MarkerKind.RgctxData }:
+                    return new MarkerExpr(MarkerKind.MethodPointer, m.Index, $"*({m.Describe()})", m, m.Usage);
                 case MarkerKind.MethodInfo when index is null && size == _ptr && (disp == MethodInfoKlassOffset || (_ptr == 8 && disp is 0x18 or 0x20)):
                 {
                     var declTd = m.Usage is { Kind: MetadataUsageKind.MethodRef } mu && (uint)mu.Index < (uint)_reg.MethodSpecs.Count
@@ -769,7 +789,18 @@ public sealed class MemoryResolver
                         : null;
                 }
                 case MarkerKind.MethodInfo when index is null && size == _ptr && disp == MethodInfoRgctxOffset:
-                    return new MarkerExpr(MarkerKind.RgctxData, m.Index, $"method_{m.Index}.rgctx_data", usage: new MetadataUsage(0, MetadataUsageKind.MethodDef, m.Index));
+                {
+                    // For a MethodRef marker the index addresses the method-spec
+                    // table. RGCTX entries are keyed by the definition's token.
+                    var methodIndex = m.Usage is { Kind: MetadataUsageKind.MethodRef } spec
+                        ? (uint)spec.Index < (uint)_reg.MethodSpecs.Count
+                            ? _reg.MethodSpecs[spec.Index].MethodDefinitionIndex : -1
+                        : m.Index;
+                    return (uint)methodIndex < (uint)_md.Methods.Length
+                        ? new MarkerExpr(MarkerKind.RgctxData, methodIndex, $"{m.Describe()}.rgctx_data",
+                            baseExpr: m, usage: new MetadataUsage(0, MetadataUsageKind.MethodDef, methodIndex))
+                        : null;
+                }
                 case MarkerKind.TypeInfo when disp == 0 && index is null && size == _ptr:
                     // The TypeInfo runtime-metadata global holds Il2CppClass* itself; [TypeInfo] is the klass pointer.
                     return new MarkerExpr(MarkerKind.Klass, m.Index, $"{_names.TypeDefName(m.Index, true)}->klass", m, m.Usage);
@@ -1023,6 +1054,38 @@ public sealed class MemoryResolver
         if ((uint)slot >= (uint)entries.Count) return null;
         var e = entries[slot];
         if (e.Index < 0) return null;
+        if (m.Base is MarkerExpr { Usage: { Kind: MetadataUsageKind.MethodRef } usage })
+        {
+            // The RGCTX method slot is the instantiation's own MethodInfo: keep it
+            // structured so the call emitter can read the exact spec from it. The
+            // entry's index is the shared template; the concrete instantiation is
+            // the base MethodInfo marker's spec.
+            if (e.Kind == Il2CppRgctxDataType.Method)
+                return new MarkerExpr(MarkerKind.MethodInfo, usage.Index,
+                    $"rgctx_method[{slot}]", m, new MetadataUsage(0, MetadataUsageKind.MethodRef, usage.Index));
+            // The token supplies the slot template. A MethodRef supplies the
+            // concrete arguments at this call site, so inflate before exposing
+            // a class marker to the allocator or cast helpers.
+            if (e.Kind is not (Il2CppRgctxDataType.Type or Il2CppRgctxDataType.Class or Il2CppRgctxDataType.Array)
+                || !_reg.TryGetType(e.Index, out var type))
+                return null;
+            var spec = _reg.MethodSpecs[usage.Index];
+            var classArgs = ReadInstantiation(spec.ClassInstIndex);
+            var methodArgs = ReadInstantiation(spec.MethodInstIndex);
+            // A canonical object instantiation does not identify the concrete
+            // substituted reference type that the original IL2CPP caller used.
+            if (classArgs?.TypeArguments.Any(IsErasedArgument) == true
+                || methodArgs?.TypeArguments.Any(IsErasedArgument) == true)
+                return null;
+            var context = new GenericContext(classArgs, methodArgs);
+            var closed = _stubs.ToSig(_module, type).InstantiateGenericTypes(context);
+            if (CallEmitter.HasOpenGenericParam(closed)) return null;
+            var isType = e.Kind == Il2CppRgctxDataType.Type;
+            return new MarkerExpr(isType ? MarkerKind.Il2CppType : MarkerKind.TypeInfo, TypeDefOf(closed),
+                $"rgctx_{(isType ? "type" : "class")}[{slot}]", usage: new MetadataUsage(0,
+                    isType ? MetadataUsageKind.Il2CppType : MetadataUsageKind.TypeInfo, e.Index))
+                { ResolvedType = closed };
+        }
         return e.Kind switch
         {
             Il2CppRgctxDataType.Type => new MarkerExpr(MarkerKind.Il2CppType,
@@ -1032,8 +1095,22 @@ public sealed class MemoryResolver
                 _reg.TryGetType(e.Index, out var rc) ? _names.ResolveTypeDefIndex(rc) : -1,
                 $"rgctx_class[{slot}]", usage: new MetadataUsage(0, MetadataUsageKind.TypeInfo, e.Index)),
             Il2CppRgctxDataType.Method => new MarkerExpr(MarkerKind.MethodInfo, e.Index,
-                $"rgctx_method[{slot}]", usage: new MetadataUsage(0, MetadataUsageKind.MethodRef, e.Index)),
+                $"rgctx_method[{slot}]", m, new MetadataUsage(0, MetadataUsageKind.MethodRef, e.Index)),
             _ => null,
+        };
+
+        GenericInstanceMethodSignature? ReadInstantiation(int index) =>
+            (uint)index < (uint)_reg.GenericInstVas.Count
+                ? new GenericInstanceMethodSignature(_reg.ReadGenericInst(_reg.GenericInstVas[index])
+                    .TypeArgVas.Select(va => _stubs.ToSig(_module, _reg.GetTypeAt(va))))
+                : null;
+
+        static bool IsErasedArgument(TypeSignature type) => type switch
+        {
+            GenericParameterSignature => true,
+            GenericInstanceTypeSignature generic => generic.TypeArguments.Any(IsErasedArgument),
+            TypeSpecificationSignature specification => IsErasedArgument(specification.BaseType),
+            _ => type.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Object,
         };
     }
 

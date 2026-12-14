@@ -6,7 +6,7 @@ namespace Il2CppStudio.Tests;
 /// <summary>
 /// C# requires equality operators in pairs (CS0216). IL2CPP metadata may carry only one of the pair
 /// (the other stripped as unused in the native build); the stub builder synthesizes the missing partner.
-/// This pins the invariant over the whole template-build corpus: no stub type may end up unpaired.
+/// This pins the invariant over the whole template build: no stub type may end up unpaired.
 /// </summary>
 [Collection(TemplateBuildCollection.Name)]
 public sealed class PairedOperatorTests(TemplateBuildFixture fx)
@@ -48,7 +48,7 @@ public sealed class PairedOperatorTests(TemplateBuildFixture fx)
 
         Assert.True(unpaired.Count == 0,
             "Unpaired equality operators in stubs: " + string.Join(", ", unpaired.Take(10)));
-        // The synthesis path is only exercised when the corpus actually has unpaired metadata operators;
+        // The synthesis path is only exercised when the metadata actually has unpaired operators;
         // pairedCount proves the scan found operators at all (guards against a vacuous pass).
         Assert.True(pairedInMetadata + metadataUnpaired.Count > 0,
             "Template build contains no equality operators at all; scan is vacuous.");

@@ -94,12 +94,18 @@ public static class CrossTypeAccessScanner
                 if (operand is MemberReference mr)
                 {
                     if (mr.Parent is TypeSpecification mrSpec) ScanTypeSig(mrSpec.Signature, callerType);
-                    var parentTd = mr.Parent switch
+                    TypeDefinition? parentTd = mr.Parent switch
                     {
                         TypeDefinition td0 => td0,
                         TypeSpecification { Signature: GenericInstanceTypeSignature { GenericType: TypeDefinition gtd } } => gtd,
                         _ => null,
                     };
+                    if (parentTd is null && mr.Parent is TypeReference tr)
+                    {
+                        var status = tr.Resolve(module.RuntimeContext, out TypeDefinition? resolvedTd);
+                        if (status == ResolutionStatus.Success)
+                            parentTd = resolvedTd;
+                    }
                     if (parentTd is not null)
                     {
                         if (mr.Signature is FieldSignature)

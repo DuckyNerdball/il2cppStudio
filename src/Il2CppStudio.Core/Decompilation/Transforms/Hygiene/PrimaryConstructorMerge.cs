@@ -1,3 +1,6 @@
+using ICSharpCode.Decompiler.CSharp;
+using ICSharpCode.Decompiler.CSharp.Resolver;
+using ICSharpCode.Decompiler.IL;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
@@ -18,7 +21,11 @@ internal static class PrimaryConstructorMerge
     {
         foreach (var type in AstWalk.Collect<TypeDeclaration>(tree))
         {
-            if (type.PrimaryConstructorParameters.Count == 0) continue;
+            if (type.PrimaryConstructorParameters.Count == 0)
+            {
+                RestoreParameterInitializers(type);
+                continue;
+            }
             var signature = HygieneNodes.JoinTypes(type.PrimaryConstructorParameters);
             var ctor = type.Members.OfType<ConstructorDeclaration>()
                 .FirstOrDefault(c => !c.Modifiers.HasFlag(Modifiers.Static) && HygieneNodes.JoinTypes(c.Parameters) == signature);
@@ -75,6 +82,28 @@ internal static class PrimaryConstructorMerge
             body.Statements.Clear();
             foreach (var statement in hoisted.Concat(original)) body.Statements.Add(statement);
             type.PrimaryConstructorParameters.Clear();
+        }
+    }
+
+    // A field initializer cannot refer to an ordinary constructor parameter.
+    // ILSpy may have lifted the assignment out of the sole instance constructor.
+    // Move the initializer and its successors together to preserve evaluation order.
+    private static void RestoreParameterInitializers(TypeDeclaration type)
+    {
+        var constructors = type.Members.OfType<ConstructorDeclaration>().Where(c => !c.Modifiers.HasFlag(Modifiers.Static)).ToArray();
+        if (constructors is not [var ctor] || ctor.Body.IsNull || ctor.Parameters.Count == 0) return;
+        var variables = type.Members.OfType<FieldDeclaration>()
+            .Where(f => !f.Modifiers.HasFlag(Modifiers.Static) && !f.Modifiers.HasFlag(Modifiers.Const))
+            .SelectMany(f => f.Variables).Where(v => !v.Initializer.IsNull).ToArray();
+        var first = Array.FindIndex(variables, v => AstWalk.Collect<IdentifierExpression>(v).Any(id =>
+            id.Annotation<ILVariableResolveResult>()?.Variable is { Kind: VariableKind.Parameter }
+            && ctor.Parameters.Any(p => p.Name == id.Identifier)));
+        if (first < 0) return;
+        for (var i = variables.Length - 1; i >= first; i--)
+        {
+            var v = variables[i];
+            var store = new AssignmentExpression(new MemberReferenceExpression(new ThisReferenceExpression(), v.Name), v.Initializer.Detach());
+            ctor.Body.Statements.InsertAfter(null, new ExpressionStatement(store));
         }
     }
 

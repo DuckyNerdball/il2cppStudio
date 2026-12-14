@@ -33,6 +33,38 @@ public sealed class StructBinder(RegisterTracker regs, StructSlotTable slots, Me
         }
     }
 
+    // A native value-type receiver may be copied onto the stack field by field.
+    // A field whose type depends on the erased class argument identifies the
+    // concrete instantiation even when another field was spilled through a local.
+    internal GenericInstanceTypeSignature? CopiedGenericOwner(long key, GenericInstanceTypeSignature shared)
+    {
+        if (!shared.IsValueType || !shared.TypeArguments.Any(t => t.ElementType == AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Object))
+            return null;
+        var td = mem.TypeDefOf(shared);
+        if (td < 0) return null;
+        GenericInstanceTypeSignature? owner = null;
+        foreach (var field in mem.FieldsOf(td, shared).Where(f => !f.IsStatic))
+        {
+            var slot = regs.GetSlot(key + field.Offset);
+            var source = slot switch
+            {
+                FieldExpr copy when copy.Field.Name == mem.FieldRef(field, shared)?.Name && mem.FindFieldOffset(copy) == field.Offset => copy.Instance.Type,
+                StructChunkExpr chunk when chunk.Offset == field.Offset => chunk.Source.Type,
+                _ => null
+            };
+            if (source is not GenericInstanceTypeSignature concrete) continue;
+            if (mem.TypeDefOf(concrete) != td || owner is not null && !SignatureComparer.Default.Equals(owner, concrete)) return null;
+            if (!SignatureComparer.Default.Equals(mem.FieldType(field, concrete), mem.FieldType(field, shared))) owner = concrete;
+        }
+        if (owner is null || owner.TypeArguments.Count != shared.TypeArguments.Count || mem.ValueSize(owner) != mem.ValueSize(shared))
+            return null;
+        for (var i = 0; i < owner.TypeArguments.Count; i++)
+            if (!SignatureComparer.Default.Equals(shared.TypeArguments[i], owner.TypeArguments[i])
+                && (shared.TypeArguments[i].ElementType != AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Object
+                    || Expr.KindOf(owner.TypeArguments[i]) != ValueKind.Ref)) return null;
+        return owner;
+    }
+
     /// <summary>
     /// When the slot was filled piecewise (8-byte chunks / single fields) entirely from one struct value of the same
     /// type at the same offsets — the native form of a struct copy — returns that source value.

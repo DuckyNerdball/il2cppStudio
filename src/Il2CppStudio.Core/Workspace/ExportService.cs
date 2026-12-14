@@ -43,7 +43,11 @@ public static class ExportService
         public readonly int Lifted = lifted;
         public string? StubPath;
         public string? CppPath;
+        public bool UsesUnscopedRef;
     }
+
+    private static bool NeedsUnscopedRefDefinition(Il2CppWorkspace ws) =>
+        !ws.Model.Types.Any(t => t.FullName == "System.Diagnostics.CodeAnalysis.UnscopedRefAttribute");
 
     public static ExportSummary ExportAll(Il2CppWorkspace ws, string outDir, bool includeIl = true, Func<AssemblyModel, bool>? filter = null,
         IProgress<string>? progress = null, CancellationToken ct = default, bool includeScripts = false)
@@ -232,6 +236,7 @@ public static class ExportService
                 {
                     var plan = batchPlans[reqIdx];
                     var rel = Path.Combine(type.Namespace.Length == 0 ? "-" : WorkspaceSerializer.Sanitize(type.Namespace), WorkspaceSerializer.Sanitize(type.Name));
+                    if (cs.Contains(ProjectFileWriter.UnscopedRefUsage, StringComparison.Ordinal)) Volatile.Write(ref plan.UsesUnscopedRef, true);
                     EnqueueWrite(Path.Combine(plan.CsDir, rel + ".cs"), cs);
                     if (il.Length > 0) EnqueueWrite(Path.Combine(plan.IlDir, rel + ".il"), il);
                 }, ct);
@@ -245,7 +250,7 @@ public static class ExportService
                 {
                     var tRefs = ExportProfiler.Start();
                     var refs = ProjectReferences.Materialize(ws, p.Asm, refsDir, sharedBcl, materializedRefs);
-                    ProjectFileWriter.Write(p.Dir, p.Asm.Name, refs);
+                    ProjectFileWriter.Write(p.Dir, p.Asm.Name, refs, p.UsesUnscopedRef && NeedsUnscopedRefDefinition(ws));
                     ExportProfiler.RecordProjectRefs(tRefs);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -394,11 +399,13 @@ public static class ExportService
                 }
             }
 
+            var usesUnscopedRef = false;
             var decompileWatch = Stopwatch.StartNew();
             ws.Decompiler.DecompileImage(image, topLevel, includeIl && !substituted, (type, cs, il) =>
             {
                 var rel = Path.Combine(type.Namespace.Length == 0 ? "-" : WorkspaceSerializer.Sanitize(type.Namespace), WorkspaceSerializer.Sanitize(type.Name));
                 var tIo = ExportProfiler.Start();
+                if (cs.Contains(ProjectFileWriter.UnscopedRefUsage, StringComparison.Ordinal)) Volatile.Write(ref usesUnscopedRef, true);
                 File.WriteAllText(Path.Combine(csDir, rel + ".cs"), cs);
                 if (il.Length > 0) File.WriteAllText(Path.Combine(ilDir, rel + ".il"), il);
                 ExportProfiler.RecordFileWrite(tIo);
@@ -410,7 +417,7 @@ public static class ExportService
                 {
                     var tRefs = ExportProfiler.Start();
                     var refs = ProjectReferences.Materialize(ws, asm, refsDir, sharedBcl, materializedRefs);
-                    ProjectFileWriter.Write(dir, asm.Name, refs);
+                    ProjectFileWriter.Write(dir, asm.Name, refs, usesUnscopedRef && NeedsUnscopedRefDefinition(ws));
                     ExportProfiler.RecordProjectRefs(tRefs);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

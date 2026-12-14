@@ -154,7 +154,7 @@ internal static class NativeEscapeSanitizer
                 else es.Remove();
                 continue;
             }
-            if (IsMemberTarget(u))
+            if (IsMemberTarget(u) || IsDivisor(u))
                 u.ReplaceWith(MakeReinterpret(StripOnePointer(ct), cast.Expression.Detach()));
             else if (IsPredicateOperand(u) && derefText?.StartsWith("global_", StringComparison.Ordinal) != true)
             {
@@ -193,6 +193,9 @@ internal static class NativeEscapeSanitizer
             // zero or a `default(T)` the program never produced.
             var reinterp = ReinterpretOf(anchor);
             if (IsCallNativeArgument(anchor) || (reinterp is not null && IsCallNativeArgument(reinterp))) continue;
+            // Replacing an unresolved divisor with zero invents a trap and can
+            // make the C# constant expression itself illegal.
+            if (IsDivisor(anchor)) continue;
             // A reinterpretation in receiver position stays visible as `Reinterpret<T>(Asm("…"))`: `default(T)`
             // there reads as a deliberate default local the program never produced, and erases which native
             // value the member access actually went through. The same shape in a value position still collapses.
@@ -365,6 +368,23 @@ internal static class NativeEscapeSanitizer
             || (node.Parent is CastExpression castParent && IsIntegralPrimitive(castParent.Type)))
             node = node.Parent;
         return node;
+    }
+
+    private static bool IsDivisor(AstNode node)
+    {
+        while (true)
+        {
+            node = ClimbThroughParensAndIntegralCasts(node);
+            if (node.Parent is InvocationExpression invocation && IsReinterpretInvoke(invocation, out var type)
+                && invocation.Arguments.Single() == node && IsIntegralPrimitive(type))
+            {
+                node = invocation;
+                continue;
+            }
+            return node.Parent is BinaryOperatorExpression
+                { Operator: BinaryOperatorType.Divide or BinaryOperatorType.Modulus } operation
+                && operation.Right == node;
+        }
     }
 
     /// <summary>True when <paramref name="e"/> already denotes the raw <c>long</c>/<c>int</c> bits: an

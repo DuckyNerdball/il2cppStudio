@@ -1,6 +1,7 @@
 using System.Reflection.Metadata.Ecma335;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
@@ -23,8 +24,83 @@ public static class AccessRelaxer
     internal static void Apply(SyntaxTree tree, IReadOnlySet<uint> tokens, in TreeFlags flags)
     {
         if (tokens.Count > 0) RelaxTokens(tree, tokens);
+        WidenAstCrossTypeAccesses(tree);
         if (flags.HasCompilerGeneratedTypes) WidenSurvivingStateMachines(tree);
         WidenReferencedNestedTypes(tree);
+    }
+
+    /// <summary>
+    /// Private fields/properties accessed from an unrelated type within this tree,
+    /// as (metadata token, declaring type full name). Declarations usually live in
+    /// other types' trees, so the caller accumulates these across the image and
+    /// widens the declaring trees with them (see DecompilerService).
+    /// </summary>
+    internal static List<(uint Token, string DeclaringTypeFullName)> CollectPrivateCrossTypeAccesses(SyntaxTree tree)
+    {
+        var result = new List<(uint Token, string DeclaringTypeFullName)>();
+        var seen = new HashSet<uint>();
+        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
+        {
+            var member = mr.Annotation<MemberResolveResult>()?.Member ?? mr.GetSymbol() as IMember;
+            if (member is not (IField or IProperty) || member.Accessibility != Accessibility.Private) continue;
+            if (member.DeclaringType is null || member.MetadataToken.IsNil) continue;
+            // Enum members surface as private literal fields but take no access modifier in C#.
+            if (member.DeclaringType.Kind == TypeKind.Enum) continue;
+            var token = (uint)MetadataTokens.GetToken(member.MetadataToken);
+            if (!seen.Add(token)) continue;
+            var enclosing = mr.GetParent<TypeDeclaration>()?.GetSymbol() as IType;
+            if (enclosing is null) continue;
+            var declaringDef = member.DeclaringType.GetDefinition();
+            if (declaringDef is null || enclosing.GetDefinition() is not { } enclosingDef) continue;
+            if (enclosingDef.Equals(declaringDef)) continue;
+            if (IsNestedWithin(enclosingDef, declaringDef) || IsNestedWithin(declaringDef, enclosingDef)) continue;
+            result.Add((token, declaringDef.FullName));
+        }
+        return result;
+    }
+
+    private static bool IsNestedWithin(ITypeDefinition inner, ITypeDefinition outer)
+    {
+        for (var d = inner.DeclaringTypeDefinition; d is not null; d = d.DeclaringTypeDefinition)
+            if (d.Equals(outer)) return true;
+        return false;
+    }
+
+    // Scanner complement: a private field/property whose printed accesses come from
+    // an unrelated type (typically through a cast receiver the native scanner could
+    // not follow) does not bind (CS0122) unless the declaration widens like the
+    // token-driven path above. Nested types keep their legal access either way.
+    private static void WidenAstCrossTypeAccesses(SyntaxTree tree)
+    {
+        var declsByToken = new Dictionary<uint, EntityDeclaration>();
+        foreach (var decl in AstWalk.Collect<EntityDeclaration>(tree))
+        {
+            if (decl.GetSymbol() is IEntity ent)
+                declsByToken[(uint)MetadataTokens.GetToken(ent.MetadataToken)] = decl;
+        }
+        if (declsByToken.Count == 0) return;
+
+        var widened = new HashSet<uint>();
+        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
+        {
+            var member = mr.Annotation<MemberResolveResult>()?.Member ?? mr.GetSymbol() as IMember;
+            if (member is not (IField or IProperty) || member.Accessibility != Accessibility.Private) continue;
+            if (member.DeclaringType is null || member.MetadataToken.IsNil) continue;
+            if (member.DeclaringType.Kind == TypeKind.Enum) continue;
+            var token = (uint)MetadataTokens.GetToken(member.MetadataToken);
+            if (!declsByToken.TryGetValue(token, out var decl) || widened.Contains(token)) continue;
+            var enclosing = mr.GetParent<TypeDeclaration>()?.GetSymbol() as IType;
+            if (enclosing is null) continue;
+            var declaringDef = member.DeclaringType.GetDefinition();
+            if (declaringDef is null || enclosing.GetDefinition() is not { } enclosingDef) continue;
+            if (enclosingDef.Equals(declaringDef)) continue;
+            if (IsNestedWithin(enclosingDef, declaringDef) || IsNestedWithin(declaringDef, enclosingDef)) continue;
+            if (decl.Modifiers.HasFlag(Modifiers.Public)) continue;
+            decl.Modifiers = (decl.Modifiers & ~Access) | Modifiers.Internal;
+            widened.Add(token);
+            var comment = new Comment(" Il2CppStudio: declared private; widened because native code inlined into other types accesses it.");
+            decl.Parent?.InsertChildBefore(decl, comment, Roles.Comment);
+        }
     }
 
     private static void RelaxTokens(SyntaxTree tree, IReadOnlySet<uint> tokens)
@@ -40,6 +116,8 @@ public static class AccessRelaxer
         foreach (var decl in decls)
         {
             if (decl is DestructorDeclaration || decl is ConstructorDeclaration cd && cd.Modifiers.HasFlag(Modifiers.Static)) continue;
+            // Enum members take no access modifier in C#; widening one is a syntax error.
+            if (decl is EnumMemberDeclaration) continue;
             var symbol = decl.GetSymbol();
             if (symbol is not IEntity entity) continue;
             // Explicit interface implementations take no access modifier at all (CS0106).

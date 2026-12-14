@@ -170,6 +170,10 @@ public sealed class MethodAddressMap
         return false;
     }
 
+    private const int SignatureDependentDonor = 3;
+
+    internal bool UsesSignatureDependentDonor(int methodIndex) => _genericDonorRank[methodIndex] == SignatureDependentDonor;
+
     private static int RankGenericDonor(GlobalMetadata md, MetadataModel model, Il2CppRegistration reg, Il2CppMethodSpecRecord spec)
     {
         var typeArgs = new List<Il2CppTypeRecord>();
@@ -185,6 +189,7 @@ public sealed class MethodAddressMap
 
         var allShared = true;
         var allRef = true;
+        var allValue = true;
         foreach (var t in typeArgs)
         {
             var typeDefIndex = reg.TypeDefIndexOf(t);
@@ -199,16 +204,23 @@ public sealed class MethodAddressMap
                 || (t.Type == Il2CppTypeEnum.Class && ((uint)typeDefIndex >= (uint)md.TypeDefinitions.Length || !md.TypeDefinitions[typeDefIndex].IsValueType))
                 || (t.Type == Il2CppTypeEnum.GenericInst && IsRefGenericInst(reg, t));
             if (!isRef) allRef = false;
+
+            var isValue = !isShared && (t.Type == Il2CppTypeEnum.ValueType
+                || (t.Type == Il2CppTypeEnum.GenericInst && reg.GetTypeAt(reg.ReadGenericClass(t.Data).TypeVa).IsValueTypeFlag));
+            if (!isValue) allValue = false;
         }
         if (allShared) return 0;
         if (allRef) return 1;
 
-        var mdef = md.Methods[spec.MethodDefinitionIndex];
-        if (reg.TryGetType(mdef.ReturnType, out var rt) && ContainsGenericParam(reg, rt)) return -1;
-        for (var p = 0; p < mdef.ParameterCount; p++)
-            if (reg.TryGetType(md.Parameters[mdef.ParameterStart + p].TypeIndex, out var pt) && ContainsGenericParam(reg, pt))
-                return -1;
-        return 2;
+        var method = md.Methods[spec.MethodDefinitionIndex];
+        var dependsOnArgument = reg.TryGetType(method.ReturnType, out var rt) && ContainsGenericParam(reg, rt);
+        for (var p = 0; !dependsOnArgument && p < method.ParameterCount; p++)
+            dependsOnArgument = reg.TryGetType(md.Parameters[method.ParameterStart + p].TypeIndex, out var pt) && ContainsGenericParam(reg, pt);
+        if (!dependsOnArgument) return 2;
+
+        // Prefer every previously supported donor over an instantiation whose
+        // signature changes when its concrete argument is generalized.
+        return allValue && typeArgs.Count == 1 ? SignatureDependentDonor : -1;
     }
 
     private static bool IsRefGenericInst(Il2CppRegistration reg, Il2CppTypeRecord t)

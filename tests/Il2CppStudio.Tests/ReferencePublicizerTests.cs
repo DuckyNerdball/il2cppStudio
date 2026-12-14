@@ -75,4 +75,37 @@ public sealed class ReferencePublicizerTests
         var asMethod = unsafeType.Methods.Single(m => m.Name?.Value == "As");
         Assert.All(asMethod.GenericParameters, gp => Assert.True(gp.HasAllowByRefLike));
     }
+
+    [Fact]
+    public void ReadOnlyVirtualParameterGetsRequiredModifierOnlyInCompilerReference()
+    {
+        var bytes = BuildModule("Contracts", module =>
+        {
+            var f = module.CorLibTypeFactory;
+            var type = AddType(module, "", "IReader",
+                TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+            var byRef = new ByReferenceTypeSignature(f.Int32);
+            var method = new MethodDefinition("Read", MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Abstract,
+                MethodSignature.CreateInstance(f.Void, [byRef, byRef]));
+            type.Methods.Add(method);
+            var readonlyType = new TypeReference(module, f.CorLibScope, "System.Runtime.CompilerServices", "IsReadOnlyAttribute");
+            var ctor = new MemberReference(readonlyType, ".ctor", MethodSignature.CreateInstance(f.Void));
+            var readOnly = new ParameterDefinition(1, "readOnly", ParameterAttributes.In);
+            readOnly.CustomAttributes.Add(new CustomAttribute(ctor, new CustomAttributeSignature()));
+            method.ParameterDefinitions.Add(readOnly);
+            method.ParameterDefinitions.Add(new ParameterDefinition(2, "input", ParameterAttributes.In));
+        });
+
+        static MethodSignature GetSignature(byte[] image) => ModuleDefinition.FromBytes(image)
+            .TopLevelTypes.Single(t => t.Name?.Value == "IReader").Methods.Single().Signature!;
+
+        Assert.All(GetSignature(ReferencePublicizer.Publicize(bytes)).ParameterTypes,
+            p => Assert.IsType<ByReferenceTypeSignature>(p));
+        var signature = GetSignature(ReferencePublicizer.Publicize(bytes, null, null, isIl2CppStub: true));
+        var modifier = Assert.IsType<CustomModifierTypeSignature>(signature.ParameterTypes[0]);
+        Assert.True(modifier.IsRequired);
+        Assert.Equal("System.Runtime.InteropServices.InAttribute", modifier.ModifierType.FullName);
+        Assert.IsType<ByReferenceTypeSignature>(modifier.BaseType);
+        Assert.IsType<ByReferenceTypeSignature>(signature.ParameterTypes[1]);
+    }
 }

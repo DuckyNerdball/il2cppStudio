@@ -92,11 +92,23 @@ internal static class ReinterpretFixups
             }
             if (inv.Target is not MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } mr) continue;
             var arg = mr.TypeArguments.ElementAt(0);
+            // A byref-like pointer carrier cannot be boxed. A numeric load of a
+            // carrier with a single native-integer field reads that field directly.
+            if (arg is PrimitiveType { Keyword: "long" or "ulong" or "nint" or "nuint" }
+                && inv.Arguments.Count == 1 && inv.Arguments.Single() is { } operand
+                && operand.Annotation<ResolveResult>()?.Type.GetDefinition() is { } carrier
+                && (carrier.IsByRefLike || carrier.FullName == "System.ByReference")
+                && carrier.Fields.Where(f => !f.IsStatic).ToArray() is [var field]
+                && (field.ReturnType.IsKnownType(KnownTypeCode.IntPtr) || field.ReturnType.IsKnownType(KnownTypeCode.UIntPtr)))
+            {
+                inv.ReplaceWith(new CastExpression(arg.Clone(), new MemberReferenceExpression(operand.Detach(), field.Name)));
+                continue;
+            }
             if (!IsRefLikeType(arg))
             {
-                // A ref struct cannot be boxed either: Reinterpret<T>(reader) with a MemoryPackReader/Span argument can
+                // A ref struct cannot be boxed either: Reinterpret<T>(reader) with a reader/Span argument can
                 // never compile, and the reinterpreted value is unknown anyway. The same holds for a by-ref parameter
-                // holding a struct (ref MessagePackWriter): its value is a managed reference, never an object.
+                // holding a struct (ref writer): its value is a managed reference, never an object.
                 if (inv.Arguments.Count == 1 && arg is not ComposedType { HasRefSpecifier: true }
                     && (IsRefLikeValue(inv.Arguments.Single()) || IsUnboxableByRefArgument(inv.Arguments.Single())))
                     inv.ReplaceWith(new DefaultValueExpression(arg.Clone()));

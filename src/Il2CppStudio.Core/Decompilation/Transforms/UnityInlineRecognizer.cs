@@ -447,8 +447,10 @@ public static class UnityInlineRecognizer
                 }
             }
             if (!match) continue;
-            var expectedType = create.Annotation<ResolveResult>()?.Type;
-            var srcType = src.Annotation<ResolveResult>()?.Type;
+            var expectedType = create.Annotation<ResolveResult>()?.Type
+                ?? create.Type.Annotation<TypeResolveResult>()?.Type;
+            var srcType = src.Annotation<ResolveResult>()?.Type
+                ?? firstMember.Annotation<MemberResolveResult>()?.Member.DeclaringType;
             if (expectedType is not null && srcType is not null && !expectedType.Equals(srcType))
                 continue;
             create.ReplaceWith(src.Detach());

@@ -74,7 +74,7 @@ internal static class PatternBclRepair
             // substituted generic such as `Dictionary<object, object>.Enumerator`). A non-generic receiver names its
             // members literally, so a lookup miss there is a gap in the reference view, not an unresolved
             // instantiation: `System.Math.PI` is a public const in mscorlib, yet it missed here and every `Math.PI`
-            // in the corpus was replaced by `default(float)`, i.e. 0. Leave those references alone.
+            // in the export was replaced by `default(float)`, i.e. 0. Leave those references alone.
             if (tType.GetDefinition()?.TypeParameters.Count is not > 0 && tType.TypeArguments.Count == 0)
                 continue;
 
@@ -266,6 +266,30 @@ internal static class PatternBclRepair
         foreach (var oce in functionPointerDelegates)
         {
             if (oce.Parent is null || oce.Arguments.Count != 2) continue;
+            // An ldftn address is a method-group delegate creation, not a
+            // function-pointer marshal: fold it back when the method and target
+            // are provable, otherwise leave the creation for the unresolved
+            // placeholder handling downstream.
+            if (UnwrapLdftn(oce.Arguments.ElementAt(1)) is { } methodGroup)
+            {
+                var methodSym = (UnwrapParens(methodGroup) as MemberReferenceExpression)?.GetSymbol() as IMethod;
+                if (methodSym?.IsStatic == true && methodSym.TypeParameters.Count == 0)
+                {
+                    oce.ReplaceWith(new ObjectCreateExpression(oce.Type.Clone(), methodGroup.Detach()));
+                    continue;
+                }
+                if (!IsNullOrDefault(oce.Arguments.ElementAt(0))
+                    && IsPlausibleDelegateTarget(oce.Arguments.ElementAt(0), methodSym)
+                    && UnwrapParens(methodGroup) is MemberReferenceExpression mmr)
+                {
+                    var folded = new MemberReferenceExpression(oce.Arguments.ElementAt(0).Detach(), mmr.MemberName);
+                    oce.ReplaceWith(new ObjectCreateExpression(oce.Type.Clone(), folded));
+                    continue;
+                }
+                continue;
+            }
+            // A real target instance must never be discarded by the marshal form.
+            if (!IsNullOrDefault(oce.Arguments.ElementAt(0))) continue;
             var address = oce.Arguments.ElementAt(1).Detach();
             oce.ReplaceWith(new CastExpression(oce.Type.Clone(), new InvocationExpression(
                 new MemberReferenceExpression(
@@ -276,4 +300,31 @@ internal static class PatternBclRepair
                 new TypeOfExpression(oce.Type.Clone()))));
         }
     }
+
+    private static bool IsPlausibleDelegateTarget(Expression target, IMethod? method)
+    {
+        if (method?.DeclaringType is not { } decl) return false;
+        var targetType = target.Annotation<ResolveResult>()?.Type
+            ?? target.Annotation<LocalResolveResult>()?.Type;
+        if (targetType is null) return false;
+        return targetType.Equals(decl)
+            || targetType.GetAllBaseTypes().Any(bt => bt.Equals(decl) || bt.FullName == decl.FullName);
+    }
+
+    private static Expression UnwrapParens(Expression e) => e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
+
+    private static bool IsNullOrDefault(Expression e) => UnwrapParens(e) switch
+    {
+        NullReferenceExpression => true,
+        DefaultValueExpression => true,
+        CastExpression cast => IsNullOrDefault(cast.Expression),
+        _ => false,
+    };
+
+    private static Expression? UnwrapLdftn(Expression e) => UnwrapParens(e) switch
+    {
+        InvocationExpression { Target: IdentifierExpression { Identifier: "__ldftn" }, Arguments.Count: 1 } i => i.Arguments.Single(),
+        CastExpression cast => UnwrapLdftn(cast.Expression),
+        _ => null,
+    };
 }

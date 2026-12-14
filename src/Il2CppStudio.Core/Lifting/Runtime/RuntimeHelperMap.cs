@@ -114,10 +114,12 @@ public sealed class RuntimeHelperMap
                         : $"bounds-checked [rcx+0x{arrayLenOff:X}] array element store with write barrier tail jump", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsVirtSlotCall(disasm, va, vtableOff))
                 map.Add(va, RuntimeHelperKind.VirtSlotCall, $"Win32 virtual slot invoker (+0x{vtableOff:X})", s.Sites);
-            else if (s.Sites >= 2 && Ratio(s.RaxUsedAfter, s) < 0.1 && Agrees(s.RdxFromTypeInfo, s, 0.5)
+            else if (s.Sites >= 2 && Agrees(s.RdxFromTypeInfo, s, 0.5)
                      && IsIfaceTailDispatch(disasm, va, ifaceCountOff))
+                // The helper tail-jumps to the resolved implementation, so a used
+                // result (a value-returning interface call) is expected, not excluded.
                 map.Add(va, RuntimeHelperKind.IfaceSlotTailCall,
-                    $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx, no result use ({s.RaxUsedAfter}/{s.Sites}), " +
+                    $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx, result used at {s.RaxUsedAfter}/{s.Sites}, " +
                     $"body scans [klass+0x{ifaceCountOff:X}] and tail-jumps through the invoke data", s.Sites);
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsIfaceSlotCall(disasm, va, ifaceCountOff, out var slowLookup))
             {
@@ -401,9 +403,10 @@ public sealed class RuntimeHelperMap
                 && ins.Op0Register == Iced.Intel.Register.EAX && ins.Op1Register == Iced.Intel.Register.EAX)
                 returnsNull = true;
             if (ins.Mnemonic is Iced.Intel.Mnemonic.Ret or Iced.Intel.Mnemonic.Retf) rets++;
-            if (ins.Mnemonic == Iced.Intel.Mnemonic.Mov && ins.Op0Kind == Iced.Intel.OpKind.Register
-                && ins.Op0Register == Iced.Intel.Register.RAX && ins.Op1Kind == Iced.Intel.OpKind.Register
-                && ins.Op1Register is Iced.Intel.Register.RCX or Iced.Intel.Register.RBX)
+            // The object may be saved in any callee-saved register and returned by
+            // mov or cmove depending on the build's allocation.
+            if (ins.Mnemonic is Iced.Intel.Mnemonic.Mov or Iced.Intel.Mnemonic.Cmove && ins.Op0Kind == Iced.Intel.OpKind.Register
+                && ins.Op0Register == Iced.Intel.Register.RAX && ins.Op1Kind == Iced.Intel.OpKind.Register)
                 returnsObject = true;
         }
         return testsObject && readsObjectClass && callsAssignability && returnsNull && returnsObject && rets >= 2;
@@ -572,8 +575,11 @@ public sealed class RuntimeHelperMap
 
     /// <summary>
     /// SysV shape of the reference array-store helper: <c>arr[index] = value</c> in (rcx, edx, r8), bounds-checked
-    /// against <c>[rcx+len]</c>, the element address formed with <c>lea base,[rcx+index*8]</c> and the write barrier
-    /// reached by a tail jump. CIL's <c>stelem</c> performs the same store and barrier, so the call has no CIL of its own.
+    /// against <c>[rcx+len]</c>. Two barrier shapes occur: the element address formed with
+    /// <c>lea base,[rcx+index*8]</c> and the write barrier reached by a tail jump, or the direct
+    /// store <c>[rcx+index*8+data]</c> followed by the inline card-marking loop
+    /// (<c>lock cmpxchg</c> setting the card bit) and a plain return. CIL's <c>stelem</c> performs
+    /// the same store and barrier, so the call has no CIL of its own.
     /// </summary>
     private static bool IsArrayElementStoreSysV(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset)
     {
@@ -583,10 +589,15 @@ public sealed class RuntimeHelperMap
         var leaReg = Iced.Intel.Register.None;
         var hasBounds = false;
         var hasStore = false;
+        var hasDirectStore = false;
         var hasBarrierTail = false;
+        var hasLockCmpxchg = false;
+        var hasRet = false;
         foreach (var ins in fn)
         {
-            if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) return false;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Int3) break;
+            if (ins.HasLockPrefix && ins.Mnemonic == Iced.Intel.Mnemonic.Cmpxchg) hasLockCmpxchg = true;
+            if (ins.Mnemonic == Iced.Intel.Mnemonic.Ret) hasRet = true;
             if (!hasBounds)
             {
                 if (ins.Mnemonic == Iced.Intel.Mnemonic.Cmp
@@ -600,6 +611,20 @@ public sealed class RuntimeHelperMap
                 }
                 continue;
             }
+            if (!hasStore && ins.Mnemonic == Iced.Intel.Mnemonic.Mov
+                && ins.Op0Kind == Iced.Intel.OpKind.Memory && ins.Op1Kind == Iced.Intel.OpKind.Register
+                && ins.Op1Register.GetFullRegister() == Iced.Intel.Register.R8
+                && ins.MemoryBase.GetFullRegister() == leaReg && leaReg != Iced.Intel.Register.None
+                && ins.MemoryIndex == Iced.Intel.Register.None
+                && ((long)ins.MemoryDisplacement64 == 0 || (long)ins.MemoryDisplacement64 == arrayDataOffset))
+                hasStore = true;
+            if (!hasDirectStore && ins.Mnemonic == Iced.Intel.Mnemonic.Mov
+                && ins.Op0Kind == Iced.Intel.OpKind.Memory && ins.Op1Kind == Iced.Intel.OpKind.Register
+                && ins.Op1Register.GetFullRegister() == Iced.Intel.Register.R8
+                && ins.MemoryBase.GetFullRegister() == Iced.Intel.Register.RCX
+                && ins.MemoryIndex.GetFullRegister() == indexReg && ins.MemoryIndexScale == 8
+                && (long)ins.MemoryDisplacement64 == arrayDataOffset)
+                hasDirectStore = true;
             if (leaReg == Iced.Intel.Register.None)
             {
                 if (ins.Mnemonic == Iced.Intel.Mnemonic.Lea
@@ -610,19 +635,14 @@ public sealed class RuntimeHelperMap
                     leaReg = ins.Op0Register.GetFullRegister();
                 continue;
             }
-            if (!hasStore && ins.Mnemonic == Iced.Intel.Mnemonic.Mov
-                && ins.Op0Kind == Iced.Intel.OpKind.Memory && ins.Op1Kind == Iced.Intel.OpKind.Register
-                && ins.Op1Register.GetFullRegister() == Iced.Intel.Register.R8
-                && ins.MemoryBase.GetFullRegister() == leaReg && ins.MemoryIndex == Iced.Intel.Register.None
-                && ((long)ins.MemoryDisplacement64 == 0 || (long)ins.MemoryDisplacement64 == arrayDataOffset))
-                hasStore = true;
             if (ins.FlowControl == Iced.Intel.FlowControl.UnconditionalBranch)
             {
                 hasBarrierTail = true;
                 break;
             }
         }
-        return hasBounds && hasStore && hasBarrierTail;
+        return hasBounds
+            && ((hasStore && hasBarrierTail) || (hasDirectStore && hasLockCmpxchg && hasRet));
     }
 
     private static bool IsVirtSlotCall(X64Disassembler disasm, ulong va, int vtableOffset)
@@ -730,20 +750,64 @@ public sealed class RuntimeHelperMap
             return -1;
 
         // The helper installs MethodInfo in the argument register after the last forwarded value.
-        // A nullary helper puts it directly in RDX. A one-argument helper moves it to R8.
         if (IsMethodInfoLoad(body[lastRdx], Register.RDX)) return 0;
         var lastR8 = Array.FindLastIndex(body, tail - 1, ins => Writes(ins, Register.R8));
-        if (lastR8 < 0 || !IsMethodInfoLoad(body[lastR8], Register.R8)
-            || body[lastRdx] is not { Op1Kind: OpKind.Register, Op1Register: var saved }
+        if (lastR8 < 0 || body[lastRdx] is not { Op1Kind: OpKind.Register, Op1Register: var saved }
             || saved is not (Register.RBX or Register.RBP or Register.RDI or Register.RSI or >= Register.R12 and <= Register.R15))
             return -1;
 
         var capture = Array.FindLastIndex(body, lastRdx - 1, ins => Writes(ins, saved));
-        return capture >= 0
-            && body[capture] is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op0Register: var dst,
-                Op1Kind: OpKind.Register, Op1Register: Register.R9 } && dst == saved
-            && !body.Take(capture).Any(ins => ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || Writes(ins, Register.R9))
-            ? 1 : -1;
+        if (capture < 0 || body[capture] is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op0Register: var dst,
+                Op1Kind: OpKind.Register, Op1Register: Register.R9 } || dst != saved
+            || body.Take(capture).Any(ins => ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || Writes(ins, Register.R9)))
+            return -1;
+        if (IsMethodInfoLoad(body[lastR8], Register.R8)) return 1;
+
+        // A two-argument wrapper can forward its fifth incoming argument as a byte to R8D, and
+        // install MethodInfo in R9. Prove the stack load addresses the incoming argument home.
+        var lastR9 = Array.FindLastIndex(body, tail - 1, ins => Writes(ins, Register.R9));
+        var lastRcx = Array.FindLastIndex(body, tail - 1, ins => Writes(ins, Register.RCX));
+        if (lastR9 < 0 || !IsMethodInfoLoad(body[lastR9], Register.R9)
+            || lastRcx < 1 || body[lastRcx] is not { Mnemonic: Mnemonic.Mov, Op0Register: Register.RCX,
+                Op1Kind: OpKind.Register, Op1Register: var savedReceiver }
+            || savedReceiver == saved
+            || savedReceiver is not (Register.RBX or Register.RBP or Register.RDI or Register.RSI or >= Register.R12 and <= Register.R15)
+            || body[lastR8] is not { Mnemonic: Mnemonic.Movzx, Op0Register: Register.R8D, Op1Kind: OpKind.Memory,
+                MemoryBase: Register.RSP, MemoryIndex: Register.None, MemorySize: MemorySize.UInt8 }
+            || body[tail] is not { Mnemonic: Mnemonic.Jmp, Op0Kind: OpKind.Memory, MemoryBase: Register.RAX,
+                MemoryIndex: Register.None, MemoryDisplacement64: 0 })
+            return -1;
+
+        var receiverCapture = Array.FindLastIndex(body, lastRcx - 1, ins => Writes(ins, savedReceiver));
+        var firstBind = Math.Min(Math.Min(lastR8, lastR9), Math.Min(lastRcx, lastRdx));
+        if (receiverCapture < 0 || body[receiverCapture] is not { Mnemonic: Mnemonic.Mov,
+                Op1Kind: OpKind.Register, Op1Register: Register.R8 }
+            || body.Take(receiverCapture).Any(ins => ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall || Writes(ins, Register.R8))
+            || body.Any(ins => ins.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+                && ins.NearBranchTarget > body[firstBind].IP && ins.NearBranchTarget <= body[tail].IP))
+            return -1;
+
+        const int fifthArgument = 0x28; // return address and four Win64 register homes
+        var frameSize = 0L;
+        var inPrologue = true;
+        for (var i = 0; i < lastR8; i++)
+        {
+            var ins = body[i];
+            if (ins.FlowControl != FlowControl.Next) inPrologue = false;
+            if (inPrologue && ins is { Mnemonic: Mnemonic.Push, Op0Kind: OpKind.Register }) frameSize += 8;
+            else if (inPrologue && ins is { Mnemonic: Mnemonic.Sub, Op0Register: Register.RSP,
+                Op1Kind: OpKind.Immediate8to64 or OpKind.Immediate32to64 } && (long)ins.GetImmediate(1) > 0)
+                frameSize += (long)ins.GetImmediate(1);
+            else if (ins.FlowControl == FlowControl.Call) continue; // the slow lookup returns at the same stack depth
+            else if (Writes(ins, Register.RSP)) return -1;
+
+            foreach (var use in factory.GetInfo(ins).GetUsedMemory())
+                if (use.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite
+                    && (use.Base != Register.RSP || use.Index != Register.None
+                        || (long)use.Displacement - frameSize + use.MemorySize.GetSize() > fifthArgument))
+                    return -1;
+        }
+        return (long)body[lastR8].MemoryDisplacement64 == frameSize + fifthArgument ? 2 : -1;
     }
 
     private static bool IsMethodInfoLoad(in Instruction ins, Register dest) =>

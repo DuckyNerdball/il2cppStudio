@@ -7,6 +7,7 @@ namespace Il2CppStudio.Core.Lifting;
 /// <summary>Emits the CIL return for a native <c>ret</c>: RAX / XMM0 / the hidden return-buffer local, or void.</summary>
 public sealed class ReturnEmitter(MethodShape shape, RegisterTracker regs, EntryState entry, MemoryResolver? mem = null)
 {
+    internal TypeSignature ReturnType => shape.ReturnType;
     internal ValueKind? ScalarFloatKind => MethodShape.IsFloat(shape.ReturnType) ? Expr.KindOf(shape.ReturnType) : null;
 
     public void Emit(EmitContext ctx)
@@ -60,6 +61,14 @@ public sealed class ReturnEmitter(MethodShape shape, RegisterTracker regs, Entry
             ctx.IL.Add(CilOpCodes.Ret);
             return;
         }
+        // A byref return whose value is already an address (ldflda/ldloca form) is emitted
+        // directly: converting it would box the address and reinterpret it as a value.
+        if (type is ByReferenceTypeSignature && value is AddressExpr)
+        {
+            value.Emit(ctx);
+            ctx.IL.Add(CilOpCodes.Ret);
+            return;
+        }
         Expr.EmitAs(ctx, value, type);
         ctx.IL.Add(CilOpCodes.Ret);
     }
@@ -70,6 +79,13 @@ public sealed class ReturnEmitter(MethodShape shape, RegisterTracker regs, Entry
         ctx.IL.Add(CilOpCodes.Ldstr, "unlifted-body: control reaches the end of the lifted body");
         ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
         var type = shape.ReturnType;
+        if (type is ByReferenceTypeSignature byRef)
+        {
+            var tmp = regs.NewLocal(byRef.BaseType);
+            ctx.IL.Add(CilOpCodes.Ldloca, tmp);
+            ctx.IL.Add(CilOpCodes.Ret);
+            return;
+        }
         switch (Expr.KindOf(type))
         {
             case ValueKind.Void: break;

@@ -3,7 +3,8 @@ using ICSharpCode.Decompiler.CSharp.Syntax;
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
 /// <summary>
-/// Removes a store whose target cannot be assigned to: <c>(0) = 0;</c>, <c>(0, _) = equipmentSet1;</c>.
+/// Removes a store whose target cannot be assigned to: <c>(0) = 0;</c>, <c>(0, _) = equipmentSet1;</c>,
+/// <c>(value - 1) = 0;</c>.
 ///
 /// The lifter models a two-field struct write it has no destination for as a tuple store, and a write through an
 /// address it lost as a store to the literal it tracked. Neither statement can compile — a literal is not a variable —
@@ -44,12 +45,20 @@ public static class NonAssignableStoreDropper
                 if (child is not Expression element) continue;
                 element = Unparenthesize(element);
                 if (element is IdentifierExpression { Identifier: "_" }) continue;   // a discard stores nothing
+                // A deconstruction declaration element declares storage: `(num, _) = tuple;`
+                // is a declaration, not a store to nowhere, and must stay.
+                if (element is DeclarationExpression decl
+                    && decl.Designation is not SingleVariableDesignation { Identifier: "_" }) return false;
                 if (IsAssignable(element)) return false;
                 nonAssignable = true;
             }
             return nonAssignable;
         }
-        return target is PrimitiveExpression;
+        // A declaration target (`var (num, _) = tuple;`) declares storage and stays.
+        if (target is DeclarationExpression) return false;
+        // Any other target shape a C# assignment cannot name (a literal, a computed
+        // expression) stores nowhere; both sides must be side-effect free to drop it.
+        return !IsAssignable(target) && !HasSideEffect(target);
     }
 
     private static bool IsAssignable(Expression target) => target

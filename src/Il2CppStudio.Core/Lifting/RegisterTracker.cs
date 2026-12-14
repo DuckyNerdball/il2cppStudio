@@ -45,6 +45,16 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     /// </summary>
     public bool KeepHomeSlotsEnabled { get; set; } = true;
 
+    /// <summary>
+    /// When enabled, a register join whose lifted predecessors agree on a rematerializable
+    /// constant binds it tentatively even if a later predecessor is not lifted yet (layout
+    /// order); the driver validates the decision against every predecessor's exit record
+    /// after the lift and re-lifts without optimism if any predecessor disagrees.
+    /// </summary>
+    public bool AllowDeferredJoins { get; set; }
+
+    private readonly List<(NativeBlock Block, Register Reg, Expr Constant)> _deferredJoins = [];
+
     public StructSlotTable? Slots { get; set; }
     public MemoryResolver? Mem { get; set; }
 
@@ -229,6 +239,13 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             {
                 _regs[r] = first;
             }
+            else if (AllowDeferredJoins && values.Count > 0 && values[0] is { } deferredFirst
+                && deferredFirst is ConstExpr && IsRematerializable(deferredFirst) && IsStorable(deferredFirst)
+                && values.All(v => SameValue(v!, deferredFirst)))
+            {
+                _regs[r] = deferredFirst;
+                _deferredJoins.Add((block, r, deferredFirst));
+            }
             else
             {
                 var predSpills = preds.Where(_exitSpills.ContainsKey)
@@ -275,7 +292,8 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             (ConstExpr x, ConstExpr y) => x.Value == y.Value && x.Kind == y.Kind,
             (FloatExpr x, FloatExpr y) => BitConverter.DoubleToInt64Bits(x.Value) == BitConverter.DoubleToInt64Bits(y.Value) && x.Kind == y.Kind,
             (ArgExpr x, ArgExpr y) => x.Parameter == y.Parameter,
-            (MarkerExpr x, MarkerExpr y) => x.Marker == y.Marker && x.Index == y.Index && x.Describe() == y.Describe(),
+            (MarkerExpr x, MarkerExpr y) => x.Marker == y.Marker && x.Index == y.Index && x.Describe() == y.Describe()
+                && SignatureComparer.Default.Equals(x.ResolvedType, y.ResolvedType),
             (StringExpr x, StringExpr y) => string.Equals(x.Value, y.Value, StringComparison.Ordinal),
             (ThisStructExpr x, ThisStructExpr y) => x.Type?.FullName == y.Type?.FullName,
             (StaticFieldExpr x, StaticFieldExpr y) => x.Field == y.Field,
@@ -670,6 +688,20 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
     private static void EmitSlotPhiValue(EmitContext ctx, Expr val, TypeSignature targetType) =>
         JoinPhiHelpers.EmitPhiValue(ctx, val, targetType);
 
+    /// <summary>
+    /// Checks every deferred join decision against all predecessors' exit records.
+    /// A predecessor with no exit record (padding, or inlined into another block) fails
+    /// validation, so the caller re-lifts without optimism rather than guessing.
+    /// </summary>
+    internal bool ValidateDeferredJoins()
+    {
+        foreach (var (block, reg, constant) in _deferredJoins)
+            foreach (var pred in block.Predecessors)
+                if (!_exit.TryGetValue(pred, out var exit) || !exit.TryGetValue(reg, out var v) || !SameValue(v, constant))
+                    return false;
+        return true;
+    }
+
     private bool TryReconcileSpills(
         NativeBlock block,
         Register r,
@@ -795,6 +827,10 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
         }
 
         // Rule C: Ref local + ConstExpr(0) null spill.
+        // A managed by-reference local holds an address. The object-reference rules
+        // below may store null or reinterpret raw bits as an object, neither of
+        // which produces a managed address of the pointee type.
+        if (distinctLocals.Any(l => l.VariableType is ByReferenceTypeSignature)) return false;
         var refLocals = distinctLocals.Where(l => Expr.KindOf(l.VariableType) == ValueKind.Ref).ToList();
         if (refLocals.Count == 1)
         {
@@ -843,8 +879,57 @@ public sealed class RegisterTracker(CilMethodBody body, CorLibTypeFactory corlib
             return true;
         }
 
+        // Rule E: a single reference local joins with integral spills — the same register
+        // carried a reference on one path and an integer on another. The reference local is
+        // the unified value; integral predecessors are spliced through the standard phi
+        // conversion, which reinterprets their bits as the reference type (the register
+        // held exactly those bits). Outside iterator bodies, as for Rule D. Excluded when
+        // the reference type still contains generic parameters: downstream uses may
+        // require the parameter type itself, which a reinterpreted integral predecessor
+        // cannot supply (it would surface as an object-typed argument there).
+        if (KeepHomeSlotsEnabled && refLocals.Count == 1
+            && !ContainsGenericParameter(refLocals[0].VariableType)
+            && distinctLocals.All(l => Expr.KindOf(l.VariableType) is ValueKind.Ref or ValueKind.I4 or ValueKind.I8)
+            && allRecs.All(rec => rec.Local == refLocals[0] || rec.Value is LocalExpr || rec.Value is ConstExpr { Value: 0 })
+            && predSpills.All(x => _exitSlotRecords.ContainsKey(x.Pred)))
+        {
+            var unifiedLocal = refLocals[0];
+            foreach (var (pred, recs) in predSpills)
+            {
+                if (recs is null) continue;
+                var srcCtx = _exitSlotRecords[pred].Ctx;
+                for (var i = 0; i < recs.Count; i++)
+                {
+                    var rec = recs[i];
+                    if (rec.Local == unifiedLocal) continue;
+                    var tempBody = new CilMethodBody();
+                    var tempCtx = new EmitContext(tempBody.Instructions, srcCtx.Module, srcCtx.Intrinsics)
+                    {
+                        Log = srcCtx.Log,
+                        InfoLog = srcCtx.InfoLog,
+                    };
+                    JoinPhiHelpers.EmitPhiValue(tempCtx, new LocalExpr(rec.Local), unifiedLocal.VariableType);
+                    tempBody.Instructions.Add(CilOpCodes.Stloc, unifiedLocal);
+                    InsertAfter(rec.Instructions, rec.Stloc ?? rec.Anchor, [.. tempBody.Instructions]);
+                    recs[i] = rec with { Local = unifiedLocal };
+                }
+            }
+            unified = unifiedLocal;
+            return true;
+        }
+
         return false;
     }
+
+    private static bool ContainsGenericParameter(TypeSignature? type) => type switch
+    {
+        GenericParameterSignature => true,
+        GenericInstanceTypeSignature generic => generic.TypeArguments.Any(ContainsGenericParameter),
+        SzArrayTypeSignature array => ContainsGenericParameter(array.BaseType),
+        ByReferenceTypeSignature byRef => ContainsGenericParameter(byRef.BaseType),
+        PointerTypeSignature pointer => ContainsGenericParameter(pointer.BaseType),
+        _ => false,
+    };
 
     private CilLocalVariable ChooseUnifiedI4Local(List<CilLocalVariable> distinctLocals, IEnumerable<SpillRecord> records) =>
         JoinPhiHelpers.ChooseUnifiedI4Local(distinctLocals, records.Select(rec => (rec.Local, rec.Value)), Mem);
