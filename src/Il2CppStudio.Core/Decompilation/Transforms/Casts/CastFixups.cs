@@ -436,9 +436,23 @@ internal static class CastFixups
             if (cast.Parent is null) continue;
             if (cast.Type is not ComposedType { PointerRank: 1, ArraySpecifiers.Count: 0 } pointer) continue;
             if (cast.Annotations.OfType<CallInstruction>().Any(call => call.Method is { IsOperator: true, Name: "op_Implicit" or "op_Explicit" })) continue;
+            // Only the dereferenced-member shape is invalid: a bare cast to a pointer is a legal
+            // address reinterpretation when the operand holds an address (e.g. an int local).
+            var parent = cast.Parent;
+            while (parent is ParenthesizedExpression) parent = parent.Parent;
+            if (parent is not PointerReferenceExpression) continue;
             var operand = UnwrapParens(cast.Expression);
             var source = operand.Annotation<ResolveResult>()?.Type ?? operand.Annotation<LocalResolveResult>()?.Type;
             if (source is null || source.Kind != TypeKind.Struct) continue;
+            // Primitive types are also Struct-kind in this type system; their pointer casts are legal.
+            if (source.IsKnownType(KnownTypeCode.Boolean) || source.IsKnownType(KnownTypeCode.Char)
+                || source.IsKnownType(KnownTypeCode.SByte) || source.IsKnownType(KnownTypeCode.Byte)
+                || source.IsKnownType(KnownTypeCode.Int16) || source.IsKnownType(KnownTypeCode.UInt16)
+                || source.IsKnownType(KnownTypeCode.Int32) || source.IsKnownType(KnownTypeCode.UInt32)
+                || source.IsKnownType(KnownTypeCode.Int64) || source.IsKnownType(KnownTypeCode.UInt64)
+                || source.IsKnownType(KnownTypeCode.IntPtr) || source.IsKnownType(KnownTypeCode.UIntPtr)
+                || source.IsKnownType(KnownTypeCode.Single) || source.IsKnownType(KnownTypeCode.Double)
+                || source.IsKnownType(KnownTypeCode.Decimal)) continue;
             var target = pointer.BaseType.Annotation<TypeResolveResult>()?.Type;
             var sourceDef = source.GetDefinition();
             var matches = target is not null
@@ -446,8 +460,6 @@ internal static class CastFixups
                 : pointer.BaseType.ToString() == source.Name
                     || pointer.BaseType.ToString() == new TypeSystemAstBuilder().ConvertType(source).ToString();
             if (!matches) continue;
-            var parent = cast.Parent;
-            while (parent is ParenthesizedExpression) parent = parent.Parent;
             var repl = new InvocationExpression(
                 new MemberReferenceExpression(
                     new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
