@@ -735,13 +735,33 @@ public static class CompileFixups
         return null;
     }
 
+    // The lift sometimes spills `this` to a local before the base call; the receiver is still the
+    // base reference even though it no longer prints as one.
+    private static bool IsBaseReceiver(Expression? target, Statement statement)
+    {
+        target = target is null ? null : Unwrap(target);
+        if (target is BaseReferenceExpression) return true;
+        if (target is ThisReferenceExpression) return statement.GetParent<ConstructorDeclaration>() is not null;
+        if (target is IdentifierExpression id)
+        {
+            for (var s = statement.PrevSibling; s is not null; s = s.PrevSibling)
+            {
+                if (s is not VariableDeclarationStatement { Variables.Count: 1 } decl) continue;
+                var v = decl.Variables.Single();
+                if (v.Name != id.Identifier) continue;
+                return v.Initializer is ThisReferenceExpression or BaseReferenceExpression;
+            }
+        }
+        return false;
+    }
+
     private static void RewriteCtorStatement(InvocationExpression call, MemberReferenceExpression target, List<Expression> args, ExpressionStatement s)
     {
         // Keep explicit base calls until native housekeeping and dead locals
         // have been removed from the prefix of the constructor body.
         if (s.Parent is BlockStatement { Parent: ConstructorDeclaration { Initializer.IsNull: true } }
-            && Unwrap(target.Target) is BaseReferenceExpression && args.Count > 0) return;
-        if (s.GetParent<ConstructorDeclaration>() is not null && args.Count == 0 && Unwrap(target.Target) is BaseReferenceExpression or ThisReferenceExpression)
+            && IsBaseReceiver(target.Target, s) && args.Count > 0) return;
+        if (s.GetParent<ConstructorDeclaration>() is not null && args.Count == 0 && (Unwrap(target.Target) is BaseReferenceExpression or ThisReferenceExpression || IsBaseReceiver(target.Target, s)))
         { s.Remove(); return; }
         if (target.Target is IdentifierExpression local && s.PrevSibling is VariableDeclarationStatement { Variables.Count: 1 } d
             && d.Variables.Single().Name == local.Identifier && d.Variables.Single().Initializer is ObjectCreateExpression { Arguments.Count: 0 } oce0)
@@ -853,11 +873,14 @@ public static class CompileFixups
         foreach (var ctor in AstWalk.Collect<ConstructorDeclaration>(tree))
         {
             var safePrefix = true;
+            var ownFieldNames = ctor.GetParent<TypeDeclaration>() is { } enclosingDecl
+                ? enclosingDecl.Members.OfType<FieldDeclaration>().SelectMany(f => f.Variables).Select(v => v.Name).ToHashSet(StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
             foreach (var stmt in ctor.Body.Statements.ToArray())
             {
                 if (stmt is ExpressionStatement { Expression: InvocationExpression
                     { Target: MemberReferenceExpression { MemberName: ".ctor" or "_ctor" } member } call }
-                    && Unwrap(member.Target) is BaseReferenceExpression)
+                    && IsBaseReceiver(member.Target, stmt))
                 {
                     if (ctor.Initializer.IsNull && safePrefix && call.Arguments.All(a => IsInitializerArgument(a, ctor)))
                     {
@@ -870,8 +893,16 @@ public static class CompileFixups
                 }
                 safePrefix &= stmt is VariableDeclarationStatement declaration
                     && declaration.Variables.All(v => v.Initializer.IsNull
-                        || v.Initializer is DefaultValueExpression
-                        || IsInitializerArgument(v.Initializer, ctor));
+                        || v.Initializer is DefaultValueExpression or ThisReferenceExpression or BaseReferenceExpression
+                        || IsInitializerArgument(v.Initializer, ctor))
+                    // Compiler-emitted field initializers precede the base call by language rule, so a
+                    // leading field store does not block restoring the initializer. The same holds for
+                    // `this` spill assignments and native housekeeping calls in the prefix. Implicit-this
+                    // field stores print as bare identifiers, so those match by field name too.
+                    || stmt is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: MemberReferenceExpression } }
+                    || stmt is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression id } } && ownFieldNames.Contains(id.Identifier)
+                    || stmt is ExpressionStatement { Expression: AssignmentExpression { Right: ThisReferenceExpression or BaseReferenceExpression } }
+                    || stmt is ExpressionStatement { Expression: InvocationExpression { Target: MemberReferenceExpression { MemberName: "Asm" or "Reinterpret" } } };
             }
         }
 
