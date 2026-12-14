@@ -218,6 +218,26 @@ public sealed class DeclarationTransformTests
     }
 
     [Fact]
+    public void NestedNamespacePreferenceOnlyForSingleNestedModelCandidate()
+    {
+        // Model candidate nested under the enclosing namespace; the reference-only competitor is outside it.
+        Assert.Equal("Acme.Http.Widget",
+            AmbiguousTypeQualification.NestedNamespacePreference(
+                ["Acme.Http.Widget"], ["System.Net.Widget"], "Acme"));
+        // No competitor, competitor also nested, candidate not nested, multiple model candidates: no preference.
+        Assert.Null(AmbiguousTypeQualification.NestedNamespacePreference(
+            ["Acme.Http.Widget"], [], "Acme"));
+        Assert.Null(AmbiguousTypeQualification.NestedNamespacePreference(
+            ["Acme.Http.Widget"], ["Acme.Other.Widget"], "Acme"));
+        Assert.Null(AmbiguousTypeQualification.NestedNamespacePreference(
+            ["Other.Widget"], ["System.Net.Widget"], "Acme"));
+        Assert.Null(AmbiguousTypeQualification.NestedNamespacePreference(
+            ["Acme.Http.Widget", "Acme.Widget"], ["System.Net.Widget"], "Acme"));
+        Assert.Null(AmbiguousTypeQualification.NestedNamespacePreference(
+            ["Acme.Http.Widget"], ["System.Net.Widget"], ""));
+    }
+
+    [Fact]
     public void KeepsRefAndByValueOverloadPair()
     {
         // Overloads differing only by a parameter's ref modifier are distinct legal C# members;
