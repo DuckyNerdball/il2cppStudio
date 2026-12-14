@@ -324,7 +324,7 @@ public static class AmbiguousTypeQualification
                 segments = segs;
             else continue;
 
-            AstType qualified = QualifiedChain(segments, byName, scope);
+            AstType qualified = QualifiedChain(segments, byName, scope, index.Namespaces);
             foreach (var ta in simple.TypeArguments.ToList())
             {
                 ta.Detach();
@@ -360,7 +360,7 @@ public static class AmbiguousTypeQualification
             var segs = enclosing.Length > 0 && resolvedNs.StartsWith(enclosing + ".", StringComparison.Ordinal)
                 ? resolvedNs[(enclosing.Length + 1)..].Split('.').Concat([idName]).ToArray()
                 : resolvedNs.Split('.').Concat([idName]).ToArray();
-            AstType qualifiedType = QualifiedChain(segs, byName, scope);
+            AstType qualifiedType = QualifiedChain(segs, byName, scope, index.Namespaces);
             mr.Target = new TypeReferenceExpression(qualifiedType);
         }
 
@@ -496,12 +496,19 @@ public static class AmbiguousTypeQualification
     }
 
     private static AstType QualifiedChain(string[] segments,
-        Dictionary<string, List<TypeModel>> byName, HashSet<string> scope)
+        Dictionary<string, List<TypeModel>> byName, HashSet<string> scope, HashSet<string> namespaces)
     {
         // A chain rooted at a name that is also a type in scope binds to the type, not
         // the namespace (a qualified name inside that namespace then reads its second
-        // segment as a nested type): root such chains at global::.
+        // segment as a nested type): root such chains at global:: — but only when the
+        // segments are absolute (they form a model namespace + type). Segments from
+        // the qualification helpers may be enclosing-relative, and rooting those at
+        // global:: breaks them (`Map.EventType` inside P1.Game is not global::Map).
+        var absoluteNs = segments.Length > 1 ? string.Join(".", segments.Take(segments.Length - 1)) : "";
         AstType qualified = segments.Length > 1
+            && namespaces.Contains(absoluteNs)
+            && byName.TryGetValue(segments[^1], out var leafTypes)
+            && leafTypes.Any(t => t.Namespace == absoluteNs && t.DeclaringType is null)
             && byName.TryGetValue(segments[0], out var rootTypes)
             && rootTypes.Any(t => scope.Contains(t.Namespace))
             ? new MemberType { Target = new SimpleType("global"), IsDoubleColon = true, MemberName = segments[0] }
