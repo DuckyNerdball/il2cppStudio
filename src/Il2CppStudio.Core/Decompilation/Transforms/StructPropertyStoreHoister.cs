@@ -26,19 +26,29 @@ internal static class StructPropertyStoreHoister
         var i = 0;
         while (i < statements.Count)
         {
-            var first = Match(statements[i]);
-            if (first is null)
+            if (Match(statements[i]) is { } first)
             {
-                i++;
+                var last = i;
+                while (last + 1 < statements.Count && Match(statements[last + 1]) is { } next && next.Key == first.Key)
+                    last++;
+
+                Rewrite(block, statements, i, last, first);
+                i = last + 1;
                 continue;
             }
 
-            var last = i;
-            while (last + 1 < statements.Count && Match(statements[last + 1]) is { } next && next.Key == first.Key)
-                last++;
+            if (MatchInvocation(statements[i]) is { } invFirst)
+            {
+                var last = i;
+                while (last + 1 < statements.Count && MatchInvocation(statements[last + 1]) is { } next && next.Key == invFirst.Key)
+                    last++;
 
-            Rewrite(block, statements, i, last, first);
-            i = last + 1;
+                RewriteInvocation(block, statements, i, last, invFirst);
+                i = last + 1;
+                continue;
+            }
+
+            i++;
         }
     }
 
@@ -143,6 +153,139 @@ internal static class StructPropertyStoreHoister
             block.Statements.InsertAfter(statements[last],
                 new ExpressionStatement(new AssignmentExpression(store.Property.Clone(), new IdentifierExpression(name))));
     }
+
+    /// <summary>
+    /// A store into a field of a struct returned by a method call (<c>GetPoint(i).x = v</c>) is the same
+    /// CS1612 shape with the getter written as a method. When the declaring type has exactly one paired
+    /// setter by signature shape — same leading parameters as the getter, the getter's return type as the
+    /// trailing parameter, void return — the run of stores goes through a local and is written back once
+    /// through that setter. Arguments must be pure so re-evaluating them for the write-back is safe.
+    /// </summary>
+    private sealed record InvocationStore(
+        InvocationExpression Invocation, Expression? ReceiverTarget, IReadOnlyList<AstType> TypeArguments,
+        IMethod Getter, IMethod Setter, string Key);
+
+    private static InvocationStore? MatchInvocation(Statement statement)
+    {
+        if (statement is not ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign } assign })
+            return null;
+        if (assign.Left is not MemberReferenceExpression { Target: InvocationExpression inv } fieldAccess) return null;
+        Expression? receiverTarget;
+        IReadOnlyList<AstType> typeArguments;
+        IMethod? getter;
+        switch (inv.Target)
+        {
+            case MemberReferenceExpression getterRef:
+                receiverTarget = getterRef.Target;
+                typeArguments = getterRef.TypeArguments.ToList();
+                getter = (inv.Annotation<InvocationResolveResult>()?.Member as IMethod)
+                    ?? (getterRef.Annotation<MemberResolveResult>()?.Member as IMethod)
+                    ?? (getterRef.GetSymbol() as IMethod);
+                break;
+            case IdentifierExpression idExpr:
+                // Implicit-this call: the lift prints a bare identifier target.
+                receiverTarget = null;
+                typeArguments = [];
+                getter = (inv.Annotation<InvocationResolveResult>()?.Member as IMethod)
+                    ?? (idExpr.Annotation<MemberResolveResult>()?.Member as IMethod)
+                    ?? (idExpr.GetSymbol() as IMethod);
+                if (getter is null)
+                {
+                    var enclosingType = statement.Ancestors.OfType<TypeDeclaration>().FirstOrDefault()
+                        ?.Annotation<TypeResolveResult>()?.Type?.GetDefinition();
+                    getter = enclosingType?.Methods.FirstOrDefault(m =>
+                        m.AccessorOwner is null && m.Name == idExpr.Identifier
+                        && m.Parameters.Count == inv.Arguments.Count);
+                }
+                break;
+            default:
+                return null;
+        }
+        if (getter is null || getter.AccessorOwner is not null || getter.IsStatic) return null;
+        if (getter.ReturnType.IsReferenceType == true || getter.ReturnType.Kind != TypeKind.Struct) return null;
+        switch (fieldAccess.Annotation<MemberResolveResult>()?.Member)
+        {
+            case IMethod:
+                return null;
+            case IProperty { CanSet: false }:
+                return null;
+            case IProperty { Setter.Accessibility: not (Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal) }:
+                return null;
+        }
+        if (FindPairedSetter(getter) is not { } setter) return null;
+        var receiver = receiverTarget is null ? "this" : Key(receiverTarget);
+        if (receiver is null) return null;
+        var argKeys = new List<string>();
+        foreach (var arg in inv.Arguments)
+        {
+            if (!IsPure(arg)) return null;
+            argKeys.Add(arg.ToString());
+        }
+        var typeArgs = string.Join(",", typeArguments.Select(t => t.ToString()));
+        var key = $"inv|{receiver}|{getter.DeclaringTypeDefinition?.FullName}.{getter.Name}({string.Join(",", argKeys)})<{typeArgs}>";
+        return new InvocationStore(inv, receiverTarget, typeArguments, getter, setter, key);
+    }
+
+    private static IMethod? FindPairedSetter(IMethod getter)
+    {
+        var declaring = getter.DeclaringTypeDefinition;
+        if (declaring is null) return null;
+        var candidates = declaring.Methods.Where(m =>
+            m.AccessorOwner is null
+            && m.IsStatic == getter.IsStatic
+            && m.ReturnType.IsKnownType(KnownTypeCode.Void)
+            && m.Parameters.Count == getter.Parameters.Count + 1
+            && m.Parameters.Take(getter.Parameters.Count)
+                .Zip(getter.Parameters)
+                .All(p => TypeShapeEquals(p.First.Type, p.Second.Type))
+            && TypeShapeEquals(m.Parameters[^1].Type, getter.ReturnType)
+            && m.Accessibility is Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal)
+            .ToList();
+        return candidates.Count == 1 ? candidates[0] : null;
+    }
+
+    private static bool TypeShapeEquals(IType a, IType b) =>
+        a.Kind == b.Kind && a.FullName == b.FullName
+        && a.TypeArguments.Count == b.TypeArguments.Count
+        && a.TypeArguments.Zip(b.TypeArguments).All(p => TypeShapeEquals(p.First, p.Second));
+
+    private static void RewriteInvocation(BlockStatement block, List<Statement> statements, int first, int last, InvocationStore store)
+    {
+        var name = LocalName(block, store.Getter.ReturnType.Name);
+        var type = new TypeSystemAstBuilder().ConvertType(store.Getter.ReturnType);
+        var declaration = new VariableDeclarationStatement
+        {
+            Type = type,
+            Variables = { new VariableInitializer(name, (Expression)store.Invocation.Clone()) },
+        };
+
+        for (var i = first; i <= last; i++)
+            ((MemberReferenceExpression)((AssignmentExpression)((ExpressionStatement)statements[i]).Expression).Left).Target
+                = new IdentifierExpression(name);
+
+        block.Statements.InsertBefore(statements[first], declaration);
+        var setterRef = new MemberReferenceExpression(
+            store.ReceiverTarget?.Clone() ?? new ThisReferenceExpression(), store.Setter.Name);
+        foreach (var ta in store.TypeArguments)
+            setterRef.TypeArguments.Add((AstType)ta.Clone());
+        var writeBack = new InvocationExpression(setterRef);
+        foreach (var arg in store.Invocation.Arguments)
+            writeBack.Arguments.Add((Expression)arg.Clone());
+        writeBack.Arguments.Add(new IdentifierExpression(name));
+        block.Statements.InsertAfter(statements[last], new ExpressionStatement(writeBack));
+    }
+
+    private static bool IsPure(Expression expression) => expression switch
+    {
+        IdentifierExpression or ThisReferenceExpression or BaseReferenceExpression or PrimitiveExpression => true,
+        TypeReferenceExpression => true,
+        MemberReferenceExpression mr => mr.TypeArguments.Count == 0 && mr.Target is not null && IsPure(mr.Target),
+        CastExpression cast => IsPure(cast.Expression),
+        BinaryOperatorExpression binary => IsPure(binary.Left) && IsPure(binary.Right),
+        UnaryOperatorExpression unary => IsPure(unary.Expression),
+        ParenthesizedExpression paren => IsPure(paren.Expression),
+        _ => false,
+    };
 
     private static bool CanWriteBack(IProperty member) => member.CanSet
         && member.Setter.Accessibility is Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal;
