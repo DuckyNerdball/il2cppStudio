@@ -30,6 +30,17 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
 
     public bool SupportsParallelLifting => true;
 
+    // A jmp-only thunk (adjustor/ICF stub) hides the real callee: the thunk VA itself has no
+    // metadata method, its implementation does. Resolve the chain before deciding a call is
+    // native plumbing — otherwise cold-guard elision mistakes managed calls (e.g. a base
+    // constructor call in the cold block) for init plumbing and deletes them.
+    private bool IsManagedCallTarget(ulong targetVa)
+    {
+        if (sym.Map.SymbolAt(targetVa) is not null) return true;
+        var impl = Runtime.RuntimeHelperAnchors.ResolveImplementation(sym.Registration.Reader, targetVa);
+        return impl != targetVa && sym.Map.SymbolAt(impl) is not null;
+    }
+
     public LiftResult Lift(int methodIndex)
     {
         var result = LiftCore(methodIndex, optimisticJoins: true, out var deferredValid);
@@ -143,7 +154,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     && (Expr.KindOf(shape.ReturnType) == ValueKind.I8 || (Expr.KindOf(shape.ReturnType) == ValueKind.Struct && mem.ValueSize(shape.ReturnType) == 8))
                     ? new[] { Register.RAX, Register.RDX }
                 : null;
-            var graph = new BlockGraph(fn.Instructions, sym.Registration, helpers is null ? null : helpers.KindOf, returnReg, ins => CallRegisters(ins, stub.Module, mem), returnRegs, targetVa => sym.Map.SymbolAt(targetVa) is not null);
+            var graph = new BlockGraph(fn.Instructions, sym.Registration, helpers is null ? null : helpers.KindOf, returnReg, ins => CallRegisters(ins, stub.Module, mem), returnRegs, IsManagedCallTarget,
+                elideColdGuards: method.Name != ".ctor");
             var entry = new EntryState(method, shape, regs, mem);
             var returns = new ReturnEmitter(shape, regs, entry, mem);
             var loads = new LoadMaterializer(graph, regs, branch);
