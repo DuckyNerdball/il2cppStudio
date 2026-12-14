@@ -194,6 +194,7 @@ public sealed class ConstExpr(long value, ValueKind kind, bool fromFloatBits = f
 {
     public long Value => value;
     public bool FromFloatBits => fromFloatBits;
+    internal ulong? DataAddress { get; set; }
     public override ValueKind Kind => kind;
     public override void Emit(EmitContext ctx)
     {

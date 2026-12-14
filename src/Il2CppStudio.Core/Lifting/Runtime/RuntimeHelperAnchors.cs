@@ -21,6 +21,7 @@ public static class RuntimeHelperAnchors
         ["il2cpp_raise_exception"] = RuntimeHelperKind.Raise,
         ["il2cpp_object_unbox"] = RuntimeHelperKind.Unbox,
         ["il2cpp_gc_wbarrier_set_field"] = RuntimeHelperKind.WriteBarrier,
+        ["il2cpp_resolve_icall"] = RuntimeHelperKind.ResolveInternalCall,
         // Releases the attribute blob it was handed; nothing in CIL corresponds to it (and no caller can observe the free).
         ["il2cpp_custom_attrs_free"] = RuntimeHelperKind.ScopeCleanup,
     };

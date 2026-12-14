@@ -624,7 +624,7 @@ public sealed class DecompilerService : IDisposable
         Array.Reverse(ordered);
 
         Parallel.ForEach(Partitioner.Create(ordered, EnumerablePartitionerOptions.NoBuffering), options,
-            () => new CSharpDecompiler(typeSystem, isPristine ? CreateBclSettings() : CreateSettings()),
+            () => CreateDecompiler(typeSystem, isPristine ? CreateBclSettings() : CreateSettings(), isPristine),
             (i, _, decompiler) =>
             {
                 ct.ThrowIfCancellationRequested();
@@ -636,7 +636,7 @@ public sealed class DecompilerService : IDisposable
             _ => { });
 
         RetryStaleAccessDecls(imageIndex, types, crossTypeTokens, (t, union) =>
-            DecompileSingleType(new CSharpDecompiler(typeSystem, settings), file, imageIndex, t, isPristine, includeIl, union, noAstTransforms, templateProvider), sink);
+            DecompileSingleType(CreateDecompiler(typeSystem, settings, isPristine), file, imageIndex, t, isPristine, includeIl, union, noAstTransforms, templateProvider), sink);
     }
 
     private (string Cs, string Il) DecompileSingleType(
@@ -816,7 +816,7 @@ public sealed class DecompilerService : IDisposable
                 Parallel.ForEach(
                     Partitioner.Create(ordered, EnumerablePartitionerOptions.NoBuffering),
                     options,
-                    () => new CSharpDecompiler(typeSystem, isPristine ? CreateBclSettings() : CreateSettings()),
+                    () => CreateDecompiler(typeSystem, isPristine ? CreateBclSettings() : CreateSettings(), isPristine),
                     (slot, _, decompiler) =>
                     {
                         ct.ThrowIfCancellationRequested();
@@ -830,7 +830,7 @@ public sealed class DecompilerService : IDisposable
                     _ => { });
 
                 RetryStaleAccessDecls(req.ImageIndex, types, crossTypeTokens, (t, union) =>
-                    DecompileSingleType(new CSharpDecompiler(typeSystem, settings), file, req.ImageIndex, t, isPristine, effectiveIl, union, noAstTransforms, templateProvider),
+                    DecompileSingleType(CreateDecompiler(typeSystem, settings, isPristine), file, req.ImageIndex, t, isPristine, effectiveIl, union, noAstTransforms, templateProvider),
                     (slot, t, cs, il) =>
                     {
                         onTypeDecompiled(reqIdx, t, cs, il);
@@ -865,7 +865,7 @@ public sealed class DecompilerService : IDisposable
                     var settings = isPristine ? CreateBclSettings() : CreateSettings();
                     var typeSystem = new DecompilerTypeSystem(file, _sharedResolver, settings);
                     var templateProvider = isPristine ? null : new TemplateProvider(this, req.ImageIndex, typeSystem, ct);
-                    var decompiler = new CSharpDecompiler(typeSystem, settings);
+                    var decompiler = CreateDecompiler(typeSystem, settings, isPristine);
 
                     var types = req.TopLevelTypes;
                     var key = cacheKeys[reqIdx];
@@ -988,7 +988,7 @@ public sealed class DecompilerService : IDisposable
 
                     try
                     {
-                        var decompiler = new CSharpDecompiler(ts, CreateSettings()) { CancellationToken = ct };
+                        var decompiler = CreateDecompiler(ts, CreateSettings(), isPristine: false, ct);
                         var syntax = decompiler.DecompileType(new FullTypeName(TopLevelOf(tm).FullName));
                         var flags = Transforms.AstWalk.ScanFlags(syntax);
                         IReadOnlyList<Transforms.CalleeTemplate> preTemplates = [];
@@ -1115,7 +1115,16 @@ public sealed class DecompilerService : IDisposable
     }
 
     private CSharpDecompiler NewDecompiler(int imageIndex, MetadataFile file, bool isPristine, CancellationToken ct = default) =>
-        new(GetOrCreateTypeSystem(imageIndex, file, isPristine), isPristine ? CreateBclSettings() : CreateSettings()) { CancellationToken = ct };
+        CreateDecompiler(GetOrCreateTypeSystem(imageIndex, file, isPristine), isPristine ? CreateBclSettings() : CreateSettings(), isPristine, ct);
+
+    private static CSharpDecompiler CreateDecompiler(
+        DecompilerTypeSystem typeSystem, DecompilerSettings settings, bool isPristine, CancellationToken ct = default)
+    {
+        var decompiler = new CSharpDecompiler(typeSystem, settings) { CancellationToken = ct };
+        if (!isPristine)
+            decompiler.ILTransforms.Add(new ReferenceNullComparisons());
+        return decompiler;
+    }
 
     /// <summary>
     /// Directory of the publicized reference copies the exported project compiles against (see

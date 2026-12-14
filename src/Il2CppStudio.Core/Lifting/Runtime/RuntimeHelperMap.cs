@@ -74,6 +74,11 @@ public sealed class RuntimeHelperMap
 
             if (anchors.TryGetValue(impl, out var a) || anchors.TryGetValue(va, out a))
                 map.Add(va, a.Kind, $"thunk chain reaches {a.Api} (impl 0x{impl - reader.ImageBase:X})", s.Sites);
+            else if (abi == NativeAbi.Win64 && IsWin64InternalCallResolver(reader.SliceMemory(impl, 0x7B).Span))
+                map.Add(va, RuntimeHelperKind.ResolveInternalCall, "matches the exported internal-call resolver body", s.Sites);
+            else if (abi == NativeAbi.Win64 && IsWin64MemZeroThunk(reader.SliceMemory(va, 10).Span,
+                reader.SliceMemory(impl, 0x27).Span, va, impl))
+                map.Add(va, RuntimeHelperKind.MemZeroThunk, "moves byte count to r8, zeros edx and tail-calls memset", s.Sites);
             else if (abi == NativeAbi.Win64 && vtableOff == 0x138 && s.Sites >= 2
                      && IsInterfaceMethodInfoLookup(reader.SliceMemory(impl, 0xA4).Span))
                 map.Add(va, RuntimeHelperKind.InterfaceMethodInfo,
@@ -187,6 +192,35 @@ public sealed class RuntimeHelperMap
     }
 
     private void Add(ulong va, RuntimeHelperKind kind, string evidence, int sites) => _byVa[va] = new RuntimeHelperInfo(va, kind, evidence, sites);
+
+    private static readonly byte[] Win64InternalCallResolver = Convert.FromHexString(
+        "48895C2408488974241848897C2420554154415541564157488D6C24C94881EC90000000"
+        + "488BD933C00F57C00F11450F4889451F4889452749C7C0FFFFFFFF9049FFC04238040175F7"
+        + "488BD3488D4D0FE8000000004C8D450F488D55D7E8000000004C8B3D00000000"
+        + "4C8B6D27488B7D0F488B75E7807E19007550");
+
+    internal static bool IsWin64InternalCallResolver(ReadOnlySpan<byte> code)
+    {
+        // The resolver builds a native string from RCX and searches its internal-call table.
+        // The two relative callees and the tree sentinel address vary across builds.
+        var pattern = Win64InternalCallResolver.AsSpan();
+        return code.Length >= pattern.Length
+            && code[..0x51].SequenceEqual(pattern[..0x51])
+            && code[0x55..0x5E].SequenceEqual(pattern[0x55..0x5E])
+            && code[0x62..0x65].SequenceEqual(pattern[0x62..0x65])
+            && code[0x69..pattern.Length].SequenceEqual(pattern[0x69..]);
+    }
+
+    internal static bool IsWin64MemZeroThunk(ReadOnlySpan<byte> thunk, ReadOnlySpan<byte> target, ulong thunkVa, ulong targetVa)
+    {
+        ReadOnlySpan<byte> wrapper = [0x4C, 0x8B, 0xC2, 0x33, 0xD2, 0xE9];
+        ReadOnlySpan<byte> destination = [0x48, 0x8B, 0xC1, 0x4C, 0x8B, 0xC9, 0x4C, 0x8D, 0x15];
+        ReadOnlySpan<byte> broadcast = [0x0F, 0xB6, 0xD2, 0x49, 0xBB, 1, 1, 1, 1, 1, 1, 1, 1,
+            0x4C, 0x0F, 0xAF, 0xDA, 0x66, 0x49, 0x0F, 0x6E, 0xC3, 0x49, 0x83, 0xF8, 0x0F];
+        return thunk.Length >= 10 && thunk.StartsWith(wrapper)
+            && unchecked((ulong)((long)thunkVa + 10 + BinaryPrimitives.ReadInt32LittleEndian(thunk[6..]))) == targetVa
+            && target.StartsWith(destination) && target.Length >= 13 && target[13..].StartsWith(broadcast);
+    }
 
     // The allocation paths use the class's instance size, initialize its object header,
     // and join at the return of the new object. Only relative call and global operands vary.

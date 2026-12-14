@@ -23,6 +23,9 @@ public static class NestedTypeQualification
     {
         var declarations = AstWalk.Collect<TypeDeclaration>(tree);
         if (declarations.Count == 0) return;
+        var nestedTypes = declarations.Where(t => t.Parent is TypeDeclaration)
+            .ToLookup(t => t.Name, StringComparer.Ordinal);
+        var scopeNames = new ScopeNames();
 
         foreach (var member in AstWalk.Collect<MemberReferenceExpression>(tree))
         {
@@ -40,19 +43,17 @@ public static class NestedTypeQualification
             if (scopes.Count == 0) continue;
 
             // A name that an enclosing (or enclosing-nested) type declares is already in scope.
-            var inScope = scopes.Any(s => s.Name == name || s.Members.OfType<TypeDeclaration>().Any(t => t.Name == name));
+            var inScope = scopes.Any(s => s.Name == name || scopeNames.Get(s).NestedTypes.Contains(name));
             if (inScope) continue;
 
             // A bare identifier can also be a value that happens to be named like the type; only a type reference is
             // qualified. Locals, parameters and any member name shadow the nested type.
-            if (member.Target is IdentifierExpression && IsValueName(member, scopes, name)) continue;
+            if (member.Target is IdentifierExpression && IsValueName(member, scopes, name, scopeNames)) continue;
 
             TypeDeclaration? match = null;
             var count = 0;
-            foreach (var candidate in declarations)
+            foreach (var candidate in nestedTypes[name])
             {
-                if (candidate.Name != name) continue;
-                if (candidate.Parent is not TypeDeclaration) continue;
                 if (!HasMember(candidate, member.MemberName)) continue;
                 match = candidate;
                 count++;
@@ -80,16 +81,33 @@ public static class NestedTypeQualification
         }
     }
 
-    internal static bool IsValueName(MemberReferenceExpression member, List<TypeDeclaration> scopes, string name)
+    internal sealed class ScopeNames
+    {
+        private readonly Dictionary<TypeDeclaration, (HashSet<string> Values, HashSet<string> NestedTypes)> _byType = new();
+
+        public (HashSet<string> Values, HashSet<string> NestedTypes) Get(TypeDeclaration type)
+        {
+            if (_byType.TryGetValue(type, out var names)) return names;
+            names = (new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal));
+            foreach (var member in type.Members)
+            {
+                if (member is EntityDeclaration entity) names.Values.Add(entity.Name);
+                if (member is TypeDeclaration nested) names.NestedTypes.Add(nested.Name);
+                if (member is FieldDeclaration field)
+                    foreach (var variable in field.Variables)
+                        names.Values.Add(variable.Name);
+            }
+            _byType.Add(type, names);
+            return names;
+        }
+    }
+
+    internal static bool IsValueName(
+        MemberReferenceExpression member, List<TypeDeclaration> scopes, string name, ScopeNames scopeNames)
     {
         foreach (var scope in scopes)
-            foreach (var memberNode in scope.Members)
-            {
-                if (memberNode is FieldDeclaration fd && fd.Variables.Any(v => v.Name == name))
-                    return true;
-                if (memberNode is EntityDeclaration { Name: var memberName } && memberName == name)
-                    return true;
-            }
+            if (scopeNames.Get(scope).Values.Contains(name))
+                return true;
 
         for (AstNode? node = member.Parent; node is not null; node = node.Parent)
         {
@@ -193,6 +211,7 @@ public static class AmbiguousTypeQualification
         internal readonly Dictionary<string, TypeModel> ByFullName = BuildByFullName(model);
         internal readonly HashSet<string> Namespaces = model.Types
             .Select(t => t.Namespace).Where(ns => ns.Length > 0).ToHashSet(StringComparer.Ordinal);
+        internal readonly System.Collections.Concurrent.ConcurrentDictionary<int, HashSet<string>> MemberNames = new();
 
         private static Dictionary<string, TypeModel> BuildByFullName(MetadataModel model)
         {
@@ -227,6 +246,7 @@ public static class AmbiguousTypeQualification
 
         var index = Names.GetValue(model, static m => new NameIndex(m));
         var byName = index.TopLevelTypes;
+        var scopeNames = new NestedTypeQualification.ScopeNames();
 
         foreach (var simple in AstWalk.Collect<SimpleType>(tree).ToList())
         {
@@ -237,7 +257,7 @@ public static class AmbiguousTypeQualification
             // (a property named like its own type): qualifying it is CS0120.
             if (simple.Parent is TypeReferenceExpression guardTre
                 && guardTre.Parent is MemberReferenceExpression guardMr
-                && guardMr.Target == guardTre && IsValueBoundName(guardMr, name, model, declaringTypeFullName)) continue;
+                && guardMr.Target == guardTre && IsValueBoundName(guardMr, name, model, declaringTypeFullName, scopeNames)) continue;
             var candidates = sameName
                 .Where(t => scope.Contains(t.Namespace))
                 .Select(t => t.FullName)
@@ -343,7 +363,7 @@ public static class AmbiguousTypeQualification
             if (mr.Target is not IdentifierExpression idExpr) continue;
             var idName = idExpr.Identifier;
             if (idName.Length == 0 || !byName.TryGetValue(idName, out var sameNamed)) continue;
-            if (IsValueBoundName(mr, idName, model, declaringTypeFullName)) continue;
+            if (IsValueBoundName(mr, idName, model, declaringTypeFullName, scopeNames)) continue;
             if (sameNamed.Any(t => scope.Contains(t.Namespace))) continue;
             var declaring = sameNamed
                 .Where(t => t.Fields.Any(f => f.Name == mr.MemberName)
@@ -471,12 +491,12 @@ public static class AmbiguousTypeQualification
     /// passes leave instance receivers named like their type alone.
     /// </summary>
     internal static bool IsValueBoundName(MemberReferenceExpression member, string name,
-        MetadataModel? model = null, string? declaringTypeFullName = null)
+        MetadataModel? model = null, string? declaringTypeFullName = null, NestedTypeQualification.ScopeNames? scopeNames = null)
     {
         var scopes = new List<TypeDeclaration>();
         for (AstNode? node = member.Parent; node is not null; node = node.Parent)
             if (node is TypeDeclaration scope) scopes.Add(scope);
-        if (NestedTypeQualification.IsValueName(member, scopes, name)) return true;
+        if (NestedTypeQualification.IsValueName(member, scopes, name, scopeNames ?? new NestedTypeQualification.ScopeNames())) return true;
         // A method-sliced tree (single-method decompilation) has no enclosing type
         // declaration to read members from; the metadata model still names them,
         // including members inherited from base types.
@@ -486,8 +506,11 @@ public static class AmbiguousTypeQualification
         var seen = new HashSet<int>();
         for (TypeModel? t = type; t is not null && seen.Add(t.Index);)
         {
-            if (t.Fields.Any(f => f.Name == name) || t.Properties.Any(p => p.Name == name)
-                || t.Events.Any(e => e.Name == name) || t.Methods.Any(m => m.Name == name))
+            var names = index.MemberNames.GetOrAdd(t.Index, static (_, type) =>
+                type.Fields.Select(f => f.Name).Concat(type.Properties.Select(p => p.Name))
+                    .Concat(type.Events.Select(e => e.Name)).Concat(type.Methods.Select(m => m.Name))
+                    .ToHashSet(StringComparer.Ordinal), t);
+            if (names.Contains(name))
                 return true;
             var parent = t.Raw.ParentIndex;
             t = parent >= 0 && (uint)parent < (uint)model.Types.Count ? model.Types[parent] : null;

@@ -276,7 +276,10 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             _slotUsage[slot] = u;
             return slot;
         }
-        return ReadGlobal(va, size);
+        var value = ReadGlobal(va, size);
+        if (value is ConstExpr constant && !sym.Registration.Reader.IsExecutable(va))
+            constant.DataAddress = va;
+        return value;
     }
 
     private Expr UsageValue(MetadataUsage u) => u.Kind switch

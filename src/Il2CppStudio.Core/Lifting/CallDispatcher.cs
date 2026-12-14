@@ -627,6 +627,18 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             case Runtime.HelperOutcome.Handled: Elided++; return false;
             case Runtime.HelperOutcome.Terminated: return true;
         }
+        if (helperMap?.KindOf(target) == Runtime.RuntimeHelperKind.ResolveInternalCall)
+        {
+            const string resolver = "il2cpp_resolve_icall";
+            if (ArgumentLocations.ReadHelperArg(regs, 0) is ConstExpr { DataAddress: { } address }
+                && sym.Registration.Reader.ReadCString(address) is { } signature
+                && signature.Contains("::", StringComparison.Ordinal)
+                && signature.All(c => c is >= ' ' and <= '~'))
+                EmitNative(ctx, $"{resolver}(\"{signature}\")", tailFloatKind, address);
+            else
+                EmitNative(ctx, resolver, tailFloatKind);
+            return false;
+        }
         // Known CRT math imports/thunks must run before runtime-metadata marker heuristics: eliding an inline
         // class-init guard before a math call can leave TypeInfo in RCX when entering modf/floor/ceil.
         var name = helperMap?.ExportNames.GetValueOrDefault(target);
@@ -699,7 +711,8 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
             return false;
         }
         if (TryEmitLabeledRgctxCall(ctx)) return false;
-        name ??= $"sub_{target - sym.Registration.Reader.ImageBase:X}";
+        name ??= helperMap?.KindOf(target) == Runtime.RuntimeHelperKind.MemZeroThunk
+            ? "memzero" : $"sub_{target - sym.Registration.Reader.ImageBase:X}";
         Report(DiagnosticCodes.UnresolvedCall, $"Call to {name} (no metadata method; runtime helper or inlined-function thunk).", ip);
         EmitNative(ctx, name, tailFloatKind);
         return false;
@@ -930,11 +943,16 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
     }
 
     /// <summary>Records the unresolved call and preserves its observed return class.</summary>
-    private void EmitNative(EmitContext ctx, string name, ValueKind? tailFloatKind)
+    private void EmitNative(EmitContext ctx, string name, ValueKind? tailFloatKind, ulong? internalCallNameAddress = null)
     {
         ctx.IL.Add(CilOpCodes.Ldstr, name);
         for (var i = 0; i < 4; i++)
         {
+            if (internalCallNameAddress is { } address)
+            {
+                ctx.IL.Add(CilOpCodes.Ldc_I8, i == 0 ? unchecked((long)address) : 0L);
+                continue;
+            }
             if (!ArgumentLocations.TryReadHelperArg(regs, i, out var e))
             {
                 ctx.IL.Add(CilOpCodes.Ldc_I8, 0L);
