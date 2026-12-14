@@ -85,7 +85,7 @@ public sealed class MetadataModel
     public IReadOnlyList<TypeModel> Types { get; }
     public MetadataStatistics Statistics { get; }
 
-    private MetadataModel(IReadOnlyList<AssemblyModel> assemblies, IReadOnlyList<TypeModel> types, MetadataStatistics stats)
+    internal MetadataModel(IReadOnlyList<AssemblyModel> assemblies, IReadOnlyList<TypeModel> types, MetadataStatistics stats)
     {
         Assemblies = assemblies;
         Types = types;

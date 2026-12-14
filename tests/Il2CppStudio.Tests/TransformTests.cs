@@ -3,6 +3,7 @@ using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using Il2CppStudio.Core.Decompilation.Coroutines;
 using Il2CppStudio.Core.Decompilation.Transforms;
+using Il2CppStudio.Core.Metadata;
 
 namespace Il2CppStudio.Tests;
 
@@ -462,6 +463,35 @@ public sealed class TransformTests
     }
 
     [Fact]
+    public void DisambiguatesSingleAndTwoArgMathRoundWithIntegerLocalOrCast()
+    {
+        var tree = TreeWithBody(
+            new VariableDeclarationStatement(new PrimitiveType("int"), "intLocal", new PrimitiveExpression(1)),
+            new VariableDeclarationStatement(new PrimitiveType("double"), "doubleLocal", new PrimitiveExpression(1.5)),
+            new VariableDeclarationStatement(new PrimitiveType("decimal"), "decLocal", new PrimitiveExpression(1.5m)),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("r1"),
+                new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Math"), "Round"), new IdentifierExpression("intLocal")))),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("r2"),
+                new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Math"), "Round"), new IdentifierExpression("intLocal"), new PrimitiveExpression(2)))),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("r3"),
+                new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Math"), "Round"), new IdentifierExpression("doubleLocal")))),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("r4"),
+                new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Math"), "Round"), new IdentifierExpression("decLocal")))));
+
+        CompileFixups.Apply(tree);
+
+        var code = Render(tree);
+        Assert.Contains("Math.Round((double)intLocal)", code);
+        Assert.Contains("Math.Round((double)intLocal, 2)", code);
+        Assert.Contains("Math.Round(doubleLocal)", code);
+        Assert.Contains("Math.Round(decLocal)", code);
+    }
+
+    [Fact]
     public void DropsCleanupCallThroughHiddenStateMachine()
     {
         // The state-machine type is never emitted, so the leftover finally call cannot name its receiver (CS0426).
@@ -642,6 +672,60 @@ public sealed class TransformTests
         var output = Render(tree);
         Assert.Contains("(int)num & (int)other", output);
         Assert.Contains("Take() & Take()", output);
+    }
+
+    [Fact]
+    public void RewritesRuntimeTypeHandleValueFieldAndWrapsOverflowingConstantMath()
+    {
+        var tree = TreeWithBody(
+            new VariableDeclarationStatement(
+                new SimpleType("RuntimeTypeHandle"),
+                "rth",
+                new DefaultValueExpression(new SimpleType("RuntimeTypeHandle"))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("rth"), "value"),
+                new IdentifierExpression("ptr"))),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("raw"),
+                new MemberReferenceExpression(new IdentifierExpression("rth"), "value"))),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("prod"),
+                new BinaryOperatorExpression(new PrimitiveExpression(1085994965), BinaryOperatorType.Multiply, new PrimitiveExpression(60)))));
+
+        CompileFixups.Apply(tree);
+
+        var code = Render(tree);
+        Assert.Contains("RuntimeTypeHandle.FromIntPtr(ptr)", code);
+        Assert.Contains("RuntimeTypeHandle.ToIntPtr(rth)", code);
+        Assert.DoesNotContain(".value", code);
+        Assert.Contains("unchecked(1085994965 * 60)", code);
+
+        // Mono models still declare `RuntimeTypeHandle.value` and lack FromIntPtr, so .value must stay intact.
+        var monoModel = new MetadataModel(
+            [new AssemblyModel(0, "mscorlib", "4.0.0.0", "", "", "mscorlib.dll", [], [], 1661)],
+            [],
+            new MetadataStatistics("31", "2022.3", 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+        var monoTree = TreeWithBody(
+            new VariableDeclarationStatement(
+                new SimpleType("RuntimeTypeHandle"),
+                "rth",
+                new DefaultValueExpression(new SimpleType("RuntimeTypeHandle"))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("rth"), "value"),
+                new IdentifierExpression("ptr"))));
+        var monoFlags = AstWalk.ScanFlags(monoTree);
+        CompileFixups.Apply(monoTree, in monoFlags, null, null, monoModel);
+        Assert.Contains("rth.value = ptr;", Render(monoTree));
+    }
+
+    [Fact]
+    public void SharedGenericRecovery_RecognizesCoreClrCanonSentinel()
+    {
+        Assert.True(SharedGenericRecovery.IsObject(new PrimitiveType("object")));
+        Assert.True(SharedGenericRecovery.IsObject(new SimpleType("__Canon")));
+        Assert.True(SharedGenericRecovery.IsObject(new MemberType(new SimpleType("System"), "__Canon")));
+        Assert.False(SharedGenericRecovery.IsObject(new PrimitiveType("string")));
+        Assert.False(SharedGenericRecovery.IsObject(new SimpleType("Component")));
     }
 
     private static SyntaxTree TreeWithBody(params Statement[] statements)

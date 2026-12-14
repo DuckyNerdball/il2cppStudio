@@ -67,6 +67,9 @@ public sealed partial class Il2CppRegistration
         Reader = reader; _md = md; _sink = sink;
     }
 
+    internal static Il2CppRegistration CreateEmptyForTest(VirtualReader reader) =>
+        new(reader, null!, NullDiagnosticSink.Instance);
+
     public bool IsComplete => CodeRegistrationVa != 0 && MetadataRegistrationVa != 0;
 
     public static Il2CppRegistration Load(IBinaryImage image, GlobalMetadata md, IDiagnosticSink sink)

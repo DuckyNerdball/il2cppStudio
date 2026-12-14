@@ -915,18 +915,25 @@ public static class UnityInlineRecognizer
 
             if (idx >= stmts.Count || stmts[idx] is not IfElseStatement ifs)
                 continue;
-            if (!TryMatchBankersBranch(ifs, diffVar, copyRefName, out var resVar, out var tieLabel))
+            if (!TryMatchBankersBranch(ifs, diffVar, truncVar, copyRefName, out var resVar, out var tieLabel))
                 continue;
             diffDeclaredRes &= resVar == diffVar;
 
-            var tieLabelStmt = AstWalk.Collect<LabelStatement>(methodBody, ls => ls.Label == tieLabel).FirstOrDefault();
-            if (tieLabelStmt is null || !TryMatchTieLabelBlock(tieLabelStmt, resVar, out var tieAssignStmt, out var tieGotoStmt, out var joinLabel))
-                continue;
+            LabelStatement? tieLabelStmt = null;
+            ExpressionStatement? tieAssignStmt = null;
+            GotoStatement? tieGotoStmt = null;
+            string? joinLabel = null;
+            if (tieLabel is not null)
+            {
+                tieLabelStmt = AstWalk.Collect<LabelStatement>(methodBody, ls => ls.Label == tieLabel).FirstOrDefault();
+                if (tieLabelStmt is null || !TryMatchTieLabelBlock(tieLabelStmt, resVar, out tieAssignStmt, out tieGotoStmt, out joinLabel))
+                    continue;
+            }
 
             var deadCandidates = new HashSet<string>(skippedDecls, StringComparer.Ordinal) { truncVar, diffVar };
             if (copyVar is not null) deadCandidates.Add(copyVar);
             CollectAssignedLocals(ifs, deadCandidates);
-            CollectAssignedLocals(tieAssignStmt, deadCandidates);
+            if (tieAssignStmt is not null) CollectAssignedLocals(tieAssignStmt, deadCandidates);
 
             var postIfGoto = ifs.NextSibling as GotoStatement;
             if (postIfGoto is not null && joinLabel is not null && postIfGoto.Label != joinLabel)
@@ -978,10 +985,10 @@ public static class UnityInlineRecognizer
             ifs.Remove();
 
             // Remove tieLabel + parity check + trailing goto if no other goto jumps to tieLabel.
-            if (!HasGotoTarget(methodBody, tieLabel))
+            if (tieLabel is not null && tieLabelStmt is not null && !HasGotoTarget(methodBody, tieLabel))
             {
                 RecordRemovedDecls(tieAssignStmt, removedDecls);
-                tieAssignStmt.Remove();
+                tieAssignStmt?.Remove();
                 tieGotoStmt?.Remove();
                 tieLabelStmt.Remove();
             }
@@ -1033,7 +1040,8 @@ public static class UnityInlineRecognizer
                 && ReferenceEquals(nextNonEmpty, anchorStmt)
                 && IsSoleIntConsumer(nextNonEmpty, resVar, methodBody, block);
 
-            if (canInlineConsumer && FoldOverflowGuardsInNode(anchorStmt!, resVar, roundCall))
+            if (canInlineConsumer && (FoldOverflowGuardsInNode(anchorStmt!, resVar, roundCall)
+                || TryReplaceDirectIntCast(anchorStmt!, resVar, roundCall)))
             {
                 deadCandidates.Add(resVar);
                 insertAnchor.Remove();
@@ -1309,11 +1317,23 @@ public static class UnityInlineRecognizer
         _ => null,
     };
 
+    private static bool TryReplaceDirectIntCast(Statement anchorStmt, string resVar, Expression roundCall)
+    {
+        var refs = AstWalk.Collect<IdentifierExpression>(anchorStmt, id => id.Identifier == resVar);
+        if (refs.Count != 1) return false;
+        var soleRef = refs[0];
+        AstNode outer = soleRef;
+        while (outer.Parent is ParenthesizedExpression paren) outer = paren;
+        if (outer.Parent is not CastExpression cast || !IsInt32Type(cast.Type)) return false;
+        ReplaceUnwrappingParens(cast, roundCall, anchorStmt);
+        return true;
+    }
+
     private static bool TryMatchBankersBranch(
-        IfElseStatement ifs, string diffVar, string copyVar, out string resVar, out string tieLabel)
+        IfElseStatement ifs, string diffVar, string truncVar, string copyVar, out string resVar, out string? tieLabel)
     {
         resVar = "";
-        tieLabel = "";
+        tieLabel = null;
         var tIf = UnwrapSingleIf(ifs.TrueStatement);
         var fIf = UnwrapSingleIf(ifs.FalseStatement);
         if (tIf is null || fIf is null) return false;
@@ -1334,6 +1354,22 @@ public static class UnityInlineRecognizer
             tieLabel = l1;
             return true;
         }
+        if (TryMatchInlineTieHalfBranch(tIf, diffVar, truncVar, copyVar, isCeiling: true, out r1)
+            && TryMatchInlineTieHalfBranch(fIf, diffVar, truncVar, copyVar, isCeiling: false, out r2)
+            && r1 == r2)
+        {
+            resVar = r1;
+            tieLabel = null;
+            return true;
+        }
+        if (TryMatchInlineTieHalfBranch(tIf, diffVar, truncVar, copyVar, isCeiling: false, out r1)
+            && TryMatchInlineTieHalfBranch(fIf, diffVar, truncVar, copyVar, isCeiling: true, out r2)
+            && r1 == r2)
+        {
+            resVar = r1;
+            tieLabel = null;
+            return true;
+        }
         return false;
     }
 
@@ -1348,7 +1384,79 @@ public static class UnityInlineRecognizer
         var expectedHalf = isCeiling ? -0.5 : 0.5;
         if (!TryGetDoubleLiteral(ne.Right, out var halfVal) || !halfVal.Equals(expectedHalf)) return false;
 
-        var roundStmt = inner.TrueStatement switch
+        if (!TryMatchHalfRoundStmt(inner.TrueStatement, copyVar, isCeiling, expectedHalf, out var rId))
+            return false;
+
+        if (inner.FalseStatement is not BlockStatement { Statements.Count: >= 2 } tieBlock) return false;
+        if (tieBlock.Statements.LastOrDefault() is not GotoStatement gs) return false;
+        resVar = rId;
+        tieLabel = gs.Label;
+        return true;
+    }
+
+    private static bool TryMatchInlineTieHalfBranch(
+        IfElseStatement inner, string diffVar, string truncVar, string copyVar, bool isCeiling, out string resVar)
+    {
+        resVar = "";
+        if (Unparen(inner.Condition) is not BinaryOperatorExpression { Operator: BinaryOperatorType.Equality } eq) return false;
+        if (Unparen(eq.Left) is not IdentifierExpression d || d.Identifier != diffVar) return false;
+        var expectedHalf = isCeiling ? -0.5 : 0.5;
+        if (!TryGetDoubleLiteral(eq.Right, out var halfVal) || !halfVal.Equals(expectedHalf)) return false;
+
+        if (inner.TrueStatement is not BlockStatement { Statements.Count: 2 } tieBlock) return false;
+        if (tieBlock.Statements.First() is not ExpressionStatement
+            {
+                Expression: AssignmentExpression
+                {
+                    Operator: AssignmentOperatorType.Assign,
+                    Left: IdentifierExpression tieRes,
+                    Right: { } tieRhs
+                }
+            }
+            || Unparen(tieRhs) is not IdentifierExpression tieTrunc
+            || tieTrunc.Identifier != truncVar)
+            return false;
+        if (tieBlock.Statements.Last() is not IfElseStatement { FalseStatement.IsNull: true } parityIf) return false;
+        if (!AstWalk.HasAny(parityIf.Condition, static n =>
+                n is BinaryOperatorExpression { Operator: BinaryOperatorType.BitwiseAnd } ba
+                && Unparen(ba.Right) is PrimitiveExpression { Value: 1 or 1L or 1u or 1UL }))
+            return false;
+
+        var adjustStmt = parityIf.TrueStatement switch
+        {
+            BlockStatement { Statements.Count: 1 } bs => bs.Statements.Single() as ExpressionStatement,
+            ExpressionStatement es => es,
+            _ => null,
+        };
+        if (adjustStmt?.Expression is not AssignmentExpression adjAssign
+            || Unparen(adjAssign.Left) is not IdentifierExpression adjLeft
+            || adjLeft.Identifier != tieRes.Identifier)
+            return false;
+        var expectedDelta = isCeiling ? -1.0 : 1.0;
+        var validDelta = adjAssign.Operator switch
+        {
+            AssignmentOperatorType.Add => TryGetDoubleLiteral(adjAssign.Right, out var addVal) && addVal.Equals(expectedDelta),
+            AssignmentOperatorType.Subtract => TryGetDoubleLiteral(adjAssign.Right, out var subVal) && (-subVal).Equals(expectedDelta),
+            AssignmentOperatorType.Assign when Unparen(adjAssign.Right) is BinaryOperatorExpression { Operator: BinaryOperatorType.Add } addBin
+                && Unparen(addBin.Left) is IdentifierExpression bl && bl.Identifier == tieRes.Identifier
+                => TryGetDoubleLiteral(addBin.Right, out var binVal) && binVal.Equals(expectedDelta),
+            _ => false,
+        };
+        if (!validDelta) return false;
+
+        if (!TryMatchHalfRoundStmt(inner.FalseStatement, copyVar, isCeiling, expectedHalf, out var roundRes))
+            return false;
+        if (roundRes != tieRes.Identifier) return false;
+
+        resVar = tieRes.Identifier;
+        return true;
+    }
+
+    private static bool TryMatchHalfRoundStmt(
+        Statement stmt, string copyVar, bool isCeiling, double expectedHalf, out string resVar)
+    {
+        resVar = "";
+        var roundStmt = stmt switch
         {
             BlockStatement { Statements.Count: 1 } bs => bs.Statements.Single() as ExpressionStatement,
             ExpressionStatement es => es,
@@ -1364,13 +1472,8 @@ public static class UnityInlineRecognizer
         var validHalf = binExpr.Operator == BinaryOperatorType.Add
             ? addHalf.Equals(expectedHalf)
             : isCeiling && binExpr.Operator == BinaryOperatorType.Subtract && addHalf.Equals(0.5);
-        if (!validHalf)
-            return false;
-
-        if (inner.FalseStatement is not BlockStatement { Statements.Count: >= 2 } tieBlock) return false;
-        if (tieBlock.Statements.LastOrDefault() is not GotoStatement gs) return false;
+        if (!validHalf) return false;
         resVar = rId.Identifier;
-        tieLabel = gs.Label;
         return true;
     }
 

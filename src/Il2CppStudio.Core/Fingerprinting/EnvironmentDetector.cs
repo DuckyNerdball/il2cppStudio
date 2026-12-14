@@ -245,8 +245,11 @@ public static partial class EnvironmentDetector
     /// </summary>
     private static Estimate EstimateStripping(MetadataModel model, IDiagnosticSink sink)
     {
-        var mscorlib = model.Assemblies.FirstOrDefault(a => a.Name.Equals("mscorlib", StringComparison.OrdinalIgnoreCase));
-        var count = mscorlib?.TypeCount ?? 0;
+        var corlib = model.Assemblies.FirstOrDefault(a => a.Name.Equals("mscorlib", StringComparison.OrdinalIgnoreCase) && a.TypeCount > 0)
+            ?? model.Assemblies.FirstOrDefault(a => a.Name.Equals("System.Private.CoreLib", StringComparison.OrdinalIgnoreCase))
+            ?? model.Assemblies.FirstOrDefault(a => a.Name.Equals("mscorlib", StringComparison.OrdinalIgnoreCase));
+        var corlibLabel = corlib?.Name ?? "mscorlib";
+        var count = corlib?.TypeCount ?? 0;
         var value = count switch
         {
             0 => "Unknown",
@@ -255,8 +258,8 @@ public static partial class EnvironmentDetector
             >= 500 => "Medium",
             _ => "High",
         };
-        var est = new Estimate(value, "Low", [$"mscorlib type count = {count}"]);
-        sink.Info(DiagnosticCategory.Fingerprint, DiagnosticCodes.StrippingEstimate, $"Managed stripping estimate: {est.Value} (mscorlib has {count} types; heuristic).");
+        var est = new Estimate(value, "Low", [$"{corlibLabel} type count = {count}"]);
+        sink.Info(DiagnosticCategory.Fingerprint, DiagnosticCodes.StrippingEstimate, $"Managed stripping estimate: {est.Value} ({corlibLabel} has {count} types; heuristic).");
         return est;
     }
 }

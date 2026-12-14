@@ -1036,7 +1036,7 @@ public sealed class DecompilerService : IDisposable
     private IReadOnlySet<string> ReadCoreReferenceTypeNames()
     {
         var names = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var assembly in new[] { "mscorlib", "System", "System.Core" })
+        foreach (var assembly in _bcl.IsCoreClr ? new[] { "System.Private.CoreLib", "System.Runtime" } : new[] { "mscorlib", "System", "System.Core" })
         {
             if (LoadBcl(assembly) is not { Metadata: var metadata }) continue;
             foreach (var handle in metadata.TypeDefinitions)

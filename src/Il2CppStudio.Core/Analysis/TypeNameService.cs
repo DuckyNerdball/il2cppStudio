@@ -136,7 +136,9 @@ public sealed class TypeNameService(GlobalMetadata md, MetadataModel model, Il2C
         };
         var map = new Dictionary<Il2CppTypeEnum, int>();
         foreach (var t in model.Types)
-            if (t.Namespace == "System" && t.DeclaringType is null && t.ImageName.Equals("mscorlib.dll", StringComparison.OrdinalIgnoreCase)
+            if (t.Namespace == "System" && t.DeclaringType is null
+                && (t.ImageName.Equals("mscorlib.dll", StringComparison.OrdinalIgnoreCase)
+                    || t.ImageName.Equals("System.Private.CoreLib.dll", StringComparison.OrdinalIgnoreCase))
                 && names.TryGetValue(t.Name, out var e))
                 map.TryAdd(e, t.Index);
         return map;

@@ -60,6 +60,8 @@ public sealed class StubAssemblyBuilder
     private readonly TypeNameService _names;
     private readonly IDiagnosticSink _sink;
 
+    private readonly string _corlibName;
+    private readonly Il2CppAssemblyDefinition _corlibAsm;
     private readonly int[] _imageOfType;
     private readonly TypeDefinition?[] _typeDefs;
     private readonly MethodDefinition?[] _methodDefs;
@@ -73,6 +75,7 @@ public sealed class StubAssemblyBuilder
     public StubAssemblyBuilder(GlobalMetadata md, MetadataModel model, Il2CppRegistration? reg, TypeNameService names, IDiagnosticSink sink)
     {
         _md = md; _model = model; _reg = reg; _names = names; _sink = sink;
+        (_corlibAsm, _corlibName) = ResolveCorlib(md);
         _imageOfType = new int[md.TypeDefinitions.Length];
         Array.Fill(_imageOfType, -1);
         for (var i = 0; i < md.Images.Length; i++)
@@ -91,7 +94,24 @@ public sealed class StubAssemblyBuilder
     private RuntimeContext? _runtimeContext;
 
     private RuntimeContext GetOrCreateRuntimeContext(AssemblyReference corlib) =>
-        _runtimeContext ??= new RuntimeContext(DotNetRuntimeInfo.NetFramework(4, 0), new StubAssemblyResolver(this), corlib, null);
+        _runtimeContext ??= new RuntimeContext(
+            _corlibName == "System.Private.CoreLib"
+                ? DotNetRuntimeInfo.NetCoreApp(Math.Max(1, _corlibAsm.Major), Math.Max(0, _corlibAsm.Minor))
+                : DotNetRuntimeInfo.NetFramework(4, 0),
+            new StubAssemblyResolver(this), corlib, null);
+
+    private static (Il2CppAssemblyDefinition Asm, string Name) ResolveCorlib(GlobalMetadata md)
+    {
+        foreach (var a in md.Assemblies)
+            if (md.GetString(a.NameIndex) == "mscorlib"
+                && (uint)a.ImageIndex < (uint)md.Images.Length
+                && md.Images[a.ImageIndex].TypeCount > 0)
+                return (a, "mscorlib");
+        foreach (var a in md.Assemblies)
+            if (md.GetString(a.NameIndex) == "System.Private.CoreLib")
+                return (a, "System.Private.CoreLib");
+        return (md.Assemblies.FirstOrDefault(a => md.GetString(a.NameIndex) == "mscorlib"), "mscorlib");
+    }
 
     private sealed class StubAssemblyResolver(StubAssemblyBuilder owner) : IAssemblyResolver
     {
@@ -218,7 +238,7 @@ public sealed class StubAssemblyBuilder
         var img = _md.Images[imageIndex];
         var asmDef = _md.Assemblies.FirstOrDefault(a => a.ImageIndex == imageIndex);
         var asmName = _md.GetString(asmDef.NameIndex);
-        var corlib = MakeAssemblyRef(_md.Assemblies.FirstOrDefault(a => _md.GetString(a.NameIndex) == "mscorlib"), "mscorlib");
+        var corlib = MakeAssemblyRef(_corlibAsm, _corlibName);
         var module = new ModuleDefinition(ImageName(imageIndex), corlib);
         var assembly = new AssemblyDefinition(asmName, new Version(Math.Max(0, asmDef.Major), Math.Max(0, asmDef.Minor), Math.Max(0, asmDef.Build), Math.Max(0, asmDef.Revision)));
         // Unity's own assemblies carry this assembly-level attribute (byte-identical blob).
@@ -1447,7 +1467,7 @@ public sealed class StubAssemblyBuilder
         if (asm is null) return null;
         var name = _md.GetString(asm.Value.NameIndex);
         if (name.Length == 0) return null;
-        r = name == "mscorlib" && ctx.CorLibTypeFactory.CorLibScope is AssemblyReference corlib
+        r = name == _corlibName && ctx.CorLibTypeFactory.CorLibScope is AssemblyReference corlib
             ? corlib
             : ctx.AssemblyReferences.FirstOrDefault(a => a.Name == name) ?? MakeAssemblyRef(asm.Value, name);
         if (!ctx.AssemblyReferences.Contains(r)) ctx.AssemblyReferences.Add(r);

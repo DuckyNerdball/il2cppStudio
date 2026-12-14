@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
+using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Disassembly;
 
@@ -76,8 +77,7 @@ public sealed class RuntimeHelperMap
                 map.Add(va, a.Kind, $"thunk chain reaches {a.Api} (impl 0x{impl - reader.ImageBase:X})", s.Sites);
             else if (abi == NativeAbi.Win64 && IsWin64InternalCallResolver(reader.SliceMemory(impl, 0x7B).Span))
                 map.Add(va, RuntimeHelperKind.ResolveInternalCall, "matches the exported internal-call resolver body", s.Sites);
-            else if (abi == NativeAbi.Win64 && IsWin64MemZeroThunk(reader.SliceMemory(va, 10).Span,
-                reader.SliceMemory(impl, 0x27).Span, va, impl))
+            else if (abi == NativeAbi.Win64 && IsWin64MemZeroThunk(reader, va, impl))
                 map.Add(va, RuntimeHelperKind.MemZeroThunk, "moves byte count to r8, zeros edx and tail-calls memset", s.Sites);
             else if (abi == NativeAbi.Win64 && vtableOff == 0x138 && s.Sites >= 2
                      && IsInterfaceMethodInfoLookup(reader.SliceMemory(impl, 0xA4).Span))
@@ -211,15 +211,38 @@ public sealed class RuntimeHelperMap
             && code[0x69..pattern.Length].SequenceEqual(pattern[0x69..]);
     }
 
-    internal static bool IsWin64MemZeroThunk(ReadOnlySpan<byte> thunk, ReadOnlySpan<byte> target, ulong thunkVa, ulong targetVa)
+    internal static bool IsWin64MemZeroThunk(VirtualReader reader, ulong thunkVa, ulong implVa)
+    {
+        if (!TryGetWin64MemZeroDirectTarget(reader.SliceMemory(thunkVa, 10).Span, thunkVa, out var directTarget))
+            return false;
+        if (directTarget != implVa && RuntimeHelperAnchors.ResolveImplementation(reader, directTarget) != implVa)
+            return false;
+        return IsWin64MemZeroTarget(reader.SliceMemory(implVa, 0x27).Span);
+    }
+
+    internal static bool IsWin64MemZeroThunk(ReadOnlySpan<byte> thunk, ReadOnlySpan<byte> target, ulong thunkVa, ulong targetVa) =>
+        TryGetWin64MemZeroDirectTarget(thunk, thunkVa, out var directTarget)
+        && directTarget == targetVa
+        && IsWin64MemZeroTarget(target);
+
+    private static bool TryGetWin64MemZeroDirectTarget(ReadOnlySpan<byte> thunk, ulong thunkVa, out ulong directTarget)
     {
         ReadOnlySpan<byte> wrapper = [0x4C, 0x8B, 0xC2, 0x33, 0xD2, 0xE9];
+        if (thunk.Length >= 10 && thunk.StartsWith(wrapper))
+        {
+            directTarget = unchecked((ulong)((long)thunkVa + 10 + BinaryPrimitives.ReadInt32LittleEndian(thunk[6..])));
+            return true;
+        }
+        directTarget = 0;
+        return false;
+    }
+
+    private static bool IsWin64MemZeroTarget(ReadOnlySpan<byte> target)
+    {
         ReadOnlySpan<byte> destination = [0x48, 0x8B, 0xC1, 0x4C, 0x8B, 0xC9, 0x4C, 0x8D, 0x15];
         ReadOnlySpan<byte> broadcast = [0x0F, 0xB6, 0xD2, 0x49, 0xBB, 1, 1, 1, 1, 1, 1, 1, 1,
             0x4C, 0x0F, 0xAF, 0xDA, 0x66, 0x49, 0x0F, 0x6E, 0xC3, 0x49, 0x83, 0xF8, 0x0F];
-        return thunk.Length >= 10 && thunk.StartsWith(wrapper)
-            && unchecked((ulong)((long)thunkVa + 10 + BinaryPrimitives.ReadInt32LittleEndian(thunk[6..]))) == targetVa
-            && target.StartsWith(destination) && target.Length >= 13 && target[13..].StartsWith(broadcast);
+        return target.StartsWith(destination) && target.Length >= 13 && target[13..].StartsWith(broadcast);
     }
 
     // The allocation paths use the class's instance size, initialize its object header,

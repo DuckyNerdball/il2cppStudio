@@ -4,6 +4,7 @@ using System.Text;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using Il2CppStudio.Core.Binary;
+using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
@@ -568,5 +569,210 @@ public sealed class PackageAndParityTests
         Assert.Contains("var __ref1 = position5 - position6;", output);
         Assert.Contains("var __ref2 = Quaternion.Internal_LookRotation(ref __ref1, ref current);", output);
         Assert.Contains("rot = Quaternion.Internal_Lerp(ref rotation, ref __ref2, dt);", output);
+    }
+
+    [Fact]
+    public void UnityInlineRecognizer_CollapsesStructuredInlineTieBankersRound()
+    {
+        var methodBody = new BlockStatement
+        {
+            new VariableDeclarationStatement(
+                new PrimitiveType("float"),
+                "num",
+                new InvocationExpression(
+                    new MemberReferenceExpression(new MemberReferenceExpression(new IdentifierExpression("UnityEngine"), "Random"), "Range"),
+                    new PrimitiveExpression(0f),
+                    new PrimitiveExpression(28f))),
+            new VariableDeclarationStatement(
+                new PrimitiveType("double"),
+                "num2",
+                new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Math"), "Truncate"), new IdentifierExpression("num"))),
+            new VariableDeclarationStatement(
+                new PrimitiveType("double"),
+                "num3",
+                new BinaryOperatorExpression(
+                    new CastExpression(new PrimitiveType("double"), new IdentifierExpression("num")),
+                    BinaryOperatorType.Subtract,
+                    new IdentifierExpression("num2"))),
+            new IfElseStatement(
+                new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.LessThan, new PrimitiveExpression(0f)),
+                new BlockStatement
+                {
+                    new IfElseStatement(
+                        new BinaryOperatorExpression(new IdentifierExpression("num3"), BinaryOperatorType.Equality, new PrimitiveExpression(-0.5)),
+                        new BlockStatement
+                        {
+                            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num3"), new IdentifierExpression("num2"))),
+                            new IfElseStatement(
+                                new BinaryOperatorExpression(
+                                    new BinaryOperatorExpression(
+                                        new CastExpression(new PrimitiveType("int"), new CastExpression(new PrimitiveType("long"), new IdentifierExpression("num2"))),
+                                        BinaryOperatorType.BitwiseAnd,
+                                        new PrimitiveExpression(1)),
+                                    BinaryOperatorType.InEquality,
+                                    new PrimitiveExpression(0)),
+                                new BlockStatement
+                                {
+                                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num3"), AssignmentOperatorType.Add, new PrimitiveExpression(-1.0))),
+                                }),
+                        },
+                        new BlockStatement
+                        {
+                            new ExpressionStatement(new AssignmentExpression(
+                                new IdentifierExpression("num3"),
+                                new InvocationExpression(
+                                    new MemberReferenceExpression(new IdentifierExpression("Math"), "Ceiling"),
+                                    new BinaryOperatorExpression(new CastExpression(new PrimitiveType("double"), new IdentifierExpression("num")), BinaryOperatorType.Add, new PrimitiveExpression(-0.5))))),
+                        }),
+                },
+                new BlockStatement
+                {
+                    new IfElseStatement(
+                        new BinaryOperatorExpression(new IdentifierExpression("num3"), BinaryOperatorType.Equality, new PrimitiveExpression(0.5)),
+                        new BlockStatement
+                        {
+                            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num3"), new IdentifierExpression("num2"))),
+                            new IfElseStatement(
+                                new BinaryOperatorExpression(
+                                    new BinaryOperatorExpression(
+                                        new CastExpression(new PrimitiveType("int"), new CastExpression(new PrimitiveType("long"), new IdentifierExpression("num2"))),
+                                        BinaryOperatorType.BitwiseAnd,
+                                        new PrimitiveExpression(1)),
+                                    BinaryOperatorType.InEquality,
+                                    new PrimitiveExpression(0)),
+                                new BlockStatement
+                                {
+                                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num3"), AssignmentOperatorType.Add, new PrimitiveExpression(1.0))),
+                                }),
+                        },
+                        new BlockStatement
+                        {
+                            new ExpressionStatement(new AssignmentExpression(
+                                new IdentifierExpression("num3"),
+                                new InvocationExpression(
+                                    new MemberReferenceExpression(new IdentifierExpression("Math"), "Floor"),
+                                    new BinaryOperatorExpression(new CastExpression(new PrimitiveType("double"), new IdentifierExpression("num")), BinaryOperatorType.Add, new PrimitiveExpression(0.5))))),
+                        }),
+                }),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("id"),
+                new CastExpression(new PrimitiveType("int"), new IdentifierExpression("num3")))),
+        };
+
+        var tree = new SyntaxTree();
+        tree.AddChild(new UsingDeclaration("UnityEngine"), SyntaxTree.MemberRole);
+        tree.Members.Add(new TypeDeclaration
+        {
+            Name = "AILocationSelectorScript",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration { ReturnType = new PrimitiveType("int"), Variables = { new VariableInitializer("id") } },
+                new MethodDeclaration { Name = "GetNewTarget", Modifiers = Modifiers.Public, ReturnType = new PrimitiveType("void"), Body = methodBody },
+            },
+        });
+
+        UnityInlineRecognizer.Apply(tree);
+
+        using var sw = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        var output = sw.ToString();
+
+        Assert.Contains("id = Mathf.RoundToInt(UnityEngine.Random.Range(0f, 28f));", output);
+        Assert.DoesNotContain("Math.Truncate", output);
+        Assert.DoesNotContain("Math.Ceiling", output);
+    }
+
+    [Fact]
+    public void LinuxX64_AiLocationSelectorScript_CollapsesToMathfRoundToInt()
+    {
+        var root = TemplateBuildFixture.RepositoryRoot;
+        if (root is null) Assert.Skip("Repository root not found.");
+        var linuxDir = Path.Combine(root!, "testdata", "template", "2022362f3", "linux", "64");
+        if (!Directory.Exists(linuxDir)) Assert.Skip($"Linux x64 fixture not found at '{linuxDir}'.");
+
+        using var ws = Il2CppWorkspace.Load(linuxDir, Sink(), new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = true });
+        WorkspaceSetup.Attach(ws);
+        var cs = ws.Render(ws.FindTypes("AILocationSelectorScript").Single(), null, CodeView.CSharp);
+
+        Assert.Contains("Mathf.RoundToInt(UnityEngine.Random.Range(0f, 28f))", cs);
+        Assert.Contains("Mathf.RoundToInt(UnityEngine.Random.Range(0f, 15f))", cs);
+        Assert.Contains("Mathf.RoundToInt(UnityEngine.Random.Range(1f, 15f))", cs);
+        Assert.DoesNotContain("Math.Truncate", cs);
+    }
+
+    [Fact]
+    public void BclReferenceProvider_DistinguishesCoreClrFromMonoModelsAndSearchDirs()
+    {
+        var emptyStats = new MetadataStatistics("112", "7000.0", 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        var coreClrModel = new MetadataModel(
+            [
+                new AssemblyModel(0, "System.Private.CoreLib", "10.0.0.0", "", "7cec85d7bea7798e", "System.Private.CoreLib.dll", [], [], 1651),
+                new AssemblyModel(1, "mscorlib", "4.0.0.0", "", "b77a5c561934e089", "mscorlib.dll", [], [], 0),
+            ],
+            [], emptyStats);
+        var monoModel = new MetadataModel(
+            [
+                new AssemblyModel(0, "mscorlib", "4.0.0.0", "", "b77a5c561934e089", "mscorlib.dll", [], [], 1661),
+            ],
+            [], emptyStats);
+
+        Assert.True(BclReferenceProvider.IsCoreClrModel(coreClrModel));
+        Assert.False(BclReferenceProvider.IsCoreClrModel(monoModel));
+
+        var tmp = Path.Combine(Path.GetTempPath(), $"il2cppstudio-coreclr-dir-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var fakeCoreLib = Path.Combine(tmp, "System.Private.CoreLib.dll");
+            File.WriteAllBytes(fakeCoreLib, []);
+            var nonExistentHub = Path.Combine(tmp, "empty-explicit");
+
+            // With an explicit CoreCLR dir containing only System.Private.CoreLib.dll, CoreCLR mode finds it.
+            var coreProvider = new BclReferenceProvider(tmp, null, null, NullDiagnosticSink.Instance, isCoreClr: true);
+            Assert.True(coreProvider.IsCoreClr);
+            Assert.Equal(fakeCoreLib, coreProvider.Find("System.Private.CoreLib"));
+            Assert.False(ProjectReferences.SkipDuplicateUnsafe("System.Private.CoreLib", coreProvider));
+
+            // In Mono mode, the synthetic directory (lacking mscorlib.dll) is rejected.
+            var monoProvider = new BclReferenceProvider(nonExistentHub, null, null, NullDiagnosticSink.Instance, isCoreClr: false);
+            Assert.False(monoProvider.IsCoreClr);
+            if (monoProvider.Find("mscorlib") is not null)
+                Assert.True(ProjectReferences.SkipDuplicateUnsafe("System.Private.CoreLib", monoProvider));
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Unity7CoreClr_SetsCoreLibScopeAndMaterializesSystemPrivateCoreLib()
+    {
+        var root = TemplateBuildFixture.RepositoryRoot;
+        if (root is null) Assert.Skip("Repository root not found.");
+        var winDir = Path.Combine(root!, "testdata", "template", "700000a23", "windows", "64");
+        if (!Directory.Exists(winDir)) Assert.Skip($"Unity 7 Win64 fixture not found at '{winDir}'.");
+
+        using var ws = Il2CppWorkspace.Load(winDir, Sink(), new WorkspaceOptions { UseBuildBackup = false, SubstituteBcl = false });
+        WorkspaceSetup.Attach(ws);
+
+        Assert.True(BclReferenceProvider.IsCoreClrModel(ws.Model));
+        Assert.True(ws.Bcl.IsCoreClr);
+        var asmCSharp = ws.Model.Assemblies.First(a => a.Name == "Assembly-CSharp");
+        var mod = ws.Stubs.GetModule(ws.Stubs.FindImage(asmCSharp.ImageName)).Module;
+        Assert.Equal("System.Private.CoreLib", mod.CorLibTypeFactory.CorLibScope?.Name);
+
+        var tmpRefs = Path.Combine(Path.GetTempPath(), $"il2cppstudio-u7refs-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpRefs);
+        try
+        {
+            var refs = ProjectReferences.Materialize(ws, asmCSharp, tmpRefs, ws.Bcl);
+            Assert.Contains(refs, r => Path.GetFileName(r).Equals("System.Private.CoreLib.dll", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            try { Directory.Delete(tmpRefs, recursive: true); } catch { }
+        }
     }
 }

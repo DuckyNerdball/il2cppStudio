@@ -3,9 +3,11 @@ using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
+using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Lifting.Runtime;
+using Il2CppStudio.Core.Registration;
 using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Tests;
@@ -280,6 +282,108 @@ public sealed class SharedIrPassesTests
         Assert.False(RuntimeHelperMap.IsWin64MemZeroThunk(thunk, target, 0x1000, 0x1101));
         thunk[4] = 0xC9;
         Assert.False(RuntimeHelperMap.IsWin64MemZeroThunk(thunk, target, 0x1000, 0x1100));
+    }
+
+    [Fact]
+    public void Win64MemZeroThunk_FollowsDirectAndTwoHopTargetsViaResolveImplementation()
+    {
+        const ulong imageBase = 0x180000000UL;
+        var bytes = new byte[0x400];
+        // Thunk at +0x100 -> direct jump to +0x180 (intermediate jmp stub) -> memset body at +0x200
+        Convert.FromHexString("4C8BC233D2E976000000").CopyTo(bytes, 0x100);
+        // Intermediate ILT jmp stub at +0x180 -> +0x200 (0x200 - (0x180 + 5) = 0x7B)
+        Convert.FromHexString("E97B000000").CopyTo(bytes, 0x180);
+        // Memset implementation at +0x200
+        Convert.FromHexString("488BC14C8BC94C8D15010203040FB6D249BB01010101010101014C0FAFDA66490F6EC34983F80F")
+            .CopyTo(bytes, 0x200);
+
+        using var img = new TestCodeBinaryImage(imageBase, bytes);
+        var reader = new VirtualReader(img);
+        var impl = RuntimeHelperAnchors.ResolveImplementation(reader, imageBase + 0x100);
+        Assert.Equal(imageBase + 0x200, impl);
+        Assert.True(RuntimeHelperMap.IsWin64MemZeroThunk(reader, imageBase + 0x100, impl));
+        Assert.False(RuntimeHelperMap.IsWin64MemZeroThunk(reader, imageBase + 0x100, imageBase + 0x180));
+    }
+
+    private sealed class TestCodeBinaryImage(ulong imageBase, byte[] data) : IBinaryImage
+    {
+        private readonly List<BinarySection> _sections = [new(".text", 0, (ulong)data.Length, 0, (uint)data.Length, IsExecutable: true, IsWritable: false, IsReadable: true)];
+        public string Path => "memzero.dll";
+        public BinaryFormat Format => BinaryFormat.PE;
+        public CpuArchitecture Architecture => CpuArchitecture.X64;
+        public bool Is64Bit => true;
+        public ulong ImageBase => imageBase;
+        public IReadOnlyList<BinarySection> Sections => _sections;
+        public ReadOnlyMemory<byte> Data => data;
+        public bool TryRvaToFileOffset(ulong rva, out long fileOffset) => SectionMath.TryRvaToOffset(_sections, rva, out fileOffset);
+        public bool TryFileOffsetToRva(long fileOffset, out ulong rva) => SectionMath.TryOffsetToRva(_sections, fileOffset, out rva);
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public void BlockGraph_OutOfLineJeMetadataAndClassInitGuards_KeepHotBodyAndPruneColdStub()
+    {
+        // SysV x64 layout mirroring GCC/Clang out-of-line cold guards:
+        var code = new List<byte>();
+        const ulong baseVa = 0x1000UL;
+        // 0: cmp byte [0x1100], 0 (7 bytes at 0x1000..0x1007 -> rip_next=0x1007, disp=0xF9)
+        code.AddRange([0x80, 0x3D, 0xF9, 0x00, 0x00, 0x00, 0x00]);
+        // 1: je 0x1019 (+0x10 bytes from 0x1009 -> 0x1019)
+        code.AddRange([0x74, 0x10]);
+        // 2: cmp dword [rdi+0E0h], 0 (7 bytes at 0x1009..0x1010)
+        code.AddRange([0x83, 0xBF, 0xE0, 0x00, 0x00, 0x00, 0x00]);
+        // 3: je 0x1027 (+0x15 bytes from 0x1012 -> 0x1027)
+        code.AddRange([0x74, 0x15]);
+        // 4: call 0x1080 (+0x69 bytes from 0x1017 -> 0x1080) — HOT BODY
+        code.AddRange([0xE8, 0x69, 0x00, 0x00, 0x00]);
+        // 5: jmp 0x102E (+0x15 from 0x1019 -> 0x102E)
+        code.AddRange([0xEB, 0x15]);
+        // 0x1019: cold metadata init -> call 0x1090 (+0x72 from 0x101E), mov byte [0x1100], 1 (rip_next=0x1025, disp=0xDB), jmp 0x1009 (-0x1E = E2)
+        code.AddRange([0xE8, 0x72, 0x00, 0x00, 0x00]);
+        code.AddRange([0xC6, 0x05, 0xDB, 0x00, 0x00, 0x00, 0x01]);
+        code.AddRange([0xEB, 0xE2]);
+        // 0x1027: cold class init -> call 0x1098 (+0x6C from 0x102C), jmp 0x1012 (-0x1C = E4)
+        code.AddRange([0xE8, 0x6C, 0x00, 0x00, 0x00]);
+        code.AddRange([0xEB, 0xE4]);
+        // 0x102E: ret
+        code.Add(0xC3);
+
+        var buf = new byte[0x200];
+        code.CopyTo(buf, 0);
+        using var img = new TestCodeBinaryImage(baseVa, buf);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code.ToArray()), baseVa);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < baseVa + (ulong)code.Count)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.SysV;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, va => va is 0x1090UL or 0x1098UL ? RuntimeHelperKind.ClassInit : RuntimeHelperKind.Unknown);
+
+            Assert.Equal(2, graph.ElidedGuards);
+            // Hot call at 0x1012 MUST NOT be elided
+            var hotCallIdx = instructions.FindIndex(ins => ins.IP == 0x1012UL);
+            Assert.DoesNotContain(hotCallIdx, graph.Elided);
+            // Unreachable cold stub block at 0x1019 must be marked padding with no successors
+            var coldBlock = graph.BlockAt(0x1019UL);
+            Assert.NotNull(coldBlock);
+            Assert.True(coldBlock!.IsPadding);
+            Assert.Empty(coldBlock.Successors);
+            var retBlock = graph.BlockAt(0x102EUL);
+            Assert.NotNull(retBlock);
+            Assert.DoesNotContain(coldBlock, retBlock!.Predecessors);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
     }
 
     [Fact]

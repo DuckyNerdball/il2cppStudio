@@ -32,7 +32,7 @@ public static class ProjectReferences
         }
 
         var tasks = new List<Lazy<string?>>();
-        foreach (var name in new[] { "mscorlib", "System", "System.Core" })
+        foreach (var name in sharedBcl.IsCoreClr ? new[] { "System.Private.CoreLib", "System.Runtime", "mscorlib" } : new[] { "mscorlib", "System", "System.Core" })
         {
             if (sharedBcl.Find(name) is { } p)
                 tasks.Add(GetOrCreateBclLazy(p, fullRefDir, materialized, ws.Model));
@@ -66,11 +66,12 @@ public static class ProjectReferences
         ConcurrentDictionary<string, Lazy<string?>>? materialized = null)
     {
         var bcl = sharedBcl ?? new BclReferenceProvider(
-            ws.Options.BclReferenceDirectory, ws.Environment.UnityVersion, null, Diagnostics.NullDiagnosticSink.Instance);
+            ws.Options.BclReferenceDirectory, ws.Environment.UnityVersion, null, Diagnostics.NullDiagnosticSink.Instance,
+            isCoreClr: BclReferenceProvider.IsCoreClrModel(ws.Model));
         var fullRefDir = Path.GetFullPath(referencesDir);
         var paths = new List<string>();
         var coreBcl = new List<(string Pristine, Lazy<string?>? Lazy)>();
-        foreach (var name in new[] { "mscorlib", "System", "System.Core" })
+        foreach (var name in bcl.IsCoreClr ? new[] { "System.Private.CoreLib", "System.Runtime", "mscorlib" } : new[] { "mscorlib", "System", "System.Core" })
         {
             if (bcl.Find(name) is not { } p) continue;
             if (materialized is not null)
@@ -363,13 +364,14 @@ public static class ProjectReferences
     /// Unity's mscorlib already declares <c>System.Runtime.CompilerServices.Unsafe</c>; referencing the standalone
     /// assembly as well makes every use ambiguous (CS0433), so only add it when the BCL really lacks the type.
     /// </summary>
-    private static bool SkipDuplicateUnsafe(string name, BclReferenceProvider bcl)
+    internal static bool SkipDuplicateUnsafe(string name, BclReferenceProvider bcl)
     {
         if (name.Equals("System.Private.CoreLib", StringComparison.OrdinalIgnoreCase))
-            return bcl.Find("mscorlib") is not null;
+            return !bcl.IsCoreClr && bcl.Find("mscorlib") is not null;
         if (!name.Equals("System.Runtime.CompilerServices.Unsafe", StringComparison.OrdinalIgnoreCase)) return false;
-        if (bcl.Find("mscorlib") is not { } mscorlib) return false;
-        return MscorlibHasUnsafe.GetOrAdd(Path.GetFullPath(mscorlib), static path =>
+        var corlibPath = bcl.IsCoreClr ? bcl.Find("System.Private.CoreLib") : bcl.Find("mscorlib");
+        if (corlibPath is null) return false;
+        return MscorlibHasUnsafe.GetOrAdd(Path.GetFullPath(corlibPath), static path =>
         {
             try
             {
@@ -452,7 +454,8 @@ public static class ProjectReferences
             {
                 if (assemblies.Count < 2) continue;
                 result[fullName] = assemblies
-                    .OrderBy(a => a.Name.Equals("mscorlib", StringComparison.OrdinalIgnoreCase) ? 0
+                    .OrderBy(a => a.Name.Equals("mscorlib", StringComparison.OrdinalIgnoreCase)
+                        || a.Name.Equals("System.Private.CoreLib", StringComparison.OrdinalIgnoreCase) ? 0
                         : BclReferenceProvider.IsBclAssembly(a.Name) ? 1 : 2)
                     .ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
                     .First().Name;

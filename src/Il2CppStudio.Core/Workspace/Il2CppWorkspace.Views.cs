@@ -19,7 +19,8 @@ public sealed partial class Il2CppWorkspace
     public StubAssemblyBuilder Stubs => _stubs ??= new StubAssemblyBuilder(Metadata, Model, Registration, Names, Sink);
 
     public BclReferenceProvider Bcl => _bcl ??= new BclReferenceProvider(
-        Options.BclReferenceDirectory, Environment.UnityVersion, IsEnhanced ? Backup?.ManagedFolder : null, Sink);
+        Options.BclReferenceDirectory, Environment.UnityVersion, IsEnhanced ? Backup?.ManagedFolder : null, Sink,
+        isCoreClr: BclReferenceProvider.IsCoreClrModel(Model));
 
     public DecompilerService Decompiler => _decompiler ??= CreateDecompiler();
 
