@@ -224,6 +224,7 @@ public static class CompileFixups
         ReinterpretFixups.FoldZeroes(tree);
         StripRedundantZeroFieldStores(tree);
         HoistRefAssignTargetLocals(tree);
+        DeclareUndeclaredAssignedLocals(tree);
         SinkRefAssignTargetLocals(tree);
         StripImmutableKeyValuePairFieldStores(tree);
         FoldReinterpretFloatLocals(tree);
@@ -545,6 +546,7 @@ public static class CompileFixups
         SanitizeInaccessiblePointerAndByRefNodes(tree);
         StripRedundantZeroFieldStores(tree);
         CastFixups.RetargetInvalidValueCasts(tree, compilation);
+        DeclareUndeclaredAssignedLocals(tree);
     }
 
     private static void SanitizeInaccessiblePointerAndByRefNodes(SyntaxTree tree)
@@ -4433,6 +4435,72 @@ public static class CompileFixups
                 }
             }
             return null;
+        }
+    }
+
+    /// <summary>An assignment to a local whose only declaration sits inside a sibling loop scope
+    /// (folded into a <c>for</c> initializer) names no visible variable; redeclare it at the
+    /// assignment with the type of the existing declaration.</summary>
+    private static void DeclareUndeclaredAssignedLocals(SyntaxTree tree)
+    {
+        var roots = new List<AstNode>();
+        roots.AddRange(AstWalk.Collect<MethodDeclaration>(tree));
+        roots.AddRange(AstWalk.Collect<ConstructorDeclaration>(tree));
+        roots.AddRange(AstWalk.Collect<Accessor>(tree));
+
+        foreach (var root in roots)
+        {
+            var candidates = new Dictionary<string, VariableDeclarationStatement>(StringComparer.Ordinal);
+            foreach (var init in root.Descendants.OfType<VariableInitializer>())
+            {
+                if (init.Name is not { } n || n == "_") continue;
+                if (init.GetParent<VariableDeclarationStatement>() is { } decl && !candidates.ContainsKey(n))
+                    candidates[n] = decl;
+            }
+            if (candidates.Count == 0) continue;
+
+            foreach (var assign in root.Descendants.OfType<AssignmentExpression>().ToList())
+            {
+                if (assign.Operator != AssignmentOperatorType.Assign
+                    || assign.Left is not IdentifierExpression id
+                    || assign.Parent is not ExpressionStatement stmt
+                    || id.Identifier == "_"
+                    || id.Annotation<MemberResolveResult>() is not null
+                    || !candidates.TryGetValue(id.Identifier, out var decl)
+                    || IsDeclaredAt(assign, id.Identifier, root))
+                    continue;
+                // A declaration inside a lambda body does not declare the name outside it.
+                if (decl.Ancestors.OfType<LambdaExpression>().Any(l => !assign.Ancestors.Contains(l))
+                    || decl.Ancestors.OfType<AnonymousMethodExpression>().Any(l => !assign.Ancestors.Contains(l)))
+                    continue;
+                stmt.ReplaceWith(new VariableDeclarationStatement(decl.Type.Clone(), id.Identifier, assign.Right.Detach()));
+            }
+        }
+
+        static bool IsDeclaredAt(AstNode origin, string name, AstNode root)
+        {
+            if (root is MethodDeclaration md && md.Parameters.Any(p => p.Name == name)) return true;
+            if (root is ConstructorDeclaration cd && cd.Parameters.Any(p => p.Name == name)) return true;
+            for (AstNode? n = origin; n is not null; n = n.Parent)
+            {
+                switch (n)
+                {
+                    case BlockStatement b when b.Statements.OfType<VariableDeclarationStatement>()
+                        .Any(v => v.Variables.Any(vi => vi.Name == name)):
+                        return true;
+                    case ForStatement f when f.Initializers.OfType<VariableDeclarationStatement>()
+                        .Any(v => v.Variables.Any(vi => vi.Name == name)):
+                        return true;
+                    case ForeachStatement f when f.VariableDesignation is SingleVariableDesignation svd && svd.Identifier == name:
+                        return true;
+                    case LambdaExpression l when l.Parameters.Any(p => p.Name == name):
+                        return true;
+                    case AnonymousMethodExpression a when a.Parameters.Any(p => p.Name == name):
+                        return true;
+                }
+                if (n == root) break;
+            }
+            return false;
         }
     }
 
