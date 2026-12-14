@@ -50,8 +50,12 @@ internal static class DuplicateSignatureRemoval
                 return true;
             case MethodDeclaration method:
                 // A differing return type is not a duplicate C# member: overload-by-return-type pairs are the raw shape
-                // of an explicit interface implementation, which ExplicitImplementationFixer restores.
-                signature = method.ReturnType + " " + method.Name + "`" + method.TypeParameters.Count
+                // of an explicit interface implementation, which ExplicitImplementationFixer restores. The same
+                // holds for explicit implementations of one member through two interfaces (e.g. IDictionary and
+                // IOrderedDictionary both declaring GetEnumerator returning IDictionaryEnumerator): the
+                // private implementation type is part of the member's identity, so it keys the signature.
+                var iface = method.PrivateImplementationType.IsNull ? "" : method.PrivateImplementationType + ".";
+                signature = iface + method.ReturnType + " " + method.Name + "`" + method.TypeParameters.Count
                     + "(" + HygieneNodes.JoinTypes(method.Parameters) + ")";
                 return true;
             default:
