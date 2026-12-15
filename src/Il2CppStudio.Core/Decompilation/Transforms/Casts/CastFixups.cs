@@ -248,6 +248,41 @@ internal static class CastFixups
             var targetIsScalarOrValue = target is { Kind: TypeKind.Struct or TypeKind.Enum }
                 && !(target.Namespace == "System" && target.Name == "Nullable`1")
                 || cast.Type is PrimitiveType { Keyword: not ("object" or "string" or "dynamic" or "void") };
+
+            // Casting a ValueTuple<T1, ...> to a scalar/enum/primitive (e.g. `(int)(userRank)` on `(int, int)`)
+            // comes from reading the low register of a register-returned tuple: recover `operand.Item1`.
+            if (targetIsScalarOrValue
+                && TryGetTupleFirstElement(source, out var firstTupleElem)
+                && IsScalarOrEnum(firstTupleElem))
+            {
+                var receiver = operand is IdentifierExpression or MemberReferenceExpression or InvocationExpression
+                    or IndexerExpression or ThisReferenceExpression
+                    ? operand.Detach()
+                    : new ParenthesizedExpression(operand.Detach());
+                var item1 = new MemberReferenceExpression(receiver, "Item1");
+                var samePrimitive = cast.Type is PrimitiveType pt && firstTupleElem.GetDefinition()?.KnownTypeCode == pt.Keyword switch
+                {
+                    "bool" => KnownTypeCode.Boolean,
+                    "sbyte" => KnownTypeCode.SByte,
+                    "byte" => KnownTypeCode.Byte,
+                    "short" => KnownTypeCode.Int16,
+                    "ushort" => KnownTypeCode.UInt16,
+                    "int" => KnownTypeCode.Int32,
+                    "uint" => KnownTypeCode.UInt32,
+                    "long" => KnownTypeCode.Int64,
+                    "ulong" => KnownTypeCode.UInt64,
+                    "float" => KnownTypeCode.Single,
+                    "double" => KnownTypeCode.Double,
+                    "char" => KnownTypeCode.Char,
+                    _ => KnownTypeCode.None,
+                };
+                if ((target is not null && firstTupleElem.Equals(target)) || samePrimitive)
+                    cast.ReplaceWith(item1);
+                else
+                    cast.ReplaceWith(new CastExpression(cast.Type.Clone(), item1));
+                continue;
+            }
+
             if (targetIsScalarOrValue
                 && source is { IsReferenceType: true, Kind: TypeKind.Class or TypeKind.Array or TypeKind.Delegate }
                 && !source.IsKnownType(KnownTypeCode.Object)
@@ -438,6 +473,27 @@ internal static class CastFixups
                 : astType.Annotation<TypeResolveResult>()?.Type
                   ?? CompileFixups.TypeFromPrinted(astType, comp, ns);
         }
+
+        static bool TryGetTupleFirstElement(IType? type, out IType first)
+        {
+            if (type is TupleType { ElementTypes.Length: >= 1 } tt)
+            {
+                first = tt.ElementTypes[0];
+                return true;
+            }
+            if (type is ParameterizedType { Namespace: "System", Name: "ValueTuple", TypeArguments.Count: >= 1 } vt)
+            {
+                first = vt.TypeArguments[0];
+                return true;
+            }
+            first = SpecialType.UnknownType;
+            return false;
+        }
+
+        static bool IsScalarOrEnum(IType t) =>
+            t.Kind == TypeKind.Enum
+            || t.Kind == TypeKind.Struct && (t.FullName is "System.IntPtr" or "System.UIntPtr"
+                || t.GetDefinition()?.KnownTypeCode is >= KnownTypeCode.Boolean and <= KnownTypeCode.Double);
     }
 
     /// <summary>

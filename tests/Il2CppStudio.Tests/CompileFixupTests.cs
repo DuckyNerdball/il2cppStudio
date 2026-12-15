@@ -578,6 +578,38 @@ public sealed class CompileFixupTests
         public int Rotation => Direct;
     }
 
+    [Fact]
+    public void RetargetInvalidValueCasts_ValueTupleScalarCastRecoversItem1()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var tupleType = new TupleType(compilation, [intType, intType], default);
+
+        // Exact-match scalar cast: `(int)(pair)` -> `pair.Item1`.
+        var pair1 = new IdentifierExpression("pair");
+        pair1.AddAnnotation(new ResolveResult(tupleType));
+        var cast1 = new CastExpression(new PrimitiveType("int"), new ParenthesizedExpression(pair1));
+
+        // Different-width scalar cast: `(long)(pair)` -> `(long)pair.Item1`.
+        var pair2 = new IdentifierExpression("pair");
+        pair2.AddAnnotation(new ResolveResult(tupleType));
+        var cast2 = new CastExpression(new PrimitiveType("long"), new ParenthesizedExpression(pair2));
+
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("a"), cast1)),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("b"), cast2)));
+
+        CastFixups.RetargetInvalidValueCasts(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("a = pair.Item1;", output);
+        Assert.Contains("b = (long)pair.Item1;", output);
+        Assert.DoesNotContain("(int)", output);
+    }
+
     private static InvocationExpression Invoke(string name, params Expression[] arguments)
     {
         var call = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Helper"), name));
