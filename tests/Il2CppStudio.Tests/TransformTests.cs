@@ -728,6 +728,136 @@ public sealed class TransformTests
         Assert.False(SharedGenericRecovery.IsObject(new SimpleType("Component")));
     }
 
+    [Fact]
+    public void SharedGenericRecovery_StripsErasedDelegateArgumentCastForPositionalAndNamedCalls()
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(GenericDelegateFixture).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(
+            pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var td = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(GenericDelegateFixture));
+        var updateMethod = td.GetMethods(m => m.Name == "Update").Single();
+        var callbackDef = td.NestedTypes.Single(t => t.Name == "Callback");
+        var itemType = td.NestedTypes.Single(t => t.Name == "ConcreteItem");
+        var objType = ts.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.Object);
+        var callbackOfObj = new ICSharpCode.Decompiler.TypeSystem.ParameterizedType(callbackDef, [objType]);
+        var callbackOfItem = new ICSharpCode.Decompiler.TypeSystem.ParameterizedType(callbackDef, [itemType]);
+
+        // Positional: GenericDelegateFixture.Update(host, (Callback<object>)cb)
+        var callbackObjType1 = new SimpleType("Callback", new PrimitiveType("object"));
+        callbackObjType1.AddAnnotation(new ICSharpCode.Decompiler.Semantics.TypeResolveResult(callbackOfObj));
+        var cb1 = new IdentifierExpression("cb");
+        cb1.AddAnnotation(new ICSharpCode.Decompiler.Semantics.ResolveResult(callbackOfItem));
+        var target1 = new MemberReferenceExpression(new IdentifierExpression("GenericDelegateFixture"), "Update");
+        var inv1 = new InvocationExpression(target1, new IdentifierExpression("host"), new CastExpression(callbackObjType1, cb1));
+        inv1.AddAnnotation(new ICSharpCode.Decompiler.Semantics.InvocationResolveResult(
+            null, updateMethod.Specialize(new ICSharpCode.Decompiler.TypeSystem.TypeParameterSubstitution(null, [objType]))));
+
+        // Named: GenericDelegateFixture.Update(action: (Callback<object>)(object)cb, parent: host)
+        var callbackObjType2 = new SimpleType("Callback", new PrimitiveType("object"));
+        var cb2 = new IdentifierExpression("cb");
+        cb2.AddAnnotation(new ICSharpCode.Decompiler.Semantics.ResolveResult(callbackOfItem));
+        var target2 = new MemberReferenceExpression(new IdentifierExpression("GenericDelegateFixture"), "Update");
+        var inv2 = new InvocationExpression(target2,
+            new NamedArgumentExpression("action", new CastExpression(callbackObjType2, new CastExpression(new PrimitiveType("object"), cb2))),
+            new NamedArgumentExpression("parent", new IdentifierExpression("host")));
+        inv2.AddAnnotation(new ICSharpCode.Decompiler.Semantics.InvocationResolveResult(
+            null, updateMethod.Specialize(new ICSharpCode.Decompiler.TypeSystem.TypeParameterSubstitution(null, [objType]))));
+
+        var tree = TreeWithBody(new ExpressionStatement(inv1), new ExpressionStatement(inv2));
+        SharedGenericRecovery.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("GenericDelegateFixture.Update(host, cb);", output);
+        Assert.Contains("GenericDelegateFixture.Update(action: cb, parent: host);", output);
+        Assert.DoesNotContain("Callback<object>", output);
+    }
+
+    private sealed class GenericDelegateFixture
+    {
+        public sealed class ConcreteItem { }
+        public delegate void Callback<T>(T value);
+        public static void Update<T>(object parent, Callback<T> action) where T : class { }
+    }
+
+    [Fact]
+    public void SharedGenericRecovery_RecoversTransitiveCrtpBaseAndSkipsUnboundConstraintTypeParameter()
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(CrtpDerived).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(
+            pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var baseDef = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(CrtpBase<>));
+        var derivedDef = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(CrtpDerived));
+        var objType = ts.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.Object);
+        var erasedBase = new ICSharpCode.Decompiler.TypeSystem.ParameterizedType(baseDef, [objType]);
+
+        // 1) Inside CrtpDerived (: CrtpMid<CrtpDerived> : CrtpBase<CrtpDerived>),
+        //    ((CrtpBase<object>)(object)this).Tag recovers CrtpBase<CrtpDerived>.
+        var erasedAst1 = new SimpleType("CrtpBase", new PrimitiveType("object"));
+        erasedAst1.AddAnnotation(new ICSharpCode.Decompiler.Semantics.TypeResolveResult(erasedBase));
+        var stmt1 = new ExpressionStatement(new MemberReferenceExpression(
+            new CastExpression(erasedAst1, new CastExpression(new PrimitiveType("object"), new ThisReferenceExpression())),
+            "Tag"));
+        var derivedDecl = new TypeDeclaration
+        {
+            Name = nameof(CrtpDerived),
+            ClassType = ClassType.Class,
+            BaseTypes = { new SimpleType("CrtpMid", new SimpleType(nameof(CrtpDerived))) },
+            Members =
+            {
+                new MethodDeclaration
+                {
+                    Name = "Run",
+                    ReturnType = new PrimitiveType("void"),
+                    Body = new BlockStatement { stmt1 },
+                },
+            },
+        };
+        derivedDecl.AddAnnotation(new ICSharpCode.Decompiler.Semantics.TypeResolveResult(derivedDef));
+
+        // 2) Outside CrtpDerived, RecoverConstrainedInstantiations must not substitute CrtpBase<T> (unbound T).
+        var erasedAst2 = new SimpleType("CrtpBase", new PrimitiveType("object"));
+        erasedAst2.AddAnnotation(new ICSharpCode.Decompiler.Semantics.TypeResolveResult(erasedBase));
+        var stmt2 = new ExpressionStatement(new MemberReferenceExpression(
+            new CastExpression(erasedAst2, new IdentifierExpression("x")),
+            "Tag"));
+        var unrelatedDecl = new TypeDeclaration
+        {
+            Name = "Unrelated",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new MethodDeclaration
+                {
+                    Name = "Run",
+                    ReturnType = new PrimitiveType("void"),
+                    Body = new BlockStatement { stmt2 },
+                },
+            },
+        };
+
+        var tree = new SyntaxTree();
+        tree.Members.Add(derivedDecl);
+        tree.Members.Add(unrelatedDecl);
+
+        SharedGenericRecovery.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("CrtpDerived", output);
+        Assert.DoesNotContain("CrtpBase<T>", output);
+        Assert.DoesNotContain("((CrtpBase<object>)(object)this)", output);
+    }
+
+    private class CrtpBase<T> where T : CrtpBase<T>
+    {
+        public int Tag { get; set; }
+    }
+
+    private class CrtpMid<T> : CrtpBase<T> where T : CrtpMid<T> { }
+
+    private sealed class CrtpDerived : CrtpMid<CrtpDerived> { }
+
     private static SyntaxTree TreeWithBody(params Statement[] statements)
     {
         var body = new BlockStatement();
