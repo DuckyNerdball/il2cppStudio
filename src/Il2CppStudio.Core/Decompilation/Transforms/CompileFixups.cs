@@ -2184,6 +2184,17 @@ public static class CompileFixups
         return marker > 0 && marker + 4 < name.Length && name[(marker + 4)..].All(char.IsAsciiDigit);
     }
 
+    /// <summary>An iterator factory's result type: the enumerator/enumerable interface it returns or the
+    /// compiler-generated state-machine type it materialises.</summary>
+    private static bool IsIteratorFactoryType(IType? type)
+    {
+        if (type is null) return false;
+        var def = type.GetDefinition() ?? type;
+        return def.Name is "IEnumerator" or "IEnumerable"
+            || IsStateMachineTypeName(def.Name)
+            || def.FullName is "System.Collections.IEnumerator" or "System.Collections.IEnumerable";
+    }
+
     /// <summary>
     /// A reinterpretation written as a pointer only to be dereferenced — <c>ref *(Vector3*)Reinterpret&lt;Vector3&gt;(x)</c> —
     /// dropped the address it started from: the value itself is reinterpreted, and a value cannot be cast to a pointer.
@@ -3414,6 +3425,23 @@ public static class CompileFixups
                     ?? inv.Target.GetSymbol()) as IMethod;
                 var candidates = annotated is not null ? [annotated] : ReceiverTypeCandidates(inv);
                 if (candidates.Count == 0) continue;
+                // Only an iterator factory has parameter-named state-machine fields to receive the
+                // arguments the lifter left out of the call. An ordinary factory returning a user
+                // type with a same-named member (`var s = Map.GetSetting(id); s.id = id;`) is not
+                // this shape: folding there duplicates the argument and drops the real store.
+                var resultType = inv.Annotation<ResolveResult>()?.Type;
+                var declTypeName = declStmt?.Type switch
+                {
+                    SimpleType dst => dst.Identifier,
+                    MemberType dmt => dmt.MemberName,
+                    _ => null,
+                };
+                var iteratorCandidates = candidates.Where(m => IsIteratorFactoryType(m.ReturnType)).ToList();
+                var declIsIterator = declTypeName is "IEnumerator" or "IEnumerable"
+                    || (declTypeName is not null && IsStateMachineTypeName(declTypeName));
+                if (iteratorCandidates.Count == 0 && !IsIteratorFactoryType(resultType) && !declIsIterator)
+                    continue;
+                if (iteratorCandidates.Count > 0) candidates = iteratorCandidates;
                 if (declStmt is not null)
                 {
                     // A factory result declared with the state machine's own type does not convert

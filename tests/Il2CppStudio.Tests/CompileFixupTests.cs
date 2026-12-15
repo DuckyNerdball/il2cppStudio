@@ -640,6 +640,68 @@ public sealed class CompileFixupTests
         Assert.True(nullaryAnon.HasParameterList);
     }
 
+    [Fact]
+    public void Apply_IteratorFactoryFold_LeavesOrdinaryResultFieldStoreAlone()
+    {
+        using var pe = new PEFile(typeof(FactoryHolder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var td = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(FactoryHolder));
+        var getSetting = td.GetMethods(m => m.Name == nameof(FactoryHolder.GetSetting)).Single();
+
+        var call = Invoke("GetSetting", new IdentifierExpression("id"));
+        call.AddAnnotation(new InvocationResolveResult(null, getSetting));
+        var decl = new VariableDeclarationStatement(new SimpleType("var"), "setting", call);
+        var store = new ExpressionStatement(new AssignmentExpression(
+            new MemberReferenceExpression(new IdentifierExpression("setting"), "id"),
+            new IdentifierExpression("id")));
+
+        var tree = Tree(decl, store);
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("GetSetting(id)", output);
+        Assert.DoesNotContain("GetSetting(id, id)", output);
+        Assert.Contains("setting.id = id", output);
+    }
+
+    [Fact]
+    public void Apply_IteratorFactoryFold_FoldsMissingArgumentsIntoIteratorFactoryCall()
+    {
+        using var pe = new PEFile(typeof(FactoryHolder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var td = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(FactoryHolder));
+        var makeEnumerator = td.GetMethods(m => m.Name == nameof(FactoryHolder.MakeEnumerator)).Single();
+
+        var call = Invoke("MakeEnumerator");
+        call.AddAnnotation(new InvocationResolveResult(null, makeEnumerator));
+        var decl = new VariableDeclarationStatement(new SimpleType("var"), "routine", call);
+        var store = new ExpressionStatement(new AssignmentExpression(
+            new MemberReferenceExpression(new IdentifierExpression("routine"), "id"),
+            new IdentifierExpression("id")));
+
+        var tree = Tree(decl, store);
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("MakeEnumerator(id)", output);
+        Assert.DoesNotContain("routine.id = id", output);
+    }
+
+    private sealed class FactoryHolder
+    {
+        public PlainResult GetSetting(int id) => new PlainResult();
+        public System.Collections.IEnumerator MakeEnumerator(int id) => null!;
+    }
+
+    private sealed class PlainResult
+    {
+        public int id { get; set; }
+    }
+
     private sealed class DelegateCtorHolder
     {
         public DelegateCtorHolder(Action callback) { }
