@@ -231,7 +231,8 @@ public static class AmbiguousTypeQualification
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MetadataModel, NameIndex> Names = new();
 
     public static void Apply(SyntaxTree tree, ICompilation? compilation, MetadataModel model,
-        IReadOnlySet<string>? coreReferenceTypeNames = null, string? declaringTypeFullName = null)
+        IReadOnlySet<string>? coreReferenceTypeNames = null, string? declaringTypeFullName = null,
+        IReadOnlySet<string>? allReferenceTypeNames = null)
     {
         var scope = new HashSet<string>(StringComparer.Ordinal) { "" };
         foreach (var u in AstWalk.Collect<UsingDeclaration>(tree))
@@ -266,6 +267,23 @@ public static class AmbiguousTypeQualification
             // Compile references can contain a BCL type stripped out of the
             // IL2CPP metadata. Check the actual namespaces in scope for static
             // receivers before assuming their simple names are unambiguous.
+            // A competitor that exists only in the compile references (an internal BCL type widened by
+            // publicization, stripped from the metadata model) makes the bare name ambiguous (CS0104)
+            // even though the model has a single candidate. When that candidate is nested under the
+            // enclosing namespace it is the intended binding; see NestedNamespacePreference.
+            string? preferred = null;
+            if (candidates.Count == 1 && (coreReferenceTypeNames is not null || allReferenceTypeNames is not null))
+            {
+                var competitorSet = allReferenceTypeNames ?? coreReferenceTypeNames!;
+                var referenceCandidates = scope
+                    .Select(ns => ns.Length == 0 ? name : ns + "." + name)
+                    .Where(fullName => competitorSet.Contains(fullName) && !candidates.Contains(fullName))
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+                var preferenceNamespace = enclosing.Length > 0 ? enclosing : DeclaringNamespaceOf(declaringTypeFullName);
+                preferred = NestedNamespacePreference(candidates, referenceCandidates, preferenceNamespace);
+                if (preferred is not null) candidates.AddRange(referenceCandidates);
+            }
             if (candidates.Count == 1 && coreReferenceTypeNames is not null
                 && simple.Parent is TypeReferenceExpression { Parent: MemberReferenceExpression })
             {
@@ -324,6 +342,9 @@ public static class AmbiguousTypeQualification
                     }
                 }
             }
+            // A reference-only competitor was invisible at the original compile (internal types widened
+            // by publicization): the nested-namespace candidate is the intended binding (CS0104).
+            if (preferred is not null) resolvedFullName = preferred;
             if (resolvedFullName is null || resolved?.DeclaringTypeDefinition is not null) continue;
             string[] segments;
             if (candidates.Count == 0)
@@ -557,5 +578,33 @@ public static class AmbiguousTypeQualification
         if (enclosingNamespace.Length > 0 && resolvedNs.StartsWith(enclosingNamespace + ".", StringComparison.Ordinal))
             return resolvedNs[(enclosingNamespace.Length + 1)..].Split('.').Concat([simpleName]).ToArray();
         return resolvedNs.Split('.').Concat([simpleName]).ToArray();
+    }
+
+    /// <summary>
+    /// When the metadata model has exactly one in-scope candidate and the compile references add a
+    /// competitor from outside the enclosing namespace, the model candidate nested under the enclosing
+    /// namespace is the intended binding: the competitor was not visible (internal) at the original
+    /// compile, while a nested-namespace type is reached through the file's usings of its parent.
+    /// Returns that candidate's full name, or null when the shape does not hold.
+    /// </summary>
+    internal static string? NestedNamespacePreference(
+        IReadOnlyList<string> modelCandidates, IReadOnlyList<string> referenceCandidates, string enclosingNamespace)
+    {
+        if (enclosingNamespace.Length == 0 || modelCandidates.Count != 1 || referenceCandidates.Count == 0)
+            return null;
+        var candidate = modelCandidates[0];
+        if (!candidate.StartsWith(enclosingNamespace + ".", StringComparison.Ordinal))
+            return null;
+        return referenceCandidates.All(c => !c.StartsWith(enclosingNamespace + ".", StringComparison.Ordinal))
+            ? candidate
+            : null;
+    }
+
+    private static string DeclaringNamespaceOf(string? fullName)
+    {
+        if (string.IsNullOrEmpty(fullName)) return "";
+        var top = fullName.Split('+')[0];
+        var cut = top.LastIndexOf('.');
+        return cut < 0 ? "" : top[..cut];
     }
 }

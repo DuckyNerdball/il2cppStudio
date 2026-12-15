@@ -37,6 +37,15 @@ public static class ExplicitImplementationFixer
                 case MethodDeclaration or PropertyDeclaration or EventDeclaration when ExplicitMemberNames.Split(((EntityDeclaration)n).Name) is var (iface, name):
                     explicitDecls.Add(((EntityDeclaration)n, iface, name));
                     break;
+                case IndexerDeclaration dottedIndexer when ExplicitMemberNames.Split(dottedIndexer.Name) is var (dottedIface, dottedName):
+                    explicitDecls.Add((dottedIndexer, dottedIface, dottedName));
+                    break;
+                case IndexerDeclaration bareIndexer when bareIndexer.Parameters.Count == 0 && !bareIndexer.PrivateImplementationType.IsNull:
+                    explicitDecls.Add((bareIndexer, bareIndexer.PrivateImplementationType.ToString(), "Item"));
+                    break;
+                case PropertyDeclaration bareProperty when bareProperty.Name == "Item" && !bareProperty.PrivateImplementationType.IsNull:
+                    explicitDecls.Add((bareProperty, bareProperty.PrivateImplementationType.ToString(), "Item"));
+                    break;
                 case MemberReferenceExpression mr when ExplicitMemberNames.Split(mr.MemberName) is var (iface, name):
                     explicitAccesses.Add((mr, iface, name));
                     break;

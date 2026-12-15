@@ -4,6 +4,7 @@ using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation.Transforms;
+using Il2CppStudio.Core.Decompilation.Transforms.ExplicitInterfaces;
 using Il2CppStudio.Core.Decompilation.Transforms.Hygiene;
 
 namespace Il2CppStudio.Tests;
@@ -218,6 +219,26 @@ public sealed class DeclarationTransformTests
     }
 
     [Fact]
+    public void NestedNamespacePreferenceOnlyForSingleNestedModelCandidate()
+    {
+        // Model candidate nested under the enclosing namespace; the reference-only competitor is outside it.
+        Assert.Equal("Acme.Http.Widget",
+            AmbiguousTypeQualification.NestedNamespacePreference(
+                ["Acme.Http.Widget"], ["System.Net.Widget"], "Acme"));
+        // No competitor, competitor also nested, candidate not nested, multiple model candidates: no preference.
+        Assert.Null(AmbiguousTypeQualification.NestedNamespacePreference(
+            ["Acme.Http.Widget"], [], "Acme"));
+        Assert.Null(AmbiguousTypeQualification.NestedNamespacePreference(
+            ["Acme.Http.Widget"], ["Acme.Other.Widget"], "Acme"));
+        Assert.Null(AmbiguousTypeQualification.NestedNamespacePreference(
+            ["Other.Widget"], ["System.Net.Widget"], "Acme"));
+        Assert.Null(AmbiguousTypeQualification.NestedNamespacePreference(
+            ["Acme.Http.Widget", "Acme.Widget"], ["System.Net.Widget"], "Acme"));
+        Assert.Null(AmbiguousTypeQualification.NestedNamespacePreference(
+            ["Acme.Http.Widget"], ["System.Net.Widget"], ""));
+    }
+
+    [Fact]
     public void KeepsRefAndByValueOverloadPair()
     {
         // Overloads differing only by a parameter's ref modifier are distinct legal C# members;
@@ -251,6 +272,36 @@ public sealed class DeclarationTransformTests
 
         Assert.Single(type.Members);
         Assert.Same(withBody, type.Members.First());
+    }
+
+    [Fact]
+    public void KeepsExplicitImplementationsOfSameSignatureThroughDifferentInterfaces()
+    {
+        // IDictionary.GetEnumerator and IOrderedDictionary.GetEnumerator share one C# signature; the
+        // declaring interface is part of the member identity, so only the true repeat is dropped.
+        var type = new TypeDeclaration { Name = "Subject", ClassType = ClassType.Class };
+        var first = Method("GetEnumerator");
+        first.ReturnType = new SimpleType("IDictionaryEnumerator");
+        first.PrivateImplementationType = ExplicitMemberNames.QualifiedType("System.Collections.IDictionary");
+        var second = Method("GetEnumerator");
+        second.ReturnType = new SimpleType("IDictionaryEnumerator");
+        second.PrivateImplementationType = ExplicitMemberNames.QualifiedType("System.Collections.Specialized.IOrderedDictionary");
+        var duplicate = Method("GetEnumerator");
+        duplicate.ReturnType = new SimpleType("IDictionaryEnumerator");
+        duplicate.PrivateImplementationType = ExplicitMemberNames.QualifiedType("System.Collections.IDictionary");
+        type.Members.Add(first);
+        type.Members.Add(second);
+        type.Members.Add(duplicate);
+
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        DuplicateSignatureRemoval.Apply(tree);
+
+        Assert.Equal(2, type.Members.Count);
+        var output = Render(tree);
+        Assert.Contains("global::System.Collections.IDictionary.GetEnumerator", output);
+        Assert.Contains("global::System.Collections.Specialized.IOrderedDictionary.GetEnumerator", output);
     }
 
     private static MethodDeclaration ParamMethod(string name, ReferenceKind modifier, bool withBody) => new()

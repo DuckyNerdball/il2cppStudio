@@ -1,4 +1,6 @@
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Semantics;
+using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
@@ -28,7 +30,7 @@ public static class NamedConstants
 
     public static void Apply(SyntaxTree tree) => Apply(tree, AstWalk.ScanFlags(tree));
 
-    internal static void Apply(SyntaxTree tree, in TreeFlags flags)
+    internal static void Apply(SyntaxTree tree, in TreeFlags flags, ICompilation? compilation = null)
     {
         if (!flags.HasVectorOps) return;
         foreach (var oce in AstWalk.Collect<ObjectCreateExpression>(tree))
@@ -39,6 +41,12 @@ public static class NamedConstants
             foreach (var (value, name) in entries)
             {
                 if (value.Length != args.Count || !value.Zip(args, (v, a) => BitConverter.SingleToInt32Bits(v) == BitConverter.SingleToInt32Bits(a!.Value)).All(x => x)) continue;
+                // Metadata stripping can remove unused static properties from the stub the fold
+                // would target; only fold to a name the referenced type actually declares.
+                var def = oce.Annotation<ResolveResult>()?.Type?.GetDefinition();
+                if (def is null || !def.Methods.Any(m => m.Name == "get_" + name))
+                    def = compilation?.FindType(new TopLevelTypeName("UnityEngine", typeName))?.GetDefinition();
+                if (def is null || !def.Methods.Any(m => m.Name == "get_" + name)) continue;
                 oce.ReplaceWith(new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType(typeName)), name));
                 break;
             }

@@ -425,6 +425,59 @@ internal static class CastFixups
     }
 
     /// <summary>
+    /// A cast of a struct value to its own pointer type has no conversion (<c>(Struct*)structValue</c> is CS0030):
+    /// the value already is the struct, so spell the raw-bits move as the Reinterpret shim the lifter uses for
+    /// every other unresolved move. Pointer casts of integral operands are legal and stay untouched.
+    /// </summary>
+    public static void RetargetStructPointerCasts(SyntaxTree tree)
+    {
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
+        {
+            if (cast.Parent is null) continue;
+            if (cast.Type is not ComposedType { PointerRank: 1, ArraySpecifiers.Count: 0 } pointer) continue;
+            if (cast.Annotations.OfType<CallInstruction>().Any(call => call.Method is { IsOperator: true, Name: "op_Implicit" or "op_Explicit" })) continue;
+            // Only the dereferenced-member shape is invalid: a bare cast to a pointer is a legal
+            // address reinterpretation when the operand holds an address (e.g. an int local).
+            var parent = cast.Parent;
+            while (parent is ParenthesizedExpression) parent = parent.Parent;
+            if (parent is not PointerReferenceExpression) continue;
+            var operand = UnwrapParens(cast.Expression);
+            var source = operand.Annotation<ResolveResult>()?.Type ?? operand.Annotation<LocalResolveResult>()?.Type;
+            if (source is null || source.Kind != TypeKind.Struct) continue;
+            // Primitive types are also Struct-kind in this type system; their pointer casts are legal.
+            if (source.IsKnownType(KnownTypeCode.Boolean) || source.IsKnownType(KnownTypeCode.Char)
+                || source.IsKnownType(KnownTypeCode.SByte) || source.IsKnownType(KnownTypeCode.Byte)
+                || source.IsKnownType(KnownTypeCode.Int16) || source.IsKnownType(KnownTypeCode.UInt16)
+                || source.IsKnownType(KnownTypeCode.Int32) || source.IsKnownType(KnownTypeCode.UInt32)
+                || source.IsKnownType(KnownTypeCode.Int64) || source.IsKnownType(KnownTypeCode.UInt64)
+                || source.IsKnownType(KnownTypeCode.IntPtr) || source.IsKnownType(KnownTypeCode.UIntPtr)
+                || source.IsKnownType(KnownTypeCode.Single) || source.IsKnownType(KnownTypeCode.Double)
+                || source.IsKnownType(KnownTypeCode.Decimal)) continue;
+            var target = pointer.BaseType.Annotation<TypeResolveResult>()?.Type;
+            var sourceDef = source.GetDefinition();
+            var matches = target is not null
+                ? sourceDef is not null && target.GetDefinition() is { } targetDef && sourceDef.Equals(targetDef)
+                : pointer.BaseType.ToString() == source.Name
+                    || pointer.BaseType.ToString() == new TypeSystemAstBuilder().ConvertType(source).ToString();
+            if (!matches) continue;
+            var repl = new InvocationExpression(
+                new MemberReferenceExpression(
+                    new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
+                    "Reinterpret", pointer.BaseType.Clone()),
+                operand.Detach());
+            cast.ReplaceWith(repl);
+            if (parent is PointerReferenceExpression ptrRef)
+            {
+                repl.Detach();
+                var memberRef = new MemberReferenceExpression(repl, ptrRef.MemberName);
+                foreach (var ta in ptrRef.TypeArguments)
+                    memberRef.TypeArguments.Add((AstType)ta.Clone());
+                ptrRef.ReplaceWith(memberRef);
+            }
+        }
+    }
+
+    /// <summary>
     /// <c>(SomeType)value</c> where <c>value</c> is typed by a generic parameter (CS0030: a type parameter converts only to
     /// <c>object</c> and to its constraints). The cast is what a runtime conversion would do, so it goes through
     /// <c>object</c>, which is legal for every type argument.

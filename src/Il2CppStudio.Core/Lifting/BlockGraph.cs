@@ -43,16 +43,18 @@ public sealed class BlockGraph
     private readonly HashSet<int> _elidedColdStarts = [];
     private readonly Func<ulong, Runtime.RuntimeHelperKind> _helperKind;
     private readonly Func<ulong, bool> _isManagedCall;
+    private readonly bool _elideColdGuards;
     private readonly Register[] _returnRegs;
     private readonly Func<Instruction, Register[]> _callReads;
 
     public BlockGraph(IReadOnlyList<Instruction> instructions, Il2CppRegistration reg, Func<ulong, Runtime.RuntimeHelperKind>? helperKind = null,
         Register returnReg = Register.RAX, Func<Instruction, Register[]>? callReads = null, Register[]? returnRegs = null,
-        Func<ulong, bool>? isManagedCall = null)
+        Func<ulong, bool>? isManagedCall = null, bool elideColdGuards = true)
     {
         Instructions = instructions;
         _helperKind = helperKind ?? (_ => Runtime.RuntimeHelperKind.Unknown);
         _isManagedCall = isManagedCall ?? (_ => false);
+        _elideColdGuards = elideColdGuards;
         _returnRegs = returnRegs ?? (returnReg == Register.None ? [] : [returnReg]);
         _callReads = callReads ?? (_ => CallArgs);
         for (var i = 0; i < instructions.Count; i++) _indexOfVa[instructions[i].IP] = i;
@@ -62,7 +64,8 @@ public sealed class BlockGraph
         FindJumpTables(reg);
         BuildBlocks();
         MarkTraps();
-        PruneUnreachableColdBlocks();
+        if (_elideColdGuards)
+            PruneUnreachableColdBlocks();
         foreach (var b in Blocks)
             foreach (var s in b.Successors.Distinct())
                 s.Predecessors.Add(b);
@@ -118,7 +121,7 @@ public sealed class BlockGraph
                 continue;
             }
             var br = Instructions[i + 1];
-            if (br.Mnemonic == Mnemonic.Je && _indexOfVa.TryGetValue(br.NearBranchTarget, out var coldStart) && coldStart > i + 1)
+            if (_elideColdGuards && br.Mnemonic == Mnemonic.Je && _indexOfVa.TryGetValue(br.NearBranchTarget, out var coldStart) && coldStart > i + 1)
             {
                 if (TryElideColdMetadataGuard(i, coldStart, flag))
                     ElidedGuards++;
@@ -167,12 +170,10 @@ public sealed class BlockGraph
         }
         if (flagStore < 0) return false;
 
-        Elided.Add(guardIndex);
-        Elided.Add(guardIndex + 1);
-        _elidedColdStarts.Add(coldStart);
-
-        // Elide the cold stub too if it only runs init plumbing and jumps back into the hot body so
-        // the return branch does not split a hot basic block unnecessarily.
+        // Scan the cold stub before eliding anything: the guard may only be dropped when the stub
+        // is pure init plumbing ending in a jump back into the hot body. A managed call in the stub
+        // (e.g. a base-constructor call) is real work — eliding the guard would make the stub
+        // unreachable and PruneUnreachableColdBlocks would delete the call.
         var tailLimit = Math.Min(Instructions.Count, flagStore + 12);
         var coldEnd = -1;
         for (var t = coldStart; t < tailLimit; t++)
@@ -181,7 +182,7 @@ public sealed class BlockGraph
             if (x.FlowControl == FlowControl.Call)
             {
                 if (x.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32) || _isManagedCall(x.NearBranchTarget))
-                    return true;
+                    return false;
                 continue;
             }
             if (x.FlowControl == FlowControl.UnconditionalBranch)
@@ -193,13 +194,16 @@ public sealed class BlockGraph
             if (x.FlowControl == FlowControl.ConditionalBranch)
             {
                 if (!_indexOfVa.TryGetValue(x.NearBranchTarget, out var back) || back <= guardIndex + 1 || back >= coldStart)
-                    return true;
+                    return false;
                 continue;
             }
-            if (x.FlowControl != FlowControl.Next) return true;
+            if (x.FlowControl != FlowControl.Next) return false;
         }
-        if (coldEnd >= coldStart)
-            for (var k = coldStart; k <= coldEnd; k++) Elided.Add(k);
+        if (coldEnd < coldStart) return false;
+        Elided.Add(guardIndex);
+        Elided.Add(guardIndex + 1);
+        _elidedColdStarts.Add(coldStart);
+        for (var k = coldStart; k <= coldEnd; k++) Elided.Add(k);
         return true;
     }
 
@@ -247,7 +251,7 @@ public sealed class BlockGraph
             if (!isRgctxTest && !isCctorCmp) continue;
 
             var br = Instructions[i + 1];
-            if (br.Mnemonic == Mnemonic.Je && _indexOfVa.TryGetValue(br.NearBranchTarget, out var cold) && cold > i + 1)
+            if (_elideColdGuards && br.Mnemonic == Mnemonic.Je && _indexOfVa.TryGetValue(br.NearBranchTarget, out var cold) && cold > i + 1)
             {
                 if (TryElideColdClassInitGuard(i, cold, isCctorCmp, Normalize(c.MemoryBase)))
                     ElidedGuards++;

@@ -10,7 +10,7 @@ internal static class ExplicitIndexerRestorer
     /// <summary>Rebuilds a dotted explicit indexer as a real C# indexer using the metadata property's parameters.</summary>
     public static bool Apply(PropertyDeclaration property, string iface, string name, ICompilation compilation)
     {
-        if (property.Getter.IsNull && property.Setter.IsNull) return false;
+        if (property.Getter.IsNull && property.Setter.IsNull && property.ExpressionBody.IsNull) return false;
         var metadata = FindMetadataProperty(property, $"{iface}.{name}", compilation);
         if (metadata is null || metadata.Parameters.Count == 0) return false;
 
@@ -18,26 +18,63 @@ internal static class ExplicitIndexerRestorer
         var indexer = new IndexerDeclaration
         {
             ReturnType = builder.ConvertType(metadata.ReturnType),
-            PrivateImplementationType = new SimpleType(ExplicitMemberNames.Qualified(iface)),
+            PrivateImplementationType = ExplicitMemberNames.QualifiedType(iface),
         };
         foreach (var parameter in metadata.Parameters)
             indexer.Parameters.Add(new ParameterDeclaration { Type = builder.ConvertType(parameter.Type), Name = parameter.Name });
         var getter = property.Getter;
         var setter = property.Setter;
+        var expressionBody = property.ExpressionBody;
         property.ReplaceWith(indexer);
         if (!getter.IsNull) { getter.Remove(); indexer.Getter = getter; }
         if (!setter.IsNull) { setter.Remove(); indexer.Setter = setter; }
+        if (!expressionBody.IsNull) indexer.ExpressionBody = expressionBody.Detach();
         return true;
     }
 
-    private static IProperty? FindMetadataProperty(PropertyDeclaration property, string metadataName, ICompilation compilation)
+    /// <summary>Fills the parameters of an explicit indexer the decompiler emitted without them.</summary>
+    public static bool Apply(IndexerDeclaration indexer, string iface, string name, ICompilation compilation)
+    {
+        if (indexer.Parameters.Count != 0) return false;
+        var definition = FindDeclaringDefinition(indexer, compilation);
+        if (definition is null) return false;
+        // The printed interface spelling (keywords, spacing) need not match the metadata
+        // name byte-for-byte, so fall back to the interface's simple name.
+        var simpleIface = iface[(iface.LastIndexOf('.') + 1)..];
+        var tick = simpleIface.IndexOf('<');
+        if (tick >= 0) simpleIface = simpleIface[..tick];
+        var metadata = definition.GetProperties(p => p.Name == $"{iface}.{name}").FirstOrDefault()
+            ?? definition.GetProperties(p => p.Name.EndsWith("." + name) && p.Name.Contains(simpleIface)).FirstOrDefault()
+            ?? definition.GetProperties(p => p.Name == name).FirstOrDefault();
+        if (metadata is null || metadata.Parameters.Count == 0) return false;
+
+        var builder = new TypeSystemAstBuilder();
+        foreach (var parameter in metadata.Parameters)
+            indexer.Parameters.Add(new ParameterDeclaration { Type = builder.ConvertType(parameter.Type), Name = parameter.Name });
+        return true;
+    }
+
+    private static IProperty? FindMetadataProperty(AstNode property, string metadataName, ICompilation compilation)
+    {
+        var definition = FindDeclaringDefinition(property, compilation);
+        if (definition is null) return null;
+        var exact = definition.GetProperties(p => p.Name == metadataName).FirstOrDefault();
+        if (exact is not null) return exact;
+        var leaf = metadataName[(metadataName.LastIndexOf('.') + 1)..];
+        var lt = metadataName.IndexOf('<');
+        var simpleIface = lt >= 0 ? metadataName[(metadataName.LastIndexOf('.', lt) + 1)..lt] : metadataName;
+        return definition.GetProperties(p => p.Name.EndsWith("." + leaf) && p.Name.Contains(simpleIface)).FirstOrDefault()
+            ?? definition.GetProperties(p => p.Name == leaf).FirstOrDefault();
+    }
+
+    private static ITypeDefinition? FindDeclaringDefinition(AstNode node, ICompilation compilation)
     {
         var ns = string.Empty;
         var types = new List<string>();
-        for (var node = property.Parent; node is not null; node = node.Parent)
+        for (var n = node.Parent; n is not null; n = n.Parent)
         {
-            if (node is TypeDeclaration td) types.Insert(0, td.Name);
-            else if (node is NamespaceDeclaration nd) ns = string.IsNullOrEmpty(ns) ? nd.Name : $"{nd.Name}.{ns}";
+            if (n is TypeDeclaration td) types.Insert(0, td.Name);
+            else if (n is NamespaceDeclaration nd) ns = string.IsNullOrEmpty(ns) ? nd.Name : $"{nd.Name}.{ns}";
         }
         if (types.Count == 0) return null;
 
@@ -45,6 +82,6 @@ internal static class ExplicitIndexerRestorer
             .FirstOrDefault(t => ExplicitMemberNames.DisplayName(t.Name) == types[0] && t.Namespace == ns);
         for (var i = 1; i < types.Count && definition is not null; i++)
             definition = definition.NestedTypes.FirstOrDefault(t => ExplicitMemberNames.DisplayName(t.Name) == types[i]);
-        return definition?.GetProperties(p => p.Name == metadataName).FirstOrDefault();
+        return definition;
     }
 }

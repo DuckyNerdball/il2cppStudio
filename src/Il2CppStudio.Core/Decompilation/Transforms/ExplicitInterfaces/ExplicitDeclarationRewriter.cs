@@ -19,6 +19,9 @@ internal static class ExplicitDeclarationRewriter
             if (member is PropertyDeclaration indexerProperty && compilation is not null
                 && ExplicitIndexerRestorer.Apply(indexerProperty, iface, name, compilation))
                 continue;
+            if (member is IndexerDeclaration bareIndexer && compilation is not null
+                && ExplicitIndexerRestorer.Apply(bareIndexer, iface, name, compilation))
+                continue;
             if (member is MethodDeclaration m && (name.StartsWith("get_", StringComparison.Ordinal)
                 || name.StartsWith("set_", StringComparison.Ordinal)))
             {
@@ -36,10 +39,10 @@ internal static class ExplicitDeclarationRewriter
                     // Not an accessor after all: unqualified parameters mean a plain method with a get_/set_ name.
                     member.Modifiers = Modifiers.None;
                     member.Name = name;
-                    if (member is MethodDeclaration plain) plain.PrivateImplementationType = new SimpleType(ExplicitMemberNames.Qualified(iface));
+                    if (member is MethodDeclaration plain) plain.PrivateImplementationType = ExplicitMemberNames.QualifiedType(iface);
                     continue;
                 }
-                var qualified = new SimpleType(ExplicitMemberNames.Qualified(iface));
+                var qualified = ExplicitMemberNames.QualifiedType(iface);
                 var parentMembers = (m.Parent as TypeDeclaration)?.Members;
                 var existing = parentMembers?.FirstOrDefault(p => p switch
                 {
@@ -87,9 +90,9 @@ internal static class ExplicitDeclarationRewriter
             member.Name = name;
             switch (member)
             {
-                case MethodDeclaration md: md.PrivateImplementationType = new SimpleType(ExplicitMemberNames.Qualified(iface)); break;
-                case PropertyDeclaration p: p.PrivateImplementationType = new SimpleType(ExplicitMemberNames.Qualified(iface)); break;
-                case CustomEventDeclaration e: e.PrivateImplementationType = new SimpleType(ExplicitMemberNames.Qualified(iface)); break;
+                case MethodDeclaration md: md.PrivateImplementationType = ExplicitMemberNames.QualifiedType(iface); break;
+                case PropertyDeclaration p: p.PrivateImplementationType = ExplicitMemberNames.QualifiedType(iface); break;
+                case CustomEventDeclaration e: e.PrivateImplementationType = ExplicitMemberNames.QualifiedType(iface); break;
             }
         }
     }

@@ -22,6 +22,9 @@ public static class ExplicitInterfaceFlattening
     {
         foreach (var type in AstWalk.Collect<TypeDeclaration>(root))
         {
+            // In an interface, explicit form is how a default implementation provides a base
+            // interface's member; flattening it would hide the member instead of implementing it.
+            if (type.ClassType == ClassType.Interface) continue;
             var implicitNames = new HashSet<string>(StringComparer.Ordinal);
             foreach (var member in type.Members)
             {

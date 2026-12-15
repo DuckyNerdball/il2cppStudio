@@ -19,7 +19,26 @@ internal static class ExplicitMemberNames
     internal static bool SameType(AstType? type, string iface)
     {
         var text = type?.ToString();
-        return text is not null && (text == iface || text == Qualified(iface));
+        if (text is null) return false;
+        var bare = iface.StartsWith("global::", StringComparison.Ordinal) ? iface[8..] : iface;
+        return text == iface || text == Qualified(iface) || text == "global::" + bare;
+    }
+
+    /// <summary>
+    /// The `global::` qualification as a real member-type chain. A <see cref="SimpleType"/> whose single
+    /// identifier contains `::` prints correctly only when the name also contains a dot; a global-namespace
+    /// interface (`global::IFoo`) gets its colons escaped to underscores (`global__IFoo`), which names no
+    /// type. Generic names keep the legacy text form, which prints correctly for dotted names.
+    /// </summary>
+    internal static AstType QualifiedType(string iface)
+    {
+        var name = iface.StartsWith("global::", StringComparison.Ordinal) ? iface[8..] : iface;
+        if (name.Contains('<')) return new SimpleType(Qualified(iface));
+        var segments = name.Split('.');
+        AstType result = new MemberType { Target = new SimpleType("global"), IsDoubleColon = true, MemberName = segments[0] };
+        for (var i = 1; i < segments.Length; i++)
+            result = new MemberType { Target = result, MemberName = segments[i] };
+        return result;
     }
 
     /// <summary>

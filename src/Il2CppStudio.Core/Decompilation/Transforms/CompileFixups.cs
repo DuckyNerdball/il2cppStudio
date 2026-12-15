@@ -188,6 +188,7 @@ public static class CompileFixups
         ReinterpretFixups.Apply(tree);
         RetargetValuePointerCasts(tree);
         CastFixups.RetargetInvalidValueCasts(tree, compilation);
+        CastFixups.RetargetStructPointerCasts(tree);
         CastFixups.RetargetArrayStoreCasts(tree);
         CastFixups.InsertObjectCastsFromTypeParameters(tree);
         DisambiguateMathRound(tree);
@@ -223,6 +224,10 @@ public static class CompileFixups
         ReinterpretFixups.FoldZeroes(tree);
         StripRedundantZeroFieldStores(tree);
         HoistRefAssignTargetLocals(tree);
+        DeclareUndeclaredAssignedLocals(tree);
+        SpellStructNegationAsUnaryMinus(tree);
+        RetargetKeyValuePairCasts(tree);
+        SpellSwitchLabelsInGoverningType(tree);
         SinkRefAssignTargetLocals(tree);
         StripImmutableKeyValuePairFieldStores(tree);
         FoldReinterpretFloatLocals(tree);
@@ -544,6 +549,10 @@ public static class CompileFixups
         SanitizeInaccessiblePointerAndByRefNodes(tree);
         StripRedundantZeroFieldStores(tree);
         CastFixups.RetargetInvalidValueCasts(tree, compilation);
+        DeclareUndeclaredAssignedLocals(tree);
+        SpellStructNegationAsUnaryMinus(tree);
+        RetargetKeyValuePairCasts(tree);
+        SpellSwitchLabelsInGoverningType(tree);
     }
 
     private static void SanitizeInaccessiblePointerAndByRefNodes(SyntaxTree tree)
@@ -734,13 +743,33 @@ public static class CompileFixups
         return null;
     }
 
+    // The lift sometimes spills `this` to a local before the base call; the receiver is still the
+    // base reference even though it no longer prints as one.
+    private static bool IsBaseReceiver(Expression? target, Statement statement)
+    {
+        target = target is null ? null : Unwrap(target);
+        if (target is BaseReferenceExpression) return true;
+        if (target is ThisReferenceExpression) return statement.GetParent<ConstructorDeclaration>() is not null;
+        if (target is IdentifierExpression id)
+        {
+            for (var s = statement.PrevSibling; s is not null; s = s.PrevSibling)
+            {
+                if (s is not VariableDeclarationStatement { Variables.Count: 1 } decl) continue;
+                var v = decl.Variables.Single();
+                if (v.Name != id.Identifier) continue;
+                return v.Initializer is ThisReferenceExpression or BaseReferenceExpression;
+            }
+        }
+        return false;
+    }
+
     private static void RewriteCtorStatement(InvocationExpression call, MemberReferenceExpression target, List<Expression> args, ExpressionStatement s)
     {
         // Keep explicit base calls until native housekeeping and dead locals
         // have been removed from the prefix of the constructor body.
         if (s.Parent is BlockStatement { Parent: ConstructorDeclaration { Initializer.IsNull: true } }
-            && Unwrap(target.Target) is BaseReferenceExpression && args.Count > 0) return;
-        if (s.GetParent<ConstructorDeclaration>() is not null && args.Count == 0 && Unwrap(target.Target) is BaseReferenceExpression or ThisReferenceExpression)
+            && IsBaseReceiver(target.Target, s) && args.Count > 0) return;
+        if (s.GetParent<ConstructorDeclaration>() is not null && args.Count == 0 && (Unwrap(target.Target) is BaseReferenceExpression or ThisReferenceExpression || IsBaseReceiver(target.Target, s)))
         { s.Remove(); return; }
         if (target.Target is IdentifierExpression local && s.PrevSibling is VariableDeclarationStatement { Variables.Count: 1 } d
             && d.Variables.Single().Name == local.Identifier && d.Variables.Single().Initializer is ObjectCreateExpression { Arguments.Count: 0 } oce0)
@@ -852,11 +881,14 @@ public static class CompileFixups
         foreach (var ctor in AstWalk.Collect<ConstructorDeclaration>(tree))
         {
             var safePrefix = true;
+            var ownFieldNames = ctor.GetParent<TypeDeclaration>() is { } enclosingDecl
+                ? enclosingDecl.Members.OfType<FieldDeclaration>().SelectMany(f => f.Variables).Select(v => v.Name).ToHashSet(StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
             foreach (var stmt in ctor.Body.Statements.ToArray())
             {
                 if (stmt is ExpressionStatement { Expression: InvocationExpression
                     { Target: MemberReferenceExpression { MemberName: ".ctor" or "_ctor" } member } call }
-                    && Unwrap(member.Target) is BaseReferenceExpression)
+                    && IsBaseReceiver(member.Target, stmt))
                 {
                     if (ctor.Initializer.IsNull && safePrefix && call.Arguments.All(a => IsInitializerArgument(a, ctor)))
                     {
@@ -869,8 +901,16 @@ public static class CompileFixups
                 }
                 safePrefix &= stmt is VariableDeclarationStatement declaration
                     && declaration.Variables.All(v => v.Initializer.IsNull
-                        || v.Initializer is DefaultValueExpression
-                        || IsInitializerArgument(v.Initializer, ctor));
+                        || v.Initializer is DefaultValueExpression or ThisReferenceExpression or BaseReferenceExpression
+                        || IsInitializerArgument(v.Initializer, ctor))
+                    // Compiler-emitted field initializers precede the base call by language rule, so a
+                    // leading field store does not block restoring the initializer. The same holds for
+                    // `this` spill assignments and native housekeeping calls in the prefix. Implicit-this
+                    // field stores print as bare identifiers, so those match by field name too.
+                    || stmt is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: MemberReferenceExpression } }
+                    || stmt is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression id } } && ownFieldNames.Contains(id.Identifier)
+                    || stmt is ExpressionStatement { Expression: AssignmentExpression { Right: ThisReferenceExpression or BaseReferenceExpression } }
+                    || stmt is ExpressionStatement { Expression: InvocationExpression { Target: MemberReferenceExpression { MemberName: "Asm" or "Reinterpret" } } };
             }
         }
 
@@ -4401,6 +4441,171 @@ public static class CompileFixups
                 }
             }
             return null;
+        }
+    }
+
+    /// <summary>An assignment to a local whose only declaration sits inside a sibling loop scope
+    /// (folded into a <c>for</c> initializer) names no visible variable; redeclare it at the
+    /// assignment with the type of the existing declaration.</summary>
+    private static void DeclareUndeclaredAssignedLocals(SyntaxTree tree)
+    {
+        var roots = new List<AstNode>();
+        roots.AddRange(AstWalk.Collect<MethodDeclaration>(tree));
+        roots.AddRange(AstWalk.Collect<ConstructorDeclaration>(tree));
+        roots.AddRange(AstWalk.Collect<Accessor>(tree));
+
+        foreach (var root in roots)
+        {
+            // Only loop-scoped declarations (for-initializer, foreach variable) can strand a later
+            // assignment outside their scope; other sibling declarations are not proof of reuse.
+            var candidates = new Dictionary<string, (AstType Type, AstNode Node)>(StringComparer.Ordinal);
+            foreach (var f in root.Descendants.OfType<ForStatement>())
+                foreach (var decl in f.Initializers.OfType<VariableDeclarationStatement>())
+                    foreach (var vi in decl.Variables)
+                        if (vi.Name is { } n && n != "_" && !candidates.ContainsKey(n))
+                            candidates[n] = (decl.Type, decl);
+            foreach (var f in root.Descendants.OfType<ForeachStatement>())
+                if (f.VariableDesignation is SingleVariableDesignation svd && svd.Identifier != "_" && !candidates.ContainsKey(svd.Identifier))
+                    candidates[svd.Identifier] = (f.VariableType, f);
+            if (candidates.Count == 0) continue;
+
+            // Names introduced by declaration expressions (out/ref variables) are declared by
+            // those expressions; never redeclare them.
+            var expressionDeclared = new HashSet<string>(
+                root.Descendants.OfType<DeclarationExpression>()
+                    .Select(d => d.Designation)
+                    .OfType<SingleVariableDesignation>()
+                    .Select(d => d.Identifier));
+
+            foreach (var assign in root.Descendants.OfType<AssignmentExpression>().ToList())
+            {
+                if (assign.Operator != AssignmentOperatorType.Assign
+                    || assign.Left is not IdentifierExpression id
+                    || assign.Parent is not ExpressionStatement stmt
+                    || id.Identifier == "_"
+                    || id.Annotation<MemberResolveResult>() is not null
+                    || expressionDeclared.Contains(id.Identifier)
+                    || !candidates.TryGetValue(id.Identifier, out var candidate)
+                    || IsDeclaredAt(assign, id.Identifier, root))
+                    continue;
+                // A declaration inside a lambda body does not declare the name outside it.
+                if (candidate.Node.Ancestors.OfType<LambdaExpression>().Any(l => !assign.Ancestors.Contains(l))
+                    || candidate.Node.Ancestors.OfType<AnonymousMethodExpression>().Any(l => !assign.Ancestors.Contains(l)))
+                    continue;
+                stmt.ReplaceWith(new VariableDeclarationStatement(candidate.Type.Clone(), id.Identifier, assign.Right.Detach()));
+            }
+        }
+
+        static bool IsDeclaredAt(AstNode origin, string name, AstNode root)
+        {
+            if (root is MethodDeclaration md && md.Parameters.Any(p => p.Name == name)) return true;
+            if (root is ConstructorDeclaration cd && cd.Parameters.Any(p => p.Name == name)) return true;
+            for (AstNode? n = origin; n is not null; n = n.Parent)
+            {
+                switch (n)
+                {
+                    case BlockStatement b when b.Statements.OfType<VariableDeclarationStatement>()
+                        .Any(v => v.Variables.Any(vi => vi.Name == name)):
+                        return true;
+                    case ForStatement f when f.Initializers.OfType<VariableDeclarationStatement>()
+                        .Any(v => v.Variables.Any(vi => vi.Name == name)):
+                        return true;
+                    case ForeachStatement f when f.VariableDesignation is SingleVariableDesignation svd && svd.Identifier == name:
+                        return true;
+                    case LambdaExpression l when l.Parameters.Any(p => p.Name == name):
+                        return true;
+                    case AnonymousMethodExpression a when a.Parameters.Any(p => p.Name == name):
+                        return true;
+                }
+                if (n == root) break;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>A negated struct operand materializes as <c>0 - x</c> when the lift folds unary
+    /// negation through a zero literal; no subtraction from int exists for it, so spell unary minus
+    /// when the operand's type declares the unary operator.</summary>
+    private static void SpellStructNegationAsUnaryMinus(SyntaxTree tree)
+    {
+        foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree).ToList())
+        {
+            if (bin.Operator != BinaryOperatorType.Subtract
+                || UnwrapParens(bin.Left) is not PrimitiveExpression { Value: 0 }
+                || bin.Right.Annotation<ResolveResult>()?.Type is not { Kind: TypeKind.Struct } operandType
+                || operandType.GetDefinition()?.Methods.Any(m => m.Name == "op_UnaryNegation") != true
+                || operandType.GetDefinition()?.Methods.Any(m => m.Name == "op_Subtraction"
+                    && m.Parameters.Count == 2
+                    && m.Parameters[0].Type.FullName is "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16"
+                        or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64"
+                        or "System.Single" or "System.Double" or "System.Decimal") == true)
+                continue;
+            var right = UnwrapParens(bin.Right).Detach();
+            bin.ReplaceWith(new UnaryOperatorExpression(UnaryOperatorType.Minus,
+                right is BinaryOperatorExpression or UnaryOperatorExpression or ConditionalExpression or AssignmentExpression
+                    ? new ParenthesizedExpression(right)
+                    : right));
+        }
+    }
+
+    /// <summary>A numeric cast of a <c>KeyValuePair</c> value has no source form: the lift projected
+    /// the pair's first field, so retarget the cast onto its <c>Key</c>.</summary>
+    private static void RetargetKeyValuePairCasts(SyntaxTree tree)
+    {
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree).ToList())
+        {
+            var targetName = cast.Type switch
+            {
+                PrimitiveType { Keyword: var kw } => kw,
+                SimpleType { Identifier: var sn } => sn,
+                _ => null,
+            };
+            if (targetName is not ("sbyte" or "byte" or "short" or "ushort" or "int" or "uint" or "long" or "ulong"
+                or "char" or "float" or "double" or "decimal"
+                or "SByte" or "Byte" or "Int16" or "UInt16" or "Int32" or "UInt32" or "Int64" or "UInt64"
+                or "Char" or "Single" or "Double" or "Decimal"))
+                continue;
+            var inner = UnwrapParens(cast.Expression);
+            var isPair = inner.Annotation<ResolveResult>()?.Type?.GetDefinition()
+                is { Namespace: "System.Collections.Generic", Name: "KeyValuePair`2" };
+            if (!isPair && inner is IdentifierExpression idExpr)
+            {
+                var root = cast.Ancestors.FirstOrDefault(a => a is MethodDeclaration or ConstructorDeclaration or Accessor);
+                isPair = root?.Descendants.OfType<VariableDeclarationStatement>()
+                    .Any(d => d.Variables.Any(v => v.Name == idExpr.Identifier)
+                        && d.Type.ToString().Contains("KeyValuePair<")) == true;
+            }
+            if (!isPair) continue;
+            cast.Expression = new MemberReferenceExpression(inner.Detach(), "Key");
+        }
+    }
+
+    /// <summary>Case labels materialized wider than the governing switch type (long labels on an
+    /// integral switch with no implicit conversion) are spelled in the governing type when they fit;
+    /// a long-governed switch whose variable was declared narrower widens the declaration instead.</summary>
+    private static void SpellSwitchLabelsInGoverningType(SyntaxTree tree)
+    {
+        foreach (var sw in AstWalk.Collect<SwitchStatement>(tree).ToList())
+        {
+            var governing = UnwrapParens(sw.Expression).Annotation<ResolveResult>()?.Type;
+            var hasLongLabel = sw.SwitchSections.SelectMany(s => s.CaseLabels)
+                .Any(l => l.Expression is PrimitiveExpression { Value: long });
+            if (governing?.FullName == "System.Int64" && hasLongLabel
+                && UnwrapParens(sw.Expression) is IdentifierExpression governingId)
+            {
+                var root = sw.Ancestors.FirstOrDefault(a => a is MethodDeclaration or ConstructorDeclaration or Accessor);
+                var decl = root?.Descendants.OfType<VariableDeclarationStatement>()
+                    .FirstOrDefault(d => d.Type is PrimitiveType { Keyword: "int" or "short" or "ushort" or "byte" or "sbyte" }
+                        && d.Variables.Any(v => v.Name == governingId.Identifier));
+                if (decl is not null) decl.Type = new PrimitiveType("long");
+                continue;
+            }
+            if (governing?.FullName is not ("System.Int32" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte"))
+                continue;
+            foreach (var sec in sw.SwitchSections)
+                foreach (var label in sec.CaseLabels)
+                    if (label.Expression is PrimitiveExpression { Value: long lv } && lv is >= int.MinValue and <= int.MaxValue)
+                        label.Expression = new PrimitiveExpression((int)lv);
         }
     }
 
