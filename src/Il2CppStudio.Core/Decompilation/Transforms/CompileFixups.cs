@@ -3712,6 +3712,15 @@ public static class CompileFixups
             if (compilation.FindType(new TopLevelTypeName(string.Join(".", segments.Take(split)), segments[^1])) is { Kind: not TypeKind.Unknown } found)
                 return found;
         }
+        // Nested types print with dots; the metadata reflection name separates nested segments with '+'.
+        for (var split = segments.Length - 2; split >= 1; split--)
+        {
+            var nsPrefix = string.Join(".", segments.Take(split));
+            var reflectionName = (nsPrefix.Length == 0 ? "" : nsPrefix + ".") + segments[split]
+                + "+" + string.Join("+", segments.Skip(split + 1));
+            if (compilation.FindType(new FullTypeName(reflectionName)) is { Kind: not TypeKind.Unknown } nested)
+                return nested;
+        }
         if (compilation.FindType(new TopLevelTypeName(enclosingNs, dotted)) is { Kind: not TypeKind.Unknown } inNs) return inNs;
         if (segments.Length == 1)
         {
@@ -3975,7 +3984,7 @@ public static class CompileFixups
 
     /// <summary><c>((Base)this).Protected()</c> does not compile (CS1540): a protected member must be
     /// accessed through the derived type. The cast receiver is just <c>this</c>.</summary>
-    private static void DropBaseCastThisReceivers(SyntaxTree tree)
+    internal static void DropBaseCastThisReceivers(SyntaxTree tree)
     {
         foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree).ToList())
         {
@@ -3995,7 +4004,12 @@ public static class CompileFixups
                     || member.Accessibility is Accessibility.Internal or Accessibility.ProtectedOrInternal
                         && member.ParentModule?.AssemblyName == enclosing.ParentModule?.AssemblyName))
                 continue;
-            if (cast.Expression is ThisReferenceExpression)
+            var receiver = UnwrapParens(cast.Expression);
+            var throughThis = receiver is ThisReferenceExpression
+                || receiver is CastExpression { Type: PrimitiveType { Keyword: "object" } } boxedThis
+                    && UnwrapParens(boxedThis.Expression) is ThisReferenceExpression;
+            if (!throughThis) continue;
+            if (receiver is ThisReferenceExpression)
                 mr.Target = new ThisReferenceExpression();
             else
                 cast.Type = new TypeSystemAstBuilder().ConvertType(enclosing);

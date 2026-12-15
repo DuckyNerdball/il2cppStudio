@@ -23,6 +23,16 @@ public static class AccessRelaxer
 
     internal static void Apply(SyntaxTree tree, IReadOnlySet<uint> tokens, in TreeFlags flags)
     {
+        // A protected member accessed through a qualifier the C# protected rules reject (a
+        // base-typed or sibling-typed receiver inside a derived type) is a per-tree error, so
+        // widen those declarations here before the token-driven pass runs.
+        var scanned = ScanCrossTypeAccesses(tree);
+        if (scanned.Count > 0)
+        {
+            var merged = new HashSet<uint>(tokens);
+            foreach (var (token, _) in scanned) merged.Add(token);
+            tokens = merged;
+        }
         if (tokens.Count > 0) RelaxTokens(tree, tokens);
         WidenAstCrossTypeAccesses(tree);
         if (flags.HasCompilerGeneratedTypes) WidenSurvivingStateMachines(tree);
@@ -30,33 +40,175 @@ public static class AccessRelaxer
     }
 
     /// <summary>
-    /// Private fields/properties accessed from an unrelated type within this tree,
-    /// as (metadata token, declaring type full name). Declarations usually live in
-    /// other types' trees, so the caller accumulates these across the image and
-    /// widens the declaring trees with them (see DecompilerService).
+    /// Private members accessed from an unrelated type within this tree, and protected members
+    /// accessed through a qualifier that the C# protected-access rules reject (base-typed or
+    /// sibling-typed receivers inside a derived type, CS1540), as (metadata token, declaring type
+    /// full name). Declarations usually live in other types' trees, so the caller accumulates
+    /// these across the image and widens the declaring trees with them (see DecompilerService).
     /// </summary>
-    internal static List<(uint Token, string DeclaringTypeFullName)> CollectPrivateCrossTypeAccesses(SyntaxTree tree)
+    internal static List<(uint Token, string DeclaringTypeFullName)> ScanCrossTypeAccesses(SyntaxTree tree)
     {
         var result = new List<(uint Token, string DeclaringTypeFullName)>();
         var seen = new HashSet<uint>();
         foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
         {
-            var member = mr.Annotation<MemberResolveResult>()?.Member ?? mr.GetSymbol() as IMember;
-            if (member is not (IField or IProperty) || member.Accessibility != Accessibility.Private) continue;
+            var member = AccessedMember(mr);
+            if (member is not (IField or IProperty or IMethod)) continue;
             if (member.DeclaringType is null || member.MetadataToken.IsNil) continue;
             // Enum members surface as private literal fields but take no access modifier in C#.
             if (member.DeclaringType.Kind == TypeKind.Enum) continue;
+            var declaringDef = member.DeclaringType.GetDefinition();
+            if (declaringDef is null) continue;
+            var enclosing = mr.GetParent<TypeDeclaration>()?.GetSymbol() as IType;
+            var enclosingDef = enclosing?.GetDefinition();
+            if (enclosingDef is null) continue;
+            if (declaringDef.ParentModule != enclosingDef.ParentModule) continue;
+            var violated = member.Accessibility switch
+            {
+                Accessibility.Private => member is (IField or IProperty)
+                    && !enclosingDef.Equals(declaringDef)
+                    && !IsNestedWithin(enclosingDef, declaringDef)
+                    && !IsNestedWithin(declaringDef, enclosingDef),
+                Accessibility.Protected => ViolatesProtectedQualifier(mr, member, declaringDef),
+                _ => false,
+            };
+            if (!violated) continue;
             var token = (uint)MetadataTokens.GetToken(member.MetadataToken);
             if (!seen.Add(token)) continue;
-            var enclosing = mr.GetParent<TypeDeclaration>()?.GetSymbol() as IType;
-            if (enclosing is null) continue;
-            var declaringDef = member.DeclaringType.GetDefinition();
-            if (declaringDef is null || enclosing.GetDefinition() is not { } enclosingDef) continue;
-            if (enclosingDef.Equals(declaringDef)) continue;
-            if (IsNestedWithin(enclosingDef, declaringDef) || IsNestedWithin(declaringDef, enclosingDef)) continue;
             result.Add((token, declaringDef.FullName));
         }
         return result;
+    }
+
+    private static IMember? AccessedMember(MemberReferenceExpression mr)
+    {
+        var resolution = mr.Annotation<MemberResolveResult>()
+            ?? (mr.Parent as InvocationExpression)?.Annotation<MemberResolveResult>();
+        return resolution?.Member
+            ?? mr.GetSymbol() as IMember;
+    }
+
+    /// <summary>C# rejects <c>protected</c> access through a qualifier that is not the accessing
+    /// type or derived from it, even inside a derived class (CS1540). Checks that rule for one
+    /// member reference: true when the receiver's static type is outside the derived context.</summary>
+    private static bool ViolatesProtectedQualifier(MemberReferenceExpression mr, IMember member, ITypeDefinition declaringDef)
+    {
+        if (member.IsStatic) return false;
+        if (member is IMethod { IsConstructor: true }) return false;
+        if (UnwrapParens(mr.Target) is BaseReferenceExpression) return false;
+        var context = FindProtectedContext(mr, declaringDef);
+        var enclosingDef = mr.GetParent<TypeDeclaration>()?.GetSymbol() is IType enclosing ? enclosing.GetDefinition() : null;
+        if (enclosingDef is null) return false;
+        // No enclosing type derives from the declaring type: protected access is illegal here altogether.
+        if (context is null) return true;
+        if (context.Equals(declaringDef)) return false;
+        var resolution = mr.Annotation<MemberResolveResult>()
+            ?? (mr.Parent as InvocationExpression)?.Annotation<MemberResolveResult>();
+        var target = UnwrapParens(mr.Target);
+        // The printed receiver can carry a later-retargeted concrete cast (a shared generic
+        // body's cast replaced by the closed derived type); its syntactic type is authoritative.
+        IType? receiverType = null;
+        if (target is CastExpression cast)
+        {
+            // The printed cast may have been retargeted by an earlier pass while the node's
+            // resolution annotation still names the original receiver, so resolve the printed
+            // type from a fresh node first.
+            var printed = CompileFixups.TypeFromPrinted(new SimpleType(cast.Type.ToString()), enclosingDef.ParentModule?.Compilation, enclosingDef.Namespace);
+            var annotated = cast.Type.Annotation<TypeResolveResult>()?.Type;
+            receiverType = printed is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) }
+                ? printed
+                : annotated;
+        }
+        receiverType ??= target?.Annotation<ResolveResult>()?.Type
+            ?? target?.Annotation<LocalResolveResult>()?.Type
+            ?? resolution?.TargetResult?.Type;
+        if (receiverType is null or { Kind: TypeKind.Unknown or TypeKind.TypeParameter })
+            receiverType = ResolvePrintedQualifierType(target, mr, enclosingDef);
+        if (receiverType is null or { Kind: TypeKind.Unknown or TypeKind.TypeParameter }) return false;
+        var receiverDef = receiverType.GetDefinition();
+        if (receiverDef is null) return false;
+        return !(receiverDef.Equals(context) || DerivesFrom(receiverDef, context));
+    }
+
+    /// <summary>Fallback for receivers whose resolution annotation was dropped by a
+    /// later pass: resolve the printed receiver identifier from the enclosing
+    /// method's parameters/variables or the enclosing type's fields/properties.</summary>
+    private static IType? ResolvePrintedQualifierType(Expression? target, MemberReferenceExpression mr, ITypeDefinition enclosingDef)
+    {
+        if (target is not (IdentifierExpression or MemberReferenceExpression)) return null;
+        var compilation = enclosingDef.ParentModule?.Compilation;
+        var ns = mr.GetParent<NamespaceDeclaration>()?.Name ?? enclosingDef.Namespace;
+        IType? ResolveAst(AstType ast)
+        {
+            if (ast.Annotation<TypeResolveResult>()?.Type is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) } annotated)
+                return annotated;
+            return CompileFixups.TypeFromPrinted(ast, compilation, ns);
+        }
+        if (target is IdentifierExpression id)
+        {
+            for (var md = mr.GetParent<MethodDeclaration>(); md is not null; md = md.GetParent<MethodDeclaration>())
+            {
+                var param = md.Parameters.FirstOrDefault(p => p.Name == id.Identifier);
+                if (param is not null) return ResolveAst(param.Type);
+                foreach (var vds in md.Body.Descendants.OfType<VariableDeclarationStatement>())
+                    if (vds.Variables.Any(v => v.Name == id.Identifier))
+                        return ResolveAst(vds.Type);
+            }
+            for (var td = mr.GetParent<TypeDeclaration>(); td is not null; td = td.GetParent<TypeDeclaration>())
+            {
+                var field = td.Members.OfType<FieldDeclaration>()
+                    .FirstOrDefault(f => f.Variables.Any(v => v.Name == id.Identifier));
+                if (field is not null) return ResolveAst(field.ReturnType);
+                var prop = td.Members.OfType<PropertyDeclaration>().FirstOrDefault(p => p.Name == id.Identifier);
+                if (prop is not null) return ResolveAst(prop.ReturnType);
+            }
+            return null;
+        }
+        if (target is MemberReferenceExpression mre)
+        {
+            IMember? member = mre.Annotation<MemberResolveResult>()?.Member ?? mre.GetSymbol() as IMember;
+            return member switch
+            {
+                IField f => f.ReturnType,
+                IProperty p => p.ReturnType,
+                _ => null,
+            };
+        }
+        return null;
+    }
+
+    private static ITypeDefinition? FindProtectedContext(MemberReferenceExpression mr, ITypeDefinition declaringDef)
+    {
+        for (var td = mr.GetParent<TypeDeclaration>(); td is not null; td = td.GetParent<TypeDeclaration>())
+        {
+            var def = td.GetSymbol() switch
+            {
+                ITypeDefinition d => d,
+                IType t => t.GetDefinition(),
+                _ => null,
+            };
+            if (def is null) continue;
+            if (def.Equals(declaringDef) || DerivesFrom(def, declaringDef)) return def;
+        }
+        return null;
+    }
+
+    private static bool DerivesFrom(ITypeDefinition type, ITypeDefinition target)
+    {
+        for (var cur = type; cur is not null; )
+        {
+            if (cur.Equals(target)) return true;
+            var next = cur.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class)?.GetDefinition();
+            if (next is null || next.Equals(cur)) break;
+            cur = next;
+        }
+        return false;
+    }
+
+    private static Expression? UnwrapParens(Expression? expression)
+    {
+        while (expression is ParenthesizedExpression paren) expression = paren.Expression;
+        return expression;
     }
 
     private static bool IsNestedWithin(ITypeDefinition inner, ITypeDefinition outer)
@@ -200,8 +352,50 @@ public static class AccessRelaxer
         _ => false,
     };
 
+    /// <summary>Tokens of protected base members that a protected override in this tree would widen with,
+    /// when those tokens are not yet in <paramref name="tokens"/>. They let the caller retry this tree once
+    /// another tree discovers the base access, since widening only the base would make the pair CS0507.</summary>
+    internal static List<uint> UnmetOverrideBaseTokens(SyntaxTree tree, IReadOnlySet<uint> tokens)
+    {
+        var result = new List<uint>();
+        var seen = new HashSet<uint>();
+        void Add(IMember member)
+        {
+            if (member is IProperty p)
+            {
+                if (!p.MetadataToken.IsNil) TryAdd((uint)MetadataTokens.GetToken(p.MetadataToken));
+                if (p.Getter is { } g) TryAdd((uint)MetadataTokens.GetToken(g.MetadataToken));
+                if (p.Setter is { } s) TryAdd((uint)MetadataTokens.GetToken(s.MetadataToken));
+            }
+            else if (!member.MetadataToken.IsNil)
+                TryAdd((uint)MetadataTokens.GetToken(member.MetadataToken));
+
+            void TryAdd(uint token) { if (seen.Add(token)) result.Add(token); }
+        }
+
+        foreach (var decl in AstWalk.Collect<EntityDeclaration>(tree))
+        {
+            if (!decl.Modifiers.HasFlag(Modifiers.Override) || !decl.Modifiers.HasFlag(Modifiers.Protected)) continue;
+            if (decl is not (MethodDeclaration or PropertyDeclaration)) continue;
+            if (decl.GetSymbol() is not IMember entity) continue;
+            if (entity.IsExplicitInterfaceImplementation) continue;
+            foreach (var bm in InheritanceHelper.GetBaseMembers(entity, includeImplementedInterfaces: false))
+            {
+                if (bm.IsOverride || bm.ParentModule != entity.ParentModule) continue;
+                if (bm.Accessibility != Accessibility.Protected) continue;
+                var widened = bm is IProperty prop
+                    ? bmPropTokens(prop, tokens)
+                    : tokens.Contains((uint)MetadataTokens.GetToken(bm.MetadataToken));
+                if (widened) continue;
+                Add(bm);
+            }
+        }
+        return result;
+    }
+
     private static bool bmPropTokens(IMember bp, IReadOnlySet<uint> tokens) =>
-        bp is IProperty p && ((p.Getter is { } g && tokens.Contains((uint)MetadataTokens.GetToken(g.MetadataToken)))
+        bp is IProperty p && (!p.MetadataToken.IsNil && tokens.Contains((uint)MetadataTokens.GetToken(p.MetadataToken))
+            || (p.Getter is { } g && tokens.Contains((uint)MetadataTokens.GetToken(g.MetadataToken)))
             || (p.Setter is { } s && tokens.Contains((uint)MetadataTokens.GetToken(s.MetadataToken))));
 
     private static void WidenSurvivingStateMachines(SyntaxTree tree)

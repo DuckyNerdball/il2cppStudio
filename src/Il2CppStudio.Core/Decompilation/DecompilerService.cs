@@ -81,6 +81,9 @@ public sealed class DecompilerService : IDisposable
     // Private members accessed cross-type in lifted reconstructions (invisible to the stub scanner),
     // accumulated per image with first-seen sequence; declaring types finished earlier are retried.
     private readonly ConcurrentDictionary<(int Image, uint Token), (string DeclaringType, long FirstSeen)> _astCrossTypeTokens = new();
+    // Protected overrides whose base was not yet widened when the tree finished, keyed by the
+    // base member token they need so the retry pass can re-emit them together with the base.
+    private readonly ConcurrentDictionary<(int Image, uint Token, string TypeName), long> _unmetOverrideBases = new();
     private readonly ConcurrentDictionary<(int Image, string Type), long> _finishedTypeSeq = new();
     private long _finishSeq;
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], HashSet<string>> _crossTypeNestedTypes = new();
@@ -132,6 +135,13 @@ public sealed class DecompilerService : IDisposable
                 && _finishedTypeSeq.TryGetValue((imageIndex, topLevel), out var finishedSeq)
                 && firstSeen > finishedSeq)
                 staleDecls.Add(topLevel);
+        }
+        foreach (var ((img, token, typeName), recordedSeq) in _unmetOverrideBases)
+        {
+            if (img != imageIndex) continue;
+            if (!_astCrossTypeTokens.TryGetValue((img, token), out var baseEntry)) continue;
+            if (baseEntry.FirstSeen > recordedSeq)
+                staleDecls.Add(typeName);
         }
         if (staleDecls.Count == 0) return;
         for (var i = 0; i < types.Count; i++)
@@ -220,14 +230,18 @@ public sealed class DecompilerService : IDisposable
                 {
                     // Sequenced before the snapshot below: any token collected after this
                     // point is newer than this tree's widening pass and makes it stale.
+                    var treeSeq = Interlocked.Increment(ref _finishSeq);
                     if (declaringTypeFullName is not null)
-                        _finishedTypeSeq[(image, declaringTypeFullName)] = Interlocked.Increment(ref _finishSeq);
+                        _finishedTypeSeq[(image, declaringTypeFullName)] = treeSeq;
                     var effectiveTokens = new HashSet<uint>(tokens);
                     foreach (var key in _astCrossTypeTokens.Keys)
                         if (key.Image == image) effectiveTokens.Add(key.Token);
                     Transforms.AccessRelaxer.Apply(tree, effectiveTokens, in flags);
+                    if (declaringTypeFullName is not null)
+                        foreach (var unmet in Transforms.AccessRelaxer.UnmetOverrideBaseTokens(tree, effectiveTokens))
+                            _unmetOverrideBases.TryAdd((image, unmet, declaringTypeFullName), treeSeq);
                     var collectSeq = Interlocked.Increment(ref _finishSeq);
-                    foreach (var (token, declName) in Transforms.AccessRelaxer.CollectPrivateCrossTypeAccesses(tree))
+                    foreach (var (token, declName) in Transforms.AccessRelaxer.ScanCrossTypeAccesses(tree))
                         _astCrossTypeTokens.TryAdd((image, token), (declName, collectSeq));
                 }
                 Transforms.SignatureAccessibility.Apply(tree);
@@ -434,6 +448,7 @@ public sealed class DecompilerService : IDisposable
         _typeSystems.Clear();
         _stubBytes.Clear();
         _astCrossTypeTokens.Clear();
+        _unmetOverrideBases.Clear();
         _finishedTypeSeq.Clear();
         _inlinedTemplateCache.Clear();
         _inlinedTemplateGates.Clear();

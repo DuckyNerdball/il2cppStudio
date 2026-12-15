@@ -219,7 +219,32 @@ internal static class CastFixups
                     ? dve.Type.Annotation<TypeResolveResult>()?.Type ?? CompileFixups.TypeFromPrinted(dve.Type, compilation, enclosingNs)
                     : null)
                 ?? (operand is PrimitiveExpression pe ? ResolvePrimitiveLiteralType(pe.Value, compilation) : null)
+                ?? (operand is CastExpression ce ? ResolveCastTargetType(ce.Type, compilation, enclosingNs) : null)
                 ?? FindDeclaredMemberOrLocalType(operand, compilation, enclosingNs);
+            if (operand is ConditionalExpression condExpr)
+            {
+                var isNullMix = condExpr.TrueExpression is NullReferenceExpression or DefaultValueExpression
+                    || condExpr.FalseExpression is NullReferenceExpression or DefaultValueExpression;
+                var branch = UnwrapParens(
+                    condExpr.TrueExpression is NullReferenceExpression or DefaultValueExpression
+                        ? condExpr.FalseExpression
+                        : condExpr.TrueExpression);
+                // A null-mixed conditional's C# type is the non-null branch's type; prefer the declared local
+                // type over a stale conditional annotation (which can name a base type and hide CS0030).
+                var branchType = isNullMix ? ResolveBranchType(branch, compilation, enclosingNs) : null;
+                if (branchType is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) })
+                    source = branchType;
+                else if (source is null)
+                    source = branch.Annotation<ResolveResult>()?.Type
+                        ?? branch.Annotation<LocalResolveResult>()?.Type
+                        ?? (branch as MemberReferenceExpression)?.GetSymbol() switch
+                        {
+                            IField bf => bf.ReturnType,
+                            IProperty bp => bp.ReturnType,
+                            _ => null,
+                        }
+                        ?? FindDeclaredMemberOrLocalType(branch, compilation, enclosingNs);
+            }
             if (operand is InvocationExpression
                 && (source is null || source.IsKnownType(KnownTypeCode.Object) || source.Kind is TypeKind.Unknown or TypeKind.TypeParameter)
                 && ResolveInvocationReturnType(operand, compilation, enclosingNs) is { Kind: not TypeKind.Unknown } invokedSource)
@@ -313,9 +338,41 @@ internal static class CastFixups
                 continue;
             }
 
-            // Disjoint concrete classes (e.g. `(TMP_TextSelector_B)rectTransform`) cannot convert directly in C# (CS0030).
-            if (target is { Kind: TypeKind.Class } && !target.IsKnownType(KnownTypeCode.Object)
-                && source is { Kind: TypeKind.Class } && !source.IsKnownType(KnownTypeCode.Object)
+            // Cast to a generic type parameter from a concrete class/struct (`(T)enum.ToString()`):
+            // C# only allows explicit conversion to T from object, T itself or its constraints (CS0030).
+            // The IL unboxes through object, so spell the boxing intermediary.
+            var targetIsTypeParameter = target is { Kind: TypeKind.TypeParameter }
+                || (target is null && cast.Type is SimpleType { TypeArguments.Count: 0 } typeParamAst
+                    && (cast.Ancestors.OfType<TypeDeclaration>()
+                            .SelectMany(td => td.TypeParameters.Select(tp => tp.Name))
+                            .Concat(cast.Ancestors.OfType<MethodDeclaration>()
+                                .SelectMany(md => md.TypeParameters.Select(tp => tp.Name))))
+                        .Contains(typeParamAst.Identifier));
+            if (targetIsTypeParameter
+                && source is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter or TypeKind.Null or TypeKind.Interface) }
+                && !source.IsKnownType(KnownTypeCode.Object)
+                && operand is not CastExpression { Type: PrimitiveType { Keyword: "object" } })
+            {
+                cast.ReplaceWith(new CastExpression((AstType)cast.Type.Clone(),
+                    new CastExpression(new PrimitiveType("object"), cast.Expression.Detach())));
+                continue;
+            }
+
+            // Boxing a value type to a class it does not derive from (`(Enum)pair`) is CS0030; boxing
+            // through object is the conversion the IL performed (box + castclass).
+            if (source is { Kind: TypeKind.Struct or TypeKind.Enum }
+                && target is { Kind: TypeKind.Class } && !target.IsKnownType(KnownTypeCode.Object)
+                && !source.GetAllBaseTypes().Any(b => b.Equals(target) || b.FullName == target.FullName)
+                && !HasUserConversion(source, target))
+            {
+                cast.ReplaceWith(new CastExpression((AstType)cast.Type.Clone(),
+                    new CastExpression(new PrimitiveType("object"), cast.Expression.Detach())));
+                continue;
+            }
+
+            // Disjoint concrete classes / delegates (e.g. `(TMP_TextSelector_B)rectTransform`) cannot convert directly in C# (CS0030).
+            if (target is { Kind: TypeKind.Class or TypeKind.Delegate } && !target.IsKnownType(KnownTypeCode.Object)
+                && source is { Kind: TypeKind.Class or TypeKind.Delegate } && !source.IsKnownType(KnownTypeCode.Object)
                 && target.TypeArguments.Count == 0 && source.TypeArguments.Count == 0
                 && !source.GetAllBaseTypes().Any(b => b.Equals(target) || b.FullName == target.FullName)
                 && !target.GetAllBaseTypes().Any(b => b.Equals(source) || b.FullName == source.FullName)
@@ -399,6 +456,50 @@ internal static class CastFixups
             PrimitiveExpression { Value: 0 or 0L or 0u or 0UL or 0f or 0d or false or (byte)0 or (sbyte)0 or (short)0 or (ushort)0 } => true,
             _ => false,
         };
+
+        static IType? ResolveBranchType(Expression branch, ICompilation? comp, string ns)
+        {
+            branch = UnwrapParens(branch);
+            if (FindDeclaredMemberOrLocalType(branch, comp, ns) is { } declared) return declared;
+            if (branch.Annotation<ResolveResult>()?.Type is { } resolved && resolved.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter))
+                return resolved;
+            if (branch.Annotation<LocalResolveResult>()?.Type is { } local && local.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter))
+                return local;
+            return (branch as MemberReferenceExpression)?.GetSymbol() switch
+            {
+                IField bf => bf.ReturnType,
+                IProperty bp => bp.ReturnType,
+                _ => null,
+            }
+            ?? (branch is CastExpression bce ? ResolveCastTargetType(bce.Type, comp, ns) : null);
+        }
+
+        static IType? ResolveCastTargetType(AstType astType, ICompilation? comp, string ns)
+        {
+            if (astType.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } annotated) return annotated;
+            if (astType is PrimitiveType pt && comp is not null)
+            {
+                return pt.Keyword switch
+                {
+                    "bool" => comp.FindType(KnownTypeCode.Boolean),
+                    "char" => comp.FindType(KnownTypeCode.Char),
+                    "sbyte" => comp.FindType(KnownTypeCode.SByte),
+                    "byte" => comp.FindType(KnownTypeCode.Byte),
+                    "short" => comp.FindType(KnownTypeCode.Int16),
+                    "ushort" => comp.FindType(KnownTypeCode.UInt16),
+                    "int" => comp.FindType(KnownTypeCode.Int32),
+                    "uint" => comp.FindType(KnownTypeCode.UInt32),
+                    "long" => comp.FindType(KnownTypeCode.Int64),
+                    "ulong" => comp.FindType(KnownTypeCode.UInt64),
+                    "float" => comp.FindType(KnownTypeCode.Single),
+                    "double" => comp.FindType(KnownTypeCode.Double),
+                    "decimal" => comp.FindType(KnownTypeCode.Decimal),
+                    "string" => comp.FindType(KnownTypeCode.String),
+                    _ => null,
+                };
+            }
+            return CompileFixups.TypeFromPrinted(astType, comp, ns);
+        }
 
         static IType? ResolvePrimitiveLiteralType(object? value, ICompilation? comp) => comp is null ? null : value switch
         {
