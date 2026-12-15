@@ -19,6 +19,9 @@ internal static class ExplicitDeclarationRewriter
             if (member is PropertyDeclaration indexerProperty && compilation is not null
                 && ExplicitIndexerRestorer.Apply(indexerProperty, iface, name, compilation))
                 continue;
+            if (member is IndexerDeclaration bareIndexer && compilation is not null
+                && ExplicitIndexerRestorer.Apply(bareIndexer, iface, name, compilation))
+                continue;
             if (member is MethodDeclaration m && (name.StartsWith("get_", StringComparison.Ordinal)
                 || name.StartsWith("set_", StringComparison.Ordinal)))
             {
