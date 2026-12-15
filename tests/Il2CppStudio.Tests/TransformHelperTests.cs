@@ -12,6 +12,7 @@ using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Decompilation.Transforms.ExplicitInterfaces;
 using Il2CppStudio.Core.Decompilation.Transforms.Hygiene;
+using Il2CppStudio.Core.Decompilation.Transforms.Iterators;
 
 namespace Il2CppStudio.Tests;
 
@@ -398,6 +399,323 @@ public sealed class TransformHelperTests
         var output = Render(tree);
         Assert.Contains("global::Proto.IFoo.Run()", output);
         Assert.Equal(Modifiers.None, method.Modifiers);
+    }
+
+    [Fact]
+    public void BoolLocalPromoter_PromotesBoolInBoolContextsOnly()
+    {
+        var boolFlag = new IdentifierExpression("flag");
+        var promoted = new VariableDeclarationStatement(
+            new PrimitiveType("int"), "num",
+            new ConditionalExpression(boolFlag.Clone(), new PrimitiveExpression(1), new PrimitiveExpression(0)));
+        var guarded = new VariableDeclarationStatement(
+            new PrimitiveType("int"), "other",
+            new ConditionalExpression(new IdentifierExpression("flag2"), new PrimitiveExpression(1), new PrimitiveExpression(0)));
+        var block = new BlockStatement();
+        block.Statements.Add(promoted);
+        block.Statements.Add(new IfElseStatement(
+            new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.InEquality, new PrimitiveExpression(0)),
+            new BlockStatement()));
+        block.Statements.Add(guarded);
+        block.Statements.Add(new IfElseStatement(
+            new BinaryOperatorExpression(new IdentifierExpression("other"), BinaryOperatorType.InEquality, new PrimitiveExpression(5)),
+            new BlockStatement()));
+        var tree = Tree(block);
+
+        BoolLocalPromoter.Apply(tree);
+
+        Assert.Equal("bool", assertedType(promoted).Keyword);
+        Assert.IsType<IdentifierExpression>(promoted.Variables.Single().Initializer);
+        Assert.Equal("int", assertedType(guarded).Keyword);
+        static PrimitiveType assertedType(VariableDeclarationStatement d) => Assert.IsType<PrimitiveType>(d.Type);
+    }
+
+    [Fact]
+    public void CompoundFieldFold_FoldsDelayedSubtractAndEagerAdd()
+    {
+        var delayed = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("float"), "num",
+                new MemberReferenceExpression(new ThisReferenceExpression(), "speed")),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new ThisReferenceExpression(), "speed"),
+                new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.Subtract,
+                    new IdentifierExpression("delta")))));
+        CompoundFieldFold.Apply(delayed);
+        var output = Render(delayed);
+        Assert.Contains("this.speed -= delta;", output);
+        Assert.DoesNotContain("float num", output);
+
+        var eager = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("float"), "num",
+                new BinaryOperatorExpression(new MemberReferenceExpression(new ThisReferenceExpression(), "speed"),
+                    BinaryOperatorType.Add, new IdentifierExpression("delta"))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new ThisReferenceExpression(), "speed"),
+                new IdentifierExpression("num"))));
+        CompoundFieldFold.Apply(eager);
+        var eagerOutput = Render(eager);
+        Assert.Contains("this.speed += delta;", eagerOutput);
+        Assert.DoesNotContain("float num", eagerOutput);
+
+        // A trailing read keeps the field target and removes the temporary.
+        var eagerUsed = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("float"), "num",
+                new BinaryOperatorExpression(new MemberReferenceExpression(new ThisReferenceExpression(), "speed"),
+                    BinaryOperatorType.Add, new IdentifierExpression("delta"))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new ThisReferenceExpression(), "speed"),
+                new IdentifierExpression("num"))),
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Use"),
+                new IdentifierExpression("num"))));
+        CompoundFieldFold.Apply(eagerUsed);
+        var usedOutput = Render(eagerUsed);
+        Assert.Contains("this.speed += delta;", usedOutput);
+        Assert.Contains("Use(this.speed);", usedOutput);
+    }
+
+    [Fact]
+    public void WhileConditionRestorer_FoldsBreakIntoConditionAndInlinesConstants()
+    {
+        var block = new BlockStatement();
+        block.Statements.Add(new VariableDeclarationStatement(new PrimitiveType("float"), "limit", new PrimitiveExpression(20f)));
+        var loopBody = new BlockStatement();
+        loopBody.Statements.Add(new IfElseStatement(
+            new BinaryOperatorExpression(new IdentifierExpression("limit"), BinaryOperatorType.GreaterThan,
+                new IdentifierExpression("x")),
+            new BreakStatement()));
+        loopBody.Statements.Add(new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Work"),
+            new IdentifierExpression("limit"))));
+        block.Statements.Add(new WhileStatement(new PrimitiveExpression(true), loopBody));
+        var tree = Tree(block);
+
+        Assert.True(WhileConditionRestorer.Apply(tree));
+        var output = Render(tree);
+        Assert.DoesNotContain("while (true)", output);
+        Assert.Contains("while (!", output);
+        Assert.DoesNotContain("float limit", output);
+        Assert.Contains("20f", output);
+    }
+
+    [Fact]
+    public void DefiniteAssignment_InitializesUnassignedLocalAndOutParameter()
+    {
+        var decl = new VariableDeclarationStatement(new PrimitiveType("int"), "x");
+        var redundant = new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("x"), new DefaultValueExpression(new PrimitiveType("int"))));
+        var use = new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Use"),
+            new IdentifierExpression("x")));
+        var method = new MethodDeclaration
+        {
+            Name = "M",
+            ReturnType = new PrimitiveType("void"),
+            Parameters = { new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "result", ParameterModifier = ReferenceKind.Out } },
+            Body = new BlockStatement { decl, redundant, use },
+        };
+        var tree = new SyntaxTree { Members = { new TypeDeclaration { Name = "T", ClassType = ClassType.Class, Members = { method } } } };
+
+        DefiniteAssignment.Apply(tree);
+
+        Assert.Equal(3, method.Body.Statements.Count);
+        var outInit = Assert.IsType<ExpressionStatement>(method.Body.Statements.First());
+        var outAssign = Assert.IsType<AssignmentExpression>(outInit.Expression);
+        Assert.Equal("result", Assert.IsType<IdentifierExpression>(outAssign.Left).Identifier);
+        Assert.IsType<DefaultValueExpression>(decl.Variables.Single().Initializer);
+        Assert.Same(decl, method.Body.Statements.ElementAt(1));
+        Assert.Same(use, method.Body.Statements.ElementAt(2));
+        Assert.DoesNotContain(redundant, method.Body.Statements);
+    }
+
+    [Fact]
+    public void SelfAliasAndTailSink_ReplacesSelfAliasAndSinksTailStatement()
+    {
+        var block = new BlockStatement();
+        block.Statements.Add(new VariableDeclarationStatement(new PrimitiveType("Widget"), "w",
+            new DefaultValueExpression(new PrimitiveType("Widget"))));
+        block.Statements.Add(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("w"), new ThisReferenceExpression())));
+        block.Statements.Add(new ExpressionStatement(new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("w"), "Run"))));
+        var chain = new IfElseStatement(
+            new IdentifierExpression("a"),
+            new BlockStatement { new ExpressionStatement(new InvocationExpression(new IdentifierExpression("A"))) },
+            new IfElseStatement(
+                new IdentifierExpression("b"),
+                new BlockStatement { new ExpressionStatement(new InvocationExpression(new IdentifierExpression("B"))) },
+                new BlockStatement { new ReturnStatement() }));
+        block.Statements.Add(chain);
+        block.Statements.Add(new ExpressionStatement(new InvocationExpression(new IdentifierExpression("C"))));
+        var tree = Tree(block);
+
+        SelfAliasAndTailSink.Apply(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("Widget w", output);
+        Assert.Contains("Run();", output);
+        Assert.DoesNotContain("return;", output);
+        Assert.Equal(2, output.Split("C();").Length - 1);
+    }
+
+    [Fact]
+    public void LoopShapeRestorer_NameLoopCountersRenamesUnusedNumCounters()
+    {
+        var loopBody = new BlockStatement
+        {
+            new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Work"),
+                new IdentifierExpression("num"))),
+        };
+        var loop = new ForStatement { Condition = new BinaryOperatorExpression(
+            new IdentifierExpression("num"), BinaryOperatorType.LessThan, new PrimitiveExpression(10)), EmbeddedStatement = loopBody };
+        loop.Initializers.Add(new VariableDeclarationStatement(new PrimitiveType("int"), "num", new PrimitiveExpression(0)));
+        loop.Iterators.Add(new ExpressionStatement(new UnaryOperatorExpression(UnaryOperatorType.PostIncrement, new IdentifierExpression("num"))));
+        var tree = Tree(loop);
+
+        LoopShapeRestorer.NameLoopCounters(tree);
+
+        var output = Render(tree);
+        Assert.Contains("for (int i = 0; i < 10; i++)", output);
+        Assert.Contains("Work(i);", output);
+        Assert.DoesNotContain("num", output);
+    }
+
+    [Fact]
+    public void IteratorFixups_DropsUnrecoveredInitializerAndOrdersIteratorResults()
+    {
+        var call = new InvocationExpression(
+            new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("RuntimeHelpers")), "InitializeArray"),
+            new IdentifierExpression("array"),
+            new TypeReferenceExpression(new SimpleType("RuntimeFieldHandle")));
+        var tree = Tree(new ExpressionStatement(call));
+        IteratorFixups.DropUnrecoveredArrayInitializers(tree);
+        Assert.Empty(tree.Descendants.OfType<ExpressionStatement>());
+
+        var yieldMethod = new MethodDeclaration
+        {
+            Name = "Iter",
+            ReturnType = new SimpleType("IEnumerable"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(new PrimitiveType("ulong"), "addr",
+                    new CastExpression(new PrimitiveType("ulong"),
+                        new ParenthesizedExpression(new UnaryOperatorExpression(UnaryOperatorType.AddressOf,
+                            new IdentifierExpression("local"))))),
+                new YieldReturnStatement { Expression = new PrimitiveExpression(1) },
+            },
+        };
+        var yieldTree = new SyntaxTree { Members = { new TypeDeclaration { Name = "T", ClassType = ClassType.Class, Members = { yieldMethod } } } };
+        IteratorFixups.UnaddressIteratorAddressOf(yieldTree);
+        var replay = Assert.Single(yieldTree.Descendants.OfType<InvocationExpression>());
+        Assert.Equal("Reinterpret", Assert.IsType<MemberReferenceExpression>(replay.Target).MemberName);
+        Assert.Equal("ulong", Assert.IsType<PrimitiveType>(Assert.IsType<MemberReferenceExpression>(replay.Target).TypeArguments.Single()).Keyword);
+
+        var thisStore = Tree(new ExpressionStatement(new AssignmentExpression(new ThisReferenceExpression(), new PrimitiveExpression(1))));
+        IteratorFixups.StripThisStoreStatements(thisStore);
+        Assert.Empty(thisStore.Descendants.OfType<AssignmentExpression>());
+    }
+
+    [Fact]
+    public void StateMachineImplementationFixer_MakesMoveNextPublicAndExplicitAsyncSetStateMachine()
+    {
+        var moveNext = new MethodDeclaration
+        {
+            Name = "MoveNext",
+            ReturnType = new PrimitiveType("void"),
+            Modifiers = Modifiers.Private,
+            Body = new BlockStatement(),
+        };
+        var setState = new MethodDeclaration
+        {
+            Name = "SetStateMachine",
+            ReturnType = new PrimitiveType("void"),
+            Modifiers = Modifiers.Private,
+            Body = new BlockStatement(),
+        };
+        var type = new TypeDeclaration { Name = "Machine", ClassType = ClassType.Struct, Members = { moveNext, setState } };
+
+        StateMachineImplementationFixer.Apply([(type, "System.Runtime.CompilerServices.IAsyncStateMachine")]);
+
+        Assert.Equal(Modifiers.Public, moveNext.Modifiers);
+        Assert.Equal(Modifiers.None, setState.Modifiers);
+        Assert.NotNull(setState.PrivateImplementationType);
+        Assert.Equal("global::System.Runtime.CompilerServices.IAsyncStateMachine", setState.PrivateImplementationType!.ToString());
+    }
+
+    [Fact]
+    public void PrimaryConstructorMerge_MovesSplitFieldAssignmentsBackIntoConstructor()
+    {
+        var type = new TypeDeclaration { Name = "Widget", ClassType = ClassType.Class };
+        type.PrimaryConstructorParameters.Add(new ParameterDeclaration
+        {
+            Type = new PrimitiveType("int"), Name = "size",
+        });
+        var field = new FieldDeclaration();
+        field.Variables.Add(new VariableInitializer("mSize", new IdentifierExpression("size")));
+        type.Members.Add(field);
+        var ctor = new ConstructorDeclaration { Name = "Widget", Body = new BlockStatement() };
+        ctor.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "size" });
+        ctor.Body.Statements.Add(new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Base"))));
+        type.Members.Add(ctor);
+        var tree = new SyntaxTree { Members = { type } };
+
+        PrimaryConstructorMerge.Apply(tree);
+
+        Assert.Empty(type.PrimaryConstructorParameters);
+        Assert.True(field.Variables.Single().Initializer.IsNull);
+        Assert.Equal(2, ctor.Body.Statements.Count);
+        var assignment = Assert.IsType<AssignmentExpression>(
+            Assert.IsType<ExpressionStatement>(ctor.Body.Statements.First()).Expression);
+        Assert.Equal("this.mSize", assignment.Left.ToString());
+        Assert.Equal("size", Assert.IsType<IdentifierExpression>(assignment.Right).Identifier);
+        var baseCall = Assert.IsType<InvocationExpression>(
+            Assert.IsType<ExpressionStatement>(ctor.Body.Statements.Last()).Expression);
+        Assert.Equal("Base", Assert.IsType<IdentifierExpression>(baseCall.Target).Identifier);
+    }
+
+    [Fact]
+    public void BankersRoundRecognizer_CollapsesModfParityExpansionToRoundToInt()
+    {
+        var modf = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "CallNative"),
+            new PrimitiveExpression("modf"),
+            new UnaryOperatorExpression(UnaryOperatorType.AddressOf,
+                new IndexerExpression(new IdentifierExpression("stack"), new PrimitiveExpression(0))));
+        var bits = new IdentifierExpression("bits");
+        var mask = new BinaryOperatorExpression(bits, BinaryOperatorType.BitwiseAnd, new PrimitiveExpression(1));
+        var resId = new IdentifierExpression("res");
+        var ifs = new IfElseStatement(
+            mask,
+            new BlockStatement
+            {
+                new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("res"),
+                    new InvocationExpression(new MemberReferenceExpression(
+                        new TypeReferenceExpression(new SimpleType("Math")), "Floor"),
+                        new BinaryOperatorExpression(new IdentifierExpression("d"), BinaryOperatorType.Add, new PrimitiveExpression(0.5))))),
+            },
+            new BlockStatement
+            {
+                new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("res"),
+                    new InvocationExpression(new MemberReferenceExpression(
+                        new TypeReferenceExpression(new SimpleType("Math")), "Ceiling"),
+                        new BinaryOperatorExpression(new IdentifierExpression("d"), BinaryOperatorType.Subtract, new PrimitiveExpression(0.5))))),
+            });
+        var ifsRes = new IdentifierExpression("res");
+        // Identify the result variable through the cast statement below.
+        var block = new BlockStatement();
+        block.Statements.Add(new VariableDeclarationStatement(new PrimitiveType("float"), "x", new PrimitiveExpression(1.2f)));
+        block.Statements.Add(new ExpressionStatement(modf));
+        block.Statements.Add(new VariableDeclarationStatement(new PrimitiveType("double"), "d", new IdentifierExpression("x")));
+        block.Statements.Add(ifs);
+        block.Statements.Add(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("result"),
+            new CastExpression(new PrimitiveType("int"), new IdentifierExpression(resId.Identifier)))));
+        var tree = Tree(block);
+
+        BankersRoundRecognizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("result = Mathf.RoundToInt(1.2f);", output);
+        Assert.DoesNotContain("CallNative", output);
+        Assert.DoesNotContain("Math.Floor", output);
+        Assert.DoesNotContain("double d", output);
     }
 
     [Fact]
