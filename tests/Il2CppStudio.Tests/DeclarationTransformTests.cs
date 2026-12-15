@@ -239,6 +239,45 @@ public sealed class DeclarationTransformTests
     }
 
     [Fact]
+    public void NestedTypeMemberPreferenceRequiresUniqueNestedTypeOnModelCandidate()
+    {
+        var simple = new SimpleType("Host");
+        _ = new MemberType(simple, "Mode");
+
+        // Model candidate declares nested type Mode; reference competitor resolves and lacks it.
+        Assert.Equal("App.Util.Host",
+            AmbiguousTypeQualification.NestedTypeMemberPreference(
+                simple, ["App.Util.Host"], ["System.Interop.Host"],
+                (t, n) => t == "App.Util.Host" && n == "Mode",
+                (t, n) => false));
+
+        // Reference competitor also declares Mode -> ambiguous, no preference.
+        Assert.Null(AmbiguousTypeQualification.NestedTypeMemberPreference(
+            simple, ["App.Util.Host"], ["System.Interop.Host"],
+            (t, n) => true,
+            (t, n) => true));
+
+        // Reference competitor unresolved (null) -> conservative, no preference.
+        Assert.Null(AmbiguousTypeQualification.NestedTypeMemberPreference(
+            simple, ["App.Util.Host"], ["System.Interop.Host"],
+            (t, n) => true,
+            (t, n) => null));
+
+        // Model candidate lacks nested type -> no preference.
+        Assert.Null(AmbiguousTypeQualification.NestedTypeMemberPreference(
+            simple, ["App.Util.Host"], ["System.Interop.Host"],
+            (t, n) => false,
+            (t, n) => false));
+
+        // Bare SimpleType (not a nested-type MemberType target) -> no preference.
+        var bare = new SimpleType("Host");
+        Assert.Null(AmbiguousTypeQualification.NestedTypeMemberPreference(
+            bare, ["App.Util.Host"], ["System.Interop.Host"],
+            (t, n) => true,
+            (t, n) => false));
+    }
+
+    [Fact]
     public void KeepsRefAndByValueOverloadPair()
     {
         // Overloads differing only by a parameter's ref modifier are distinct legal C# members;

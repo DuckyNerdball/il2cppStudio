@@ -232,7 +232,8 @@ public static class AmbiguousTypeQualification
 
     public static void Apply(SyntaxTree tree, ICompilation? compilation, MetadataModel model,
         IReadOnlySet<string>? coreReferenceTypeNames = null, string? declaringTypeFullName = null,
-        IReadOnlySet<string>? allReferenceTypeNames = null)
+        IReadOnlySet<string>? allReferenceTypeNames = null,
+        IReadOnlySet<string>? allReferenceNestedTypeNames = null)
     {
         var scope = new HashSet<string>(StringComparer.Ordinal) { "" };
         foreach (var u in AstWalk.Collect<UsingDeclaration>(tree))
@@ -281,7 +282,19 @@ public static class AmbiguousTypeQualification
                     .Distinct(StringComparer.Ordinal)
                     .ToList();
                 var preferenceNamespace = enclosing.Length > 0 ? enclosing : DeclaringNamespaceOf(declaringTypeFullName);
-                preferred = NestedNamespacePreference(candidates, referenceCandidates, preferenceNamespace);
+                preferred = NestedNamespacePreference(candidates, referenceCandidates, preferenceNamespace)
+                    ?? NestedTypeMemberPreference(
+                        simple,
+                        candidates,
+                        referenceCandidates,
+                        (fullName, nested) => index.ByFullName.TryGetValue(fullName, out var mt) && mt.NestedTypes.Any(nt => nt.Name == nested),
+                        allReferenceNestedTypeNames is not null
+                            ? (fullName, nested) => allReferenceNestedTypeNames.Contains(fullName + "+" + nested)
+                            : compilation is null
+                                ? null
+                                : (fullName, nested) => compilation.FindType(new FullTypeName(fullName)).GetDefinition() is { } rd
+                                    ? rd.NestedTypes.Any(nt => nt.Name == nested)
+                                    : null);
                 if (preferred is not null) candidates.AddRange(referenceCandidates);
             }
             if (candidates.Count == 1 && coreReferenceTypeNames is not null
@@ -598,6 +611,36 @@ public static class AmbiguousTypeQualification
         return referenceCandidates.All(c => !c.StartsWith(enclosingNamespace + ".", StringComparison.Ordinal))
             ? candidate
             : null;
+    }
+
+    /// <summary>
+    /// When the metadata model has exactly one in-scope candidate and compile references add
+    /// reference-only competitor(s), a nested-type access (<c>Simple.Nested</c>) proves the model
+    /// candidate is the intended binding when the model candidate declares that nested type and
+    /// every reference competitor resolves and declares no nested type of that name.
+    /// </summary>
+    internal static string? NestedTypeMemberPreference(
+        SimpleType simple,
+        IReadOnlyList<string> modelCandidates,
+        IReadOnlyList<string> referenceCandidates,
+        Func<string, string, bool> modelHasNestedType,
+        Func<string, string, bool?>? referenceHasNestedType)
+    {
+        if (modelCandidates.Count != 1 || referenceCandidates.Count == 0 || referenceHasNestedType is null)
+            return null;
+        if (simple.Parent is not MemberType { MemberName: { Length: > 0 } nestedName } parent
+            || parent.Target != simple)
+            return null;
+        var candidate = modelCandidates[0];
+        if (!modelHasNestedType(candidate, nestedName))
+            return null;
+        foreach (var refCandidate in referenceCandidates)
+        {
+            var hasNested = referenceHasNestedType(refCandidate, nestedName);
+            if (hasNested is null or true)
+                return null;
+        }
+        return candidate;
     }
 
     private static string DeclaringNamespaceOf(string? fullName)

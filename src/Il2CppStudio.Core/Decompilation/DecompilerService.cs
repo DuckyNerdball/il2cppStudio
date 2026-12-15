@@ -45,6 +45,7 @@ public sealed class DecompilerService : IDisposable
     private readonly ConcurrentDictionary<string, PEFile?> _bclFiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lazy<IReadOnlySet<string>> _coreReferenceTypeNames;
     private readonly Lazy<IReadOnlySet<string>> _allReferenceTypeNames;
+    private readonly Lazy<IReadOnlySet<string>> _allReferenceNestedTypeNames;
     private readonly ConcurrentDictionary<(int ImageIndex, bool IsPristine), (MetadataFile File, DecompilerTypeSystem TypeSystem)> _typeSystems = new();
     private readonly ConcurrentDictionary<int, byte> _preLiftedImages = new();
     private sealed class TemplateCacheEntry(IReadOnlyList<Transforms.CalleeTemplate> templates)
@@ -156,7 +157,7 @@ public sealed class DecompilerService : IDisposable
             // Qualify ambiguous type names and unwrap ref arguments while the decompiler's resolution
             // annotations are still on the original nodes; later passes rebuild nodes and drop them.
             // Both passes are idempotent and run again in the hygiene stage below.
-            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value);
+            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
             Transforms.CompileFixups.UnwrapRefArgumentsToValueParameters(tree, compilation);
             Transforms.CompileFixups.RepairErasedArguments(tree, compilation, _model);
             Transforms.CompileFixups.RepairErasedAssignments(tree, _model);
@@ -250,7 +251,7 @@ public sealed class DecompilerService : IDisposable
             Transforms.LocalTypeNarrowing.Apply(tree);
             Transforms.NestedTypeQualification.Apply(tree);
             Transforms.KeywordNestedTypeQualification.Apply(tree);
-            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value);
+            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
             Transforms.StructLambdaThisCopier.Apply(tree);
             Transforms.NullGuardCleaner.CleanNullComparisonCasts(tree);
             ExportProfiler.RecordHygFixups(tSub);
@@ -306,7 +307,7 @@ public sealed class DecompilerService : IDisposable
         // pass has run; qualify those on the printed tree too.
         if (annotate)
         {
-            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value);
+            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
             Transforms.CompileFixups.ApplyLateCleanups(tree, compilation);
         }
         var writer = new StringWriter();
@@ -400,6 +401,7 @@ public sealed class DecompilerService : IDisposable
         _sharedResolver = new Resolver(this);
         _coreReferenceTypeNames = new Lazy<IReadOnlySet<string>>(() => ReadCoreReferenceTypeNames());
         _allReferenceTypeNames = new Lazy<IReadOnlySet<string>>(() => ReadCoreReferenceTypeNames(publicOnly: false));
+        _allReferenceNestedTypeNames = new Lazy<IReadOnlySet<string>>(ReadCoreReferenceNestedTypeNames);
     }
 
     private readonly Resolver _sharedResolver;
@@ -1109,6 +1111,30 @@ public sealed class DecompilerService : IDisposable
                 var ns = metadata.GetString(definition.Namespace);
                 var name = metadata.GetString(definition.Name);
                 names.Add(ns.Length == 0 ? name : ns + "." + name);
+            }
+        }
+        return names;
+    }
+
+    private IReadOnlySet<string> ReadCoreReferenceNestedTypeNames()
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var assembly in _bcl.IsCoreClr ? new[] { "System.Private.CoreLib", "System.Runtime" } : new[] { "mscorlib", "System", "System.Core" })
+        {
+            if (LoadBcl(assembly) is not { Metadata: var metadata }) continue;
+            foreach (var handle in metadata.TypeDefinitions)
+            {
+                var definition = metadata.GetTypeDefinition(handle);
+                var nestedHandles = definition.GetNestedTypes();
+                if (nestedHandles.Length == 0) continue;
+                var ns = metadata.GetString(definition.Namespace);
+                var name = metadata.GetString(definition.Name);
+                var outerFullName = ns.Length == 0 ? name : ns + "." + name;
+                foreach (var nh in nestedHandles)
+                {
+                    var nestedName = metadata.GetString(metadata.GetTypeDefinition(nh).Name);
+                    names.Add(outerFullName + "+" + nestedName);
+                }
             }
         }
         return names;
