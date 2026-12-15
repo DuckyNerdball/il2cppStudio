@@ -226,6 +226,8 @@ public static class CompileFixups
         HoistRefAssignTargetLocals(tree);
         DeclareUndeclaredAssignedLocals(tree);
         SpellStructNegationAsUnaryMinus(tree);
+        RetargetKeyValuePairCasts(tree);
+        SpellSwitchLabelsInGoverningType(tree);
         SinkRefAssignTargetLocals(tree);
         StripImmutableKeyValuePairFieldStores(tree);
         FoldReinterpretFloatLocals(tree);
@@ -549,6 +551,8 @@ public static class CompileFixups
         CastFixups.RetargetInvalidValueCasts(tree, compilation);
         DeclareUndeclaredAssignedLocals(tree);
         SpellStructNegationAsUnaryMinus(tree);
+        RetargetKeyValuePairCasts(tree);
+        SpellSwitchLabelsInGoverningType(tree);
     }
 
     private static void SanitizeInaccessiblePointerAndByRefNodes(SyntaxTree tree)
@@ -4541,6 +4545,67 @@ public static class CompileFixups
                 right is BinaryOperatorExpression or UnaryOperatorExpression or ConditionalExpression or AssignmentExpression
                     ? new ParenthesizedExpression(right)
                     : right));
+        }
+    }
+
+    /// <summary>A numeric cast of a <c>KeyValuePair</c> value has no source form: the lift projected
+    /// the pair's first field, so retarget the cast onto its <c>Key</c>.</summary>
+    private static void RetargetKeyValuePairCasts(SyntaxTree tree)
+    {
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree).ToList())
+        {
+            var targetName = cast.Type switch
+            {
+                PrimitiveType { Keyword: var kw } => kw,
+                SimpleType { Identifier: var sn } => sn,
+                _ => null,
+            };
+            if (targetName is not ("sbyte" or "byte" or "short" or "ushort" or "int" or "uint" or "long" or "ulong"
+                or "char" or "float" or "double" or "decimal"
+                or "SByte" or "Byte" or "Int16" or "UInt16" or "Int32" or "UInt32" or "Int64" or "UInt64"
+                or "Char" or "Single" or "Double" or "Decimal"))
+                continue;
+            var inner = UnwrapParens(cast.Expression);
+            var isPair = inner.Annotation<ResolveResult>()?.Type?.GetDefinition()
+                is { Namespace: "System.Collections.Generic", Name: "KeyValuePair`2" };
+            if (!isPair && inner is IdentifierExpression idExpr)
+            {
+                var root = cast.Ancestors.FirstOrDefault(a => a is MethodDeclaration or ConstructorDeclaration or Accessor);
+                isPair = root?.Descendants.OfType<VariableDeclarationStatement>()
+                    .Any(d => d.Variables.Any(v => v.Name == idExpr.Identifier)
+                        && d.Type.ToString().Contains("KeyValuePair<")) == true;
+            }
+            if (!isPair) continue;
+            cast.Expression = new MemberReferenceExpression(inner.Detach(), "Key");
+        }
+    }
+
+    /// <summary>Case labels materialized wider than the governing switch type (long labels on an
+    /// integral switch with no implicit conversion) are spelled in the governing type when they fit;
+    /// a long-governed switch whose variable was declared narrower widens the declaration instead.</summary>
+    private static void SpellSwitchLabelsInGoverningType(SyntaxTree tree)
+    {
+        foreach (var sw in AstWalk.Collect<SwitchStatement>(tree).ToList())
+        {
+            var governing = UnwrapParens(sw.Expression).Annotation<ResolveResult>()?.Type;
+            var hasLongLabel = sw.SwitchSections.SelectMany(s => s.CaseLabels)
+                .Any(l => l.Expression is PrimitiveExpression { Value: long });
+            if (governing?.FullName == "System.Int64" && hasLongLabel
+                && UnwrapParens(sw.Expression) is IdentifierExpression governingId)
+            {
+                var root = sw.Ancestors.FirstOrDefault(a => a is MethodDeclaration or ConstructorDeclaration or Accessor);
+                var decl = root?.Descendants.OfType<VariableDeclarationStatement>()
+                    .FirstOrDefault(d => d.Type is PrimitiveType { Keyword: "int" or "short" or "ushort" or "byte" or "sbyte" }
+                        && d.Variables.Any(v => v.Name == governingId.Identifier));
+                if (decl is not null) decl.Type = new PrimitiveType("long");
+                continue;
+            }
+            if (governing?.FullName is not ("System.Int32" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte"))
+                continue;
+            foreach (var sec in sw.SwitchSections)
+                foreach (var label in sec.CaseLabels)
+                    if (label.Expression is PrimitiveExpression { Value: long lv } && lv is >= int.MinValue and <= int.MaxValue)
+                        label.Expression = new PrimitiveExpression((int)lv);
         }
     }
 
