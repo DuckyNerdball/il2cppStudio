@@ -33,11 +33,13 @@ public static class CompileFixups
         // ILSpy bridges an instantiation it could not resolve with (X<object>)(object)expr; that cast exists in no IL.
         BridgeCastRecovery.Apply(tree);
         // `new Thread(delegate { … })` is ambiguous between ThreadStart and ParameterizedThreadStart unless the
-        // anonymous method spells its empty parameter list; ILSpy only omits it when the IL delegate had none.
+        // anonymous method spells its empty parameter list; do not spell `()` when the target delegate takes
+        // parameters (C# allows parameterless `delegate { … }` for any delegate arity, whereas `delegate()` fails CS1593).
         AstWalk.ForEachNode(tree, static n =>
         {
             if (n is AnonymousMethodExpression { HasParameterList: false, Parameters.Count: 0 } anon
-                && anon.Parent is ObjectCreateExpression)
+                && anon.Parent is ObjectCreateExpression oce
+                && !TargetDelegateExpectsParameters(anon, oce))
                 anon.HasParameterList = true;
         });
         // Late pass: reconstructed inlined calls to an explicit interface implementation print as a bare member name.
@@ -4095,6 +4097,24 @@ public static class CompileFixups
         block.InsertChildBefore(before, new VariableDeclarationStatement(new SimpleType("var"), name, argument.Expression.Detach()),
             BlockStatement.StatementRole);
         argument.Expression = new IdentifierExpression(name);
+    }
+
+    private static bool TargetDelegateExpectsParameters(AnonymousMethodExpression anon, ObjectCreateExpression oce)
+    {
+        if (anon.Annotation<ResolveResult>()?.Type is { } anonType
+            && anonType.GetDelegateInvokeMethod() is { Parameters.Count: > 0 })
+            return true;
+        var ctor = (oce.Annotation<InvocationResolveResult>()?.Member ?? oce.GetSymbol()) as IMethod;
+        if (ctor is null) return false;
+        var idx = 0;
+        foreach (var arg in oce.Arguments)
+        {
+            if (arg == anon)
+                return idx < ctor.Parameters.Count
+                    && ctor.Parameters[idx].Type.GetDelegateInvokeMethod() is { Parameters.Count: > 0 };
+            idx++;
+        }
+        return false;
     }
 
     private static bool IsAssignableVariable(Expression e) => e switch

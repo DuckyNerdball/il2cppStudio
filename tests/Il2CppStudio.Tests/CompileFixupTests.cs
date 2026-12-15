@@ -610,6 +610,42 @@ public sealed class CompileFixupTests
         Assert.DoesNotContain("(int)", output);
     }
 
+    [Fact]
+    public void Apply_AnonymousMethodInObjectCreate_OnlySpellsEmptyParamsForZeroArgDelegate()
+    {
+        using var pe = new PEFile(typeof(DelegateCtorHolder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var td = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(DelegateCtorHolder));
+        var unaryCtor = td.GetConstructors().Single(c => c.Parameters.Count == 1 && c.Parameters[0].Type.TypeArguments.Count == 1);
+        var nullaryCtor = td.GetConstructors().Single(c => c.Parameters.Count == 1 && c.Parameters[0].Type.TypeArguments.Count == 0);
+
+        // 1-arg delegate ctor (`Action<int>`): must stay `delegate { }` (not `delegate()`).
+        var unaryAnon = new AnonymousMethodExpression { HasParameterList = false, Body = new BlockStatement() };
+        var unaryOce = new ObjectCreateExpression(new SimpleType(nameof(DelegateCtorHolder)), unaryAnon);
+        unaryOce.AddAnnotation(new InvocationResolveResult(null, unaryCtor));
+
+        // 0-arg delegate ctor (`Action`): keeps `delegate()` to disambiguate overloads like `new Thread(...)`.
+        var nullaryAnon = new AnonymousMethodExpression { HasParameterList = false, Body = new BlockStatement() };
+        var nullaryOce = new ObjectCreateExpression(new SimpleType(nameof(DelegateCtorHolder)), nullaryAnon);
+        nullaryOce.AddAnnotation(new InvocationResolveResult(null, nullaryCtor));
+
+        var tree = Tree(
+            new ExpressionStatement(unaryOce),
+            new ExpressionStatement(nullaryOce));
+
+        CompileFixups.Apply(tree);
+
+        Assert.False(unaryAnon.HasParameterList);
+        Assert.True(nullaryAnon.HasParameterList);
+    }
+
+    private sealed class DelegateCtorHolder
+    {
+        public DelegateCtorHolder(Action callback) { }
+        public DelegateCtorHolder(Action<int> callback) { }
+    }
+
     private static InvocationExpression Invoke(string name, params Expression[] arguments)
     {
         var call = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Helper"), name));
