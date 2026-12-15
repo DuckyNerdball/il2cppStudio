@@ -16,12 +16,20 @@ public static class SignatureAccessibility
     public static void Apply(SyntaxTree tree)
     {
         var types = AstWalk.Collect<TypeDeclaration>(tree);
-        var nested = new Dictionary<string, List<TypeDeclaration>>(StringComparer.Ordinal);
+        var nested = new Dictionary<string, List<EntityDeclaration>>(StringComparer.Ordinal);
         foreach (var td in types)
         {
             if (td.Parent is not TypeDeclaration) continue;
             if (!nested.TryGetValue(td.Name, out var list)) nested[td.Name] = list = [];
             list.Add(td);
+        }
+        // Delegate declarations are EntityDeclarations, not TypeDeclarations, but a wider
+        // member exposing one has the same accessibility requirement (CS0052).
+        foreach (var dd in AstWalk.Collect<DelegateDeclaration>(tree))
+        {
+            if (dd.Parent is not TypeDeclaration) continue;
+            if (!nested.TryGetValue(dd.Name, out var list)) nested[dd.Name] = list = [];
+            list.Add(dd);
         }
         if (nested.Count == 0) return;
 
