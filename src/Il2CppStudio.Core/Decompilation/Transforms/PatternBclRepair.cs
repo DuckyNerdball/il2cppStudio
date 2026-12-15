@@ -165,15 +165,14 @@ internal static class PatternBclRepair
                         if (visibleInReference?.Invoke(member) == true)
                             continue;
                         var nativeCall = new InvocationExpression(
-                            new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")), "CallNative"),
+                            NativeIntrinsicsAst.Member("CallNative"),
                             new PrimitiveExpression($"inaccessible:{member.DeclaringType.Name}.{member.Name}"),
                             new PrimitiveExpression(0L), new PrimitiveExpression(0L), new PrimitiveExpression(0L), new PrimitiveExpression(0L));
                         if (parentInv.Parent is ExpressionStatement)
                             parentInv.ReplaceWith(nativeCall);
                         else if (!member.ReturnType.IsKnownType(KnownTypeCode.Void))
                             parentInv.ReplaceWith(new InvocationExpression(
-                                new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                                    "Reinterpret", astBuilder.ConvertType(member.ReturnType)),
+                                NativeIntrinsicsAst.ReinterpretReference(astBuilder.ConvertType(member.ReturnType)),
                                 nativeCall));
                         else
                             parentInv.ReplaceWith(nativeCall);
@@ -234,8 +233,7 @@ internal static class PatternBclRepair
                 && !CompilePatterns.HasOnesComplementOperator(ut))
             {
                 u.Expression = new InvocationExpression(
-                    new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", new PrimitiveType("long")),
+                    NativeIntrinsicsAst.ReinterpretReference(new PrimitiveType("long")),
                     u.Expression.Detach());
             }
         }
@@ -254,8 +252,7 @@ internal static class PatternBclRepair
                 && !dst.IsKnownType(KnownTypeCode.Object) && !dst.IsKnownType(KnownTypeCode.ValueType))
             {
                 c.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", c.Type.Clone()),
+                    NativeIntrinsicsAst.ReinterpretReference(c.Type.Clone()),
                     c.Expression.Detach()));
             }
         }

@@ -204,6 +204,33 @@ public sealed class UnitTests
     }
 
     [Fact]
+    public void DecompileCache_Key_IsStableAndHonoursRelaxOption()
+    {
+        var k = DecompileCache.ComputeKey("fp-a", "Game.dll", includeIl: false, substituteBcl: true, showTokens: true, null, relaxInlinedAccess: false);
+        Assert.Equal(k, DecompileCache.ComputeKey("fp-a", "Game.dll", includeIl: false, substituteBcl: true, showTokens: true, null, relaxInlinedAccess: false));
+        Assert.NotEqual(k, DecompileCache.ComputeKey("fp-a", "Game.dll", includeIl: false, substituteBcl: true, showTokens: true, null, relaxInlinedAccess: true));
+    }
+
+    [Fact]
+    public void PassSwitch_DisablesListedPassesFromEnvironment()
+    {
+        var prev = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_DISABLED_PASSES");
+        try
+        {
+            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_DISABLED_PASSES", "UnityInlineRecognizer.Apply, StringConcatFolder.Apply");
+            Assert.False(PassSwitch.IsEnabled("UnityInlineRecognizer.Apply"));
+            Assert.False(PassSwitch.IsEnabled("StringConcatFolder.Apply"));
+            Assert.True(PassSwitch.IsEnabled("BoolNormalizer.Apply"));
+            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_DISABLED_PASSES", null);
+            Assert.True(PassSwitch.IsEnabled("UnityInlineRecognizer.Apply"));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_DISABLED_PASSES", prev);
+        }
+    }
+
+    [Fact]
     public void DecompileCache_DisabledEnvVar_SkipsReadAndWrite()
     {
         var dir = Path.Combine(Path.GetTempPath(), $"il2cppstudio-dcache-off-{Guid.NewGuid():N}");

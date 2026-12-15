@@ -47,8 +47,12 @@ internal static class DecompileCache
         hdr[7] = relaxInlinedAccess ? (byte)1 : (byte)0;
         hasher.AppendData(hdr);
 
+        // Both the transform assembly (deterministic MVID for this build) and the decompiler
+        // library it calls into are part of the output contract.
         Span<byte> mvid = stackalloc byte[16];
         typeof(DecompileCache).Assembly.ManifestModule.ModuleVersionId.TryWriteBytes(mvid);
+        hasher.AppendData(mvid);
+        typeof(ICSharpCode.Decompiler.CSharp.CSharpDecompiler).Assembly.ManifestModule.ModuleVersionId.TryWriteBytes(mvid);
         hasher.AppendData(mvid);
 
         AppendLengthPrefixedUtf8(hasher, fingerprint);

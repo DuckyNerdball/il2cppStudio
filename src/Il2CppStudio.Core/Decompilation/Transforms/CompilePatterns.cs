@@ -600,8 +600,7 @@ internal static class CompilePatterns
             else
             {
                 oce.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", oce.Type.Clone()),
+                    NativeIntrinsicsAst.ReinterpretReference(oce.Type.Clone()),
                     new ObjectCreateExpression(new PrimitiveType("object"))));
             }
         }

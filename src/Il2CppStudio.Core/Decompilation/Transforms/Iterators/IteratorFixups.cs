@@ -65,7 +65,7 @@ internal static class IteratorFixups
             if (inner.Parent is not CastExpression { Type: PrimitiveType { Keyword: "ulong" or "long" } } cast) continue;
             if (!InIteratorBody(cast)) continue;
             var placeholder = new InvocationExpression(
-                new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")), "Reinterpret", new PrimitiveType("ulong")),
+                NativeIntrinsicsAst.ReinterpretReference(new PrimitiveType("ulong")),
                 address.Expression.Detach());
             cast.ReplaceWith(placeholder);
         }

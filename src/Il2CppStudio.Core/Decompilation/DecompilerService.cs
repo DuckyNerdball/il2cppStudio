@@ -167,17 +167,18 @@ public sealed class DecompilerService : IDisposable
             // Qualify ambiguous type names and unwrap ref arguments while the decompiler's resolution
             // annotations are still on the original nodes; later passes rebuild nodes and drop them.
             // Both passes are idempotent and run again in the hygiene stage below.
-            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
-            Transforms.CompileFixups.UnwrapRefArgumentsToValueParameters(tree, compilation);
-            Transforms.CompileFixups.RepairErasedArguments(tree, compilation, _model);
-            Transforms.CompileFixups.RepairErasedAssignments(tree, _model);
-            Transforms.SharedGenericRecovery.RestoreConstrainedReceiverCasts(tree);
-            Transforms.CallBindingRepair.RestoreDirectBaseCalls(tree);
-            Transforms.CallBindingRepair.RestorePublicBooleanForwarders(tree, HasPublicBooleanForwarder);
-            Transforms.CallBindingRepair.DropRedundantRefWrappers(tree);
+            if (Transforms.PassSwitch.IsEnabled("AmbiguousTypeQualification.Apply"))
+                Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
+            if (Transforms.PassSwitch.IsEnabled("CompileFixups.UnwrapRefArgumentsToValueParameters")) Transforms.CompileFixups.UnwrapRefArgumentsToValueParameters(tree, compilation);
+            if (Transforms.PassSwitch.IsEnabled("CompileFixups.RepairErasedArguments")) Transforms.CompileFixups.RepairErasedArguments(tree, compilation, _model);
+            if (Transforms.PassSwitch.IsEnabled("CompileFixups.RepairErasedAssignments")) Transforms.CompileFixups.RepairErasedAssignments(tree, _model);
+            if (Transforms.PassSwitch.IsEnabled("SharedGenericRecovery.RestoreConstrainedReceiverCasts")) Transforms.SharedGenericRecovery.RestoreConstrainedReceiverCasts(tree);
+            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.RestoreDirectBaseCalls")) Transforms.CallBindingRepair.RestoreDirectBaseCalls(tree);
+            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.RestorePublicBooleanForwarders")) Transforms.CallBindingRepair.RestorePublicBooleanForwarders(tree, HasPublicBooleanForwarder);
+            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.DropRedundantRefWrappers")) Transforms.CallBindingRepair.DropRedundantRefWrappers(tree);
             // Identity reinterpretations of already-long values drop here, while the
             // resolution annotations the gate reads are still on the original nodes.
-            Transforms.NativeEscapeSanitizer.DropIdentityReinterprets(tree);
+            if (Transforms.PassSwitch.IsEnabled("NativeEscapeSanitizer.DropIdentityReinterprets")) Transforms.NativeEscapeSanitizer.DropIdentityReinterprets(tree);
         }
 
         // Diagnostic switch: IL2CPPSTUDIO_NO_AST_TRANSFORMS=1 prints the raw ILSpy tree (no coroutine / else-if rewrites).
@@ -185,7 +186,7 @@ public sealed class DecompilerService : IDisposable
         var flags = annotate ? Transforms.AstWalk.ScanFlags(tree) : default;
         if (annotate && flags.HasBodies && !skipAstTransforms)
         {
-            Transforms.CallBindingRepair.RestoreByRefValueConversions(tree);
+            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.RestoreByRefValueConversions")) Transforms.CallBindingRepair.RestoreByRefValueConversions(tree);
             ApplyCoreAndLoopTransforms(tree, image, in flags, compilation: compilation);
             flags = Transforms.AstWalk.ScanFlags(tree);
         }
@@ -193,7 +194,7 @@ public sealed class DecompilerService : IDisposable
         if (annotate)
         {
             var tSub = ExportProfiler.Start();
-            Transforms.InheritedStaticSimplifier.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("InheritedStaticSimplifier.Apply")) Transforms.InheritedStaticSimplifier.Apply(tree);
             ExportProfiler.RecordHygInheritedStatic(tSub);
 
             tSub = ExportProfiler.Start();
@@ -201,10 +202,10 @@ public sealed class DecompilerService : IDisposable
             ExportProfiler.RecordHygExplicitImpl(tSub);
 
             tSub = ExportProfiler.Start();
-            Transforms.InlinedGetterRestorer.Apply(tree, in flags);
+            if (Transforms.PassSwitch.IsEnabled("InlinedGetterRestorer.Apply")) Transforms.InlinedGetterRestorer.Apply(tree, in flags);
             if (!skipAstTransforms && templateProvider is not null)
             {
-                Transforms.LocalDeclarationCleaner.PruneUnreachable(tree);
+                if (Transforms.PassSwitch.IsEnabled("LocalDeclarationCleaner.PruneUnreachable")) Transforms.LocalDeclarationCleaner.PruneUnreachable(tree);
                 if (Transforms.InlinedCallReconstructor.Apply(tree, templateProvider, declaringTypeFullName))
                 {
                     Transforms.AstWalk.Visit<ICSharpCode.Decompiler.CSharp.Syntax.MethodDeclaration>(tree, static m =>
@@ -212,14 +213,14 @@ public sealed class DecompilerService : IDisposable
                         if (!m.Body.IsNull)
                             Coroutines.TempInliner.Run(m.Body);
                     });
-                    Transforms.LocalDeclarationCleaner.PruneDeadWriteOnlyLocals(tree);
+                    if (Transforms.PassSwitch.IsEnabled("LocalDeclarationCleaner.PruneDeadWriteOnlyLocals")) Transforms.LocalDeclarationCleaner.PruneDeadWriteOnlyLocals(tree);
                     flags = Transforms.AstWalk.ScanFlags(tree);
                 }
             }
             ExportProfiler.RecordHygGetter(tSub);
 
             tSub = ExportProfiler.Start();
-            Transforms.CompileHygiene.Apply(tree, in flags);
+            if (Transforms.PassSwitch.IsEnabled("CompileHygiene.Apply")) Transforms.CompileHygiene.Apply(tree, in flags);
             ExportProfiler.RecordHygCore(tSub);
 
             tSub = ExportProfiler.Start();
@@ -236,7 +237,7 @@ public sealed class DecompilerService : IDisposable
                     var effectiveTokens = new HashSet<uint>(tokens);
                     foreach (var key in _astCrossTypeTokens.Keys)
                         if (key.Image == image) effectiveTokens.Add(key.Token);
-                    Transforms.AccessRelaxer.Apply(tree, effectiveTokens, in flags);
+                    if (Transforms.PassSwitch.IsEnabled("AccessRelaxer.Apply")) Transforms.AccessRelaxer.Apply(tree, effectiveTokens, in flags);
                     if (declaringTypeFullName is not null)
                         foreach (var unmet in Transforms.AccessRelaxer.UnmetOverrideBaseTokens(tree, effectiveTokens))
                             _unmetOverrideBases.TryAdd((image, unmet, declaringTypeFullName), treeSeq);
@@ -244,7 +245,7 @@ public sealed class DecompilerService : IDisposable
                     foreach (var (token, declName) in Transforms.AccessRelaxer.ScanCrossTypeAccesses(tree))
                         _astCrossTypeTokens.TryAdd((image, token), (declName, collectSeq));
                 }
-                Transforms.SignatureAccessibility.Apply(tree);
+                if (Transforms.PassSwitch.IsEnabled("SignatureAccessibility.Apply")) Transforms.SignatureAccessibility.Apply(tree);
             }
             ExportProfiler.RecordHygAccessRelax(tSub);
 
@@ -252,36 +253,39 @@ public sealed class DecompilerService : IDisposable
             // implementation must be public, and a non-public one costs CS0737 - a declaration-phase error that
             // stops Roslyn before it binds any body, hiding every body error behind it.
             tSub = ExportProfiler.Start();
-            Transforms.InterfaceImplementationWidener.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("InterfaceImplementationWidener.Apply")) Transforms.InterfaceImplementationWidener.Apply(tree);
             ExportProfiler.RecordHygAccessRelax(tSub);
 
             tSub = ExportProfiler.Start();
-            Transforms.IndirectInterfaceCallRecovery.Apply(tree);
-            Transforms.CallBindingRepair.Apply(tree);
-            Transforms.CompileFixups.Apply(tree, in flags, IsVisibleInReference, compilation, _model);
+            if (Transforms.PassSwitch.IsEnabled("IndirectInterfaceCallRecovery.Apply")) Transforms.IndirectInterfaceCallRecovery.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.Apply")) Transforms.CallBindingRepair.Apply(tree);
+            // CompileFixups mints new member/type references (casts, enum sugar, restored receivers); the
+            // qualification passes below and the late AmbiguousTypeQualification call in Finish qualify them.
+            if (Transforms.PassSwitch.IsEnabled("CompileFixups.Apply")) Transforms.CompileFixups.Apply(tree, in flags, IsVisibleInReference, compilation, _model);
             // A `value:` label can only come from a property setter the lifter resolved the call through (CS1739).
-            Transforms.CompileFixups.DropUnmatchedArgumentLabels(tree);
-            Transforms.SharedGenericRecovery.Apply(tree);
-            Transforms.LocalTypeNarrowing.Apply(tree);
-            Transforms.NestedTypeQualification.Apply(tree);
-            Transforms.KeywordNestedTypeQualification.Apply(tree);
-            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
-            Transforms.StructLambdaThisCopier.Apply(tree);
-            Transforms.NullGuardCleaner.CleanNullComparisonCasts(tree);
+            if (Transforms.PassSwitch.IsEnabled("CompileFixups.DropUnmatchedArgumentLabels")) Transforms.CompileFixups.DropUnmatchedArgumentLabels(tree);
+            if (Transforms.PassSwitch.IsEnabled("SharedGenericRecovery.Apply")) Transforms.SharedGenericRecovery.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("LocalTypeNarrowing.Apply")) Transforms.LocalTypeNarrowing.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("NestedTypeQualification.Apply")) Transforms.NestedTypeQualification.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("KeywordNestedTypeQualification.Apply")) Transforms.KeywordNestedTypeQualification.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("AmbiguousTypeQualification.Apply"))
+                Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
+            if (Transforms.PassSwitch.IsEnabled("StructLambdaThisCopier.Apply")) Transforms.StructLambdaThisCopier.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.CleanNullComparisonCasts")) Transforms.NullGuardCleaner.CleanNullComparisonCasts(tree);
             ExportProfiler.RecordHygFixups(tSub);
 
             tSub = ExportProfiler.Start();
-            Transforms.DefiniteAssignment.Apply(tree, in flags);
-            Transforms.CompileFixups.SinkRefAssignTargetLocals(tree);
-            Transforms.StructPropertyStoreHoister.Apply(tree);
-            Transforms.LocalDeclarationCleaner.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("DefiniteAssignment.Apply")) Transforms.DefiniteAssignment.Apply(tree, in flags);
+            if (Transforms.PassSwitch.IsEnabled("CompileFixups.SinkRefAssignTargetLocals")) Transforms.CompileFixups.SinkRefAssignTargetLocals(tree);
+            if (Transforms.PassSwitch.IsEnabled("StructPropertyStoreHoister.Apply")) Transforms.StructPropertyStoreHoister.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("LocalDeclarationCleaner.Apply")) Transforms.LocalDeclarationCleaner.Apply(tree);
             ExportProfiler.RecordHygDefAssign(tSub);
 
             tSub = ExportProfiler.Start();
-            Transforms.IdentifierEscaper.Apply(tree);   // last: earlier passes match compiler-generated names
-            Transforms.LocalNameCollisionRepair.Apply(tree);
-            Transforms.ReturnPathRepair.Apply(tree);
-            Transforms.CompileHygiene.PruneUnusedNativeUsing(tree);
+            if (Transforms.PassSwitch.IsEnabled("IdentifierEscaper.Apply")) Transforms.IdentifierEscaper.Apply(tree);   // last: earlier passes match compiler-generated names
+            if (Transforms.PassSwitch.IsEnabled("LocalNameCollisionRepair.Apply")) Transforms.LocalNameCollisionRepair.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("ReturnPathRepair.Apply")) Transforms.ReturnPathRepair.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("CompileHygiene.PruneUnusedNativeUsing")) Transforms.CompileHygiene.PruneUnusedNativeUsing(tree);
             ExportProfiler.RecordHygEscape(tSub);
         }
         ExportProfiler.RecordFinishHygiene(tHyg);
@@ -290,39 +294,41 @@ public sealed class DecompilerService : IDisposable
         if (select is not null) tree = select(tree) ?? tree;
         // Last of all, on the node that is about to be printed: the coroutine and loop passes synthesize `default(T)`
         // initializers, and `select` re-roots the tree for the single-member view.
-        Transforms.DefaultValueLiterals.Apply(tree);
-        Transforms.AnonymousMethodToLambda.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("DefaultValueLiterals.Apply")) Transforms.DefaultValueLiterals.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("AnonymousMethodToLambda.Apply")) Transforms.AnonymousMethodToLambda.Apply(tree);
         // Declaration-level, so it has to follow the coroutine passes that synthesize the display classes which read
         // these members through the concrete type.
-        Transforms.ExplicitInterfaceFlattening.Apply(tree);
-        Transforms.NonAssignableStoreDropper.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("ExplicitInterfaceFlattening.Apply")) Transforms.ExplicitInterfaceFlattening.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("NonAssignableStoreDropper.Apply")) Transforms.NonAssignableStoreDropper.Apply(tree);
         // Reads can precede the declaration the lift placed at the first store; hoisting is the last word on layout.
-        Transforms.LocalHoistRepair.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("LocalHoistRepair.Apply")) Transforms.LocalHoistRepair.Apply(tree);
         // After the drops and hoisting above: catch any parameter or outer-local shadowing introduced by hoisted declarations.
-        Transforms.LocalNameCollisionRepair.DropParameterShadowingDeclarations(tree);
+        if (Transforms.PassSwitch.IsEnabled("LocalNameCollisionRepair.DropParameterShadowingDeclarations")) Transforms.LocalNameCollisionRepair.DropParameterShadowingDeclarations(tree);
         // Inlining a write-once temp is not valid where it read: a by-ref argument handed the literal back (`ref 0f`),
         // so the temp is materialized again on the tree that is about to be printed.
-        Transforms.CompileFixups.MaterializeRefArguments(tree, materializeAllNonAssignable: true);
-        Transforms.CompileFixups.DropHiddenStateMachineCalls(tree);
+        if (Transforms.PassSwitch.IsEnabled("CompileFixups.MaterializeRefArguments")) Transforms.CompileFixups.MaterializeRefArguments(tree, materializeAllNonAssignable: true);
+        if (Transforms.PassSwitch.IsEnabled("CompileFixups.DropHiddenStateMachineCalls")) Transforms.CompileFixups.DropHiddenStateMachineCalls(tree);
         if (annotate)
         {
-            Transforms.CompileFixups.RestoreBaseConstructorInitializers(tree);
-            Transforms.CallBindingRepair.MarkReturnedOutParameters(tree);
-            Transforms.CallBindingRepair.MarkValueOnlyRefParameters(tree);
-            Transforms.CallBindingRepair.RestoreDelegateReceivers(tree);
-            Transforms.CallBindingRepair.DropRedundantRefWrappers(tree);
+            if (Transforms.PassSwitch.IsEnabled("CompileFixups.RestoreBaseConstructorInitializers")) Transforms.CompileFixups.RestoreBaseConstructorInitializers(tree);
+            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.MarkReturnedOutParameters")) Transforms.CallBindingRepair.MarkReturnedOutParameters(tree);
+            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.MarkValueOnlyRefParameters")) Transforms.CallBindingRepair.MarkValueOnlyRefParameters(tree);
+            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.RestoreDelegateReceivers")) Transforms.CallBindingRepair.RestoreDelegateReceivers(tree);
+            if (Transforms.PassSwitch.IsEnabled("CallBindingRepair.DropRedundantRefWrappers")) Transforms.CallBindingRepair.DropRedundantRefWrappers(tree);
         }
         // Erased-argument recovery in the later passes can still mint `(T)null` /
         // numeric-to-reference casts after CompileFixups.Apply has run; the tree
         // about to be printed gets the final word.
-        Transforms.CompileFixups.FixNumericReferenceCasts(tree, compilation);
+        if (Transforms.PassSwitch.IsEnabled("CompileFixups.FixNumericReferenceCasts")) Transforms.CompileFixups.FixNumericReferenceCasts(tree, compilation);
         // Late passes also mint new type references (enum member accesses from
         // constant casts, restored receivers) after the hygiene qualification
-        // pass has run; qualify those on the printed tree too.
+        // pass has run; qualify those on the printed tree too (third and last
+        // application: the first ran on the annotated tree before any rewrite).
         if (annotate)
         {
-            Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
-            Transforms.CompileFixups.ApplyLateCleanups(tree, compilation);
+            if (Transforms.PassSwitch.IsEnabled("AmbiguousTypeQualification.Apply"))
+                Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
+            if (Transforms.PassSwitch.IsEnabled("CompileFixups.ApplyLateCleanups")) Transforms.CompileFixups.ApplyLateCleanups(tree, compilation);
         }
         var writer = new StringWriter();
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });
@@ -342,33 +348,35 @@ public sealed class DecompilerService : IDisposable
         ICompilation? compilation = null)
     {
         var tCore = ExportProfiler.Start();
-        Transforms.ElseIfFlattener.Apply(tree);
-        Transforms.SelfAliasAndTailSink.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("ElseIfFlattener.Apply")) Transforms.ElseIfFlattener.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("SelfAliasAndTailSink.Apply")) Transforms.SelfAliasAndTailSink.Apply(tree);
         var referencedStateMachines = CachedStubBytes(image) is { } stubForMachines ? CrossTypeNestedTypes(stubForMachines) : null;
         Coroutines.CoroutineTransform.Apply(tree, in flags, (type, reason) =>
         {
             if (recordErrorLog)
                 ErrorLog.Add(_stubs.ImageName(image), "CoroutineNotReconstructed", type, null, reason, "State machine class kept as decompiled.");
         }, referencedStateMachines);
-        Transforms.LiteralComparisonFolder.Apply(tree);
-        Transforms.EmptyIfRemover.Apply(tree);
-        Transforms.NullGuardCleaner.Apply(tree);
-        Transforms.IdenticalBranchFolder.Apply(tree);
-        Transforms.RedundantCastRemover.Apply(tree);
-        Transforms.ArrayIndexAndBoundsCleaner.Apply(tree);
-        Transforms.DistanceRecognizer.Apply(tree, in flags);
-        Transforms.ComparisonNormalizer.Apply(tree);
-        Transforms.BankersRoundRecognizer.Apply(tree, in flags);
-        Transforms.StringEqualitySugar.Apply(tree, in flags);
-        Transforms.BoolNormalizer.Apply(tree);
-        Transforms.StringConcatFolder.Apply(tree);
-        Transforms.UnityInlineRecognizer.Apply(tree, in flags);
-        Transforms.VectorComponentCollapse.Apply(tree, in flags);
-        Transforms.UnityInlineRecognizer.Apply(tree, in flags);
-        Transforms.VectorOperatorRecognizer.Apply(tree, in flags);
-        Transforms.CompoundFieldFold.Apply(tree);
-        Transforms.PreIncrementSnapshotNormalizer.Apply(tree);
-        Transforms.NamedConstants.Apply(tree, in flags, compilation);
+        if (Transforms.PassSwitch.IsEnabled("LiteralComparisonFolder.Apply")) Transforms.LiteralComparisonFolder.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("EmptyIfRemover.Apply")) Transforms.EmptyIfRemover.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.Apply")) Transforms.NullGuardCleaner.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("IdenticalBranchFolder.Apply")) Transforms.IdenticalBranchFolder.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("RedundantCastRemover.Apply")) Transforms.RedundantCastRemover.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("ArrayIndexAndBoundsCleaner.Apply")) Transforms.ArrayIndexAndBoundsCleaner.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("DistanceRecognizer.Apply")) Transforms.DistanceRecognizer.Apply(tree, in flags);
+        if (Transforms.PassSwitch.IsEnabled("ComparisonNormalizer.Apply")) Transforms.ComparisonNormalizer.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("BankersRoundRecognizer.Apply")) Transforms.BankersRoundRecognizer.Apply(tree, in flags);
+        if (Transforms.PassSwitch.IsEnabled("StringEqualitySugar.Apply")) Transforms.StringEqualitySugar.Apply(tree, in flags);
+        if (Transforms.PassSwitch.IsEnabled("BoolNormalizer.Apply")) Transforms.BoolNormalizer.Apply(tree);
+        // First application folds single inline patterns; the second runs after VectorComponentCollapse
+        // has merged vector component reads into the inline pattern the recognizer matches.
+        if (Transforms.PassSwitch.IsEnabled("StringConcatFolder.Apply")) Transforms.StringConcatFolder.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("UnityInlineRecognizer.Apply")) Transforms.UnityInlineRecognizer.Apply(tree, in flags);
+        if (Transforms.PassSwitch.IsEnabled("VectorComponentCollapse.Apply")) Transforms.VectorComponentCollapse.Apply(tree, in flags);
+        if (Transforms.PassSwitch.IsEnabled("UnityInlineRecognizer.Apply")) Transforms.UnityInlineRecognizer.Apply(tree, in flags);
+        if (Transforms.PassSwitch.IsEnabled("VectorOperatorRecognizer.Apply")) Transforms.VectorOperatorRecognizer.Apply(tree, in flags);
+        if (Transforms.PassSwitch.IsEnabled("CompoundFieldFold.Apply")) Transforms.CompoundFieldFold.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("PreIncrementSnapshotNormalizer.Apply")) Transforms.PreIncrementSnapshotNormalizer.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("NamedConstants.Apply")) Transforms.NamedConstants.Apply(tree, in flags, compilation);
         ExportProfiler.RecordFinishCoreTransform(tCore);
 
         var tLoop = ExportProfiler.Start();
@@ -381,29 +389,32 @@ public sealed class DecompilerService : IDisposable
         changedAfterInline |= Transforms.WhileConditionRestorer.Apply(tree);
         if (changedAfterInline)
         {
-            Transforms.DistanceRecognizer.Apply(tree, in flags);
-            Transforms.WhileConditionRestorer.Apply(tree);
-            Transforms.NullGuardCleaner.Apply(tree);
-            Transforms.UnityInlineRecognizer.Apply(tree, in flags);
-            Transforms.VectorComponentCollapse.Apply(tree, in flags);
-            Transforms.UnityInlineRecognizer.Apply(tree, in flags);
-            Transforms.VectorOperatorRecognizer.Apply(tree, in flags);
-            Transforms.StringConcatFolder.Apply(tree);
-            Transforms.BoolNormalizer.Apply(tree);
-            Transforms.ComparisonNormalizer.Apply(tree);
-            Transforms.ArrayIndexAndBoundsCleaner.Apply(tree);
+            // TempInliner/WhileConditionRestorer exposed new patterns: re-run the core folders on the changed tree
+            // (VectorComponentCollapse again before UnityInlineRecognizer, as in the core stage above).
+            if (Transforms.PassSwitch.IsEnabled("DistanceRecognizer.Apply")) Transforms.DistanceRecognizer.Apply(tree, in flags);
+            if (Transforms.PassSwitch.IsEnabled("WhileConditionRestorer.Apply")) Transforms.WhileConditionRestorer.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.Apply")) Transforms.NullGuardCleaner.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("UnityInlineRecognizer.Apply")) Transforms.UnityInlineRecognizer.Apply(tree, in flags);
+            if (Transforms.PassSwitch.IsEnabled("VectorComponentCollapse.Apply")) Transforms.VectorComponentCollapse.Apply(tree, in flags);
+            if (Transforms.PassSwitch.IsEnabled("UnityInlineRecognizer.Apply")) Transforms.UnityInlineRecognizer.Apply(tree, in flags);
+            if (Transforms.PassSwitch.IsEnabled("VectorOperatorRecognizer.Apply")) Transforms.VectorOperatorRecognizer.Apply(tree, in flags);
+            if (Transforms.PassSwitch.IsEnabled("StringConcatFolder.Apply")) Transforms.StringConcatFolder.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("BoolNormalizer.Apply")) Transforms.BoolNormalizer.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("ComparisonNormalizer.Apply")) Transforms.ComparisonNormalizer.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("ArrayIndexAndBoundsCleaner.Apply")) Transforms.ArrayIndexAndBoundsCleaner.Apply(tree);
         }
         else
         {
-            Transforms.StringConcatFolder.Apply(tree);
-            Transforms.NullGuardCleaner.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("StringConcatFolder.Apply")) Transforms.StringConcatFolder.Apply(tree);
+            if (Transforms.PassSwitch.IsEnabled("NullGuardCleaner.Apply")) Transforms.NullGuardCleaner.Apply(tree);
         }
-        Transforms.LoopShapeRestorer.Apply(tree);
-        Transforms.ForeachRestorer.Apply(tree, in flags);
-        Transforms.LoopShapeRestorer.NameLoopCounters(tree);
-        Transforms.ElseIfFlattener.Apply(tree);
-        Transforms.SelfAliasAndTailSink.Apply(tree);
-        Transforms.PreIncrementSnapshotNormalizer.Apply(tree);
+        // Re-run after the core stage: loop transforms expose else-if chains, self-alias and snapshot shapes.
+        if (Transforms.PassSwitch.IsEnabled("LoopShapeRestorer.Apply")) Transforms.LoopShapeRestorer.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("ForeachRestorer.Apply")) Transforms.ForeachRestorer.Apply(tree, in flags);
+        if (Transforms.PassSwitch.IsEnabled("LoopShapeRestorer.NameLoopCounters")) Transforms.LoopShapeRestorer.NameLoopCounters(tree);
+        if (Transforms.PassSwitch.IsEnabled("ElseIfFlattener.Apply")) Transforms.ElseIfFlattener.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("SelfAliasAndTailSink.Apply")) Transforms.SelfAliasAndTailSink.Apply(tree);
+        if (Transforms.PassSwitch.IsEnabled("PreIncrementSnapshotNormalizer.Apply")) Transforms.PreIncrementSnapshotNormalizer.Apply(tree);
         ExportProfiler.RecordFinishLoopTransform(tLoop);
     }
 
@@ -1072,9 +1083,10 @@ public sealed class DecompilerService : IDisposable
                         if (flags.HasBodies)
                         {
                             owner.ApplyCoreAndLoopTransforms(syntax, imageIndex, in flags, recordErrorLog: false);
-                            Transforms.LocalDeclarationCleaner.PruneUnreachable(syntax);
+                            if (Transforms.PassSwitch.IsEnabled("LocalDeclarationCleaner.PruneUnreachable")) Transforms.LocalDeclarationCleaner.PruneUnreachable(syntax);
                             preTemplates = Transforms.TemplateExtractor.ExtractFromType(syntax, tm.FullName);
-                            Transforms.InlinedCallReconstructor.Apply(syntax, provider: null, declaringTypeFullName: tm.FullName);
+                            if (Transforms.PassSwitch.IsEnabled("InlinedCallReconstructor.Apply"))
+                                Transforms.InlinedCallReconstructor.Apply(syntax, provider: null, declaringTypeFullName: tm.FullName);
                         }
                         var postTemplates = Transforms.TemplateExtractor.ExtractFromType(syntax, tm.FullName);
                         var extracted = preTemplates.Count > 0

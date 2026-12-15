@@ -427,9 +427,7 @@ internal static class NativeEscapeSanitizer
     /// <summary><c>NativeIntrinsics.Reinterpret&lt;T&gt;(arg)</c> spelled the way the delegate repair builds it.</summary>
     private static InvocationExpression MakeReinterpret(AstType type, Expression arg)
     {
-        var inv = new InvocationExpression(new MemberReferenceExpression(
-            new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-            "Reinterpret", type));
+        var inv = new InvocationExpression(NativeIntrinsicsAst.ReinterpretReference(type));
         inv.Arguments.Add(arg);
         return inv;
     }

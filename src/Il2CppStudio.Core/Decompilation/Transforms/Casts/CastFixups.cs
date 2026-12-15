@@ -108,9 +108,7 @@ internal static class CastFixups
                 && NativeEscapeSanitizer.IsAsmCall(UnwrapParens(cast.Expression), out _)) continue;
             if (!IsOpaqueLiftedValue(cast.Expression)) continue;
             cast.ReplaceWith(new InvocationExpression(
-                new MemberReferenceExpression(
-                    new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                    "Reinterpret", cast.Type.Clone()),
+                NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()),
                 cast.Expression.Detach()));
         }
     }
@@ -170,9 +168,7 @@ internal static class CastFixups
             else
                 astType = new TypeSystemAstBuilder().ConvertType(leftType);
             assign.Right.ReplaceWith(new InvocationExpression(
-                new MemberReferenceExpression(
-                    new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                    "Reinterpret", astType),
+                NativeIntrinsicsAst.ReinterpretReference(astType),
                 operand.Detach()));
         }
     }
@@ -315,9 +311,7 @@ internal static class CastFixups
                 && !HasUserConversion(source, target))
             {
                 cast.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(
-                        new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                    NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach()));
                 continue;
             }
 
@@ -332,9 +326,7 @@ internal static class CastFixups
                 && !HasUserConversion(source, target))
             {
                 cast.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(
-                        new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                    NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach()));
                 continue;
             }
 
@@ -379,9 +371,7 @@ internal static class CastFixups
                 && !HasUserConversion(source, target))
             {
                 cast.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(
-                        new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                    NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach()));
                 continue;
             }
 
@@ -391,9 +381,7 @@ internal static class CastFixups
                 && !HasUserConversion(source, target))
             {
                 cast.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(
-                        new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                    NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach()));
                 continue;
             }
             if (IsNonPrimitiveStruct(target) && IsNumericOrBoolPrimitive(source) && !HasUserConversion(source, target))
@@ -402,9 +390,7 @@ internal static class CastFixups
                     cast.ReplaceWith(new DefaultValueExpression(cast.Type.Clone()));
                 else
                     cast.ReplaceWith(new InvocationExpression(
-                        new MemberReferenceExpression(
-                            new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                            "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                        NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach()));
                 continue;
             }
 
@@ -415,9 +401,7 @@ internal static class CastFixups
             if (source.TypeArguments.Count > 0 || target.TypeArguments.Count > 0) continue;
             if (source.GetDefinition() is { } sourceDef && target.GetDefinition() is { } targetDef && sourceDef == targetDef) continue;
             var repl = new InvocationExpression(
-                new MemberReferenceExpression(
-                    new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                    "Reinterpret", cast.Type.Clone()), cast.Expression.Detach());
+                NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach());
             cast.ReplaceWith(repl);
         }
 
@@ -634,9 +618,7 @@ internal static class CastFixups
                     || pointer.BaseType.ToString() == new TypeSystemAstBuilder().ConvertType(source).ToString();
             if (!matches) continue;
             var repl = new InvocationExpression(
-                new MemberReferenceExpression(
-                    new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                    "Reinterpret", pointer.BaseType.Clone()),
+                NativeIntrinsicsAst.ReinterpretReference(pointer.BaseType.Clone()),
                 operand.Detach());
             cast.ReplaceWith(repl);
             if (parent is PointerReferenceExpression ptrRef)

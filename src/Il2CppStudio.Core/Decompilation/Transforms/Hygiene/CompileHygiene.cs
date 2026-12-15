@@ -186,8 +186,7 @@ public static class CompileHygiene
     private static Expression Reinterpret(ComposedType pointerType, Expression address)
     {
         var elem = pointerType.BaseType.Clone();
-        var target = new MemberReferenceExpression(new MemberReferenceExpression(new MemberReferenceExpression(
-            new IdentifierExpression("Il2CppStudio"), "Native"), "NativeIntrinsics"), "Reinterpret", elem);
+        var target = NativeIntrinsicsAst.ReinterpretReference(elem);
         return new InvocationExpression(target, address);
     }
 

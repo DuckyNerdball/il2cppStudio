@@ -175,8 +175,7 @@ public static class CompileFixups
         foreach (var oce in delegOces)
             if (oce.Parent is not null && oce.Arguments.Count == 2 && IsUnresolvedDelegatePtr(oce.Arguments.First(), oce.Arguments.Last()))
                 oce.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", oce.Type.Clone()),
+                    NativeIntrinsicsAst.ReinterpretReference(oce.Type.Clone()),
                     new PrimitiveExpression("unresolved delegate target")));
 
         foreach (var dir in refDirs)
@@ -365,15 +364,13 @@ public static class CompileFixups
                 {
                     var reinterpType = outerCast.Type.Clone();
                     outerCast.ReplaceWith(new InvocationExpression(
-                        new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                            "Reinterpret", reinterpType),
+                        NativeIntrinsicsAst.ReinterpretReference(reinterpType),
                         raw));
                 }
                 else
                 {
                     call.ReplaceWith(new InvocationExpression(
-                        new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                            "Reinterpret", new SimpleType("nint")),
+                        NativeIntrinsicsAst.ReinterpretReference(new SimpleType("nint")),
                         raw));
                 }
             }
@@ -384,8 +381,7 @@ public static class CompileFixups
                 && UnwrapParens(asInner) is not (IdentifierExpression or MemberReferenceExpression or IndexerExpression or PointerReferenceExpression or UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference }))
             {
                 call.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", target.TypeArguments.Last().Clone()),
+                    NativeIntrinsicsAst.ReinterpretReference(target.TypeArguments.Last().Clone()),
                     asInner.Detach()));
             }
             else if (target.MemberName == "Reinterpret" && args.Count == 1 && target.TypeArguments.Count == 1)
@@ -826,8 +822,7 @@ public static class CompileFixups
                         && recv.Annotation<ResolveResult>()?.Type is { IsReferenceType: false })
                     {
                         rhs = new InvocationExpression(
-                            new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                                "Reinterpret", ctorType.Clone()),
+                            NativeIntrinsicsAst.ReinterpretReference(ctorType.Clone()),
                             new DefaultValueExpression(new SimpleType("nint")));
                     }
                     else
@@ -845,8 +840,7 @@ public static class CompileFixups
                 || (s.GetParent<SyntaxTree>() is { } stTree && IsAbstractTypeInTree(stTree, ctorType)))
             {
                 rhs = new InvocationExpression(
-                    new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", ctorType.Clone()),
+                    NativeIntrinsicsAst.ReinterpretReference(ctorType.Clone()),
                     new ObjectCreateExpression(new PrimitiveType("object")));
             }
             else
@@ -868,8 +862,7 @@ public static class CompileFixups
                 {
                     var astBuilder = new TypeSystemAstBuilder();
                     rhs = new InvocationExpression(
-                        new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                            "Reinterpret", astBuilder.ConvertType(locType!)),
+                        NativeIntrinsicsAst.ReinterpretReference(astBuilder.ConvertType(locType!)),
                         rhs);
                 }
                 s.Expression = new AssignmentExpression(loc.Detach(), rhs);
@@ -1753,20 +1746,14 @@ public static class CompileFixups
                     && !(deref.Parent is AssignmentExpression ae && ae.Left == deref))
                 {
                     deref.ReplaceWith(new InvocationExpression(
-                        new MemberReferenceExpression(
-                            new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                            "Reinterpret",
-                            ptrType.BaseType.Clone()),
+                        NativeIntrinsicsAst.ReinterpretReference(ptrType.BaseType.Clone()),
                         new ThisReferenceExpression()));
                     continue;
                 }
             }
 
             u.ReplaceWith(new InvocationExpression(
-                new MemberReferenceExpression(
-                    new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                    "Reinterpret",
-                    new SimpleType("nint")),
+                NativeIntrinsicsAst.ReinterpretReference(new SimpleType("nint")),
                 new ThisReferenceExpression()));
         }
     }
@@ -2218,20 +2205,20 @@ public static class CompileFixups
                     if (castAnchor.Parent is PointerReferenceExpression pre && pre.Target == castAnchor)
                     {
                         var asRef = new InvocationExpression(
-                            new MemberReferenceExpression(IntrinsicsTypeReference(), "AsRef", pointer.BaseType.Clone()),
+                            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "AsRef", pointer.BaseType.Clone()),
                             addrInner.Detach());
                         pre.ReplaceWith(new MemberReferenceExpression(asRef, pre.MemberName, pre.TypeArguments.Select(t => (AstType)t.Clone()).ToArray()));
                     }
                     else if (castAnchor.Parent is UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference } deref)
                     {
                         deref.ReplaceWith(new InvocationExpression(
-                            new MemberReferenceExpression(IntrinsicsTypeReference(), "Reinterpret", pointer.BaseType.Clone()),
+                            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "Reinterpret", pointer.BaseType.Clone()),
                             addrInner.Detach()));
                     }
                     else
                     {
                         cast.ReplaceWith(new InvocationExpression(
-                            new MemberReferenceExpression(IntrinsicsTypeReference(), "AsPointer", pointer.BaseType.Clone()),
+                            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "AsPointer", pointer.BaseType.Clone()),
                             addrInner.Detach()));
                     }
                 }
@@ -2262,7 +2249,7 @@ public static class CompileFixups
                     if (castAnchor.Parent is PointerReferenceExpression pre && pre.Target == castAnchor)
                     {
                         var asRef = new InvocationExpression(
-                            new MemberReferenceExpression(IntrinsicsTypeReference(), "AsRef", pointer.BaseType.Clone()),
+                            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "AsRef", pointer.BaseType.Clone()),
                             operand.Detach());
                         pre.ReplaceWith(new MemberReferenceExpression(asRef, pre.MemberName, pre.TypeArguments.Select(t => (AstType)t.Clone()).ToArray()));
                     }
@@ -2271,13 +2258,13 @@ public static class CompileFixups
                         var isLValue = deref.Parent is DirectionExpression
                             || (deref.Parent is AssignmentExpression ae && ae.Left == deref);
                         deref.ReplaceWith(new InvocationExpression(
-                            new MemberReferenceExpression(IntrinsicsTypeReference(), isLValue ? "AsRef" : "Reinterpret", pointer.BaseType.Clone()),
+                            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), isLValue ? "AsRef" : "Reinterpret", pointer.BaseType.Clone()),
                             operand.Detach()));
                     }
                     else
                     {
                         cast.ReplaceWith(new InvocationExpression(
-                            new MemberReferenceExpression(IntrinsicsTypeReference(), "AsPointer", pointer.BaseType.Clone()),
+                            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "AsPointer", pointer.BaseType.Clone()),
                             operand.Detach()));
                     }
                 }
@@ -2287,7 +2274,7 @@ public static class CompileFixups
             // (T*)Reinterpret<U>(x): the address of the reinterpreted value, not a cast of it. The pointer form keeps the
             // dereference that follows valid, including when the result is handed back by reference.
             var repl = new InvocationExpression(
-                new MemberReferenceExpression(IntrinsicsTypeReference(), "AsPointer", pointer.BaseType.Clone()),
+                new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "AsPointer", pointer.BaseType.Clone()),
                 inv.Arguments.Select(a => a.Detach()));
             if (inv.Annotation<ResolveResult>() is { } rr) repl.AddAnnotation(rr);
             cast.ReplaceWith(repl);
@@ -2871,7 +2858,7 @@ public static class CompileFixups
                     && !OperandCastableToIntegral(replacementOperand)) continue;
                 Expression replacement = layoutCast
                     ? new InvocationExpression(
-                        new MemberReferenceExpression(IntrinsicsTypeReference(), "Reinterpret", elementAst),
+                        new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "Reinterpret", elementAst),
                         inner.Clone())
                     : (inner is DefaultValueExpression || IsNullLiteralCast(inner)) && erased
                         ? new DefaultValueExpression(elementAst)
@@ -3574,7 +3561,7 @@ public static class CompileFixups
                 || (IsIntegralType(leftType) && IsPointerLike(rightType))))
                 continue;
             Expression ReinterpretLong(Expression e) => new InvocationExpression(
-                new MemberReferenceExpression(IntrinsicsTypeReference(), "Reinterpret", new PrimitiveType("long")),
+                new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "Reinterpret", new PrimitiveType("long")),
                 UnwrapParens(e).Clone());
             b.Left.ReplaceWith(ReinterpretLong(b.Left));
             b.Right.ReplaceWith(ReinterpretLong(b.Right));
@@ -3647,7 +3634,7 @@ public static class CompileFixups
             if (operand is ErrorExpression)
             {
                 node.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(IntrinsicsTypeReference(), "Reinterpret", typeNode.Clone()),
+                    new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "Reinterpret", typeNode.Clone()),
                     new PrimitiveExpression("unresolved member token")));
                 continue;
             }
@@ -3808,7 +3795,7 @@ public static class CompileFixups
         }
 
         static InvocationExpression ReinterpretAs(IType leftType, Expression right) => new(
-            new MemberReferenceExpression(IntrinsicsTypeReference(), "Reinterpret", new TypeSystemAstBuilder().ConvertType(leftType)),
+            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "Reinterpret", new TypeSystemAstBuilder().ConvertType(leftType)),
             right.Clone());
 
         // Symmetric erasure: the left side's instantiation is the erased one
@@ -4118,7 +4105,7 @@ public static class CompileFixups
             var isMutableSlot = (m.Parent is AssignmentExpression a && a.Left == m) || m.Parent is DirectionExpression;
             var helperName = isMutableSlot ? "AsRef" : "Reinterpret";
             m.Target = new InvocationExpression(
-                new MemberReferenceExpression(IntrinsicsTypeReference(), helperName, astDeclType),
+                new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), helperName, astDeclType),
                 target.Detach());
         }
     }
@@ -4135,7 +4122,7 @@ public static class CompileFixups
                 : null;
             if (keyword is null) continue;
             u.Expression = new InvocationExpression(
-                new MemberReferenceExpression(IntrinsicsTypeReference(), "Reinterpret", new PrimitiveType(keyword)),
+                new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "Reinterpret", new PrimitiveType(keyword)),
                 operand.Detach());
         }
     }
@@ -4182,10 +4169,6 @@ public static class CompileFixups
         ParenthesizedExpression p => IsAssignableVariable(p.Expression),
         _ => false,
     };
-
-    /// <summary>True for expressions built entirely from native fallbacks (see <see cref="RetargetOpaqueCasts"/>).</summary>
-    private static TypeReferenceExpression IntrinsicsTypeReference() =>
-        new(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics"));
 
     private static void UnwrapReinterpretBool(SyntaxTree tree)
     {

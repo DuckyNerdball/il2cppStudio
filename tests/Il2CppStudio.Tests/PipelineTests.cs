@@ -70,4 +70,30 @@ public sealed class PipelineTests(TemplateBuildFixture fx)
         Assert.True(report.ControlFlowMatchRate >= CfgFloor, $"CFG match {report.ControlFlowMatchRate:F2}% < {CfgFloor}%");
         Assert.True(report.LiftCoverage >= CoverageFloor, $"Coverage {report.LiftCoverage:F2}% < {CoverageFloor}%");
     }
+
+    [Fact]
+    public void DecompileImage_SerialAndParallelOutputsAreIdentical()
+    {
+        var ws = fx.Workspace;
+        var asm = ws.Model.Assemblies.Single(a => a.Name == "Assembly-CSharp");
+        var types = asm.Namespaces.SelectMany(n => n.Types).Take(12).ToList();
+        var all = new List<int>();
+        void Collect(Core.Metadata.TypeModel t) { all.AddRange(t.Methods.Select(m => m.Index)); foreach (var n in t.NestedTypes) Collect(n); }
+        foreach (var t in types) Collect(t);
+        ws.BodyProvider!.EnsureLifted(all);
+        var image = ws.Stubs.FindImage(asm.ImageName);
+
+        // The pipeline fans types out across workers; per-type output must not depend on
+        // worker scheduling or count (cross-type widening is reconciled after the fan-out).
+        string Run(int? degree)
+        {
+            var output = new System.Collections.Concurrent.ConcurrentDictionary<string, string>();
+            ws.Decompiler.DecompileImage(image, types, includeIl: false,
+                (type, cs, _) => output[type.FullName] = cs,
+                maxDegreeOfParallelism: degree);
+            return string.Join("\n===\n", types.Select(t => t.FullName + "\n" + output[t.FullName]));
+        }
+
+        Assert.Equal(Run(1), Run(4));
+    }
 }
