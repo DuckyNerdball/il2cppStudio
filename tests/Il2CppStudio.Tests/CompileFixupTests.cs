@@ -537,6 +537,47 @@ public sealed class CompileFixupTests
         Assert.DoesNotContain("byte[][][]", output);
     }
 
+    [Fact]
+    public void MaterializeRefArguments_DropsInModifierOnNonRefPropertyAccess()
+    {
+        using var pe = new PEFile(typeof(PropertyHolder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var td = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(PropertyHolder));
+        var prop = td.GetProperties(p => p.Name == "Rotation").Single();
+        var field = td.GetFields(f => f.Name == "Direct").Single();
+
+        // Non-ref property passed with `in` inside an assignment expression: `in` must be dropped.
+        var propAccess = new MemberReferenceExpression(new IdentifierExpression("holder"), "Rotation");
+        propAccess.AddAnnotation(new MemberResolveResult(null, prop));
+        var call1 = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("Helper"), "Inverse"),
+            new DirectionExpression(FieldDirection.In, propAccess));
+
+        // Field passed with `in`: stays `in holder.Direct`.
+        var fieldAccess = new MemberReferenceExpression(new IdentifierExpression("holder"), "Direct");
+        fieldAccess.AddAnnotation(new MemberResolveResult(null, field));
+        var call2 = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("Helper"), "Inverse"),
+            new DirectionExpression(FieldDirection.In, fieldAccess));
+
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("a"), call1)),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("b"), call2)));
+
+        CompileFixups.MaterializeRefArguments(tree, materializeAllNonAssignable: true);
+
+        var output = Render(tree);
+        Assert.Contains("a = Helper.Inverse(holder.Rotation);", output);
+        Assert.Contains("b = Helper.Inverse(in holder.Direct);", output);
+    }
+
+    private sealed class PropertyHolder
+    {
+        public int Direct = 0;
+        public int Rotation => Direct;
+    }
+
     private static InvocationExpression Invoke(string name, params Expression[] arguments)
     {
         var call = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Helper"), name));

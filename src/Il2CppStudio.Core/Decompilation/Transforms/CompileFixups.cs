@@ -4102,8 +4102,12 @@ public static class CompileFixups
         InvocationExpression call => call.Annotation<InlinedCallReconstructor.OutlinedReference>() is not null
             || call.Annotation<ResolveResult>()?.Type.Kind == TypeKind.ByReference
             || call.Annotation<InvocationResolveResult>()?.Member.ReturnType.Kind == TypeKind.ByReference,
-        IdentifierExpression or IndexerExpression or DeclarationExpression => true,
-        MemberReferenceExpression mr => mr.Target is not TypeReferenceExpression,
+        IdentifierExpression id => (id.Annotation<MemberResolveResult>()?.Member ?? id.GetSymbol() as IMember)
+            is not IProperty { ReturnType.Kind: not TypeKind.ByReference },
+        IndexerExpression or DeclarationExpression => true,
+        MemberReferenceExpression mr => mr.Target is not TypeReferenceExpression
+            && (mr.Annotation<MemberResolveResult>()?.Member ?? mr.GetSymbol() as IMember)
+                is not IProperty { ReturnType.Kind: not TypeKind.ByReference },
         ParenthesizedExpression p => IsAssignableVariable(p.Expression),
         _ => false,
     };
