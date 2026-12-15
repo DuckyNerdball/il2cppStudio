@@ -137,19 +137,35 @@ internal static class CastFixups
                 assign.Right.ReplaceWith(operand.Detach());
                 continue;
             }
-            // The field annotation resolves against the erased shared spec (object[]); the
-            // receiver variable's declared instantiation carries the real element type.
+            // The field annotation may resolve against the erased shared spec (object[]); the
+            // receiver variable's declared instantiation carries the real field/element type.
             AstType astType;
-            var receiver = (left as MemberReferenceExpression) is { } leftMember
+            var leftMember = left as MemberReferenceExpression;
+            var receiver = leftMember is not null
                 ? UnwrapParens(leftMember.Target) as IdentifierExpression
                 : null;
             var receiverType = receiver?.Annotation<ResolveResult>()?.Type
                 ?? receiver?.Annotation<LocalResolveResult>()?.Type;
-            if (receiverType is ParameterizedType pt && pt.TypeArguments.Count == 1
-                && outer.Type.Clone() is ComposedType outerArray && outerArray.ArraySpecifiers.Count > 0)
+            var specializedFieldType = leftMember is not null
+                ? receiverType?.GetFields(f => f.Name == leftMember.MemberName).FirstOrDefault()?.ReturnType
+                : null;
+            if (specializedFieldType is { Kind: TypeKind.Array })
+                astType = new TypeSystemAstBuilder().ConvertType(specializedFieldType);
+            else if (receiverType is ParameterizedType pt && pt.TypeArguments.Count == 1
+                && leftType is ArrayType leftArr && leftArr.ElementType.IsKnownType(KnownTypeCode.Object))
             {
-                outerArray.BaseType = new TypeSystemAstBuilder().ConvertType(pt.TypeArguments[0]);
-                astType = outerArray;
+                var elemAst = new TypeSystemAstBuilder().ConvertType(pt.TypeArguments[0]);
+                if (elemAst is ComposedType existing && existing.PointerRank == 0 && !existing.HasNullableSpecifier)
+                {
+                    existing.ArraySpecifiers.InsertAfter(null, new ArraySpecifier(leftArr.Dimensions));
+                    astType = existing;
+                }
+                else
+                {
+                    var arrayAst = new ComposedType { BaseType = elemAst };
+                    arrayAst.ArraySpecifiers.Add(new ArraySpecifier(leftArr.Dimensions));
+                    astType = arrayAst;
+                }
             }
             else
                 astType = new TypeSystemAstBuilder().ConvertType(leftType);

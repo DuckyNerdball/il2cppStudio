@@ -492,6 +492,51 @@ public sealed class CompileFixupTests
         Assert.Contains("(object v, string other)", output);
     }
 
+    [Fact]
+    public void RetargetArrayStoreCastsPreservesJaggedRankAndSpecializesErasedField()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+        var byteType = compilation.FindType(KnownTypeCode.Byte);
+        var objectType = compilation.FindType(KnownTypeCode.Object);
+        var byteArrayType = new ArrayType(compilation, byteType);
+        var byteJaggedType = new ArrayType(compilation, byteArrayType);
+        var objectArrayType = new ArrayType(compilation, objectType);
+        var listDef = compilation.FindType(new FullTypeName("System.Collections.Generic.List`1")).GetDefinition()!;
+        var listOfByteArray = new ParameterizedType(listDef, [byteArrayType]);
+
+        // Case 1: already-typed jagged field (byte[][]) with outer cast byte[][] must not become byte[][][].
+        var recv1 = new IdentifierExpression("l1");
+        recv1.AddAnnotation(new ResolveResult(listOfByteArray));
+        var lhs1 = new MemberReferenceExpression(recv1, "_items");
+        lhs1.AddAnnotation(new ResolveResult(byteJaggedType));
+        var rhs1 = new CastExpression(
+            new TypeSystemAstBuilder().ConvertType(byteJaggedType),
+            new CastExpression(new PrimitiveType("object"), new IdentifierExpression("arr")));
+
+        // Case 2: erased shared-generic field annotation (object[]) on List<byte[]> specializes to byte[][].
+        var recv2 = new IdentifierExpression("l2");
+        recv2.AddAnnotation(new ResolveResult(listOfByteArray));
+        var lhs2 = new MemberReferenceExpression(recv2, "_items");
+        lhs2.AddAnnotation(new ResolveResult(objectArrayType));
+        var rhs2 = new CastExpression(
+            new TypeSystemAstBuilder().ConvertType(objectArrayType),
+            new CastExpression(new PrimitiveType("object"), new IdentifierExpression("arr")));
+
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(lhs1, rhs1)),
+            new ExpressionStatement(new AssignmentExpression(lhs2, rhs2)));
+
+        CastFixups.RetargetArrayStoreCasts(tree);
+
+        var output = Render(tree);
+        Assert.Contains("l1._items = Il2CppStudio.Native.NativeIntrinsics.Reinterpret<byte[][]>(arr);", output);
+        Assert.Contains("l2._items = Il2CppStudio.Native.NativeIntrinsics.Reinterpret<byte[][]>(arr);", output);
+        Assert.DoesNotContain("byte[][][]", output);
+    }
+
     private static InvocationExpression Invoke(string name, params Expression[] arguments)
     {
         var call = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Helper"), name));
