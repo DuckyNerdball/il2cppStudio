@@ -444,6 +444,54 @@ public sealed class CompileFixupTests
         Assert.Contains("System.Guid g = default(System.Guid);", output);
     }
 
+    [Fact]
+    public void RetargetsErasedLambdaParameterInsideDelegateCast()
+    {
+        var actionOfT = new SimpleType("Action", new SimpleType("T"));
+        var lambda = new LambdaExpression
+        {
+            Parameters = { new ParameterDeclaration { Type = new PrimitiveType("object"), Name = "v" } },
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(Invoke("Use", new IdentifierExpression("v"))),
+            },
+        };
+        var tree = Tree(new ExpressionStatement(
+            Invoke("Register", new CastExpression(actionOfT, new ParenthesizedExpression(lambda)))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("(Action<T>)((T v) =>", output);
+        Assert.DoesNotContain("(object v)", output);
+    }
+
+    [Fact]
+    public void LeavesLambdaParameterAloneWhenMutatedOrNonObject()
+    {
+        var funcType = new SimpleType("Func", new SimpleType("T"), new PrimitiveType("int"), new PrimitiveType("bool"));
+        var lambda = new LambdaExpression
+        {
+            Parameters =
+            {
+                new ParameterDeclaration { Type = new PrimitiveType("object"), Name = "v" },
+                new ParameterDeclaration { Type = new PrimitiveType("string"), Name = "other" },
+            },
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("v"), new NullReferenceExpression())),
+                new ReturnStatement(new PrimitiveExpression(true)),
+            },
+        };
+        var tree = Tree(new ExpressionStatement(
+            Invoke("Register", new CastExpression(funcType, new ParenthesizedExpression(lambda)))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("(object v, string other)", output);
+    }
+
     private static InvocationExpression Invoke(string name, params Expression[] arguments)
     {
         var call = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("Helper"), name));

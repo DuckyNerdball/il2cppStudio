@@ -553,6 +553,7 @@ public static class CompileFixups
         SpellStructNegationAsUnaryMinus(tree);
         RetargetKeyValuePairCasts(tree);
         SpellSwitchLabelsInGoverningType(tree);
+        RetargetDelegateCastLambdaParameters(tree);
     }
 
     private static void SanitizeInaccessiblePointerAndByRefNodes(SyntaxTree tree)
@@ -4646,4 +4647,107 @@ public static class CompileFixups
             return false;
         }
     }
+
+    /// <summary>
+    /// Shared-generic delegate lambdas can erase their explicit parameter type to <c>object</c>
+    /// inside a cast to the closed/generic delegate (<c>(Action&lt;T&gt;)((object v) =&gt; …)</c>,
+    /// CS1661/CS1678). Retargets erased <c>object</c> parameters to the matching parameter type
+    /// declared by the enclosing standard generic delegate cast when the parameter is not mutated.
+    /// </summary>
+    private static void RetargetDelegateCastLambdaParameters(SyntaxTree tree)
+    {
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
+        {
+            if (!TryGetStandardDelegateParameterTypes(cast.Type, out var delegateParams)) continue;
+
+            AstNode? body;
+            AstNodeCollection<ParameterDeclaration> lambdaParams;
+            switch (UnwrapParens(cast.Expression))
+            {
+                case LambdaExpression lambda:
+                    lambdaParams = lambda.Parameters;
+                    body = lambda.Body;
+                    break;
+                case AnonymousMethodExpression anon:
+                    lambdaParams = anon.Parameters;
+                    body = anon.Body;
+                    break;
+                default:
+                    continue;
+            }
+
+            if (lambdaParams.Count != delegateParams.Count || body is null) continue;
+
+            var paramList = lambdaParams.ToList();
+            for (var i = 0; i < paramList.Count; i++)
+            {
+                var param = paramList[i];
+                if (param.ParameterModifier != ReferenceKind.None) continue;
+                if (!IsErasedObjectType(param.Type)) continue;
+                var targetType = delegateParams[i];
+                if (targetType.IsNull || IsErasedObjectType(targetType)) continue;
+                if (IsParameterMutated(body, param.Name)) continue;
+                param.Type = targetType.Clone();
+            }
+        }
+    }
+
+    private static bool TryGetStandardDelegateParameterTypes(AstType type, out List<AstType> paramTypes)
+    {
+        paramTypes = [];
+        string? name;
+        AstNodeCollection<AstType> typeArgs;
+        switch (type)
+        {
+            case SimpleType { TypeArguments.Count: > 0 } st:
+                name = st.Identifier;
+                typeArgs = st.TypeArguments;
+                break;
+            case MemberType { TypeArguments.Count: > 0, Target: SimpleType { Identifier: "System" } or MemberType { MemberName: "System" } } mt:
+                name = mt.MemberName;
+                typeArgs = mt.TypeArguments;
+                break;
+            default:
+                return false;
+        }
+
+        var args = typeArgs.ToList();
+        switch (name)
+        {
+            case "Action":
+                paramTypes = args;
+                return true;
+            case "Func" when args.Count >= 2:
+                paramTypes = args.GetRange(0, args.Count - 1);
+                return true;
+            case "Predicate" when args.Count == 1:
+                paramTypes = [args[0]];
+                return true;
+            case "Comparison" when args.Count == 1:
+                paramTypes = [args[0], args[0]];
+                return true;
+            case "Converter" when args.Count == 2:
+                paramTypes = [args[0]];
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsErasedObjectType(AstType type) => type switch
+    {
+        PrimitiveType { Keyword: "object" } => true,
+        SimpleType { Identifier: "Object", TypeArguments.Count: 0 } => true,
+        MemberType { MemberName: "Object", TypeArguments.Count: 0, Target: SimpleType { Identifier: "System" } or MemberType { MemberName: "System" } } => true,
+        _ => false,
+    };
+
+    private static bool IsParameterMutated(AstNode body, string name) =>
+        AstWalk.HasAny(body, n => n switch
+        {
+            AssignmentExpression { Left: IdentifierExpression id } when id.Identifier == name => true,
+            UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement, Expression: IdentifierExpression id } when id.Identifier == name => true,
+            DirectionExpression { Expression: IdentifierExpression id } when id.Identifier == name => true,
+            _ => false,
+        });
 }
