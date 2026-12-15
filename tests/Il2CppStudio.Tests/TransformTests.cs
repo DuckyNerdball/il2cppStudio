@@ -858,6 +858,233 @@ public sealed class TransformTests
 
     private sealed class CrtpDerived : CrtpMid<CrtpDerived> { }
 
+    [Fact]
+    public void CallBindingRepair_AddsExplicitTypeArgsWhenNullArgumentsPreventInference()
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(GenericLookupFixture).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var fixture = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(GenericLookupFixture));
+        var genericDef = fixture.GetMethods(m => m.Name == nameof(GenericLookupFixture.GetOrDefault)).Single();
+        var objType = ts.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.Object);
+        var specialized = genericDef.Specialize(new ICSharpCode.Decompiler.TypeSystem.TypeParameterSubstitution(null, [objType]));
+
+        // Both T-typed arguments are null -> type inference fails (CS0411) unless `<object>` is emitted.
+        var nullCallTarget = new MemberReferenceExpression(new IdentifierExpression("GenericLookupFixture"), nameof(GenericLookupFixture.GetOrDefault));
+        var nullCall = new InvocationExpression(nullCallTarget, new PrimitiveExpression("k"), new NullReferenceExpression(), new NullReferenceExpression());
+        nullCall.AddAnnotation(new ICSharpCode.Decompiler.Semantics.InvocationResolveResult(null, specialized));
+
+        // Concrete T-typed argument -> type inference succeeds, no explicit type argument needed.
+        var typedCallTarget = new MemberReferenceExpression(new IdentifierExpression("GenericLookupFixture"), nameof(GenericLookupFixture.GetOrDefault));
+        var typedCall = new InvocationExpression(typedCallTarget, new PrimitiveExpression("k"), new PrimitiveExpression("fallback"), new NullReferenceExpression());
+        typedCall.AddAnnotation(new ICSharpCode.Decompiler.Semantics.InvocationResolveResult(null, specialized));
+
+        var tree = new SyntaxTree();
+        var td = new TypeDeclaration
+        {
+            Name = "Caller",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new MethodDeclaration
+                {
+                    Name = "Run",
+                    ReturnType = new PrimitiveType("void"),
+                    Body = new BlockStatement
+                    {
+                        new ExpressionStatement(nullCall),
+                        new ExpressionStatement(typedCall),
+                    },
+                },
+            },
+        };
+        tree.Members.Add(td);
+
+        CallBindingRepair.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("GenericLookupFixture.GetOrDefault<object>(\"k\", null, null);", output);
+        Assert.Contains("GenericLookupFixture.GetOrDefault(\"k\", \"fallback\", null);", output);
+
+        // SharedGenericRecovery.Apply must preserve `<object>` when all T-typed arguments are null (CS0411).
+        SharedGenericRecovery.Apply(tree);
+        var afterShared = Render(tree);
+        Assert.Contains("GenericLookupFixture.GetOrDefault<object>(\"k\", null, null);", afterShared);
+    }
+
+    private static class GenericLookupFixture
+    {
+        public static T GetOrDefault<T>(string key, T fallback, Func<T, bool> predicate) => fallback;
+    }
+
+    [Fact]
+    public void SharedGenericRecovery_KeepsErasedCastWhenCompanionArgumentIsErasedDefault()
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(GenericAddFixture).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var fixture = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(GenericAddFixture));
+        var addDef = fixture.GetMethods(m => m.Name == "Add").Single();
+        var objType = ts.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.Object);
+        var floatType = ts.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.Single);
+        var boxDef = fixture.NestedTypes.Single(t => t.Name == "Box");
+        var boxFloat = new ICSharpCode.Decompiler.TypeSystem.ParameterizedType(boxDef, [floatType]);
+        var specialized = addDef.Specialize(new ICSharpCode.Decompiler.TypeSystem.TypeParameterSubstitution(null, [objType]));
+
+        Expression ErasedList()
+        {
+            var id = new IdentifierExpression("box");
+            id.AddAnnotation(new ICSharpCode.Decompiler.Semantics.ResolveResult(boxFloat));
+            return new CastExpression(new SimpleType("Box", new PrimitiveType("object")),
+                new CastExpression(new PrimitiveType("object"), id));
+        }
+
+        InvocationExpression Call(Expression value)
+        {
+            var target = new MemberReferenceExpression(new IdentifierExpression(nameof(GenericAddFixture)), "Add");
+            var call = new InvocationExpression(target, ErasedList(), value);
+            call.AddAnnotation(new ICSharpCode.Decompiler.Semantics.InvocationResolveResult(null, specialized));
+            return call;
+        }
+
+        // Companion `default(object)` conflicts with T=float proven by the list argument, so the erased cast
+        // must stay; a concrete float companion allows stripping it.
+        var blocked = Call(new DefaultValueExpression(new PrimitiveType("object")));
+        var allowedValue = new IdentifierExpression("value");
+        allowedValue.AddAnnotation(new ICSharpCode.Decompiler.Semantics.ResolveResult(floatType));
+        var allowed = Call(allowedValue);
+        var tree = TreeWithBody(new ExpressionStatement(blocked), new ExpressionStatement(allowed));
+
+        SharedGenericRecovery.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Box<object>", output);
+        Assert.Contains("GenericAddFixture.Add(box, value);", output);
+    }
+
+    [Fact]
+    public void SharedGenericRecovery_DropsExplicitTypeArgumentWhenPositionalFollowsNamedArgument()
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(GenericAddFixture).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var fixture = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(GenericAddFixture));
+        var collectDef = fixture.GetMethods(m => m.Name == "Collect").Single();
+        var objType = ts.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.Object);
+        var specialized = collectDef.Specialize(new ICSharpCode.Decompiler.TypeSystem.TypeParameterSubstitution(null, [objType]));
+
+        var target = new MemberReferenceExpression(new IdentifierExpression(nameof(GenericAddFixture)), "Collect");
+        var erased = new PrimitiveType("object");
+        erased.AddAnnotation(new ICSharpCode.Decompiler.Semantics.TypeResolveResult(objType));
+        target.TypeArguments.Add(erased);
+        var call = new InvocationExpression(target,
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(false)),
+            new IdentifierExpression("results"));
+        call.AddAnnotation(new ICSharpCode.Decompiler.Semantics.InvocationResolveResult(null, specialized));
+        var tree = TreeWithBody(new ExpressionStatement(call));
+
+        SharedGenericRecovery.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("GenericAddFixture.Collect(includeInactive: false, results);", output);
+        Assert.DoesNotContain("Collect<object>", output);
+    }
+
+    [Fact]
+    public void SharedGenericRecovery_DoesNotTreatOutVarAsInferenceEvidence()
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(OutVarLookupFixture).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var fixture = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(OutVarLookupFixture));
+        var tryGetDef = fixture.GetMethods(m => m.Name == "TryGet").Single();
+        var objType = ts.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.Object);
+        var specialized = tryGetDef.Specialize(new ICSharpCode.Decompiler.TypeSystem.TypeParameterSubstitution(null, [objType]));
+
+        var target = new MemberReferenceExpression(new IdentifierExpression(nameof(OutVarLookupFixture)), "TryGet");
+        var erased = new PrimitiveType("object");
+        erased.AddAnnotation(new ICSharpCode.Decompiler.Semantics.TypeResolveResult(objType));
+        target.TypeArguments.Add(erased);
+        var call = new InvocationExpression(target,
+            new PrimitiveExpression(0),
+            new OutVarDeclarationExpression(new PrimitiveType("object"), "value"));
+        call.AddAnnotation(new ICSharpCode.Decompiler.Semantics.InvocationResolveResult(null, specialized));
+        var tree = TreeWithBody(new ExpressionStatement(call));
+
+        SharedGenericRecovery.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("OutVarLookupFixture.TryGet<object>(", output);
+        Assert.Contains("out object value", output);
+    }
+
+    [Fact]
+    public void CallBindingRepair_AddsExplicitTypeArgsWhenOnlyOutVarSuppliesTypeParameter()
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(OutVarLookupFixture).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var fixture = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(OutVarLookupFixture));
+        var tryGetDef = fixture.GetMethods(m => m.Name == "TryGet").Single();
+        var objType = ts.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.Object);
+        var specialized = tryGetDef.Specialize(new ICSharpCode.Decompiler.TypeSystem.TypeParameterSubstitution(null, [objType]));
+
+        var target = new MemberReferenceExpression(new IdentifierExpression(nameof(OutVarLookupFixture)), "TryGet");
+        var call = new InvocationExpression(target,
+            new PrimitiveExpression(0),
+            new OutVarDeclarationExpression(new PrimitiveType("object"), "value"));
+        call.AddAnnotation(new ICSharpCode.Decompiler.Semantics.InvocationResolveResult(null, specialized));
+        var tree = TreeWithBody(new ExpressionStatement(call));
+
+        CallBindingRepair.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("OutVarLookupFixture.TryGet<object>(", output);
+        Assert.Contains("out object value", output);
+    }
+
+    [Fact]
+    public void CallBindingRepair_DoesNotAddExplicitTypeArgsWhenPositionalFollowsNamedArgument()
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(GenericAddFixture).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var fixture = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(GenericAddFixture));
+        var fillDef = fixture.GetMethods(m => m.Name == "Fill").Single();
+        var floatType = ts.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.Single);
+        var boxDef = fixture.NestedTypes.Single(t => t.Name == "Box");
+        var boxFloat = new ICSharpCode.Decompiler.TypeSystem.ParameterizedType(boxDef, [floatType]);
+        var specialized = fillDef.Specialize(new ICSharpCode.Decompiler.TypeSystem.TypeParameterSubstitution(null, [floatType]));
+
+        // Named in-position argument must not shift the positional index: `results` still binds to List<T>.
+        var target = new MemberReferenceExpression(new IdentifierExpression(nameof(GenericAddFixture)), "Fill");
+        var results = new IdentifierExpression("results");
+        results.AddAnnotation(new ICSharpCode.Decompiler.Semantics.ResolveResult(boxFloat));
+        var call = new InvocationExpression(target,
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(false)), results);
+        call.AddAnnotation(new ICSharpCode.Decompiler.Semantics.InvocationResolveResult(null, specialized));
+        var tree = TreeWithBody(new ExpressionStatement(call));
+
+        CallBindingRepair.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("GenericAddFixture.Fill(includeInactive: false, results);", output);
+        Assert.DoesNotContain("Fill<", output);
+    }
+
+    private static class GenericAddFixture
+    {
+        public sealed class Box<T> { }
+        public static void Add<T>(Box<T> box, T item) { }
+        public static void Collect<T>(bool includeInactive, Box<T> results) { }
+        public static void Fill<T>(bool includeInactive, Box<T> results) { }
+    }
+
+    private static class OutVarLookupFixture
+    {
+        public static bool TryGet<T>(int key, out T value) { value = default!; return false; }
+    }
+
     private static SyntaxTree TreeWithBody(params Statement[] statements)
     {
         var body = new BlockStatement();

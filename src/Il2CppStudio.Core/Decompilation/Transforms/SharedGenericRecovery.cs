@@ -135,30 +135,86 @@ public static class SharedGenericRecovery
                 && RestoreStaticStorageArgument(method, arguments, typeParameter, shared))
                 continue;
 
-            var replacedAny = false;
+            var replacements = new List<(Expression Argument, Expression Value)>();
+            var compatible = true;
             for (var i = 0; i < arguments.Length; i++)
             {
                 var argExpr = ArgExpr(arguments[i]);
                 var value = ErasedValue(argExpr);
-                if (value == argExpr) continue;
                 var formal = matchedParams[i]!.Type;
                 var actual = ArgumentType(value);
-                if (IsMethodTypeParam(formal, typeParameter) && Equals(actual, inferred)
+                var replace = value != argExpr && (
+                    IsMethodTypeParam(formal, typeParameter) && Equals(actual, inferred)
                     || formal is ParameterizedType container && actual is ParameterizedType closed
                     && Equals(container.GetDefinition(), closed.GetDefinition())
                     && container.TypeArguments.Count == 1 && IsMethodTypeParam(container.TypeArguments[0], typeParameter)
-                    && Equals(closed.TypeArguments[0], inferred))
+                    && Equals(closed.TypeArguments[0], inferred));
+                if (replace)
                 {
-                    argExpr.ReplaceWith(value.Detach());
-                    replacedAny = true;
+                    replacements.Add((argExpr, value));
+                    continue;
+                }
+                if (!MentionsMethodTypeParameter(formal, typeParameter)) continue;
+                // A companion argument that is not rewritten must already bind/promote to the inferred type;
+                // otherwise removing the erased casts on the other arguments breaks inference (CS0411) or
+                // conversion, e.g. `Add<T>(List<T>, T)` with `(List<object>)(object)list` and `default(object)`.
+                if (compatible && argExpr is (NullReferenceExpression or DefaultValueExpression { Type.IsNull: true }))
+                {
+                    var expectedIsReference = IsMethodTypeParam(formal, typeParameter)
+                        ? inferred.IsReferenceType == true || inferred is NullableType
+                        : formal.IsReferenceType == true || formal is NullableType;
+                    if (expectedIsReference) continue;
+                }
+                if (!MatchesInferredType(ArgumentType(argExpr), formal, inferred, typeParameter))
+                {
+                    compatible = false;
+                    break;
                 }
             }
-            if (replacedAny && target.TypeArguments.Count == 1)
+            if (!compatible || replacements.Count == 0) continue;
+            foreach (var (argument, value) in replacements)
+                argument.ReplaceWith(value.Detach());
+            if (target.TypeArguments.Count == 1)
                 target.TypeArguments.Clear();
         }
 
         static bool IsMethodTypeParam(IType type, ITypeParameter expected) =>
             type is ITypeParameter tp && tp.OwnerType == expected.OwnerType && tp.Index == expected.Index;
+
+        static bool MentionsMethodTypeParameter(IType type, ITypeParameter expected)
+        {
+            if (IsMethodTypeParam(type, expected)) return true;
+            foreach (var arg in type.TypeArguments)
+                if (MentionsMethodTypeParameter(arg, expected)) return true;
+            return type switch
+            {
+                ArrayType at => MentionsMethodTypeParameter(at.ElementType, expected),
+                ByReferenceType br => MentionsMethodTypeParameter(br.ElementType, expected),
+                PointerType pt => MentionsMethodTypeParameter(pt.ElementType, expected),
+                _ => false,
+            };
+        }
+
+        static bool MatchesInferredType(IType? actual, IType formal, IType inferred, ITypeParameter expected)
+        {
+            if (IsMethodTypeParam(formal, expected))
+                return actual is not null && Equals(actual, inferred);
+            if (formal is ParameterizedType pf && actual is ParameterizedType pa
+                && pf.TypeArguments.Count == pa.TypeArguments.Count
+                && Equals(pf.GetDefinition(), pa.GetDefinition()))
+            {
+                for (var k = 0; k < pf.TypeArguments.Count; k++)
+                    if (!MatchesInferredType(pa.TypeArguments[k], pf.TypeArguments[k], inferred, expected)) return false;
+                return true;
+            }
+            if (formal is ArrayType fa && actual is ArrayType aa)
+                return MatchesInferredType(aa.ElementType, fa.ElementType, inferred, expected);
+            if (formal is ByReferenceType fb && actual is ByReferenceType ab)
+                return MatchesInferredType(ab.ElementType, fb.ElementType, inferred, expected);
+            if (formal is PointerType fp && actual is PointerType ap)
+                return MatchesInferredType(ap.ElementType, fp.ElementType, inferred, expected);
+            return !MentionsMethodTypeParameter(formal, expected);
+        }
 
         static Expression ArgExpr(Expression argument) =>
             argument is NamedArgumentExpression named ? named.Expression : argument;
@@ -477,18 +533,53 @@ public static class SharedGenericRecovery
         // The resolve result is the *instantiated* method (parameters already filled with the erased object), so the
         // parameter shapes are read from the generic definition.
         if (method.MemberDefinition is IMethod definition) method = definition;
-        var inferred = false;
-        for (var i = 0; i < method.Parameters.Count && i < inv.Arguments.Count; i++)
+        if (method.TypeParameters.Count == 0) return false;
+
+        // Every method type parameter must be supplied by at least one passed argument that carries a type
+        // (bare `null` / untyped `default` cannot drive C# type inference, causing CS0411).
+        var inferred = new bool[method.TypeParameters.Count];
+        for (var argIndex = 0; argIndex < inv.Arguments.Count; argIndex++)
         {
-            if (!MentionsTypeParameter(method.Parameters[i].Type, method)) continue;
-            inferred = true;
-            break;
+            var rawArg = inv.Arguments.ElementAt(argIndex);
+            IParameter? param = null;
+            var argExpr = rawArg;
+            if (rawArg is NamedArgumentExpression nae)
+            {
+                argExpr = nae.Expression;
+                param = method.Parameters.FirstOrDefault(p => p.Name == nae.Name);
+            }
+            else if (argIndex < method.Parameters.Count)
+            {
+                // A named in-position argument does not shift the positional argument indices.
+                param = method.Parameters[argIndex];
+            }
+            if (param is null) continue;
+            while (argExpr is ParenthesizedExpression pe) argExpr = pe.Expression;
+            if (argExpr is DirectionExpression de) argExpr = de.Expression;
+            if (argExpr is NullReferenceExpression or DefaultValueExpression { Type.IsNull: true }
+                or OutVarDeclarationExpression) continue;
+            MarkReferencedTypeParameters(param.Type, method, inferred);
         }
-        if (!inferred) return false;
+        if (inferred.Any(static ok => !ok)) return false;
 
         RemoveErasedNullInference(inv, method);
         foreach (var typeArg in mr.TypeArguments.ToList()) typeArg.Remove();
         return true;
+    }
+
+    private static void MarkReferencedTypeParameters(IType type, IMethod method, bool[] inferred)
+    {
+        if (type is ITypeParameter { Owner: IMethod } tp)
+        {
+            for (var i = 0; i < method.TypeParameters.Count; i++)
+                if (method.TypeParameters[i].Name == tp.Name) inferred[i] = true;
+            return;
+        }
+        foreach (var arg in type.TypeArguments)
+            MarkReferencedTypeParameters(arg, method, inferred);
+        if (type is ArrayType at) MarkReferencedTypeParameters(at.ElementType, method, inferred);
+        else if (type is ByReferenceType br) MarkReferencedTypeParameters(br.ElementType, method, inferred);
+        else if (type is PointerType pt) MarkReferencedTypeParameters(pt.ElementType, method, inferred);
     }
 
     private static void RemoveErasedNullInference(InvocationExpression invocation, IMethod method)
