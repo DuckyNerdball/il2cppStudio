@@ -22,7 +22,4 @@ internal static class NativeIntrinsicsAst
 
     public static MemberReferenceExpression ReinterpretReference(AstType targetType) =>
         Member("Reinterpret", targetType);
-
-    public static InvocationExpression Reinterpret(AstType targetType, Expression argument) =>
-        new(ReinterpretReference(targetType), argument);
 }

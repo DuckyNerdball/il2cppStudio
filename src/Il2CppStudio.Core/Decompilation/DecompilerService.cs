@@ -31,6 +31,13 @@ public interface IMethodBodyProvider
 /// Stubs are serialized to in-memory PE images (cached per image and invalidated when new bodies are lifted).
 /// The assembly resolver implements BCL substitution: with <see cref="SubstituteBcl"/> on, references to
 /// System.* / Microsoft.* / mscorlib bind to pristine reference assemblies; otherwise to the generated stubs.
+/// <para>
+/// Lock order (always acquire left to right; no path takes a later lock before an earlier one):
+/// workspace <c>_renderGate</c> → <c>_renderCacheGate</c>; <c>_renderGate</c> → DecompilerService locks;
+/// inlined-template gate (<c>_inlinedTemplateGates[key]</c>) → stub-image gate (<c>_stubImageGates[image]</c>)
+/// → <c>StubAssemblyBuilder</c> stub lock → <c>StubAssemblyBuilder._gate</c>. The stub-image gates are
+/// re-entrant within one call chain (GetStubFile → CachedStubBytes). Template-cache trims take no gates.
+/// </para>
 /// </summary>
 public sealed class DecompilerService : IDisposable
 {

@@ -251,6 +251,70 @@ public sealed class UnitTests
     }
 
     [Fact]
+    public void DecompileCache_TryRead_RejectsCorruptOrMismatchedEntries()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"il2cppstudio-dcache-corrupt-{Guid.NewGuid():N}");
+        var prev = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE");
+        try
+        {
+            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE", null);
+            var key = DecompileCache.ComputeKey("fp-c", "Game.dll", includeIl: false, substituteBcl: true, showTokens: true, null);
+            DecompileCache.Write(key, [new(1, "Foo", "class Foo {}", "")], dir);
+            var path = Path.Combine(dir, key + ".dcache");
+            Assert.True(File.Exists(path));
+
+            // A lookup under a different key must not accept the entry (header key mismatch).
+            var otherKey = DecompileCache.ComputeKey("fp-d", "Game.dll", includeIl: false, substituteBcl: true, showTokens: true, null);
+            Assert.False(DecompileCache.TryRead(otherKey, out _, dir));
+
+            var valid = File.ReadAllBytes(path);
+            // Bogus magic / truncated header / corrupt compressed payload all read as a miss.
+            var bogus = (byte[])valid.Clone();
+            bogus[0] ^= 0xFF;
+            File.WriteAllBytes(path, bogus);
+            Assert.False(DecompileCache.TryRead(key, out _, dir));
+
+            File.WriteAllBytes(path, valid[..8]);
+            Assert.False(DecompileCache.TryRead(key, out _, dir));
+
+            var truncated = new byte[valid.Length - 4];
+            Array.Copy(valid, truncated, truncated.Length);
+            File.WriteAllBytes(path, truncated);
+            Assert.False(DecompileCache.TryRead(key, out _, dir));
+
+            // Writing over the same key recovers a readable entry atomically.
+            DecompileCache.Write(key, [new(2, "Bar", "class Bar {}", "")], dir);
+            Assert.True(DecompileCache.TryRead(key, out var recovered, dir));
+            Assert.Single(recovered);
+            Assert.Equal("Bar", recovered[0].FileName);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE", prev);
+            try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void DecompileCache_CacheDirectory_HonoursEnvOverride()
+    {
+        var custom = Path.Combine(Path.GetTempPath(), $"il2cppstudio-dcache-dir-{Guid.NewGuid():N}");
+        var prev = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_CACHE_DIR");
+        try
+        {
+            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_CACHE_DIR", custom);
+            Assert.Equal(custom, DecompileCache.CacheDirectory);
+            DecompileCache.Write("deadbeef", [new(1, "Foo", "class Foo {}", "")]);
+            Assert.True(File.Exists(Path.Combine(custom, "deadbeef.dcache")));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_CACHE_DIR", prev);
+            try { if (Directory.Exists(custom)) Directory.Delete(custom, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
     public void IdentifierEscaper_Escape_MatchesExpectedMappings()
     {
         Assert.Equal("_", IdentifierEscaper.Escape("?"));
