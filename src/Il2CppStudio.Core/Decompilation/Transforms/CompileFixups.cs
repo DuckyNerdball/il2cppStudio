@@ -215,7 +215,7 @@ public static class CompileFixups
         MaterializeRefArguments(tree);
         FixNullCastToStructTypeParameter(tree);
         RestoreNullableFieldReads(tree, model);
-        RetargetUnboundParameterCasts(tree);
+        RetargetUnboundParameterCasts(tree, compilation);
         RepairPointerSubtraction(tree);
         RepairErasedAssignments(tree, model);
         WrapThrowOperands(tree);
@@ -3522,8 +3522,9 @@ public static class CompileFixups
     /// <summary>A cast to a type-parameter name no enclosing declaration declares (CS0246) — the shared
     /// generic body's open parameter leaking into a closed instantiation. In an assignment the field's own
     /// type is the cast the native store performed.</summary>
-    private static void RetargetUnboundParameterCasts(SyntaxTree tree)
+    internal static void RetargetUnboundParameterCasts(SyntaxTree tree, ICompilation? compilation = null)
     {
+        var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
         foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree).ToList())
         {
             if (assign.Operator != AssignmentOperatorType.Assign) continue;
@@ -3534,6 +3535,14 @@ public static class CompileFixups
                 .Concat(cast.Ancestors.OfType<MethodDeclaration>()
                     .SelectMany(md => md.TypeParameters.Select(tp => tp.Name)));
             if (inScope.Contains(simple.Identifier)) continue;
+            // Only a leaked type parameter is retargeted: a cast whose type node resolves
+            // to a real type (`(Action)delegate { … }` assigned to an object slot) is a
+            // genuine conversion and must keep its cast type.
+            var annotated = cast.Type.Annotation<TypeResolveResult>()?.Type;
+            if (annotated is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) }) continue;
+            if (annotated is null or { Kind: TypeKind.Unknown }
+                && TypeFromPrinted(simple, compilation, enclosingNs) is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) })
+                continue;
             // The field's instantiated type comes from the receiver's own generic arguments:
             // `(pair2)._Second = (U)0` inside Scheduler<Client> stores into Pair<Event, int>.U.
             IType? leftType = null;

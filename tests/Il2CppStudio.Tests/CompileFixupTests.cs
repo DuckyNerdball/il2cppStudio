@@ -691,6 +691,49 @@ public sealed class CompileFixupTests
         Assert.DoesNotContain("routine.id = id", output);
     }
 
+    [Fact]
+    public void RetargetUnboundParameterCasts_KeepsResolvedCastTypeAndRetargetsLeakedTypeParameter()
+    {
+        using var pe = new PEFile(typeof(GenericHolder<>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var plainResult = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(PlainResult));
+        var holderTd = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(GenericHolder<>));
+        var leakedParam = holderTd.TypeParameters[0];
+
+        // A real cast type (`(PlainResult)value`) assigned to an object slot must keep its cast.
+        var realCastType = new SimpleType(nameof(PlainResult));
+        realCastType.AddAnnotation(new TypeResolveResult(plainResult));
+        var target = new IdentifierExpression("target");
+        target.AddAnnotation(new ResolveResult(compilation.FindType(KnownTypeCode.Object)));
+        var realAssign = new AssignmentExpression(target,
+            new CastExpression(realCastType, new IdentifierExpression("value")));
+
+        // A cast to a shared generic body's type parameter that the enclosing declaration does not
+        // declare (a closed instantiation) is retargeted to the assignment target's type.
+        var leakedCastType = new SimpleType("TLeak");
+        leakedCastType.AddAnnotation(new TypeResolveResult(leakedParam));
+        var slot = new IdentifierExpression("slot");
+        slot.AddAnnotation(new ResolveResult(compilation.FindType(KnownTypeCode.Int32)));
+        var leakedAssign = new AssignmentExpression(slot,
+            new CastExpression(leakedCastType, new PrimitiveExpression(0)));
+
+        var tree = Tree(
+            new ExpressionStatement(realAssign),
+            new ExpressionStatement(leakedAssign));
+
+        CompileFixups.RetargetUnboundParameterCasts(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("target = (PlainResult)value;", output);
+        Assert.Contains("slot = (int)0;", output);
+        Assert.DoesNotContain("TLeak", output);
+    }
+
+    private sealed class GenericHolder<T>
+    {
+    }
+
     private sealed class FactoryHolder
     {
         public PlainResult GetSetting(int id) => new PlainResult();
