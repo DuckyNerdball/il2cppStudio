@@ -353,7 +353,7 @@ public sealed class DecompilerService : IDisposable
         Transforms.VectorOperatorRecognizer.Apply(tree, in flags);
         Transforms.CompoundFieldFold.Apply(tree);
         Transforms.PreIncrementSnapshotNormalizer.Apply(tree);
-        Transforms.NamedConstants.Apply(tree, in flags);
+        Transforms.NamedConstants.Apply(tree, in flags, compilation);
         ExportProfiler.RecordFinishCoreTransform(tCore);
 
         var tLoop = ExportProfiler.Start();
