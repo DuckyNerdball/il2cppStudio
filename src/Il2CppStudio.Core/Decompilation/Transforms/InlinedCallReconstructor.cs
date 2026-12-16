@@ -48,12 +48,14 @@ public static class InlinedCallReconstructor
 
         var initialLocalTemplatesByType = new Dictionary<string, IReadOnlyList<CalleeTemplate>>(StringComparer.Ordinal);
         var referencedTypes = new HashSet<string>(StringComparer.Ordinal);
+        var localTypeNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var td in callerTypes)
         {
             if (td.Name.Contains('<') || td.Name.Contains('>')) continue;
             var fullName = (td.GetSymbol() as ITypeDefinition)?.FullName ?? GetTypeFullName(td);
+            localTypeNames.Add(fullName);
             referencedTypes.Add(fullName);
-            var list = TemplateExtractor.ExtractFromType(tree, fullName);
+            var list = TemplateExtractor.ExtractFromTypes(callerTypes, fullName);
             if (list.Count > 0)
                 initialLocalTemplatesByType[fullName] = list;
         }
@@ -92,10 +94,11 @@ public static class InlinedCallReconstructor
         var externalTemplatesByType = new Dictionary<string, IReadOnlyList<CalleeTemplate>>(StringComparer.Ordinal);
         if (provider is not null)
         {
+            var singleMemberCaller = callerTypes.Sum(static t => t.Members.Count) <= 1;
             foreach (var typeName in referencedTypes)
             {
                 if (!initialLocalTemplatesByType.ContainsKey(typeName)
-                    || (declaringTypeFullName == typeName && callerTypes.Sum(static t => t.Members.Count) <= 1))
+                    || (declaringTypeFullName == typeName && singleMemberCaller))
                 {
                     var ext = provider.GetTemplatesForType(typeName);
                     if (ext.Count > 0)
@@ -108,7 +111,9 @@ public static class InlinedCallReconstructor
             return false;
 
         var anyChanged = false;
-        foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
+        // Outlining changes bodies and statements only; it never adds or removes entity declarations.
+        var entities = AstWalk.Collect<EntityDeclaration>(tree);
+        foreach (var entity in entities)
         {
             if (entity is MethodDeclaration m && !m.Body.IsNull)
                 anyChanged |= DuplicateSingleStatementGotoTails(m.Body);
@@ -128,7 +133,9 @@ public static class InlinedCallReconstructor
 
                 var curList = typeRound == 0 && initialLocalTemplatesByType.TryGetValue(typeName, out var initFirst)
                     ? initFirst
-                    : TemplateExtractor.ExtractFromType(tree, typeName);
+                    : localTypeNames.Contains(typeName)
+                        ? TemplateExtractor.ExtractFromTypes(callerTypes, typeName)
+                        : [];
                 if (initialLocalTemplatesByType.TryGetValue(typeName, out var initList))
                     roundTemplates.AddRange(TemplateExtractor.MergeTemplates(curList, initList));
                 else
@@ -155,7 +162,7 @@ public static class InlinedCallReconstructor
                 break;
 
             var roundChanged = false;
-            foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
+            foreach (var entity in entities)
             {
                 if (entity is ConstructorDeclaration) continue;
                 BlockStatement body;

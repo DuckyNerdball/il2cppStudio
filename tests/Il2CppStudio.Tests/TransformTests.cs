@@ -963,6 +963,36 @@ public sealed class TransformTests
     }
 
     [Fact]
+    public void SharedGenericRecovery_StripsErasedCastWhenCompanionNullFitsNullableInference()
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(GenericAddFixture).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var fixture = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(GenericAddFixture));
+        var addDef = fixture.GetMethods(m => m.Name == "Add").Single();
+        var intType = ts.FindType(ICSharpCode.Decompiler.TypeSystem.KnownTypeCode.Int32);
+        var nullableInt = ICSharpCode.Decompiler.TypeSystem.NullableType.Create(ts, intType);
+        var boxDef = fixture.NestedTypes.Single(t => t.Name == "Box");
+        var boxNullable = new ICSharpCode.Decompiler.TypeSystem.ParameterizedType(boxDef, [nullableInt]);
+        var specialized = addDef.Specialize(new ICSharpCode.Decompiler.TypeSystem.TypeParameterSubstitution(null, [nullableInt]));
+
+        var id = new IdentifierExpression("box");
+        id.AddAnnotation(new ICSharpCode.Decompiler.Semantics.ResolveResult(boxNullable));
+        var erased = new CastExpression(new SimpleType("Box", new PrimitiveType("object")),
+            new CastExpression(new PrimitiveType("object"), id));
+        var target = new MemberReferenceExpression(new IdentifierExpression(nameof(GenericAddFixture)), "Add");
+        var call = new InvocationExpression(target, erased, new NullReferenceExpression());
+        call.AddAnnotation(new ICSharpCode.Decompiler.Semantics.InvocationResolveResult(null, specialized));
+        var tree = TreeWithBody(new ExpressionStatement(call));
+
+        SharedGenericRecovery.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("GenericAddFixture.Add(box, null);", output);
+        Assert.DoesNotContain("Box<object>", output);
+    }
+
+    [Fact]
     public void SharedGenericRecovery_DropsExplicitTypeArgumentWhenPositionalFollowsNamedArgument()
     {
         using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(GenericAddFixture).Assembly.Location);

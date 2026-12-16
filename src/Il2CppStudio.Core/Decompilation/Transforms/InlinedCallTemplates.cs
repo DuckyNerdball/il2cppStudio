@@ -54,10 +54,19 @@ public static class TemplateExtractor
 {
     private const int MaxTemplateStatements = 25;
 
-    public static IReadOnlyList<CalleeTemplate> ExtractFromType(SyntaxTree tree, string? targetTypeFullName = null)
+    public static IReadOnlyList<CalleeTemplate> ExtractFromType(SyntaxTree tree, string? targetTypeFullName = null) =>
+        ExtractFromTypes(AstWalk.Collect<TypeDeclaration>(tree), targetTypeFullName);
+
+    /// <summary>
+    /// Extracts templates from already-collected type declarations, in the same order as a tree scan.
+    /// Repeat lookups in one caller tree reuse the declaration list instead of rescanning the tree.
+    /// </summary>
+    internal static IReadOnlyList<CalleeTemplate> ExtractFromTypes(
+        IReadOnlyList<TypeDeclaration> typeDeclarations,
+        string? targetTypeFullName = null)
     {
         var results = new List<CalleeTemplate>();
-        foreach (var td in AstWalk.Collect<TypeDeclaration>(tree))
+        foreach (var td in typeDeclarations)
         {
             if (td.Name.Contains('<') || td.Name.Contains('>')) continue;
             var typeDef = td.GetSymbol() as ITypeDefinition;

@@ -295,7 +295,7 @@ public sealed class TransformHelperTests
         var tree = Tree(new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("x"), redundant)));
         RedundantCastRemover.Apply(tree);
         Assert.DoesNotContain("(Stream)", Render(tree));
-        Assert.Single(tree.Descendants.OfType<IdentifierExpression>().Where(i => i.Identifier == "s"));
+        Assert.Single(tree.Descendants.OfType<IdentifierExpression>(), i => i.Identifier == "s");
 
         // An unrelated target cast (to object is skipped) and an unannotated tree are left alone.
         var source2 = Annotated(new IdentifierExpression("t"), memoryStream);

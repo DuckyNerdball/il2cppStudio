@@ -460,6 +460,24 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void TypeFromPrinted_ResolvesUnqualifiedTypeFromUsingDirective()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+
+        var printed = new SimpleType("Action");
+        var tree = Tree(new VariableDeclarationStatement(printed, "callback", new NullReferenceExpression()));
+        tree.Members.Add(new UsingDeclaration("System"));
+        var resolved = CompileFixups.TypeFromPrinted(printed, compilation, "");
+
+        Assert.NotNull(resolved);
+        Assert.Equal(TypeKind.Delegate, resolved!.Kind);
+        Assert.Equal("Action", resolved.Name);
+    }
+
+    [Fact]
     public void RetargetInvalidValueCasts_NullMixedConditionalPrefersDeclaredLocalTypeOverStaleAnnotation()
     {
         using var corePe = new PEFile(typeof(object).Assembly.Location);
@@ -936,6 +954,181 @@ public sealed class CompileFixupTests
         Assert.Contains("target = (PlainResult)value;", output);
         Assert.Contains("slot = (int)0;", output);
         Assert.DoesNotContain("TLeak", output);
+    }
+
+    [Fact]
+    public void CastsNarrowIntegralAssignmentsFromLongValues()
+    {
+        var callNative = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "CallNative"),
+            new PrimitiveExpression("indirect@FF"));
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("int"), "num", new PrimitiveExpression(0)),
+            new VariableDeclarationStatement(new PrimitiveType("long"), "total", new PrimitiveExpression(0L)),
+            new VariableDeclarationStatement(new PrimitiveType("long"), "wide", new PrimitiveExpression(0L)),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num"),
+                AssignmentOperatorType.Assign, new PrimitiveExpression(0L))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num"),
+                AssignmentOperatorType.Assign, new PrimitiveExpression(5245157857653001032L))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num"),
+                AssignmentOperatorType.Assign, new IdentifierExpression("total"))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num"),
+                AssignmentOperatorType.Assign, callNative)));
+
+        ErasedCollectionRepairs.CastNarrowIntegralAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("num = (int)0L;", output);
+        Assert.Contains("num = unchecked((int)5245157857653001032L);", output);
+        Assert.Contains("num = (int)total;", output);
+        Assert.Contains("num = (int)NativeIntrinsics.CallNative(\"indirect@FF\");", output);
+        Assert.Contains("long wide = 0L;", output);
+        Assert.DoesNotContain("long wide = (int)", output);
+    }
+
+    [Fact]
+    public void CastsNarrowIntegralAssignmentEvenWhenTheLeftNodeCarriesAStaleWideAnnotation()
+    {
+        using var pe = new PEFile(typeof(FactoryHolder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var int64 = compilation.FindType(KnownTypeCode.Int64);
+        var left = new IdentifierExpression("staleNum");
+        left.AddAnnotation(new ResolveResult(int64));
+        var assign = new AssignmentExpression(left,
+            AssignmentOperatorType.Assign, new PrimitiveExpression(1L));
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("int"), "staleNum", new PrimitiveExpression(0)),
+            new ExpressionStatement(assign));
+
+        ErasedCollectionRepairs.CastNarrowIntegralAssignments(tree);
+
+        Assert.Contains("staleNum = (int)1L;", Render(tree));
+    }
+
+    [Fact]
+    public void CastsDictionaryMembersOnErasedObjectReceiversFromSurroundingCollectionCast()
+    {
+        var values = new MemberReferenceExpression(new IdentifierExpression("obj"), "Values");
+        var erased = new CastExpression(new PrimitiveType("object"), values);
+        var keyCollectionCast = new CastExpression(KeyCollectionType(), erased);
+        var count = new MemberReferenceExpression(keyCollectionCast, "Count");
+        var keys = new MemberReferenceExpression(new IdentifierExpression("other"), "Keys");
+        var otherErased = new CastExpression(new PrimitiveType("object"), keys);
+        var otherCast = new CastExpression(KeyCollectionType(), otherErased);
+        var plain = new MemberReferenceExpression(new IdentifierExpression("plain"), "Values");
+        var nested = new MemberReferenceExpression(new IdentifierExpression("nested"), "Values");
+        var unrelatedCast = new CastExpression(KeyCollectionType(),
+            new InvocationExpression(new IdentifierExpression("Wrap"), nested));
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("object"), "obj", new NullReferenceExpression()),
+            new VariableDeclarationStatement(new PrimitiveType("object"), "other", new NullReferenceExpression()),
+            new VariableDeclarationStatement(new PrimitiveType("object"), "plain", new NullReferenceExpression()),
+            new VariableDeclarationStatement(new PrimitiveType("object"), "nested", new NullReferenceExpression()),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("value"),
+                AssignmentOperatorType.Assign, count)),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("value"),
+                AssignmentOperatorType.Assign, otherCast)),
+            new ExpressionStatement(unrelatedCast),
+            new ExpressionStatement(plain));
+
+        ErasedCollectionRepairs.FixErasedDictionaryMemberAccess(tree);
+
+        var output = Render(tree);
+        Assert.True(output.Contains("((Dictionary<string, object>)obj).Values"), output);
+        Assert.Contains("((Dictionary<string, object>)other).Keys", output);
+        Assert.Contains("plain.Values;", output);
+        Assert.Contains("(Dictionary<string, object>.KeyCollection)Wrap(nested.Values)", output);
+        Assert.DoesNotContain("((Dictionary<string, object>)nested)", output);
+        Assert.DoesNotContain("((Dictionary<string, object>)plain)", output);
+    }
+
+    [Fact]
+    public void ApplyEarlyRepairsDictionaryMembersAndCollectionMismatchesTogether()
+    {
+        var values = new MemberReferenceExpression(new IdentifierExpression("obj"), "Values");
+        var erased = new CastExpression(new PrimitiveType("object"), values);
+        var keyCollectionCast = new CastExpression(KeyCollectionType(), erased);
+        var count = new MemberReferenceExpression(keyCollectionCast, "Count");
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("object"), "obj", new NullReferenceExpression()),
+            new VariableDeclarationStatement(CollectionType("Dictionary", new PrimitiveType("string"), new PrimitiveType("object")), "dictionary2", new NullReferenceExpression()),
+            new VariableDeclarationStatement(CollectionType("List", new PrimitiveType("object")), "list2", new NullReferenceExpression()),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("value"),
+                AssignmentOperatorType.Assign, count)),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("list2"),
+                AssignmentOperatorType.Assign, new IdentifierExpression("dictionary2"))));
+
+        ErasedCollectionRepairs.ApplyEarly(tree);
+
+        var output = Render(tree);
+        Assert.Contains("((Dictionary<string, object>)obj).Values", output);
+        Assert.Contains("list2 = (List<object>)((object)dictionary2);", output);
+    }
+
+    [Fact]
+    public void CastsIncompatibleCollectionAssignmentsReturnsAndInitializersThroughObject()
+    {
+        var tree = Tree(
+            new VariableDeclarationStatement(CollectionType("Dictionary", new PrimitiveType("string"), new PrimitiveType("object")), "dictionary2", new NullReferenceExpression()),
+            new VariableDeclarationStatement(CollectionType("List", new PrimitiveType("object")), "list2", new NullReferenceExpression()),
+            new VariableDeclarationStatement(new PrimitiveType("object"), "plain", new NullReferenceExpression()),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("list2"),
+                AssignmentOperatorType.Assign, new IdentifierExpression("dictionary2"))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("list2"),
+                AssignmentOperatorType.Assign, new IdentifierExpression("list2"))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("plain"),
+                AssignmentOperatorType.Assign, new IdentifierExpression("dictionary2"))),
+            new ReturnStatement(new IdentifierExpression("dictionary2")));
+        var method = (MethodDeclaration)((TypeDeclaration)tree.Members.First()).Members.First();
+        method.ReturnType = CollectionType("List", new PrimitiveType("object"));
+
+        ErasedCollectionRepairs.CastIncompatibleCollectionMismatches(tree);
+
+        var output = Render(tree);
+        Assert.Contains("list2 = (List<object>)((object)dictionary2);", output);
+        Assert.Contains("return (List<object>)((object)dictionary2);", output);
+        Assert.Contains("list2 = list2;", output);
+        Assert.Contains("plain = dictionary2;", output);
+    }
+
+    [Fact]
+    public void CastIncompatibleCollectionMismatchesLeavesLambdaReturnAlone()
+    {
+        var lambda = new LambdaExpression
+        {
+            Body = new BlockStatement
+            {
+                new ReturnStatement(new IdentifierExpression("dictionary2")),
+            },
+        };
+        var tree = Tree(
+            new VariableDeclarationStatement(CollectionType("Dictionary", new PrimitiveType("string"), new PrimitiveType("object")), "dictionary2", new NullReferenceExpression()),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("callback"),
+                AssignmentOperatorType.Assign, lambda)));
+        var method = (MethodDeclaration)((TypeDeclaration)tree.Members.First()).Members.First();
+        method.ReturnType = CollectionType("List", new PrimitiveType("object"));
+
+        ErasedCollectionRepairs.CastIncompatibleCollectionMismatches(tree);
+
+        var output = Render(tree);
+        Assert.Contains("return dictionary2;", output);
+        Assert.DoesNotContain("(List<object>)((object)dictionary2)", output);
+    }
+
+    private static AstType CollectionType(string name, params AstType[] arguments)
+    {
+        var type = new SimpleType(name);
+        foreach (var argument in arguments) type.TypeArguments.Add(argument);
+        return type;
+    }
+
+    private static AstType KeyCollectionType()
+    {
+        var dictionary = new SimpleType("Dictionary");
+        dictionary.TypeArguments.Add(new PrimitiveType("string"));
+        dictionary.TypeArguments.Add(new PrimitiveType("object"));
+        return new MemberType { Target = dictionary, MemberName = "KeyCollection" };
     }
 
     private sealed class GenericHolder<T>

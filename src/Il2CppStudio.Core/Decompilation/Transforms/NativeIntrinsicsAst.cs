@@ -22,4 +22,19 @@ internal static class NativeIntrinsicsAst
 
     public static MemberReferenceExpression ReinterpretReference(AstType targetType) =>
         Member("Reinterpret", targetType);
+
+    public static InvocationExpression Reinterpret(AstType targetType, Expression argument) =>
+        new(ReinterpretReference(targetType), argument);
+
+    public static MemberReferenceExpression AsRefReference(AstType targetType) =>
+        Member("AsRef", targetType);
+
+    public static InvocationExpression AsRef(AstType targetType, Expression argument) =>
+        new(AsRefReference(targetType), argument);
+
+    public static MemberReferenceExpression AsPointerReference(AstType targetType) =>
+        Member("AsPointer", targetType);
+
+    public static InvocationExpression AsPointer(AstType targetType, Expression argument) =>
+        new(AsPointerReference(targetType), argument);
 }

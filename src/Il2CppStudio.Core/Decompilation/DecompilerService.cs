@@ -244,12 +244,14 @@ public sealed class DecompilerService : IDisposable
                     var effectiveTokens = new HashSet<uint>(tokens);
                     foreach (var key in _astCrossTypeTokens.Keys)
                         if (key.Image == image) effectiveTokens.Add(key.Token);
-                    if (Transforms.PassSwitch.IsEnabled("AccessRelaxer.Apply")) Transforms.AccessRelaxer.Apply(tree, effectiveTokens, in flags);
+                    var scannedAccesses = Transforms.PassSwitch.IsEnabled("AccessRelaxer.Apply")
+                        ? Transforms.AccessRelaxer.Apply(tree, effectiveTokens, in flags)
+                        : Transforms.AccessRelaxer.ScanCrossTypeAccesses(tree);
                     if (declaringTypeFullName is not null)
                         foreach (var unmet in Transforms.AccessRelaxer.UnmetOverrideBaseTokens(tree, effectiveTokens))
                             _unmetOverrideBases.TryAdd((image, unmet, declaringTypeFullName), treeSeq);
                     var collectSeq = Interlocked.Increment(ref _finishSeq);
-                    foreach (var (token, declName) in Transforms.AccessRelaxer.ScanCrossTypeAccesses(tree))
+                    foreach (var (token, declName) in scannedAccesses)
                         _astCrossTypeTokens.TryAdd((image, token), (declName, collectSeq));
                 }
                 if (Transforms.PassSwitch.IsEnabled("SignatureAccessibility.Apply")) Transforms.SignatureAccessibility.Apply(tree);

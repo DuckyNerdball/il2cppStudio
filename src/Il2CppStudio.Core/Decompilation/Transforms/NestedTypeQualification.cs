@@ -177,7 +177,7 @@ public static class KeywordNestedTypeQualification
 
     public static void Apply(SyntaxTree tree)
     {
-        foreach (var member in AstWalk.Collect<MemberType>(tree).ToList())
+        foreach (var member in AstWalk.Collect<MemberType>(tree))
         {
             if (member.Target is not PrimitiveType primitive) continue;
             if (!KeywordToSystemType.TryGetValue(primitive.Keyword, out var systemName)) continue;
@@ -250,7 +250,7 @@ public static class AmbiguousTypeQualification
         var byName = index.TopLevelTypes;
         var scopeNames = new NestedTypeQualification.ScopeNames();
 
-        foreach (var simple in AstWalk.Collect<SimpleType>(tree).ToList())
+        foreach (var simple in AstWalk.Collect<SimpleType>(tree))
         {
             var name = simple.Identifier;
             if (name.Length == 0 || !byName.TryGetValue(name, out var sameName)) continue;
@@ -392,7 +392,7 @@ public static class AmbiguousTypeQualification
         // AstType node exists for the SimpleType loop above, and the name does not
         // bind when its namespace is outside the file's scope (CS0103). When exactly
         // one same-named model type declares the accessed member, qualify it.
-        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree).ToList())
+        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
         {
             if (mr.Target is not IdentifierExpression idExpr) continue;
             var idName = idExpr.Identifier;
@@ -456,7 +456,7 @@ public static class AmbiguousTypeQualification
         // same-named type in scope instead of the namespace when a type shadows the
         // namespace root (CS0426). Root those at global:: when the chain resolves as
         // namespace + type in the model and not as a nested-type chain.
-        foreach (var memberType in AstWalk.Collect<MemberType>(tree).ToList())
+        foreach (var memberType in AstWalk.Collect<MemberType>(tree))
         {
             if (memberType.Parent is MemberType parentMt && parentMt.Target == memberType) continue;
             var segments = new List<string>();

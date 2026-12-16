@@ -183,6 +183,7 @@ public static class CompileFixups
                 dir.ReplaceWith(dir.Expression.Detach());
 
         CompilePatterns.Apply(tree, in flags, visibleInReference);
+        ErasedCollectionRepairs.ApplyEarly(tree);
         CastFixups.StripObjectDelegateCasts(tree);
         CastFixups.StripObjectAssignmentCasts(tree);
         CastFixups.RetargetOpaqueCasts(tree);
@@ -217,6 +218,7 @@ public static class CompileFixups
         RetargetUnboundParameterCasts(tree, compilation);
         RepairPointerSubtraction(tree);
         RepairErasedAssignments(tree, model);
+        ErasedCollectionRepairs.CastNarrowIntegralAssignments(tree);
         WrapThrowOperands(tree);
         FixNumericReferenceCasts(tree, compilation);
         FixBitwiseNotOnFloatOperands(tree);
@@ -245,7 +247,7 @@ public static class CompileFixups
     /// escapes, calls) keep the wrapper — their bits may be a reference, not a box.</summary>
     private static void DropProvenObjectReinterpretWrappers(SyntaxTree tree)
     {
-        foreach (var call in AstWalk.Collect<InvocationExpression>(tree).ToList())
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
         {
             if (call.Parent is null) continue;
             if (call.Parent is DirectionExpression { FieldDirection: FieldDirection.Ref or FieldDirection.Out }) continue;
@@ -556,7 +558,7 @@ public static class CompileFixups
 
     private static void SanitizeInaccessiblePointerAndByRefNodes(SyntaxTree tree)
     {
-        foreach (var ct in AstWalk.Collect<ComposedType>(tree).ToList())
+        foreach (var ct in AstWalk.Collect<ComposedType>(tree))
         {
             if (ct.Parent is null || ct.PointerRank == 0) continue;
             var baseStr = ct.BaseType.ToString();
@@ -569,7 +571,7 @@ public static class CompileFixups
                     ct.BaseType = new PrimitiveType("void");
             }
         }
-        foreach (var call in AstWalk.Collect<InvocationExpression>(tree).ToList())
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
         {
             if (call.Parent is null || call.Arguments.Count != 1) continue;
             if (call.Target is not MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } mr) continue;
@@ -588,7 +590,7 @@ public static class CompileFixups
 
     private static void RewriteINumberBaseStaticCalls(SyntaxTree tree)
     {
-        foreach (var call in AstWalk.Collect<InvocationExpression>(tree).ToList())
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
         {
             if (call.Parent is null || call.Arguments.Count != 0) continue;
             if (call.Target is IdentifierExpression { Identifier: "ILSpyHelper_AsRefReadOnly" } && call.Arguments.Count == 1)
@@ -615,7 +617,7 @@ public static class CompileFixups
                 call.ReplaceWith(explicitNumLiteral);
             }
         }
-        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree).ToList())
+        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
         {
             if (mr.Parent is null or InvocationExpression) continue;
             if (mr.MemberName is "Zero" or "One"
@@ -630,12 +632,19 @@ public static class CompileFixups
 
     private static void FixCanonMemberTypes(SyntaxTree tree)
     {
-        foreach (var mt in AstWalk.Collect<MemberType>(tree).ToList())
+        var memberTypes = new List<MemberType>();
+        var simpleTypes = new List<SimpleType>();
+        AstWalk.ForEachNode(tree, n =>
+        {
+            if (n is MemberType mt) memberTypes.Add(mt);
+            else if (n is SimpleType st) simpleTypes.Add(st);
+        });
+        foreach (var mt in memberTypes)
         {
             if (mt.Parent is null || mt.MemberName != "__Canon") continue;
             mt.ReplaceWith(new PrimitiveType("object"));
         }
-        foreach (var st in AstWalk.Collect<SimpleType>(tree).ToList())
+        foreach (var st in simpleTypes)
         {
             if (st.Parent is null || st.Identifier != "__Canon") continue;
             st.ReplaceWith(st.Role == Roles.TypeArgument ? ReplacementForTypeArgument(st) : new PrimitiveType("object"));
@@ -644,7 +653,7 @@ public static class CompileFixups
 
     private static void DropZeroByteCopyBlockUnaligned(SyntaxTree tree)
     {
-        foreach (var call in AstWalk.Collect<InvocationExpression>(tree).ToList())
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
         {
             if (call.Parent is not ExpressionStatement copyEs) continue;
             if (call.Target is not MemberReferenceExpression { MemberName: "CopyBlockUnaligned" } target) continue;
@@ -1837,7 +1846,7 @@ public static class CompileFixups
                 var seq = 0;
                 AstWalk.ForEachNode(method.Body, n => order[n] = seq++);
                 var lastReadPos = rlist.Max(r => order.GetValueOrDefault(r.Call, -1));
-                var allRefs = AstWalk.Collect<IdentifierExpression>(method.Body, id => id.Identifier == name && id.TypeArguments.Count == 0).ToList();
+                var allRefs = AstWalk.Collect<IdentifierExpression>(method.Body, id => id.Identifier == name && id.TypeArguments.Count == 0);
                 var cutoff = allRefs
                     .Where(id => id.Parent is AssignmentExpression a && a.Left == id && !wlist.Any(w => w.Assign == a))
                     .Select(id => order.GetValueOrDefault(id, int.MaxValue))
@@ -1954,7 +1963,7 @@ public static class CompileFixups
     /// </summary>
     private static void RewriteRuntimeTypeHandleValueField(SyntaxTree tree)
     {
-        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree).ToList())
+        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
         {
             if (mr.Parent is null || mr.MemberName != "value") continue;
             var recv = UnwrapParens(mr.Target);
@@ -2012,7 +2021,7 @@ public static class CompileFixups
     /// </summary>
     private static void WrapConstantOverflowInUnchecked(SyntaxTree tree)
     {
-        foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree).ToList())
+        foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree))
         {
             if (bin.Parent is null || IsInsideExplicitCheckedContext(bin)) continue;
             if (bin.Operator is not (BinaryOperatorType.Add or BinaryOperatorType.Subtract or BinaryOperatorType.Multiply
@@ -2022,7 +2031,7 @@ public static class CompileFixups
                 bin.ReplaceWith(new UncheckedExpression((Expression)bin.Clone()));
         }
 
-        foreach (var un in AstWalk.Collect<UnaryOperatorExpression>(tree).ToList())
+        foreach (var un in AstWalk.Collect<UnaryOperatorExpression>(tree))
         {
             if (un.Parent is null || IsInsideExplicitCheckedContext(un)) continue;
             if (un.Operator != UnaryOperatorType.Minus) continue;
@@ -2030,7 +2039,7 @@ public static class CompileFixups
                 un.ReplaceWith(new UncheckedExpression((Expression)un.Clone()));
         }
 
-        foreach (var cast in AstWalk.Collect<CastExpression>(tree).ToList())
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
         {
             if (cast.Parent is null || IsInsideExplicitCheckedContext(cast)) continue;
             if (cast.Type is not (SimpleType or MemberType)) continue;
@@ -2204,22 +2213,16 @@ public static class CompileFixups
                     while (castAnchor.Parent is ParenthesizedExpression) castAnchor = castAnchor.Parent;
                     if (castAnchor.Parent is PointerReferenceExpression pre && pre.Target == castAnchor)
                     {
-                        var asRef = new InvocationExpression(
-                            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "AsRef", pointer.BaseType.Clone()),
-                            addrInner.Detach());
+                        var asRef = NativeIntrinsicsAst.AsRef(pointer.BaseType.Clone(), addrInner.Detach());
                         pre.ReplaceWith(new MemberReferenceExpression(asRef, pre.MemberName, pre.TypeArguments.Select(t => (AstType)t.Clone()).ToArray()));
                     }
                     else if (castAnchor.Parent is UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference } deref)
                     {
-                        deref.ReplaceWith(new InvocationExpression(
-                            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "Reinterpret", pointer.BaseType.Clone()),
-                            addrInner.Detach()));
+                        deref.ReplaceWith(NativeIntrinsicsAst.Reinterpret(pointer.BaseType.Clone(), addrInner.Detach()));
                     }
                     else
                     {
-                        cast.ReplaceWith(new InvocationExpression(
-                            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "AsPointer", pointer.BaseType.Clone()),
-                            addrInner.Detach()));
+                        cast.ReplaceWith(NativeIntrinsicsAst.AsPointer(pointer.BaseType.Clone(), addrInner.Detach()));
                     }
                 }
                 continue;
@@ -2248,24 +2251,20 @@ public static class CompileFixups
                     while (castAnchor.Parent is ParenthesizedExpression) castAnchor = castAnchor.Parent;
                     if (castAnchor.Parent is PointerReferenceExpression pre && pre.Target == castAnchor)
                     {
-                        var asRef = new InvocationExpression(
-                            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "AsRef", pointer.BaseType.Clone()),
-                            operand.Detach());
+                        var asRef = NativeIntrinsicsAst.AsRef(pointer.BaseType.Clone(), operand.Detach());
                         pre.ReplaceWith(new MemberReferenceExpression(asRef, pre.MemberName, pre.TypeArguments.Select(t => (AstType)t.Clone()).ToArray()));
                     }
                     else if (castAnchor.Parent is UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference } deref)
                     {
                         var isLValue = deref.Parent is DirectionExpression
                             || (deref.Parent is AssignmentExpression ae && ae.Left == deref);
-                        deref.ReplaceWith(new InvocationExpression(
-                            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), isLValue ? "AsRef" : "Reinterpret", pointer.BaseType.Clone()),
-                            operand.Detach()));
+                        deref.ReplaceWith(isLValue
+                            ? NativeIntrinsicsAst.AsRef(pointer.BaseType.Clone(), operand.Detach())
+                            : NativeIntrinsicsAst.Reinterpret(pointer.BaseType.Clone(), operand.Detach()));
                     }
                     else
                     {
-                        cast.ReplaceWith(new InvocationExpression(
-                            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "AsPointer", pointer.BaseType.Clone()),
-                            operand.Detach()));
+                        cast.ReplaceWith(NativeIntrinsicsAst.AsPointer(pointer.BaseType.Clone(), operand.Detach()));
                     }
                 }
                 continue;
@@ -2274,7 +2273,7 @@ public static class CompileFixups
             // (T*)Reinterpret<U>(x): the address of the reinterpreted value, not a cast of it. The pointer form keeps the
             // dereference that follows valid, including when the result is handed back by reference.
             var repl = new InvocationExpression(
-                new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "AsPointer", pointer.BaseType.Clone()),
+                NativeIntrinsicsAst.AsPointerReference(pointer.BaseType.Clone()),
                 inv.Arguments.Select(a => a.Detach()));
             if (inv.Annotation<ResolveResult>() is { } rr) repl.AddAnnotation(rr);
             cast.ReplaceWith(repl);
@@ -2321,9 +2320,21 @@ public static class CompileFixups
     /// </summary>
     internal static void UnwrapRefArgumentsToValueParameters(SyntaxTree tree, ICompilation? compilation = null)
     {
-        var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
-        var usings = compilation is null ? [] : AstWalk.Collect<UsingDeclaration>(tree);
-        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree).ToList())
+        var enclosingNs = "";
+        var nsSeen = false;
+        var usings = new List<UsingDeclaration>();
+        var invocations = new List<InvocationExpression>();
+        AstWalk.ForEachNode(tree, n =>
+        {
+            if (!nsSeen && n is NamespaceDeclaration ns)
+            {
+                nsSeen = true;
+                enclosingNs = ns.Name ?? "";
+            }
+            else if (compilation is not null && n is UsingDeclaration u) usings.Add(u);
+            else if (n is InvocationExpression inv) invocations.Add(inv);
+        });
+        foreach (var inv in invocations)
         {
             if (!inv.Arguments.Any(arg => arg is DirectionExpression { FieldDirection: FieldDirection.Ref or FieldDirection.In }))
                 continue;
@@ -2380,9 +2391,21 @@ public static class CompileFixups
 
     internal static void RepairErasedArguments(SyntaxTree tree, ICompilation? compilation = null, Il2CppStudio.Core.Metadata.MetadataModel? model = null)
     {
-        var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
-        var usings = compilation is null ? [] : AstWalk.Collect<UsingDeclaration>(tree);
-        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree).ToList())
+        var enclosingNs = "";
+        var nsSeen = false;
+        var usings = new List<UsingDeclaration>();
+        var invocations = new List<InvocationExpression>();
+        AstWalk.ForEachNode(tree, n =>
+        {
+            if (!nsSeen && n is NamespaceDeclaration ns)
+            {
+                nsSeen = true;
+                enclosingNs = ns.Name ?? "";
+            }
+            else if (compilation is not null && n is UsingDeclaration u) usings.Add(u);
+            else if (n is InvocationExpression inv) invocations.Add(inv);
+        });
+        foreach (var inv in invocations)
         {
             var method = (inv.Target.Annotation<MemberResolveResult>()?.Member ?? inv.Target.GetSymbol()) as IMethod
                 ?? ResolveMethodFallback(inv, compilation, enclosingNs, usings);
@@ -2857,9 +2880,7 @@ public static class CompileFixups
                 if (!layoutCast && (IsIntegral(elementType) || elemIsIntegralPrinted)
                     && !OperandCastableToIntegral(replacementOperand)) continue;
                 Expression replacement = layoutCast
-                    ? new InvocationExpression(
-                        new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "Reinterpret", elementAst),
-                        inner.Clone())
+                    ? NativeIntrinsicsAst.Reinterpret(elementAst, inner.Clone())
                     : (inner is DefaultValueExpression || IsNullLiteralCast(inner)) && erased
                         ? new DefaultValueExpression(elementAst)
                         : CastToElementType(elementAst, elementType, replacementOperand.Clone(), replacementOperand);
@@ -3384,7 +3405,7 @@ public static class CompileFixups
     /// </summary>
     private static void FoldIteratorFactoryStores(SyntaxTree tree)
     {
-        foreach (var block in AstWalk.Collect<BlockStatement>(tree).ToList())
+        foreach (var block in AstWalk.Collect<BlockStatement>(tree))
         {
             var stmts = block.Statements.ToList();
             for (var i = 0; i < stmts.Count; i++)
@@ -3485,7 +3506,7 @@ public static class CompileFixups
     /// value type (CS0037); the native default-initialised slot is <c>default(T)</c>.</summary>
     private static void FixNullCastToStructTypeParameter(SyntaxTree tree)
     {
-        foreach (var cast in AstWalk.Collect<CastExpression>(tree).ToList())
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
         {
             if (UnwrapParens(cast.Expression) is not NullReferenceExpression) continue;
             if (cast.Type.Annotation<TypeResolveResult>()?.Type is ITypeParameter tp
@@ -3512,7 +3533,7 @@ public static class CompileFixups
     internal static void RetargetUnboundParameterCasts(SyntaxTree tree, ICompilation? compilation = null)
     {
         var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
-        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree).ToList())
+        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree))
         {
             if (assign.Operator != AssignmentOperatorType.Assign) continue;
             if (UnwrapParens(assign.Right) is not CastExpression cast) continue;
@@ -3552,7 +3573,7 @@ public static class CompileFixups
     /// (CS0019). Native code computes on the address bits, so reinterpret both sides as long.</summary>
     private static void RepairPointerSubtraction(SyntaxTree tree)
     {
-        foreach (var b in AstWalk.Collect<BinaryOperatorExpression>(tree).ToList())
+        foreach (var b in AstWalk.Collect<BinaryOperatorExpression>(tree))
         {
             if (b.Operator is not (BinaryOperatorType.Subtract or BinaryOperatorType.Add)) continue;
             var leftType = UnwrapParens(b.Left).Annotation<ResolveResult>()?.Type;
@@ -3560,9 +3581,8 @@ public static class CompileFixups
             if (!((IsPointerLike(leftType) && IsIntegralType(leftType) == false && IsIntegralType(rightType))
                 || (IsIntegralType(leftType) && IsPointerLike(rightType))))
                 continue;
-            Expression ReinterpretLong(Expression e) => new InvocationExpression(
-                new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "Reinterpret", new PrimitiveType("long")),
-                UnwrapParens(e).Clone());
+            Expression ReinterpretLong(Expression e) =>
+                NativeIntrinsicsAst.Reinterpret(new PrimitiveType("long"), UnwrapParens(e).Clone());
             b.Left.ReplaceWith(ReinterpretLong(b.Left));
             b.Right.ReplaceWith(ReinterpretLong(b.Right));
         }
@@ -3586,7 +3606,7 @@ public static class CompileFixups
     // register junk in an unreachable tail, so a parameterless exception is exact.
     private static void WrapThrowOperands(SyntaxTree tree)
     {
-        foreach (var ts in AstWalk.Collect<ThrowStatement>(tree).ToList())
+        foreach (var ts in AstWalk.Collect<ThrowStatement>(tree))
         {
             if (ts.Expression is null) continue;
             var operand = UnwrapParens(ts.Expression);
@@ -3633,9 +3653,8 @@ public static class CompileFixups
             // an empty cast, which does not bind (CS0119).
             if (operand is ErrorExpression)
             {
-                node.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "Reinterpret", typeNode.Clone()),
-                    new PrimitiveExpression("unresolved member token")));
+                node.ReplaceWith(NativeIntrinsicsAst.Reinterpret(
+                    typeNode.Clone(), new PrimitiveExpression("unresolved member token")));
                 continue;
             }
             // `(uint)(0 | int.MinValue)`: a constant int.MinValue cast to uint does not
@@ -3712,12 +3731,9 @@ public static class CompileFixups
         if (segments.Length == 1)
         {
             // An unqualified type usually arrives through a using directive.
-            var root = (AstNode)printed;
-            while (root.Parent is not null) root = root.Parent;
-            foreach (var u in AstWalk.Collect<UsingDeclaration>(root))
+            foreach (var uns in AstWalk.UsingNamespaces(printed))
             {
-                if (u.Namespace is { Length: > 0 } uns
-                    && compilation.FindType(new TopLevelTypeName(uns, dotted)) is { Kind: not TypeKind.Unknown } found)
+                if (compilation.FindType(new TopLevelTypeName(uns, dotted)) is { Kind: not TypeKind.Unknown } found)
                     return found;
             }
             for (var ns = enclosingNs; ns.Length > 0;)
@@ -3735,7 +3751,7 @@ public static class CompileFixups
 
     internal static void RepairErasedAssignments(SyntaxTree tree, Il2CppStudio.Core.Metadata.MetadataModel? model = null)
     {
-        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree).ToList())
+        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree))
         {
             if (assign.Operator != AssignmentOperatorType.Assign) continue;
             var leftType = UnwrapParens(assign.Left).Annotation<ResolveResult>()?.Type;
@@ -3765,7 +3781,7 @@ public static class CompileFixups
             assign.Right = new CastExpression(new TypeSystemAstBuilder().ConvertType(leftType), erasedLeftValue);
         }
 
-        foreach (var vds in AstWalk.Collect<VariableDeclarationStatement>(tree).ToList())
+        foreach (var vds in AstWalk.Collect<VariableDeclarationStatement>(tree))
         {
             if (vds.Variables.Count != 1) continue;
             var variable = vds.Variables.Single();
@@ -3794,9 +3810,8 @@ public static class CompileFixups
             variable.Initializer = new CastExpression(new TypeSystemAstBuilder().ConvertType(leftType), erasedLeftInit);
         }
 
-        static InvocationExpression ReinterpretAs(IType leftType, Expression right) => new(
-            new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "Reinterpret", new TypeSystemAstBuilder().ConvertType(leftType)),
-            right.Clone());
+        static InvocationExpression ReinterpretAs(IType leftType, Expression right) =>
+            NativeIntrinsicsAst.Reinterpret(new TypeSystemAstBuilder().ConvertType(leftType), right.Clone());
 
         // Symmetric erasure: the left side's instantiation is the erased one
         // (`AsyncOperationBase<object>` local) while the right side carries the
@@ -3875,7 +3890,7 @@ public static class CompileFixups
     /// back into the initializer.</summary>
     private static void FoldBaseConstructorStores(SyntaxTree tree)
     {
-        foreach (var ctor in AstWalk.Collect<ConstructorDeclaration>(tree).ToList())
+        foreach (var ctor in AstWalk.Collect<ConstructorDeclaration>(tree))
         {
             if (ctor.Initializer.IsNull || ctor.Body.IsNull) continue;
             if (ctor.Initializer is not { ConstructorInitializerType: ConstructorInitializerType.Base } init) continue;
@@ -3932,7 +3947,7 @@ public static class CompileFixups
     /// arguments no base parameter corresponds to, matched by type in order.</summary>
     private static void TrimExcessBaseConstructorArguments(SyntaxTree tree)
     {
-        foreach (var ctor in AstWalk.Collect<ConstructorDeclaration>(tree).ToList())
+        foreach (var ctor in AstWalk.Collect<ConstructorDeclaration>(tree))
         {
             if (ctor.Initializer.IsNull) continue;
             if (ctor.Initializer is not { ConstructorInitializerType: ConstructorInitializerType.Base } init) continue;
@@ -3973,7 +3988,7 @@ public static class CompileFixups
     /// accessed through the derived type. The cast receiver is just <c>this</c>.</summary>
     internal static void DropBaseCastThisReceivers(SyntaxTree tree)
     {
-        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree).ToList())
+        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
         {
             if (UnwrapParens(mr.Target) is not CastExpression cast) continue;
             if (cast.Type.Annotation<TypeResolveResult>()?.Type?.GetDefinition() is not { } castDef) continue;
@@ -4010,7 +4025,7 @@ public static class CompileFixups
     /// is a cast: <c>((Base)this).field_ = value</c>.</summary>
     private static void QualifyHiddenMemberReceivers(SyntaxTree tree)
     {
-        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree).ToList())
+        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
         {
             if (mr.Parent is null || mr.Target is null) continue;
             IMember? member = mr.Annotation<MemberResolveResult>()?.Member ?? mr.GetSymbol() as IMember;
@@ -4060,7 +4075,7 @@ public static class CompileFixups
 
     internal static void RetargetDisjointFieldReceivers(SyntaxTree tree)
     {
-        foreach (var m in AstWalk.Collect<MemberReferenceExpression>(tree).ToList())
+        foreach (var m in AstWalk.Collect<MemberReferenceExpression>(tree))
         {
             if (m.Parent is null || m.Target is null) continue;
             if (UnwrapParens(m.Target) is TypeReferenceExpression or BaseReferenceExpression) continue;
@@ -4105,14 +4120,14 @@ public static class CompileFixups
             var isMutableSlot = (m.Parent is AssignmentExpression a && a.Left == m) || m.Parent is DirectionExpression;
             var helperName = isMutableSlot ? "AsRef" : "Reinterpret";
             m.Target = new InvocationExpression(
-                new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), helperName, astDeclType),
+                NativeIntrinsicsAst.Member(helperName, astDeclType),
                 target.Detach());
         }
     }
 
     private static void FixBitwiseNotOnFloatOperands(SyntaxTree tree)
     {
-        foreach (var u in AstWalk.Collect<UnaryOperatorExpression>(tree).ToList())
+        foreach (var u in AstWalk.Collect<UnaryOperatorExpression>(tree))
         {
             if (u.Operator != UnaryOperatorType.BitNot) continue;
             var operand = UnwrapParens(u.Expression);
@@ -4121,9 +4136,7 @@ public static class CompileFixups
                 : operandType is not null && operandType.IsKnownType(KnownTypeCode.Double) ? "long"
                 : null;
             if (keyword is null) continue;
-            u.Expression = new InvocationExpression(
-                new MemberReferenceExpression(NativeIntrinsicsAst.TypeReference(), "Reinterpret", new PrimitiveType(keyword)),
-                operand.Detach());
+            u.Expression = NativeIntrinsicsAst.Reinterpret(new PrimitiveType(keyword), operand.Detach());
         }
     }
 
@@ -4395,7 +4408,7 @@ public static class CompileFixups
     /// sinks to the assignment itself.</summary>
     internal static void SinkRefAssignTargetLocals(SyntaxTree tree)
     {
-        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree).ToList())
+        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree))
         {
             if (assign.Operator != AssignmentOperatorType.Assign
                 || assign.Left is not IdentifierExpression refId
@@ -4587,7 +4600,7 @@ public static class CompileFixups
     /// when the operand's type declares the unary operator.</summary>
     private static void SpellStructNegationAsUnaryMinus(SyntaxTree tree)
     {
-        foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree).ToList())
+        foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree))
         {
             if (bin.Operator != BinaryOperatorType.Subtract
                 || UnwrapParens(bin.Left) is not PrimitiveExpression { Value: 0 }
@@ -4611,7 +4624,7 @@ public static class CompileFixups
     /// the pair's first field, so retarget the cast onto its <c>Key</c>.</summary>
     private static void RetargetKeyValuePairCasts(SyntaxTree tree)
     {
-        foreach (var cast in AstWalk.Collect<CastExpression>(tree).ToList())
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
         {
             var targetName = cast.Type switch
             {
@@ -4644,7 +4657,7 @@ public static class CompileFixups
     /// a long-governed switch whose variable was declared narrower widens the declaration instead.</summary>
     private static void SpellSwitchLabelsInGoverningType(SyntaxTree tree)
     {
-        foreach (var sw in AstWalk.Collect<SwitchStatement>(tree).ToList())
+        foreach (var sw in AstWalk.Collect<SwitchStatement>(tree))
         {
             var governing = UnwrapParens(sw.Expression).Annotation<ResolveResult>()?.Type;
             var hasLongLabel = sw.SwitchSections.SelectMany(s => s.CaseLabels)

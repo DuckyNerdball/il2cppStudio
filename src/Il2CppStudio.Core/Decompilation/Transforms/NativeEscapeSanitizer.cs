@@ -425,12 +425,8 @@ internal static class NativeEscapeSanitizer
     }
 
     /// <summary><c>NativeIntrinsics.Reinterpret&lt;T&gt;(arg)</c> spelled the way the delegate repair builds it.</summary>
-    private static InvocationExpression MakeReinterpret(AstType type, Expression arg)
-    {
-        var inv = new InvocationExpression(NativeIntrinsicsAst.ReinterpretReference(type));
-        inv.Arguments.Add(arg);
-        return inv;
-    }
+    private static InvocationExpression MakeReinterpret(AstType type, Expression arg) =>
+        NativeIntrinsicsAst.Reinterpret(type, arg);
 
     /// <summary>True when the node is an argument of a <c>NativeIntrinsics.CallNative</c> call.</summary>
     private static bool IsCallNativeArgument(AstNode anchor) =>

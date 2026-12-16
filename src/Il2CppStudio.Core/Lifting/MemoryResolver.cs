@@ -583,27 +583,53 @@ public sealed class MemoryResolver
         }
     }
 
-    /// <summary>Matches a value-type receiver address to a field of the enclosing struct's reported layout.</summary>
+    /// <summary>Matches a value-type receiver address to a field (possibly nested) of the enclosing struct's reported layout.</summary>
     internal AddressExpr? ResolveThisFieldAddress(Expr receiver, TypeSignature expectedType)
     {
-        var (instance, offset) = receiver switch
-        {
-            AddressExpr { Target: ThisStructExpr self } => (self, 0L),
-            // A bare struct-this receiver already is the address at offset zero;
-            // the field address differs only in the type it names.
-            ThisStructExpr self => (self, 0L),
-            BinaryExpr
-            {
-                Op.Code: CilCode.Add, Kind: ValueKind.I8,
-                Left: AddressExpr { Target: ThisStructExpr self },
-                Right: ConstExpr { Value: >= 0 and var displacement },
-            } => (self, displacement),
-            _ => (null, 0L),
-        };
-        if (instance?.Type is not { IsValueType: true } owner
+        if (!TryGetThisOffset(receiver, out var instance, out var offset)
+            || instance.Type is not { IsValueType: true } owner
             || SignatureComparer.Default.Equals(owner, expectedType))
             return null;
+        if (ResolveFieldAtOffset(instance, owner, offset, 0) is not { } resolved
+            || !SignatureComparer.Default.Equals(resolved.Type, expectedType))
+            return null;
+        return new AddressExpr(resolved.Field);
+    }
 
+    /// <summary>The concrete field type reached by a value-type receiver offset, or null.</summary>
+    internal TypeSignature? ResolveThisFieldType(Expr receiver)
+    {
+        if (!TryGetThisOffset(receiver, out var instance, out var offset)
+            || instance.Type is not { IsValueType: true } owner)
+            return null;
+        return ResolveFieldAtOffset(instance, owner, offset, 0)?.Type;
+    }
+
+    private static bool TryGetThisOffset(Expr receiver, out ThisStructExpr instance, out long offset)
+    {
+        switch (receiver)
+        {
+            case AddressExpr { Target: ThisStructExpr self }:
+                instance = self; offset = 0; return true;
+            // A bare struct-this receiver already is the address at offset zero.
+            case ThisStructExpr self:
+                instance = self; offset = 0; return true;
+            case BinaryExpr { Op.Code: CilCode.Add, Left: var left, Right: ConstExpr { Value: >= 0 and var displacement } } when
+                (left is AddressExpr { Target: ThisStructExpr } || left is ThisStructExpr):
+                instance = left is AddressExpr { Target: ThisStructExpr l } ? l : (ThisStructExpr)left;
+                offset = displacement; return true;
+            case BinaryExpr { Op.Code: CilCode.Add, Left: ConstExpr { Value: >= 0 and var displacement2 }, Right: var right } when
+                (right is AddressExpr { Target: ThisStructExpr } || right is ThisStructExpr):
+                instance = right is AddressExpr { Target: ThisStructExpr r } ? r : (ThisStructExpr)right;
+                offset = displacement2; return true;
+            default:
+                instance = null!; offset = 0; return false;
+        }
+    }
+
+    private (FieldExpr Field, TypeSignature Type)? ResolveFieldAtOffset(Expr instance, TypeSignature owner, long offset, int depth)
+    {
+        if (depth > 8) return null;
         var td = TypeDefOf(owner);
         if (td < 0 || _md.TypeDefinitions[td].IsEnum) return null;
         var (fields, needsNaturalLayout) = DeclaredFields(td);
@@ -611,20 +637,39 @@ public sealed class MemoryResolver
         {
             // An open generic definition reports an unusable offset table (zero for
             // every instance field); sequential layout still puts the first declared
-            // instance field at offset zero, which is all a bare-this receiver needs.
+            // instance field at offset zero.
             if (offset != 0) return null;
             var first = fields.FirstOrDefault(f => !f.IsStatic);
-            if (first == default || !SignatureComparer.Default.Equals(FieldType(first, owner), expectedType)
-                || FieldRef(first, owner) is not { } firstMember)
-                return null;
-            return new AddressExpr(new FieldExpr(instance, firstMember, expectedType));
+            if (first == default || FieldRef(first, owner) is not { } firstMember) return null;
+            var firstType = FieldType(first, owner);
+            return (new FieldExpr(instance, firstMember, firstType), firstType);
         }
-        var field = fields.FirstOrDefault(f => !f.IsStatic && f.Offset == offset);
-        if (field == default || !SignatureComparer.Default.Equals(FieldType(field, owner), expectedType)
-            || FieldRef(field, owner) is not { } member)
-            return null;
-
-        return new AddressExpr(new FieldExpr(instance, member, expectedType));
+        // Prefer a field that starts exactly at the offset, matching its declared type.
+        foreach (var field in fields)
+        {
+            if (field.IsStatic || field.Offset != offset) continue;
+            var fieldType = FieldType(field, owner);
+            if (FieldRef(field, owner) is { } member)
+                return (new FieldExpr(instance, member, fieldType), fieldType);
+        }
+        // Otherwise descend into the struct field whose extent contains the offset.
+        foreach (var field in fields)
+        {
+            if (field.IsStatic || field.Offset > offset) continue;
+            var fieldType = FieldType(field, owner);
+            var subTd = TypeDefOf(fieldType);
+            if (subTd < 0 || _md.TypeDefinitions[subTd].IsEnum || !fieldType.IsValueType
+                || TypeDefOf(fieldType) == td && offset == field.Offset)
+                continue;
+            var fieldSize = ValueSize(fieldType);
+            var relative = offset - field.Offset;
+            if (fieldSize > 0 && relative >= fieldSize) continue;
+            if (FieldRef(field, owner) is not { } member) continue;
+            var outer = new FieldExpr(instance, member, fieldType);
+            if (ResolveFieldAtOffset(outer, fieldType, relative, depth + 1) is { } nested)
+                return nested;
+        }
+        return null;
     }
 
     /// <summary>Address of an instance field at <c>baseExpr + disp</c> when <paramref name="baseExpr"/> is an object reference.</summary>

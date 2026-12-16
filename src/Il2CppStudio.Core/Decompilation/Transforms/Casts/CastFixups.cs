@@ -24,7 +24,7 @@ internal static class CastFixups
     /// </summary>
     public static void StripObjectDelegateCasts(SyntaxTree tree)
     {
-        foreach (var cast in AstWalk.Collect<CastExpression>(tree).ToList())
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
         {
             if (cast.Parent is not InvocationExpression invocation) continue;
             if (invocation.Annotation<InvocationResolveResult>()?.Member is not IMethod method) continue;
@@ -120,7 +120,7 @@ internal static class CastFixups
     /// </summary>
     public static void RetargetArrayStoreCasts(SyntaxTree tree)
     {
-        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree).ToList())
+        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree))
         {
             if (assign.Operator != AssignmentOperatorType.Assign) continue;
             var left = UnwrapParens(assign.Left);
@@ -193,7 +193,7 @@ internal static class CastFixups
     public static void RetargetInvalidValueCasts(SyntaxTree tree, ICompilation? compilation = null)
     {
         var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
-        foreach (var cast in AstWalk.Collect<CastExpression>(tree).ToList())
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
         {
             if (cast.Parent is null) continue;
             if (cast.Annotations.OfType<CallInstruction>().Any(call => call.Method is { IsOperator: true, Name: "op_Implicit" or "op_Explicit" }))

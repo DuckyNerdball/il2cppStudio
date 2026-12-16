@@ -71,6 +71,54 @@ public sealed class AccessRelaxerTests
     }
 
     [Fact]
+    public void WidensIndirectSameNameOverloadTokenForDerivedOverride()
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "il2cppstudio-accessrelaxer-" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            var path = Path.Combine(dir.FullName, "Scratch.dll");
+            BuildModule(path);
+
+            using var pe = new PEFile(path);
+            using var resolver = new TestResolver(dir.FullName);
+            var settings = DecompilerService.CreateSettings();
+            var typeSystem = new DecompilerTypeSystem(pe, resolver, settings);
+            var decompiler = new CSharpDecompiler(typeSystem, settings);
+
+            var callerTree = decompiler.DecompileType(new FullTypeName("Proto.OverloadCaller"));
+            var collected = AccessRelaxer.ScanCrossTypeAccesses(callerTree);
+            Assert.Single(collected);
+            var tokens = collected.Select(entry => entry.Token).ToHashSet();
+
+            var baseTree = decompiler.DecompileType(new FullTypeName("Proto.Base"));
+            var baseFlags = AstWalk.ScanFlags(baseTree);
+            var propagated = AccessRelaxer.Apply(baseTree, tokens, in baseFlags);
+            var baseOutput = Render(baseTree);
+            Assert.Contains("protected internal virtual void Ping(int", baseOutput);
+            Assert.Contains("protected internal virtual void Ping(string", baseOutput);
+
+            var baseDef = typeSystem.MainModule.TypeDefinitions.First(t => t.Name == "Base");
+            var pingString = baseDef.Methods.First(m => m.Name == "Ping" && m.Parameters.Count == 1
+                && m.Parameters[0].Type.FullName == "System.String");
+            var stringToken = (uint)MetadataTokens.GetToken(pingString.MetadataToken);
+            Assert.DoesNotContain(stringToken, tokens);
+            Assert.Contains(propagated, entry => entry.Token == stringToken && entry.DeclaringTypeFullName == "Proto.Base");
+
+            var union = new HashSet<uint>(tokens);
+            foreach (var entry in propagated) union.Add(entry.Token);
+            var derivedTree = decompiler.DecompileType(new FullTypeName("Proto.OverloadDerived"));
+            Assert.NotEmpty(AccessRelaxer.UnmetOverrideBaseTokens(derivedTree, tokens));
+            Assert.Empty(AccessRelaxer.UnmetOverrideBaseTokens(derivedTree, union));
+            AccessRelaxer.Apply(derivedTree, union);
+            Assert.Contains("protected internal override void Ping(string", Render(derivedTree));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void WidensProtectedAccessThroughSiblingQualifierInsideOneTree()
     {
         var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "il2cppstudio-accessrelaxer-" + Guid.NewGuid().ToString("N")));
@@ -127,6 +175,47 @@ public sealed class AccessRelaxerTests
             var collected = AccessRelaxer.ScanCrossTypeAccesses(tree);
             Assert.Contains(collected, entry => entry.DeclaringTypeFullName == "Proto.Base"
                 && entry.Token == (uint)MetadataTokens.GetToken(hidden.MetadataToken));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void WidensSynthesizedMemberAccessWithoutMemberOrReceiverAnnotations()
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "il2cppstudio-accessrelaxer-" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            var path = Path.Combine(dir.FullName, "Scratch.dll");
+            BuildModule(path);
+
+            using var pe = new PEFile(path);
+            using var resolver = new TestResolver(dir.FullName);
+            var settings = DecompilerService.CreateSettings();
+            var typeSystem = new DecompilerTypeSystem(pe, resolver, settings);
+            var decompiler = new CSharpDecompiler(typeSystem, settings);
+
+            var tree = decompiler.DecompileType(new FullTypeName("Proto.Derived"));
+            var baseDef = typeSystem.MainModule.TypeDefinitions.First(t => t.Name == "Base");
+            var hidden = baseDef.Methods.First(m => m.Name == "Hidden");
+            var pushed = baseDef.Properties.First(p => p.Name == "pushed");
+            var bad = tree.Descendants.OfType<MethodDeclaration>().First(m => m.Name == "Bad");
+            // Synthesized nodes from inlined-call/getter restoration carry no member annotation and
+            // a rebuilt receiver without a type annotation; only the printed receiver declaration names Base.
+            var call = bad.Descendants.OfType<InvocationExpression>()
+                .First(i => i.Target is MemberReferenceExpression { MemberName: "Hidden" });
+            call.ReplaceWith(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("P_0"), "Hidden")));
+            var badProp = tree.Descendants.OfType<MethodDeclaration>().First(m => m.Name == "BadProp");
+            var propAccess = badProp.Descendants.OfType<MemberReferenceExpression>()
+                .First(m => m.MemberName == "pushed");
+            propAccess.ReplaceWith(new MemberReferenceExpression(new IdentifierExpression("P_0"), "pushed"));
+
+            var collected = AccessRelaxer.ScanCrossTypeAccesses(tree);
+            Assert.Contains(collected, entry => entry.Token == (uint)MetadataTokens.GetToken(hidden.MetadataToken));
+            Assert.Contains(collected, entry => entry.Token == (uint)MetadataTokens.GetToken(pushed.MetadataToken));
         }
         finally
         {
@@ -239,6 +328,21 @@ public sealed class AccessRelaxerTests
         baseType.Methods.Add(baseGetter);
         baseProp.Semantics.Add(new MethodSemantics(baseGetter, MethodSemanticsAttributes.Getter));
 
+        var pingInt = new MethodDefinition("Ping",
+            MethodAttributes.Family | MethodAttributes.Virtual | MethodAttributes.HideBySig | MethodAttributes.NewSlot,
+            MethodSignature.CreateInstance(f.Void, new[] { f.Int32 }));
+        var pingIntBody = new CilMethodBody();
+        pingIntBody.Instructions.Add(new CilInstruction(CilOpCodes.Ret));
+        pingInt.CilMethodBody = pingIntBody;
+        baseType.Methods.Add(pingInt);
+        var pingString = new MethodDefinition("Ping",
+            MethodAttributes.Family | MethodAttributes.Virtual | MethodAttributes.HideBySig | MethodAttributes.NewSlot,
+            MethodSignature.CreateInstance(f.Void, new[] { f.String }));
+        var pingStringBody = new CilMethodBody();
+        pingStringBody.Instructions.Add(new CilInstruction(CilOpCodes.Ret));
+        pingString.CilMethodBody = pingStringBody;
+        baseType.Methods.Add(pingString);
+
         void AddPropertyAccess(TypeDefinition owner, TypeSignature receiverType, string name)
         {
             var accessor = new MethodDefinition(name,
@@ -266,6 +370,30 @@ public sealed class AccessRelaxerTests
         var overrideProp = new PropertyDefinition("pushed", PropertyAttributes.None, new PropertySignature(CallingConventionAttributes.HasThis, f.Int32, Array.Empty<TypeSignature>()));
         overridden.Properties.Add(overrideProp);
         overrideProp.Semantics.Add(new MethodSemantics(overrideGetter, MethodSemanticsAttributes.Getter));
+
+        var overloadCaller = BaseType(null, "OverloadCaller", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        overloadCaller.BaseType = baseType;
+        var callPing = new MethodDefinition("CallPing",
+            MethodAttributes.Public | MethodAttributes.HideBySig,
+            MethodSignature.CreateInstance(f.Void, new[] { baseType.ToTypeSignature(false) }));
+        var callPingBody = new CilMethodBody();
+        callPingBody.Instructions.Add(new CilInstruction(CilOpCodes.Ldarg_1));
+        callPingBody.Instructions.Add(new CilInstruction(CilOpCodes.Ldc_I4_1));
+        callPingBody.Instructions.Add(new CilInstruction(CilOpCodes.Callvirt,
+            new MemberReference(baseType, pingInt.Name, pingInt.Signature)));
+        callPingBody.Instructions.Add(new CilInstruction(CilOpCodes.Ret));
+        callPing.CilMethodBody = callPingBody;
+        overloadCaller.Methods.Add(callPing);
+
+        var overloadDerived = BaseType(null, "OverloadDerived", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        overloadDerived.BaseType = baseType;
+        var overridePing = new MethodDefinition("Ping",
+            MethodAttributes.Family | MethodAttributes.Virtual | MethodAttributes.HideBySig,
+            MethodSignature.CreateInstance(f.Void, new[] { f.String }));
+        var overridePingBody = new CilMethodBody();
+        overridePingBody.Instructions.Add(new CilInstruction(CilOpCodes.Ret));
+        overridePing.CilMethodBody = overridePingBody;
+        overloadDerived.Methods.Add(overridePing);
 
         var derived = BaseType(null, "Derived", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
         derived.BaseType = baseType;

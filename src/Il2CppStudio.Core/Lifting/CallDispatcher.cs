@@ -547,7 +547,12 @@ public sealed class CallDispatcher(NativeSymbolizer sym, CallEmitter emitter, Re
         var receiverType = receiver is AddressExpr addr ? addr.Target.Type : receiver.Type;
         var receiverDef = emitter.Mem.TypeDefOf(receiverType);
         var declaringDef = sym.Metadata.Methods[shape.MethodIndex].DeclaringType;
-        return receiverDef == declaringDef || emitter.Mem.IsStrictDerivedFrom(receiverDef, declaringDef);
+        if (receiverDef == declaringDef || emitter.Mem.IsStrictDerivedFrom(receiverDef, declaringDef)) return true;
+        if (!shape.DeclaringIsValueType || receiver is null) return false;
+        var fieldType = emitter.Mem.ResolveThisFieldType(receiver);
+        if (fieldType is null) return false;
+        var fieldDef = emitter.Mem.TypeDefOf(fieldType);
+        return fieldDef == declaringDef || emitter.Mem.IsStrictDerivedFrom(fieldDef, declaringDef);
     }
 
     /// <summary>

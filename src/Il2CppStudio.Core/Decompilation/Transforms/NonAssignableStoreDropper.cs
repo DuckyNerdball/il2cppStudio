@@ -15,7 +15,7 @@ public static class NonAssignableStoreDropper
 {
     public static void Apply(AstNode root)
     {
-        foreach (var statement in AstWalk.Collect<ExpressionStatement>(root).ToList())
+        foreach (var statement in AstWalk.Collect<ExpressionStatement>(root))
         {
             if (!AstWalk.IsAttachedTo(statement, root)) continue;
             // `0--;` — an update of a literal, left where the lift folded a loop counter into the constant it held.

@@ -161,8 +161,8 @@ public static class SharedGenericRecovery
                 if (compatible && argExpr is (NullReferenceExpression or DefaultValueExpression { Type.IsNull: true }))
                 {
                     var expectedIsReference = IsMethodTypeParam(formal, typeParameter)
-                        ? inferred.IsReferenceType == true || inferred is NullableType
-                        : formal.IsReferenceType == true || formal is NullableType;
+                        ? inferred.IsReferenceType == true || NullableType.IsNullable(inferred)
+                        : formal.IsReferenceType == true || NullableType.IsNullable(formal);
                     if (expectedIsReference) continue;
                 }
                 if (!MatchesInferredType(ArgumentType(argExpr), formal, inferred, typeParameter))

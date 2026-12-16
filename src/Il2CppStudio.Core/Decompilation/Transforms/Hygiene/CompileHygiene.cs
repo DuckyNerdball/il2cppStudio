@@ -183,12 +183,8 @@ public static class CompileHygiene
 
     private static Expression Unwrap(Expression e) => e is ParenthesizedExpression p ? Unwrap(p.Expression) : e;
 
-    private static Expression Reinterpret(ComposedType pointerType, Expression address)
-    {
-        var elem = pointerType.BaseType.Clone();
-        var target = NativeIntrinsicsAst.ReinterpretReference(elem);
-        return new InvocationExpression(target, address);
-    }
+    private static Expression Reinterpret(ComposedType pointerType, Expression address) =>
+        NativeIntrinsicsAst.Reinterpret(pointerType.BaseType.Clone(), address);
 
     private static void QualifyAmbiguous(SyntaxTree tree)
     {
