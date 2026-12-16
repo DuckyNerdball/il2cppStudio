@@ -210,7 +210,7 @@ public sealed class DecompilerService : IDisposable
 
             tSub = ExportProfiler.Start();
             if (Transforms.PassSwitch.IsEnabled("InlinedGetterRestorer.Apply")) Transforms.InlinedGetterRestorer.Apply(tree, in flags);
-            if (!skipAstTransforms && templateProvider is not null)
+            if (!skipAstTransforms && templateProvider is not null && Transforms.PassSwitch.IsEnabled("InlinedCallReconstructor.Apply"))
             {
                 if (Transforms.PassSwitch.IsEnabled("LocalDeclarationCleaner.PruneUnreachable")) Transforms.LocalDeclarationCleaner.PruneUnreachable(tree);
                 if (Transforms.InlinedCallReconstructor.Apply(tree, templateProvider, declaringTypeFullName))
@@ -379,6 +379,8 @@ public sealed class DecompilerService : IDisposable
         // First application folds single inline patterns; the second runs after VectorComponentCollapse
         // has merged vector component reads into the inline pattern the recognizer matches.
         if (Transforms.PassSwitch.IsEnabled("StringConcatFolder.Apply")) Transforms.StringConcatFolder.Apply(tree);
+        // Paired applications (also in the loop-stage re-run below): fold inline patterns, let
+        // VectorComponentCollapse merge component reads into new inline patterns, then fold again.
         if (Transforms.PassSwitch.IsEnabled("UnityInlineRecognizer.Apply")) Transforms.UnityInlineRecognizer.Apply(tree, in flags);
         if (Transforms.PassSwitch.IsEnabled("VectorComponentCollapse.Apply")) Transforms.VectorComponentCollapse.Apply(tree, in flags);
         if (Transforms.PassSwitch.IsEnabled("UnityInlineRecognizer.Apply")) Transforms.UnityInlineRecognizer.Apply(tree, in flags);

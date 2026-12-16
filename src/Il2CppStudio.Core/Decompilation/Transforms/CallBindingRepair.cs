@@ -208,28 +208,39 @@ internal static class CallBindingRepair
         var typeBuilder = new TypeSystemAstBuilder { AlwaysUseGlobal = true };
         foreach (var access in AstWalk.Collect<MemberReferenceExpression>(tree))
         {
-            if (access.Target is not ThisReferenceExpression
-                || access.Annotation<MemberResolveResult>()?.Member is not IField { IsStatic: false } field
-                || access.GetParent<TypeDeclaration>()?.GetSymbol() is not ITypeDefinition owner
-                || Equals(owner, field.DeclaringTypeDefinition))
-                continue;
-            var hiddenByOwner = owner.Fields.Any(f => f.Name == field.Name);
-            var hiddenByBase = false;
-            for (var current = owner.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class);
-                current is not null; current = current.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class))
+            if (access.Target is ThisReferenceExpression
+                && access.Annotation<MemberResolveResult>()?.Member is IField { IsStatic: false } field
+                && access.GetParent<TypeDeclaration>()?.GetSymbol() is ITypeDefinition owner
+                && !Equals(owner, field.DeclaringTypeDefinition))
             {
-                if (current.GetDefinition() is not { } definition) break;
-                if (Equals(definition, field.DeclaringTypeDefinition))
+                var hiddenByOwner = owner.Fields.Any(f => f.Name == field.Name);
+                var hiddenByBase = false;
+                for (var current = owner.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class);
+                    current is not null; current = current.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class))
                 {
-                    if (hiddenByBase && (field.Accessibility == Accessibility.Public
-                        || field.Accessibility is Accessibility.Internal or Accessibility.ProtectedOrInternal
-                            && field.ParentModule?.AssemblyName == owner.ParentModule?.AssemblyName))
-                        access.Target = new CastExpression(typeBuilder.ConvertType(current), new ThisReferenceExpression());
-                    else if (hiddenByOwner && !hiddenByBase)
-                        access.Target = new BaseReferenceExpression();
-                    break;
+                    if (current.GetDefinition() is not { } definition) break;
+                    if (Equals(definition, field.DeclaringTypeDefinition))
+                    {
+                        if (hiddenByBase && (field.Accessibility == Accessibility.Public
+                            || field.Accessibility is Accessibility.Internal or Accessibility.ProtectedOrInternal
+                                && field.ParentModule?.AssemblyName == owner.ParentModule?.AssemblyName))
+                            access.Target = new CastExpression(typeBuilder.ConvertType(current), new ThisReferenceExpression());
+                        else if (hiddenByOwner && !hiddenByBase)
+                            access.Target = new BaseReferenceExpression();
+                        break;
+                    }
+                    hiddenByBase |= definition.Fields.Any(f => f.Name == field.Name);
                 }
-                hiddenByBase |= definition.Fields.Any(f => f.Name == field.Name);
+            }
+            if (access.Parent is null || access.Target is null
+                || access.Parent is InvocationExpression invocation && invocation.Target == access
+                || !CompilePatterns.IsBooleanContext(access))
+                continue;
+            if (IsUniqueZeroArgMethodGroup(access, tree))
+            {
+                var methodCall = new InvocationExpression();
+                access.ReplaceWith(methodCall);
+                methodCall.Target = access;
             }
         }
 
@@ -290,6 +301,109 @@ internal static class CallBindingRepair
             {
                 target.Target = new CastExpression(typeBuilder.ConvertType(original.DeclaringType), target.Target.Detach());
             }
+        }
+    }
+
+    private static bool IsUniqueZeroArgMethodGroup(MemberReferenceExpression access, SyntaxTree tree)
+    {
+        var receiverType = CompilePatterns.InferExprType(access.Target)
+            ?? access.Target.GetSymbol() switch
+            {
+                IVariable variable => variable.Type,
+                IMember member => member.ReturnType,
+                _ => null,
+            };
+        if (receiverType is not null)
+        {
+            for (var current = receiverType; current is not null;
+                current = current.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class))
+            {
+                var def = current.GetDefinition();
+                if (def is null) break;
+                var hasFieldOrProperty = def.Fields.Any(f => f.Name == access.MemberName)
+                    || def.Properties.Any(p => p.Name == access.MemberName);
+                if (hasFieldOrProperty) return false;
+                var methods = def.Methods.Where(m => m.Name == access.MemberName).ToList();
+                if (methods.Count == 0) continue;
+                return methods.Count(m => !m.IsStatic && m.Parameters.Count == 0 && m.TypeParameters.Count == 0) == 1;
+            }
+            return false;
+        }
+        return HasSyntacticZeroArgMethodGroup(access, tree);
+    }
+
+    private static bool HasSyntacticZeroArgMethodGroup(MemberReferenceExpression access, SyntaxTree tree)
+    {
+        var typeName = SyntacticReceiverTypeName(access.Target, tree);
+        if (typeName is null) return false;
+        var current = tree.Descendants.OfType<TypeDeclaration>().FirstOrDefault(td => td.Name == typeName);
+        while (current is not null)
+        {
+            if (current.Members.OfType<FieldDeclaration>().Any(f => !f.Modifiers.HasFlag(Modifiers.Static)
+                    && f.Variables.Any(v => v.Name == access.MemberName))
+                || current.Members.OfType<PropertyDeclaration>().Any(p => p.Name == access.MemberName))
+                return false;
+            var methods = current.Members.OfType<MethodDeclaration>().Where(m => m.Name == access.MemberName).ToList();
+            if (methods.Count > 0)
+                return methods.Count(m => !m.Modifiers.HasFlag(Modifiers.Static)
+                    && m.Parameters.Count == 0 && m.TypeParameters.Count == 0) == 1;
+            var baseName = current.BaseTypes.Select(t => t switch
+            {
+                SimpleType s => s.Identifier,
+                MemberType m => m.MemberName,
+                _ => null,
+            }).FirstOrDefault(n => n is not null);
+            current = baseName is null ? null : tree.Descendants.OfType<TypeDeclaration>().FirstOrDefault(td => td.Name == baseName);
+        }
+        return false;
+    }
+
+    private static string? SyntacticReceiverTypeName(Expression target, SyntaxTree tree)
+    {
+        if (target is ThisReferenceExpression)
+            return accessEnclosingType(target);
+        if (target is IdentifierExpression id)
+            return LocalTypeName(target, id.Identifier);
+        if (target is MemberReferenceExpression mr && mr.Target is IdentifierExpression ownerId)
+        {
+            var ownerType = LocalTypeName(mr.Target, ownerId.Identifier);
+            if (ownerType is null) return null;
+            var ownerTd = tree.Descendants.OfType<TypeDeclaration>().FirstOrDefault(td => td.Name == ownerType);
+            var field = ownerTd?.Members.OfType<FieldDeclaration>()
+                .FirstOrDefault(f => f.Variables.Any(v => v.Name == mr.MemberName));
+            return field?.ReturnType switch
+            {
+                SimpleType s => s.Identifier,
+                MemberType m => m.MemberName,
+                _ => null,
+            };
+        }
+        return null;
+
+        static string? accessEnclosingType(AstNode node) =>
+            node.Ancestors.OfType<TypeDeclaration>().FirstOrDefault()?.Name;
+
+        static string? LocalTypeName(AstNode origin, string name)
+        {
+            for (var node = origin; node.Parent is { } parent; node = parent)
+            {
+                if (parent is BlockStatement block)
+                {
+                    foreach (var statement in block.Statements)
+                    {
+                        if (ReferenceEquals(statement, node)) break;
+                        if (statement is VariableDeclarationStatement vds
+                            && vds.Variables.Any(v => v.Name == name))
+                            return vds.Type switch
+                            {
+                                SimpleType s => s.Identifier,
+                                MemberType m => m.MemberName,
+                                _ => null,
+                            };
+                    }
+                }
+            }
+            return null;
         }
     }
 

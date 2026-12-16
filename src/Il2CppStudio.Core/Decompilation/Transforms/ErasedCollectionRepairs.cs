@@ -439,6 +439,50 @@ internal static class ErasedCollectionRepairs
             : null;
     }
 
+    internal static void RepairErasedGenericInference(IEnumerable<InvocationExpression> invocations)
+    {
+        foreach (var inv in invocations)
+        {
+            if (inv.Parent is null || inv.Arguments.Count < 2) continue;
+            if (inv.Target is not MemberReferenceExpression target) continue;
+            if (target.TypeArguments.Count > 1
+                || target.TypeArguments.Count == 1 && target.TypeArguments.First().ToString() is not ("object" or "System.Object")) continue;
+            var erased = -1;
+            Expression? inner = null;
+            for (var i = 0; i < inv.Arguments.Count; i++)
+            {
+                var arg = UnwrapParens(inv.Arguments.ElementAt(i));
+                if (arg is CastExpression { Type: PrimitiveType { Keyword: "object" }, Expression: var castInner }
+                    && UnwrapParens(castInner) is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Asm" or "CallNative" or "Reinterpret" } })
+                {
+                    erased = i;
+                    inner = castInner;
+                    break;
+                }
+            }
+            if (erased < 0 || inner is null) continue;
+            AstType? candidate = null;
+            var erasedArg = inv.Arguments.ElementAt(erased);
+            for (var i = 0; i < inv.Arguments.Count && candidate is null; i++)
+            {
+                if (i == erased) continue;
+                var arg = UnwrapParens(inv.Arguments.ElementAt(i));
+                if (arg is not CastExpression cast) continue;
+                var castType = cast.Type is ComposedType composed ? composed.BaseType : cast.Type;
+                var typeArg = castType switch
+                {
+                    SimpleType { TypeArguments.Count: > 0 } st => st.TypeArguments.FirstOrDefault()?.Clone(),
+                    MemberType { TypeArguments.Count: > 0 } mt => mt.TypeArguments.FirstOrDefault()?.Clone(),
+                    _ => null,
+                };
+                if (typeArg is null || typeArg.ToString() is "object" or "System.Object") continue;
+                candidate = typeArg;
+            }
+            if (candidate is null) continue;
+            erasedArg.ReplaceWith(NativeIntrinsicsAst.Reinterpret(candidate.Clone(), inner.Detach()));
+        }
+    }
+
     private static Expression UnwrapParens(Expression e) =>
         e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
 }

@@ -145,6 +145,135 @@ public sealed class TransformTests
     }
 
     [Fact]
+    public void SafeIteratorSplitsPointerUsingVariableDeclaration()
+    {
+        var pointer = new ComposedType { BaseType = new PrimitiveType("int"), PointerRank = 1 };
+        var method = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(new SimpleType("var"), "p",
+                    new CastExpression(pointer, new IdentifierExpression("addr"))),
+                new YieldReturnStatement { Expression = new IdentifierExpression("p") },
+            },
+        };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompileHygiene.RefreshUnsafe(tree);
+
+        var output = Render(tree);
+        Assert.Contains("var p;", output);
+        Assert.Contains("p = (int*)addr;", output);
+        Assert.Contains("yield return p;", output);
+    }
+
+    [Fact]
+    public void SafeIteratorKeepsPointerTypedDeclaration()
+    {
+        var pointer = new ComposedType { BaseType = new PrimitiveType("int"), PointerRank = 1 };
+        var method = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(pointer,
+                    "p", new CastExpression(pointer.Clone(), new IdentifierExpression("addr"))),
+                new YieldReturnStatement { Expression = new IdentifierExpression("p") },
+            },
+        };
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompileHygiene.RefreshUnsafe(tree);
+
+        var output = Render(tree);
+        Assert.Contains("int* p = (int*)addr;", output);
+        Assert.DoesNotContain("var p;", output);
+    }
+
+    [Fact]
+    public void CallBindingRepair_InvokesZeroArgMethodGroupInBooleanContext()
+    {
+        var receiver = new TypeDeclaration
+        {
+            Name = "Receiver",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new MethodDeclaration
+                {
+                    Name = "IsDone",
+                    ReturnType = new PrimitiveType("bool"),
+                    Modifiers = Modifiers.Public,
+                    Body = new BlockStatement { new ReturnStatement(new PrimitiveExpression(true)) },
+                },
+            },
+        };
+        var method = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(new SimpleType("Receiver"), "receiver", new NullReferenceExpression()),
+                new IfElseStatement(
+                    new MemberReferenceExpression(new IdentifierExpression("receiver"), "IsDone"),
+                    new BlockStatement()),
+            },
+        };
+        var target = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(target);
+        tree.Members.Add(receiver);
+
+        CallBindingRepair.Apply(tree);
+
+        Assert.Contains("if (receiver.IsDone())", Render(tree));
+    }
+
+    [Fact]
+    public void CallBindingRepair_KeepsFieldAccessInBooleanContext()
+    {
+        var receiver = new TypeDeclaration
+        {
+            Name = "Receiver",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration { ReturnType = new PrimitiveType("bool"), Variables = { new VariableInitializer("IsDone") } },
+            },
+        };
+        var method = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(new SimpleType("Receiver"), "receiver", new NullReferenceExpression()),
+                new IfElseStatement(
+                    new MemberReferenceExpression(new IdentifierExpression("receiver"), "IsDone"),
+                    new BlockStatement()),
+            },
+        };
+        var target = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(target);
+        tree.Members.Add(receiver);
+
+        CallBindingRepair.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("if (receiver.IsDone)", output);
+        Assert.DoesNotContain("IsDone()", output);
+    }
+
+    [Fact]
     public void RemovesEmptyIfWithPureCondition()
     {
         var tree = TreeWithBody(
@@ -254,7 +383,7 @@ public sealed class TransformTests
     public void DropsStoreToComputedExpressionOnlyWhenSideEffectFree()
     {
         // `(value - 1) = 0;` names no storage (CS0131) and records nothing observable;
-        // the same store with a call on the right still evaluates that call, so it stays.
+        // the same store with a call on the right keeps the call and drops the invalid target.
         ExpressionStatement Store(Expression right) => new(new AssignmentExpression(
             new ParenthesizedExpression(new BinaryOperatorExpression(
                 new IdentifierExpression("value"), BinaryOperatorType.Subtract, new PrimitiveExpression(1))),
@@ -267,7 +396,26 @@ public sealed class TransformTests
 
         var output = Render(tree);
         Assert.DoesNotContain("(value - 1) = 0", output);
-        Assert.Contains("(value - 1) = Take()", output);
+        Assert.DoesNotContain("(value - 1) = Take()", output);
+        Assert.Contains("Take();", output);
+    }
+
+    [Fact]
+    public void InvalidStoreWithCastAsmKeepsVisibleEvaluation()
+    {
+        // `(0) = (int)NativeIntrinsics.Asm("init_flag");` cannot assign to a literal. The cast around
+        // the call is not a statement expression, so the call itself is kept as the statement.
+        var tree = TreeWithBody(new ExpressionStatement(new AssignmentExpression(
+            new ParenthesizedExpression(new PrimitiveExpression(0)), AssignmentOperatorType.Assign,
+            new CastExpression(new PrimitiveType("int"), new InvocationExpression(
+                new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("NativeIntrinsics")), "Asm"),
+                new PrimitiveExpression("init_flag"))))));
+
+        NonAssignableStoreDropper.Apply(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("(0) =", output);
+        Assert.Contains("NativeIntrinsics.Asm(\"init_flag\");", output);
     }
 
     [Fact]

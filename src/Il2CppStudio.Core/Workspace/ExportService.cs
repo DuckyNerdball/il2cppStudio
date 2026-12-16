@@ -274,6 +274,8 @@ public static class ExportService
             }
             catch when (failedInTry)
             {
+                // The producer already threw its real exception; do not replace it with a
+                // secondary writer/shutdown failure while draining the channel.
             }
         }
 

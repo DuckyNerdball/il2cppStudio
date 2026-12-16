@@ -1002,6 +1002,49 @@ public static class SharedGenericRecovery
         return false;
     }
 
+    /// <summary>
+    /// The second type argument of a receiver <c>Unsafe.As&lt;Real, Shared&gt;(...)</c> names the shared native
+    /// instantiation whose generic arguments were erased to placeholders; the concrete first half carries the
+    /// real arguments. Align the shared generic arguments (up to the shorter arity) when the result is used as
+    /// a member receiver. Non-receiver reinterpretations are left untouched.
+    /// </summary>
+    internal static AstType? AlignUnsafeAsTypeArguments(InvocationExpression inv)
+    {
+        if (inv.Target is not MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } target) return null;
+        if (inv.Parent is not MemberReferenceExpression receiver || !ReferenceEquals(receiver.Target, inv)) return null;
+        var real = target.TypeArguments.ElementAt(0);
+        var shared = target.TypeArguments.ElementAt(1);
+        var realArgs = GenericTypeArguments(real);
+        var sharedArgs = GenericTypeArguments(shared);
+        if (realArgs is null || sharedArgs is null) return shared;
+        var count = Math.Min(realArgs.Count, sharedArgs.Count);
+        if (count == 0) return shared;
+        var changed = false;
+        for (var i = 0; i < count; i++)
+        {
+            var realArg = realArgs.ElementAt(i);
+            var sharedArg = sharedArgs.ElementAt(i);
+            if (IsObject(realArg) || realArg.ToString() == sharedArg.ToString()) continue;
+            sharedArg.ReplaceWith(realArg.Clone());
+            changed = true;
+        }
+        if (!changed) return shared;
+        shared.RemoveAnnotations<TypeResolveResult>();
+        foreach (var arg in sharedArgs) arg.RemoveAnnotations<TypeResolveResult>();
+        inv.RemoveAnnotations<ResolveResult>();
+        inv.RemoveAnnotations<InvocationResolveResult>();
+        receiver.RemoveAnnotations<ResolveResult>();
+        receiver.RemoveAnnotations<MemberResolveResult>();
+        return shared;
+    }
+
+    private static AstNodeCollection<AstType>? GenericTypeArguments(AstType type) => type switch
+    {
+        SimpleType { TypeArguments.Count: > 0 } st => st.TypeArguments,
+        MemberType { TypeArguments.Count: > 0 } mt => mt.TypeArguments,
+        _ => null,
+    };
+
     /// <summary>Matches <c>Unsafe.As&lt;Real, Shared&gt;(ref value)</c> and returns its halves.</summary>
     private static (AstType Real, AstType Shared, Expression Value)? FindReinterpretation(AstNode arg)
     {

@@ -190,6 +190,15 @@ public sealed class X86InstructionAndHelperTests
         Assert.Equal(CilCode.Or, btsRes.Op.Code);
         Assert.Equal(1 << 3, Assert.IsType<ConstExpr>(btsRes.Right).Value);
 
+        // 3b. btc eax, edx (toggle bit 2) -> xor with (1 << 2)
+        h.Regs.Set(Register.EAX, new NativeExpr("maskC", ValueKind.I4));
+        h.Regs.Set(Register.EDX, new ConstExpr(2, ValueKind.I4));
+        var btc = Decode32(0x0F, 0xBB, 0xD0)[0];
+        Assert.True(h.Translators.Translate(h.Ctx, btc));
+        var btcRes = Assert.IsType<BinaryExpr>(h.Regs.Get(Register.EAX));
+        Assert.Equal(CilCode.Xor, btcRes.Op.Code);
+        Assert.Equal(1 << 2, Assert.IsType<ConstExpr>(btcRes.Right).Value);
+
         // 4. add eax, ecx; adc edx, esi -> carries via LtUn on (add, add.Left)
         var loLeft = new NativeExpr("lo", ValueKind.I4);
         var addIns = Decode32(0x03, 0xC1)[0];

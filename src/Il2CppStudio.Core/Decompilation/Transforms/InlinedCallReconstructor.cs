@@ -225,6 +225,7 @@ public static class InlinedCallReconstructor
                     body.Statements.Count,
                     TemplateExtractor.CountAllStatements(body.Statements),
                     body.Statements.Count * 20 + CountBodyNodes(body),
+                    body.Statements.Count == 1 && body.Statements.FirstOrDefault() is ReturnStatement,
                     CollectDeclaredMemberNames(ownerTd, ownerDef),
                     CollectLocalNames(body, callerParamNames));
 
@@ -266,6 +267,7 @@ public static class InlinedCallReconstructor
         int callerStmtCount,
         int callerTotalStmtCount,
         int callerWeight,
+        bool isSingleReturnBody,
         HashSet<string> ownerMemberNames,
         HashSet<string> callerLocalAndParamNames)
     {
@@ -280,6 +282,7 @@ public static class InlinedCallReconstructor
         public int CallerStmtCount { get; set; } = callerStmtCount;
         public int CallerTotalStmtCount { get; set; } = callerTotalStmtCount;
         public int CallerWeight { get; set; } = callerWeight;
+        public bool IsSingleReturnBody { get; } = isSingleReturnBody;
         public HashSet<string> OwnerMemberNames { get; } = ownerMemberNames;
         public HashSet<string> CallerLocalAndParamNames { get; } = callerLocalAndParamNames;
     }
@@ -359,6 +362,7 @@ public static class InlinedCallReconstructor
                 {
                     if (!budget.Spend()) return changed;
                     if (IsSameCallee(tmpl, caller) || tmpl.PureReturnExpression is null) continue;
+                    if (IsSingleReturnPeerOutline(tmpl, caller, node)) continue;
                     var bindings = new MatchBindings();
                     Expression? receiver = null;
                     bool receiverIsExplicitThis = false;
@@ -446,6 +450,7 @@ public static class InlinedCallReconstructor
                             if (!budget.Spend()) return changed;
                             if (IsSameCallee(tmpl, caller) || tmpl.PureReturnExpression is not BinaryOperatorExpression tBin)
                                 continue;
+                            if (IsSingleReturnPeerOutline(tmpl, caller, curBin)) continue;
 
                             if (op == BinaryOperatorType.ConditionalAnd && tBin.Operator == BinaryOperatorType.ConditionalAnd)
                             {
@@ -1810,6 +1815,7 @@ public static class InlinedCallReconstructor
         if (!tmpl.IsStatic && receiver is null && !recvThis)
             return false;
 
+
         // Same-type cycle guard & minimum-weight threshold.
         if (isSameType && (recvThis || receiver is ThisReferenceExpression))
         {
@@ -2218,6 +2224,13 @@ public static class InlinedCallReconstructor
         }
         return assigns.Count > 0;
     }
+
+    /// <summary>A whole-body single-return expression matching a same-type peer method is an ICF duplicate,
+    /// not evidence of a former call: outlining it makes the peers call each other. Property getters stay
+    /// outlineable because an inlined field/expression read recovered to a property call is expected.</summary>
+    private static bool IsSingleReturnPeerOutline(CalleeTemplate tmpl, CallerContext caller, Expression node) =>
+        caller.IsSingleReturnBody && !tmpl.IsPropertyGetter && IsCallerSameType(tmpl, caller)
+        && node.Parent is ReturnStatement;
 
     private static bool IsSameCallee(CalleeTemplate tmpl, CallerContext caller)
     {

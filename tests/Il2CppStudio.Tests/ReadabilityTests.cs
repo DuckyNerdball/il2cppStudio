@@ -808,6 +808,45 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
     }
 
     [Fact]
+    public void InlinedCallReconstructor_SingleReturnPeerBodiesDoNotCallEachOther()
+    {
+        // Two same-type methods with the same whole-body single-return expression (ICF duplicate)
+        // must stay as expressions instead of each rewriting into a call to the other.
+        var tree = new SyntaxTree();
+        var td = new TypeDeclaration { Name = "SampleFlag", ClassType = ClassType.Class };
+        td.Members.Add(new FieldDeclaration
+        {
+            ReturnType = new PrimitiveType("string"),
+            Variables = { new VariableInitializer("values") },
+        });
+        static MethodDeclaration SizeLike(string name) => new()
+        {
+            Name = name,
+            Modifiers = Modifiers.Public,
+            ReturnType = new PrimitiveType("int"),
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    new ReturnStatement(new MemberReferenceExpression(
+                        new IdentifierExpression("values"), "Length")),
+                },
+            },
+        };
+        td.Members.Add(SizeLike("size"));
+        td.Members.Add(SizeLike("getBufferSize"));
+        tree.Members.Add(td);
+
+        Assert.False(InlinedCallReconstructor.Apply(tree));
+        var sw = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        var output = sw.ToString();
+        Assert.DoesNotContain("return size();", output);
+        Assert.DoesNotContain("return getBufferSize();", output);
+        Assert.Equal(2, output.Split("return values.Length;").Length - 1);
+    }
+
+    [Fact]
     public void SyntheticAstCleanup_PreIncrementSnapshot_DeadWriteOnlyLocals_And_Unreachable()
     {
         static string RenderTree(SyntaxTree t)

@@ -178,6 +178,10 @@ public static class VectorOperatorRecognizer
             _ => OperandKind.Invalid,
         },
         UnaryOperatorExpression { Operator: UnaryOperatorType.Minus } u => Kind(u.Expression, vectorType),
+        InvocationExpression inv => IsVector(inv, vectorType) ? OperandKind.Vector
+            : inv.Arguments.Any(a => Kind(a, vectorType) == OperandKind.Vector) ? OperandKind.Invalid
+            : inv.Target is MemberReferenceExpression { Target: var recv } && Kind(recv, vectorType) == OperandKind.Vector ? OperandKind.Invalid
+            : OperandKind.Scalar,
         _ => IsVector(e, vectorType) ? OperandKind.Vector : OperandKind.Scalar,
     };
 

@@ -296,9 +296,10 @@ public sealed class MemoryResolver
             fields.Add(new ResolvedField(fi, typeDef, off, fd.TypeIndex, isStatic));
         }
         // An open generic definition can report an unusable table: zero for every instance field. Duplicate offsets
-        // cannot describe distinct slots.
+        // cannot describe distinct slots there, but explicit-layout unions intentionally overlap their fields.
+        var explicitLayout = (def.Flags & 0x18) == 0x10;
         var instanceOffsets = fields.Where(f => !f.IsStatic).Select(f => f.Offset).ToList();
-        if (instanceOffsets.Count > 1 && instanceOffsets.Distinct().Count() < instanceOffsets.Count)
+        if (!explicitLayout && instanceOffsets.Count > 1 && instanceOffsets.Distinct().Count() < instanceOffsets.Count)
             needsNaturalLayout = true;
         // A definition can also report offsets relative to the instance fields' start (0, 8, …) instead of absolutely
         // (0x10, 0x18, …). No instance field lives in the object header, so a non-negative offset below it, with the
@@ -504,11 +505,12 @@ public sealed class MemoryResolver
     }
 
     /// <summary>Field of a value type that starts at <paramref name="offset"/>, descending into nested structs.</summary>
-    public Expr? StructField(Expr structValue, int typeDef, long offset, int depth = 0, int desiredSize = 0)
+    public Expr? StructField(Expr structValue, int typeDef, long offset, int depth = 0, int desiredSize = 0, ValueKind? desiredKind = null)
     {
         if (depth > 6) return null;
         if ((uint)typeDef < (uint)_md.TypeDefinitions.Length && _md.TypeDefinitions[typeDef].IsEnum) return null;
         var fields = FieldsOf(typeDef, structValue.Type).Where(f => !f.IsStatic).OrderBy(f => f.Offset).ToList();
+        (FieldExpr Field, TypeSignature Type, int Size)? firstExact = null;
         foreach (var f in fields)
         {
             var ft = FieldType(f, structValue.Type);
@@ -516,11 +518,16 @@ public sealed class MemoryResolver
             if (f.Offset == offset && FieldRef(f, structValue.Type) is { } fr)
             {
                 var fe = new FieldExpr(structValue, fr, ft);
+                if (desiredKind is { } dk && Expr.KindOf(ft) != dk)
+                {
+                    firstExact ??= (fe, ft, size);
+                    continue;
+                }
                 // Offset 0 of a nested struct: prefer the innermost scalar unless caller asked for the whole nested struct size.
                 var inner = TypeDefOf(ft);
                 return inner >= 0 && _md.TypeDefinitions[inner].IsValueType && Expr.KindOf(ft) == ValueKind.Struct
                     && (desiredSize == 0 || desiredSize < size)
-                    ? StructField(fe, inner, 0, depth + 1, desiredSize) ?? fe
+                    ? StructField(fe, inner, 0, depth + 1, desiredSize, desiredKind) ?? fe
                     : fe;
             }
             if (offset > f.Offset && offset < f.Offset + size && FieldRef(f, structValue.Type) is { } nr)
@@ -528,7 +535,7 @@ public sealed class MemoryResolver
                 if (Expr.KindOf(ft) == ValueKind.Struct)
                 {
                     var inner = TypeDefOf(ft);
-                    if (inner >= 0) return StructField(new FieldExpr(structValue, nr, ft), inner, offset - f.Offset, depth + 1, desiredSize);
+                    if (inner >= 0) return StructField(new FieldExpr(structValue, nr, ft), inner, offset - f.Offset, depth + 1, desiredSize, desiredKind);
                 }
                 if (Expr.KindOf(ft) is ValueKind.I4 or ValueKind.I8)
                 {
@@ -536,6 +543,14 @@ public sealed class MemoryResolver
                     return new BinaryExpr(CilOpCodes.Shr_Un, new FieldExpr(structValue, nr, ft), new ConstExpr((int)((offset - f.Offset) * 8), ValueKind.I4), k);
                 }
             }
+        }
+        if (firstExact is { } exact)
+        {
+            var inner = TypeDefOf(exact.Type);
+            return inner >= 0 && _md.TypeDefinitions[inner].IsValueType && Expr.KindOf(exact.Type) == ValueKind.Struct
+                && (desiredSize == 0 || desiredSize < exact.Size)
+                ? StructField(exact.Field, inner, 0, depth + 1, desiredSize, desiredKind) ?? exact.Field
+                : exact.Field;
         }
         return null;
     }
@@ -767,11 +782,11 @@ public sealed class MemoryResolver
     /// <summary>
     /// Value loaded from [base + index*scale + disp] with the given access size, or null when unrecognized.
     /// </summary>
-    public Expr? Load(Expr baseExpr, Expr? index, int scale, long disp, int size)
+    public Expr? Load(Expr baseExpr, Expr? index, int scale, long disp, int size, ValueKind? desiredKind = null)
     {
         if (index is null && disp != 0 && TryRebaseFieldAddress(baseExpr, disp, out var rb, out var rd)
             && (!ReferenceEquals(rb, baseExpr) || rd != disp))
-            return Load(rb, null, scale, rd, size);
+            return Load(rb, null, scale, rd, size, desiredKind);
         // Address of a struct lvalue → its field (or a chunk for wide copies).
         if (baseExpr is AddressExpr addr && index is null && disp == 0 && addr.Target.Type is { } att)
         {
@@ -783,7 +798,7 @@ public sealed class MemoryResolver
         if (baseExpr is AddressExpr { Target: var addrTarget } && TypeDefOf(addrTarget.Type) is var std and >= 0)
         {
             if (index is not null) return null;
-            var field = StructField(addrTarget, std, disp, desiredSize: size);
+            var field = StructField(addrTarget, std, disp, desiredSize: size, desiredKind: desiredKind);
             if (field is not null && (size <= ValueSize(field.Type!) || size <= 4))
             {
                 if (field.Type is not null && ValueSize(field.Type) > size && Expr.KindOf(field.Type) is ValueKind.I4 or ValueKind.I8)
@@ -806,14 +821,14 @@ public sealed class MemoryResolver
             if (TypeDefOf(elem) is var btd and >= 0 && Expr.KindOf(elem) == ValueKind.Struct && !IsEnumType(elem))
             {
                 var indStruct = new IndirectStructExpr(elem, baseExpr);
-                var field = StructField(indStruct, btd, disp, desiredSize: size);
+                var field = StructField(indStruct, btd, disp, desiredSize: size, desiredKind: desiredKind);
                 if (field is not null && (size <= ValueSize(field.Type!) || size <= 4)) return field;
                 return new StructChunkExpr(indStruct, (int)disp, size);
             }
         }
         if (baseExpr is IndirectStructExpr indirect && index is null && TypeDefOf(indirect.Type) is var itd and >= 0)
         {
-            var field = StructField(indirect, itd, disp, desiredSize: size);
+            var field = StructField(indirect, itd, disp, desiredSize: size, desiredKind: desiredKind);
             if (field is not null && (size <= ValueSize(field.Type!) || size <= 4)) return field;
             return new StructChunkExpr(indirect, (int)disp, size);
         }
@@ -963,6 +978,9 @@ public sealed class MemoryResolver
             }
         }
         if (td < 0 || index is not null) return null;
+        if (desiredKind is { } wanted
+            && StructField(baseExpr, td, disp, desiredSize: size, desiredKind: wanted) is { } unionField)
+            return unionField;
         if (FindInstanceField(td, disp, type) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
         {
             var ft = FieldType(f, type);

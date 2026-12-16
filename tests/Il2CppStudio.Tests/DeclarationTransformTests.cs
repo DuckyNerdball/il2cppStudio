@@ -1,6 +1,8 @@
 using System.Linq;
 using System.Text;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
+using ICSharpCode.Decompiler.Metadata;
+using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation.Transforms;
@@ -67,6 +69,21 @@ public sealed class DeclarationTransformTests
             Assign("routine", Call("OpenUI")),
             new ExpressionStatement(new InvocationExpression(
                 new MemberReferenceExpression(new IdentifierExpression("routine"), "MoveNext"))));
+
+        LocalTypeNarrowing.Apply(tree);
+
+        Assert.Contains("_OpenUI_d__12 routine", Render(tree));
+    }
+
+    [Fact]
+    public void KeepsStateMachineLocalUsedAsParenthesizedReceiver()
+    {
+        // `(routine).__8__1` still needs the machine type: parentheses do not change the receiver.
+        var tree = Tree(
+            Declare("_OpenUI_d__12", "routine", null),
+            Assign("routine", Call("OpenUI")),
+            new ExpressionStatement(new MemberReferenceExpression(
+                new ParenthesizedExpression(new IdentifierExpression("routine")), "__8__1")));
 
         LocalTypeNarrowing.Apply(tree);
 
@@ -395,6 +412,141 @@ public sealed class DeclarationTransformTests
         SignatureAccessibility.Apply(tree);
 
         Assert.Contains("private class Helper", Render(tree));
+    }
+
+    [Fact]
+    public void RetargetStateMachineInterfaceLocals_DowncastsInterfaceElementInitializerToClass()
+    {
+        using var pe = new PEFile(typeof(string).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var streamType = compilation.FindType(new FullTypeName("System.IO.Stream"));
+        var listDef = compilation.FindType(new TopLevelTypeName("System.Collections.Generic", "List", 1)).GetDefinition()!;
+        var listType = new ParameterizedType(listDef, [streamType]);
+        var listId = new IdentifierExpression("items");
+        listId.AddAnnotation(new ResolveResult(listType));
+        var init = new IndexerExpression(listId, new PrimitiveExpression(0));
+        var target = new TypeDeclaration
+        {
+            Name = "Target",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new MethodDeclaration
+                {
+                    Name = "Run",
+                    ReturnType = new PrimitiveType("void"),
+                    Body = new BlockStatement
+                    {
+                        new VariableDeclarationStatement(new SimpleType("MemoryStream"), "stream", init),
+                    },
+                },
+            },
+        };
+        var tree = new SyntaxTree();
+        tree.Members.Add(new NamespaceDeclaration("System.IO") { Members = { target } });
+
+        LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, compilation);
+
+        Assert.Contains("MemoryStream stream = (MemoryStream)items[0];", Render(tree));
+    }
+
+    [Fact]
+    public void RetargetStateMachineInterfaceLocals_RetargetsDelegateLocalToNestedFieldType()
+    {
+        SimpleType Delegate(params AstType[] args)
+        {
+            var type = new SimpleType("Func");
+            foreach (var arg in args) type.TypeArguments.Add(arg);
+            return type;
+        }
+        var display = new TypeDeclaration
+        {
+            Name = "DisplayClass",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration
+                {
+                    ReturnType = Delegate(new PrimitiveType("int"), new PrimitiveType("int")),
+                    Variables = { new VariableInitializer("callback") },
+                },
+            },
+        };
+        var fieldAccess = new MemberReferenceExpression(new IdentifierExpression("DisplayClass"), "callback");
+        var method = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(
+                    Delegate(new PrimitiveType("int"), new PrimitiveType("bool")), "callback", fieldAccess),
+                new ExpressionStatement(new AssignmentExpression(
+                    new IdentifierExpression("callback"),
+                    AssignmentOperatorType.Assign,
+                    new AssignmentExpression(
+                        new MemberReferenceExpression(new IdentifierExpression("DisplayClass"), "callback"),
+                        AssignmentOperatorType.Assign,
+                        new NullReferenceExpression()))),
+            },
+        };
+        var target = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { display, method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(target);
+
+        LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, null);
+
+        Assert.Contains("Func<int, int> callback", Render(tree));
+    }
+
+    [Fact]
+    public void RetargetStateMachineInterfaceLocals_KeepsDelegateLocalWhenWriteUsesDifferentMember()
+    {
+        SimpleType Delegate(params AstType[] args)
+        {
+            var type = new SimpleType("Func");
+            foreach (var arg in args) type.TypeArguments.Add(arg);
+            return type;
+        }
+        var display = new TypeDeclaration
+        {
+            Name = "DisplayClass",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration
+                {
+                    ReturnType = Delegate(new PrimitiveType("int"), new PrimitiveType("int")),
+                    Variables = { new VariableInitializer("callback") },
+                },
+            },
+        };
+        var method = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(
+                    Delegate(new PrimitiveType("int"), new PrimitiveType("bool")), "callback",
+                    new MemberReferenceExpression(new IdentifierExpression("DisplayClass"), "callback")),
+                new ExpressionStatement(new AssignmentExpression(
+                    new IdentifierExpression("callback"),
+                    AssignmentOperatorType.Assign,
+                    new AssignmentExpression(
+                        new MemberReferenceExpression(new IdentifierExpression("Other"), "callback"),
+                        AssignmentOperatorType.Assign,
+                        new NullReferenceExpression()))),
+            },
+        };
+        var target = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class, Members = { display, method } };
+        var tree = new SyntaxTree();
+        tree.Members.Add(target);
+
+        LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, null);
+
+        Assert.Contains("Func<int, bool> callback", Render(tree));
     }
 
     private static VariableDeclarationStatement Declare(string type, string name, Expression? initializer) => new()

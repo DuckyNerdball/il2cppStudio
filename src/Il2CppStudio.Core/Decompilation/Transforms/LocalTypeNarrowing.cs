@@ -1,4 +1,7 @@
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Semantics;
+using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
@@ -103,8 +106,10 @@ public static class LocalTypeNarrowing
                 foreach (var id in AstWalk.Collect<IdentifierExpression>(body))
                 {
                     if (id.Identifier != name) continue;
-                    if (id.Parent is MemberReferenceExpression member && ReferenceEquals(member.Target, id)) { needsMachine = true; break; }
-                    if (id.Parent is CastExpression cast && ReferenceEquals(cast.Expression, id)) { needsMachine = true; break; }
+                    AstNode node = id;
+                    while (node.Parent is ParenthesizedExpression paren) node = paren;
+                    if (node.Parent is MemberReferenceExpression member && ReferenceEquals(member.Target, node)) { needsMachine = true; break; }
+                    if (node.Parent is CastExpression cast && ReferenceEquals(cast.Expression, node)) { needsMachine = true; break; }
                 }
                 if (needsMachine) continue;
 
@@ -205,6 +210,262 @@ public static class LocalTypeNarrowing
             if (v.Initializer is IdentifierExpression { Identifier: var id } && id == name) return true;
         }
         return false;
+    }
+
+    internal static void RetargetStateMachineInterfaceLocals(SyntaxTree tree, ICompilation? compilation)
+    {
+        foreach (var method in AstWalk.Collect<MethodDeclaration>(tree))
+        {
+            if (method.Body.IsNull) continue;
+            RetargetDelegateLocalsFromField(method);
+            if (compilation is null) continue;
+            var ns = method.Ancestors.OfType<NamespaceDeclaration>().FirstOrDefault()?.Name ?? "";
+            RetargetDowncastInitializers(method, compilation, ns);
+            foreach (var decl in method.Body.Descendants.OfType<VariableDeclarationStatement>())
+            {
+                if (decl.Variables.Count != 1) continue;
+                var variable = decl.Variables.Single();
+                if (variable.Initializer is null) continue;
+                var declared = CompileFixups.TypeFromPrinted(decl.Type, compilation, ns);
+                if (declared is null) continue;
+                var isLoose = declared.Kind is TypeKind.Interface or TypeKind.TypeParameter
+                    || declared.IsKnownType(KnownTypeCode.Object);
+                if (!isLoose) continue;
+                var name = variable.Name;
+                var accesses = method.Body.Descendants.OfType<MemberReferenceExpression>()
+                    .Where(mr => mr.Target is IdentifierExpression id && id.Identifier == name)
+                    .ToList();
+                if (accesses.Count == 0) continue;
+                var accessedNames = accesses.Select(mr => mr.MemberName).Distinct().ToList();
+                static bool HasMember(IType type, string printedName) =>
+                    type.GetMembers(m => m.Name == printedName
+                        || IdentifierEscaper.Escape(m.Name) == printedName).Any();
+                if (accessedNames.All(member => HasMember(declared, member))) continue;
+                if (variable.Initializer is not InvocationExpression init) continue;
+                var receiver = init.Target switch
+                {
+                    MemberReferenceExpression mr => CompileFixups.UnwrapParens(mr.Target),
+                    PointerReferenceExpression pr => CompileFixups.UnwrapParens(pr.Target),
+                    _ => null,
+                };
+                IType? receiverType = null;
+                if (receiver is CastExpression cast)
+                    receiverType = CompileFixups.TypeFromPrinted(cast.Type, compilation, ns);
+                else if (receiver is IdentifierExpression rid)
+                {
+                    var receiverDecl = method.Body.Descendants.OfType<VariableDeclarationStatement>()
+                        .FirstOrDefault(v => v.Variables.Any(x => x.Name == rid.Identifier));
+                    if (receiverDecl is not null)
+                        receiverType = CompileFixups.TypeFromPrinted(receiverDecl.Type, compilation, ns);
+                }
+                else if (receiver is ThisReferenceExpression or BaseReferenceExpression)
+                    receiverType = method.GetParent<TypeDeclaration>()?.GetSymbol() as IType;
+                if (receiverType is null) continue;
+                var candidates = receiverType.GetNestedTypes(_ => true, GetMemberOptions.IgnoreInheritedMembers)
+                    .Select(t => t.GetDefinition())
+                    .Where(t => t is not null)
+                    .Select(t => t!)
+                    .Where(t => t.GetAllBaseTypes().Any(b => b.Equals(declared) || b.FullName == declared.FullName))
+                    .Where(t => t.GetFields(f => f.Name is "__4__this" or "<>4__this").Any())
+                    .Where(t => accessedNames.All(member => HasMember(t, member)))
+                    .ToList();
+                if (candidates.Count > 1 && init.Target is MemberReferenceExpression targetMr)
+                    candidates = candidates.Where(t => t.Name.Contains(targetMr.MemberName, StringComparison.Ordinal)).ToList();
+                if (candidates.Count != 1) continue;
+                var candidateAst = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(candidates[0]);
+                foreach (var id in candidateAst.Descendants.OfType<Identifier>())
+                    id.Name = IdentifierEscaper.Escape(id.Name);
+                decl.Type = candidateAst;
+                variable.Initializer = new CastExpression(candidateAst.Clone(), variable.Initializer.Detach());
+            }
+        }
+    }
+
+    /// <summary>
+    /// A local delegate declared with a narrower return type than the display-class field it is
+    /// initialized from and assigned back to. The field is the only value the local ever holds,
+    /// so retarget the declaration to the field's delegate type when the shape proves exactly that.
+    /// </summary>
+    private static void RetargetDelegateLocalsFromField(MethodDeclaration method)
+    {
+        foreach (var decl in method.Body.Descendants.OfType<VariableDeclarationStatement>())
+        {
+            if (decl.Variables.Count != 1) continue;
+            var variable = decl.Variables.Single();
+            if (variable.Initializer is not MemberReferenceExpression fieldAccess) continue;
+            var fieldType = FindNestedFieldType(method, fieldAccess);
+            if (fieldType is null) continue;
+            if (!TryDelegateParts(decl.Type, out var delegateName, out var parameterTypes, out var returnType)
+                || !TryDelegateParts(fieldType, out var fieldDelegateName, out var fieldParameterTypes, out var fieldReturnType)
+                || delegateName != fieldDelegateName || returnType == fieldReturnType
+                || !parameterTypes.SequenceEqual(fieldParameterTypes))
+                continue;
+            var writes = method.Body.Descendants.OfType<AssignmentExpression>()
+                .Where(a => a.Operator == AssignmentOperatorType.Assign
+                    && a.Left is IdentifierExpression id && id.Identifier == variable.Name).ToList();
+            if (writes.Count == 0 || writes.Any(a => !IsAssignmentToSameMember(a.Right, fieldAccess))) continue;
+            decl.Type = fieldType.Clone();
+        }
+    }
+
+    private static AstType? FindNestedFieldType(MethodDeclaration method, MemberReferenceExpression fieldAccess)
+    {
+        var targetName = fieldAccess.Target switch
+        {
+            IdentifierExpression id => id.Identifier,
+            TypeReferenceExpression tre => TypeName(tre.Type),
+            _ => null,
+        };
+        if (string.IsNullOrEmpty(targetName)) return null;
+        var owner = method.Ancestors.OfType<TypeDeclaration>().FirstOrDefault();
+        if (owner is null) return null;
+        foreach (var nested in owner.Descendants.OfType<TypeDeclaration>().Where(t => t.Name == targetName))
+            foreach (var field in nested.Members.OfType<FieldDeclaration>())
+                if (field.Variables.Any(v => v.Name == fieldAccess.MemberName) && field.Variables.Count == 1)
+                    return field.ReturnType;
+        return null;
+    }
+
+    private static bool IsAssignmentToSameMember(Expression rhs, MemberReferenceExpression fieldAccess)
+    {
+        return UnwrapLocal(rhs) is AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: var left }
+            && UnwrapLocal(left) is MemberReferenceExpression leftMember
+            && leftMember.MemberName == fieldAccess.MemberName
+            && leftMember.Target.ToString() == fieldAccess.Target.ToString();
+    }
+
+    private static bool TryDelegateParts(AstType type, out string? delegateName, out List<string> parameterTypes, out string? returnType)
+    {
+        delegateName = null;
+        parameterTypes = [];
+        returnType = null;
+        string? name;
+        AstNodeCollection<AstType> typeArgs;
+        switch (type)
+        {
+            case SimpleType { TypeArguments.Count: > 0 } st:
+                name = st.Identifier;
+                typeArgs = st.TypeArguments;
+                break;
+            case MemberType { TypeArguments.Count: > 0 } mt:
+                name = mt.MemberName;
+                typeArgs = mt.TypeArguments;
+                break;
+            default:
+                return false;
+        }
+        var args = typeArgs.Select(a => a.ToString()).ToList();
+        switch (name)
+        {
+            case "Action":
+                delegateName = name;
+                parameterTypes = args;
+                returnType = "void";
+                return true;
+            case "Func" when args.Count >= 2:
+                delegateName = name;
+                parameterTypes = args.GetRange(0, args.Count - 1);
+                returnType = args[^1];
+                return true;
+            case "Predicate" when args.Count == 1:
+                delegateName = name;
+                parameterTypes = [args[0]];
+                returnType = "bool";
+                return true;
+            case "Comparison" when args.Count == 1:
+                delegateName = name;
+                parameterTypes = [args[0], args[0]];
+                returnType = "int";
+                return true;
+            case "Converter" when args.Count == 2:
+                delegateName = name;
+                parameterTypes = [args[0]];
+                returnType = args[1];
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// An explicit downcast from an interface/base-typed element initializer to a class local is
+    /// legal C# only with a cast; the erased source loses it and leaves CS0266.
+    /// </summary>
+    private static void RetargetDowncastInitializers(MethodDeclaration method, ICompilation compilation, string ns)
+    {
+        foreach (var decl in method.Body.Descendants.OfType<VariableDeclarationStatement>())
+        {
+            if (decl.Variables.Count != 1) continue;
+            var variable = decl.Variables.Single();
+            if (variable.Initializer.IsNull || variable.Initializer is NullReferenceExpression) continue;
+            var declared = CompileFixups.TypeFromPrinted(decl.Type, compilation, ns);
+            if (declared is null || declared.Kind != TypeKind.Class || declared.IsKnownType(KnownTypeCode.Object)) continue;
+            if (variable.Initializer is CastExpression existingCast
+                && (existingCast.Type.Annotation<TypeResolveResult>()?.Type
+                    ?? CompileFixups.TypeFromPrinted(existingCast.Type, compilation, ns)) is { } existingTarget
+                && existingTarget.Equals(declared))
+                continue;
+            var source = DowncastSourceType(variable.Initializer, method, compilation, ns);
+            if (source is null || source.Equals(declared)) continue;
+            if (!CompilePatterns.IsStrictDerivedType(declared, source)) continue;
+            variable.Initializer = new CastExpression(decl.Type.Clone(), variable.Initializer.Detach());
+        }
+    }
+
+    private static IType? DowncastSourceType(Expression init, MethodDeclaration method, ICompilation compilation, string ns)
+    {
+        if (init.Annotation<ResolveResult>()?.Type is { Kind: not TypeKind.Unknown } annotated) return annotated;
+        if (init.Annotation<LocalResolveResult>()?.Type is { Kind: not TypeKind.Unknown } localAnnotated) return localAnnotated;
+        if (init is IndexerExpression access)
+        {
+            var targetType = access.Target.Annotation<ResolveResult>()?.Type
+                ?? access.Target.Annotation<LocalResolveResult>()?.Type;
+            if (targetType is null && access.Target is IdentifierExpression id)
+            {
+                var targetDecl = method.Body.Descendants.OfType<VariableDeclarationStatement>()
+                    .FirstOrDefault(v => v.Variables.Any(x => x.Name == id.Identifier));
+                if (targetDecl is not null) targetType = CompileFixups.TypeFromPrinted(targetDecl.Type, compilation, ns);
+            }
+            if (targetType is ArrayType array) return array.ElementType;
+            if (targetType is not null)
+            {
+                var indexer = targetType.GetProperties(p => (p.IsIndexer || p.Name == "Item") && p.Parameters.Count == 1).FirstOrDefault();
+                if (indexer is not null)
+                {
+                    var result = indexer.ReturnType;
+                    if (result is ITypeParameter tp && targetType is ParameterizedType pt && tp.Index < pt.TypeArguments.Count)
+                        result = pt.TypeArguments[tp.Index];
+                    return result;
+                }
+            }
+        }
+        if (init is MemberReferenceExpression mr)
+        {
+            var field = (mr.Annotation<MemberResolveResult>()?.Member ?? mr.GetSymbol()) as IField;
+            if (field is not null) return field.ReturnType;
+        }
+        if (init is InvocationExpression invocation)
+        {
+            var invoked = (invocation.Annotation<InvocationResolveResult>()?.Member ?? invocation.Target.GetSymbol()) as IMethod;
+            if (invoked is not null) return invoked.ReturnType;
+        }
+        return null;
+    }
+
+    private static Expression UnwrapLocal(Expression e) => e is ParenthesizedExpression p ? UnwrapLocal(p.Expression) : e;
+
+    internal static void RewriteStateMachineBackPointerReads(SyntaxTree tree, ICompilation? compilation)
+    {
+        AstWalk.ForEachNode(tree, n =>
+        {
+            if (n is not MemberReferenceExpression { MemberName: "<>4__this" or "__4__this" } mr) return;
+            if (mr.Parent is AssignmentExpression { Left: var left } && left == mr) return;
+            if (mr.Target is ThisReferenceExpression or BaseReferenceExpression) return;
+            if (mr.GetParent<TypeDeclaration>() is not { } owner) return;
+            if (!owner.Members.OfType<FieldDeclaration>().Any(f => f.Variables.Any(v => v.Name == mr.MemberName))) return;
+            if (!CompileFixups.IsInterfaceTypedLocal(mr.Target, compilation)) return;
+            mr.Target = new ThisReferenceExpression();
+        });
     }
 
     private static string? TypeName(AstType type) => type switch

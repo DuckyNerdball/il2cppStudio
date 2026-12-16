@@ -9,7 +9,8 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 /// The lifter models a two-field struct write it has no destination for as a tuple store, and a write through an
 /// address it lost as a store to the literal it tracked. Neither statement can compile — a literal is not a variable —
 /// and neither records anything observable: every element is either a literal (no storage) or a discard. The statement
-/// is only dropped when its right side has no side effects, so not evaluating it loses nothing either.
+/// is dropped when its right side has no side effects; otherwise the right side stays as a visible expression
+/// statement (or a discard store) so its evaluation is preserved without the invalid target.
 /// </summary>
 public static class NonAssignableStoreDropper
 {
@@ -28,9 +29,29 @@ public static class NonAssignableStoreDropper
             }
             if (statement.Expression is not AssignmentExpression { Operator: AssignmentOperatorType.Assign } assignment) continue;
             if (!HasNoAssignableTarget(assignment.Left)) continue;
-            if (HasSideEffect(assignment.Right)) continue;
+            if (HasSideEffect(assignment.Right))
+            {
+                statement.ReplaceWith(new ExpressionStatement(StatementExpression(assignment.Right.Detach())));
+                continue;
+            }
             statement.Remove();
         }
+    }
+
+    private static Expression StatementExpression(Expression right)
+    {
+        var e = right;
+        while (true)
+        {
+            if (e is ParenthesizedExpression p) { e = p.Expression.Detach(); continue; }
+            if (e is CastExpression c) { e = c.Expression.Detach(); continue; }
+            break;
+        }
+        if (e is InvocationExpression or ObjectCreateExpression or AssignmentExpression
+            or UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement
+                or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement })
+            return e;
+        return new AssignmentExpression(new IdentifierExpression("_"), AssignmentOperatorType.Assign, right);
     }
 
     /// <summary>True when nothing on the left can hold a value: a literal, or a tuple of literals and discards.</summary>
