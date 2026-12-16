@@ -108,9 +108,7 @@ internal static class CastFixups
                 && NativeEscapeSanitizer.IsAsmCall(UnwrapParens(cast.Expression), out _)) continue;
             if (!IsOpaqueLiftedValue(cast.Expression)) continue;
             cast.ReplaceWith(new InvocationExpression(
-                new MemberReferenceExpression(
-                    new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                    "Reinterpret", cast.Type.Clone()),
+                NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()),
                 cast.Expression.Detach()));
         }
     }
@@ -137,26 +135,40 @@ internal static class CastFixups
                 assign.Right.ReplaceWith(operand.Detach());
                 continue;
             }
-            // The field annotation resolves against the erased shared spec (object[]); the
-            // receiver variable's declared instantiation carries the real element type.
+            // The field annotation may resolve against the erased shared spec (object[]); the
+            // receiver variable's declared instantiation carries the real field/element type.
             AstType astType;
-            var receiver = (left as MemberReferenceExpression) is { } leftMember
+            var leftMember = left as MemberReferenceExpression;
+            var receiver = leftMember is not null
                 ? UnwrapParens(leftMember.Target) as IdentifierExpression
                 : null;
             var receiverType = receiver?.Annotation<ResolveResult>()?.Type
                 ?? receiver?.Annotation<LocalResolveResult>()?.Type;
-            if (receiverType is ParameterizedType pt && pt.TypeArguments.Count == 1
-                && outer.Type.Clone() is ComposedType outerArray && outerArray.ArraySpecifiers.Count > 0)
+            var specializedFieldType = leftMember is not null
+                ? receiverType?.GetFields(f => f.Name == leftMember.MemberName).FirstOrDefault()?.ReturnType
+                : null;
+            if (specializedFieldType is { Kind: TypeKind.Array })
+                astType = new TypeSystemAstBuilder().ConvertType(specializedFieldType);
+            else if (receiverType is ParameterizedType pt && pt.TypeArguments.Count == 1
+                && leftType is ArrayType leftArr && leftArr.ElementType.IsKnownType(KnownTypeCode.Object))
             {
-                outerArray.BaseType = new TypeSystemAstBuilder().ConvertType(pt.TypeArguments[0]);
-                astType = outerArray;
+                var elemAst = new TypeSystemAstBuilder().ConvertType(pt.TypeArguments[0]);
+                if (elemAst is ComposedType existing && existing.PointerRank == 0 && !existing.HasNullableSpecifier)
+                {
+                    existing.ArraySpecifiers.InsertAfter(null, new ArraySpecifier(leftArr.Dimensions));
+                    astType = existing;
+                }
+                else
+                {
+                    var arrayAst = new ComposedType { BaseType = elemAst };
+                    arrayAst.ArraySpecifiers.Add(new ArraySpecifier(leftArr.Dimensions));
+                    astType = arrayAst;
+                }
             }
             else
                 astType = new TypeSystemAstBuilder().ConvertType(leftType);
             assign.Right.ReplaceWith(new InvocationExpression(
-                new MemberReferenceExpression(
-                    new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                    "Reinterpret", astType),
+                NativeIntrinsicsAst.ReinterpretReference(astType),
                 operand.Detach()));
         }
     }
@@ -203,7 +215,32 @@ internal static class CastFixups
                     ? dve.Type.Annotation<TypeResolveResult>()?.Type ?? CompileFixups.TypeFromPrinted(dve.Type, compilation, enclosingNs)
                     : null)
                 ?? (operand is PrimitiveExpression pe ? ResolvePrimitiveLiteralType(pe.Value, compilation) : null)
+                ?? (operand is CastExpression ce ? ResolveCastTargetType(ce.Type, compilation, enclosingNs) : null)
                 ?? FindDeclaredMemberOrLocalType(operand, compilation, enclosingNs);
+            if (operand is ConditionalExpression condExpr)
+            {
+                var isNullMix = condExpr.TrueExpression is NullReferenceExpression or DefaultValueExpression
+                    || condExpr.FalseExpression is NullReferenceExpression or DefaultValueExpression;
+                var branch = UnwrapParens(
+                    condExpr.TrueExpression is NullReferenceExpression or DefaultValueExpression
+                        ? condExpr.FalseExpression
+                        : condExpr.TrueExpression);
+                // A null-mixed conditional's C# type is the non-null branch's type; prefer the declared local
+                // type over a stale conditional annotation (which can name a base type and hide CS0030).
+                var branchType = isNullMix ? ResolveBranchType(branch, compilation, enclosingNs) : null;
+                if (branchType is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) })
+                    source = branchType;
+                else if (source is null)
+                    source = branch.Annotation<ResolveResult>()?.Type
+                        ?? branch.Annotation<LocalResolveResult>()?.Type
+                        ?? (branch as MemberReferenceExpression)?.GetSymbol() switch
+                        {
+                            IField bf => bf.ReturnType,
+                            IProperty bp => bp.ReturnType,
+                            _ => null,
+                        }
+                        ?? FindDeclaredMemberOrLocalType(branch, compilation, enclosingNs);
+            }
             if (operand is InvocationExpression
                 && (source is null || source.IsKnownType(KnownTypeCode.Object) || source.Kind is TypeKind.Unknown or TypeKind.TypeParameter)
                 && ResolveInvocationReturnType(operand, compilation, enclosingNs) is { Kind: not TypeKind.Unknown } invokedSource)
@@ -232,6 +269,41 @@ internal static class CastFixups
             var targetIsScalarOrValue = target is { Kind: TypeKind.Struct or TypeKind.Enum }
                 && !(target.Namespace == "System" && target.Name == "Nullable`1")
                 || cast.Type is PrimitiveType { Keyword: not ("object" or "string" or "dynamic" or "void") };
+
+            // Casting a ValueTuple<T1, ...> to a scalar/enum/primitive (e.g. `(int)(userRank)` on `(int, int)`)
+            // comes from reading the low register of a register-returned tuple: recover `operand.Item1`.
+            if (targetIsScalarOrValue
+                && TryGetTupleFirstElement(source, out var firstTupleElem)
+                && IsScalarOrEnum(firstTupleElem))
+            {
+                var receiver = operand is IdentifierExpression or MemberReferenceExpression or InvocationExpression
+                    or IndexerExpression or ThisReferenceExpression
+                    ? operand.Detach()
+                    : new ParenthesizedExpression(operand.Detach());
+                var item1 = new MemberReferenceExpression(receiver, "Item1");
+                var samePrimitive = cast.Type is PrimitiveType pt && firstTupleElem.GetDefinition()?.KnownTypeCode == pt.Keyword switch
+                {
+                    "bool" => KnownTypeCode.Boolean,
+                    "sbyte" => KnownTypeCode.SByte,
+                    "byte" => KnownTypeCode.Byte,
+                    "short" => KnownTypeCode.Int16,
+                    "ushort" => KnownTypeCode.UInt16,
+                    "int" => KnownTypeCode.Int32,
+                    "uint" => KnownTypeCode.UInt32,
+                    "long" => KnownTypeCode.Int64,
+                    "ulong" => KnownTypeCode.UInt64,
+                    "float" => KnownTypeCode.Single,
+                    "double" => KnownTypeCode.Double,
+                    "char" => KnownTypeCode.Char,
+                    _ => KnownTypeCode.None,
+                };
+                if ((target is not null && firstTupleElem.Equals(target)) || samePrimitive)
+                    cast.ReplaceWith(item1);
+                else
+                    cast.ReplaceWith(new CastExpression(cast.Type.Clone(), item1));
+                continue;
+            }
+
             if (targetIsScalarOrValue
                 && source is { IsReferenceType: true, Kind: TypeKind.Class or TypeKind.Array or TypeKind.Delegate }
                 && !source.IsKnownType(KnownTypeCode.Object)
@@ -239,9 +311,7 @@ internal static class CastFixups
                 && !HasUserConversion(source, target))
             {
                 cast.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(
-                        new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                    NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach()));
                 continue;
             }
 
@@ -256,24 +326,52 @@ internal static class CastFixups
                 && !HasUserConversion(source, target))
             {
                 cast.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(
-                        new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                    NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach()));
                 continue;
             }
 
-            // Disjoint concrete classes (e.g. `(TMP_TextSelector_B)rectTransform`) cannot convert directly in C# (CS0030).
-            if (target is { Kind: TypeKind.Class } && !target.IsKnownType(KnownTypeCode.Object)
-                && source is { Kind: TypeKind.Class } && !source.IsKnownType(KnownTypeCode.Object)
+            // Cast to a generic type parameter from a concrete class/struct (`(T)enum.ToString()`):
+            // C# only allows explicit conversion to T from object, T itself or its constraints (CS0030).
+            // The IL unboxes through object, so spell the boxing intermediary.
+            var targetIsTypeParameter = target is { Kind: TypeKind.TypeParameter }
+                || (target is null && cast.Type is SimpleType { TypeArguments.Count: 0 } typeParamAst
+                    && (cast.Ancestors.OfType<TypeDeclaration>()
+                            .SelectMany(td => td.TypeParameters.Select(tp => tp.Name))
+                            .Concat(cast.Ancestors.OfType<MethodDeclaration>()
+                                .SelectMany(md => md.TypeParameters.Select(tp => tp.Name))))
+                        .Contains(typeParamAst.Identifier));
+            if (targetIsTypeParameter
+                && source is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter or TypeKind.Null or TypeKind.Interface) }
+                && !source.IsKnownType(KnownTypeCode.Object)
+                && operand is not CastExpression { Type: PrimitiveType { Keyword: "object" } })
+            {
+                cast.ReplaceWith(new CastExpression((AstType)cast.Type.Clone(),
+                    new CastExpression(new PrimitiveType("object"), cast.Expression.Detach())));
+                continue;
+            }
+
+            // Boxing a value type to a class it does not derive from (`(Enum)pair`) is CS0030; boxing
+            // through object is the conversion the IL performed (box + castclass).
+            if (source is { Kind: TypeKind.Struct or TypeKind.Enum }
+                && target is { Kind: TypeKind.Class } && !target.IsKnownType(KnownTypeCode.Object)
+                && !source.GetAllBaseTypes().Any(b => b.Equals(target) || b.FullName == target.FullName)
+                && !HasUserConversion(source, target))
+            {
+                cast.ReplaceWith(new CastExpression((AstType)cast.Type.Clone(),
+                    new CastExpression(new PrimitiveType("object"), cast.Expression.Detach())));
+                continue;
+            }
+
+            // Disjoint concrete classes / delegates (e.g. `(TMP_TextSelector_B)rectTransform`) cannot convert directly in C# (CS0030).
+            if (target is { Kind: TypeKind.Class or TypeKind.Delegate } && !target.IsKnownType(KnownTypeCode.Object)
+                && source is { Kind: TypeKind.Class or TypeKind.Delegate } && !source.IsKnownType(KnownTypeCode.Object)
                 && target.TypeArguments.Count == 0 && source.TypeArguments.Count == 0
                 && !source.GetAllBaseTypes().Any(b => b.Equals(target) || b.FullName == target.FullName)
                 && !target.GetAllBaseTypes().Any(b => b.Equals(source) || b.FullName == source.FullName)
                 && !HasUserConversion(source, target))
             {
                 cast.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(
-                        new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                    NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach()));
                 continue;
             }
 
@@ -283,9 +381,7 @@ internal static class CastFixups
                 && !HasUserConversion(source, target))
             {
                 cast.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(
-                        new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                    NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach()));
                 continue;
             }
             if (IsNonPrimitiveStruct(target) && IsNumericOrBoolPrimitive(source) && !HasUserConversion(source, target))
@@ -294,9 +390,7 @@ internal static class CastFixups
                     cast.ReplaceWith(new DefaultValueExpression(cast.Type.Clone()));
                 else
                     cast.ReplaceWith(new InvocationExpression(
-                        new MemberReferenceExpression(
-                            new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                            "Reinterpret", cast.Type.Clone()), cast.Expression.Detach()));
+                        NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach()));
                 continue;
             }
 
@@ -307,9 +401,7 @@ internal static class CastFixups
             if (source.TypeArguments.Count > 0 || target.TypeArguments.Count > 0) continue;
             if (source.GetDefinition() is { } sourceDef && target.GetDefinition() is { } targetDef && sourceDef == targetDef) continue;
             var repl = new InvocationExpression(
-                new MemberReferenceExpression(
-                    new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                    "Reinterpret", cast.Type.Clone()), cast.Expression.Detach());
+                NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach());
             cast.ReplaceWith(repl);
         }
 
@@ -348,6 +440,50 @@ internal static class CastFixups
             PrimitiveExpression { Value: 0 or 0L or 0u or 0UL or 0f or 0d or false or (byte)0 or (sbyte)0 or (short)0 or (ushort)0 } => true,
             _ => false,
         };
+
+        static IType? ResolveBranchType(Expression branch, ICompilation? comp, string ns)
+        {
+            branch = UnwrapParens(branch);
+            if (FindDeclaredMemberOrLocalType(branch, comp, ns) is { } declared) return declared;
+            if (branch.Annotation<ResolveResult>()?.Type is { } resolved && resolved.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter))
+                return resolved;
+            if (branch.Annotation<LocalResolveResult>()?.Type is { } local && local.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter))
+                return local;
+            return (branch as MemberReferenceExpression)?.GetSymbol() switch
+            {
+                IField bf => bf.ReturnType,
+                IProperty bp => bp.ReturnType,
+                _ => null,
+            }
+            ?? (branch is CastExpression bce ? ResolveCastTargetType(bce.Type, comp, ns) : null);
+        }
+
+        static IType? ResolveCastTargetType(AstType astType, ICompilation? comp, string ns)
+        {
+            if (astType.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } annotated) return annotated;
+            if (astType is PrimitiveType pt && comp is not null)
+            {
+                return pt.Keyword switch
+                {
+                    "bool" => comp.FindType(KnownTypeCode.Boolean),
+                    "char" => comp.FindType(KnownTypeCode.Char),
+                    "sbyte" => comp.FindType(KnownTypeCode.SByte),
+                    "byte" => comp.FindType(KnownTypeCode.Byte),
+                    "short" => comp.FindType(KnownTypeCode.Int16),
+                    "ushort" => comp.FindType(KnownTypeCode.UInt16),
+                    "int" => comp.FindType(KnownTypeCode.Int32),
+                    "uint" => comp.FindType(KnownTypeCode.UInt32),
+                    "long" => comp.FindType(KnownTypeCode.Int64),
+                    "ulong" => comp.FindType(KnownTypeCode.UInt64),
+                    "float" => comp.FindType(KnownTypeCode.Single),
+                    "double" => comp.FindType(KnownTypeCode.Double),
+                    "decimal" => comp.FindType(KnownTypeCode.Decimal),
+                    "string" => comp.FindType(KnownTypeCode.String),
+                    _ => null,
+                };
+            }
+            return CompileFixups.TypeFromPrinted(astType, comp, ns);
+        }
 
         static IType? ResolvePrimitiveLiteralType(object? value, ICompilation? comp) => comp is null ? null : value switch
         {
@@ -422,6 +558,27 @@ internal static class CastFixups
                 : astType.Annotation<TypeResolveResult>()?.Type
                   ?? CompileFixups.TypeFromPrinted(astType, comp, ns);
         }
+
+        static bool TryGetTupleFirstElement(IType? type, out IType first)
+        {
+            if (type is TupleType { ElementTypes.Length: >= 1 } tt)
+            {
+                first = tt.ElementTypes[0];
+                return true;
+            }
+            if (type is ParameterizedType { Namespace: "System", Name: "ValueTuple", TypeArguments.Count: >= 1 } vt)
+            {
+                first = vt.TypeArguments[0];
+                return true;
+            }
+            first = SpecialType.UnknownType;
+            return false;
+        }
+
+        static bool IsScalarOrEnum(IType t) =>
+            t.Kind == TypeKind.Enum
+            || t.Kind == TypeKind.Struct && (t.FullName is "System.IntPtr" or "System.UIntPtr"
+                || t.GetDefinition()?.KnownTypeCode is >= KnownTypeCode.Boolean and <= KnownTypeCode.Double);
     }
 
     /// <summary>
@@ -461,9 +618,7 @@ internal static class CastFixups
                     || pointer.BaseType.ToString() == new TypeSystemAstBuilder().ConvertType(source).ToString();
             if (!matches) continue;
             var repl = new InvocationExpression(
-                new MemberReferenceExpression(
-                    new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                    "Reinterpret", pointer.BaseType.Clone()),
+                NativeIntrinsicsAst.ReinterpretReference(pointer.BaseType.Clone()),
                 operand.Detach());
             cast.ReplaceWith(repl);
             if (parent is PointerReferenceExpression ptrRef)

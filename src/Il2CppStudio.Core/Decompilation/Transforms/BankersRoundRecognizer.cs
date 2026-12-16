@@ -63,8 +63,13 @@ public static class BankersRoundRecognizer
     private static bool IsStackOutNativeCall(InvocationExpression call)
     {
         if (call.Target is not MemberReferenceExpression { MemberName: "CallNative" }) return false;
+        static bool IsStackOutRef(AstNode n) => n is UnaryOperatorExpression
+        {
+            Operator: UnaryOperatorType.AddressOf,
+            Expression: IndexerExpression { Target: IdentifierExpression { Identifier: "stack" } },
+        };
         foreach (var a in call.Arguments)
-            if (AstWalk.HasAny(a, static n => n is UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf, Expression: IndexerExpression { Target: IdentifierExpression { Identifier: "stack" } } }))
+            if (IsStackOutRef(a) || AstWalk.HasAny(a, IsStackOutRef))
                 return true;
         return false;
     }

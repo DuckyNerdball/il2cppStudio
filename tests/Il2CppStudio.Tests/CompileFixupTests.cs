@@ -1,9 +1,12 @@
 using System.Text;
+using ICSharpCode.Decompiler;
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Metadata;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
+using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Decompilation.Transforms.Casts;
 
@@ -214,6 +217,65 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void DropBaseCastThisReceivers_OnlyRetargetsThisReceivers()
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "il2cppstudio-basecast-" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            var path = Path.Combine(dir.FullName, "Scratch.dll");
+            AccessRelaxerTests.BuildModule(path);
+
+            using var pe = new PEFile(path);
+            using var resolver = new AccessRelaxerTests.TestResolver(dir.FullName);
+            var settings = DecompilerService.CreateSettings();
+            var typeSystem = new DecompilerTypeSystem(pe, resolver, settings);
+            var decompiler = new CSharpDecompiler(typeSystem, settings);
+
+            var tree = decompiler.DecompileType(new FullTypeName("Proto.Derived"));
+            var derived = tree.Descendants.OfType<TypeDeclaration>().First(t => t.Name == "Derived");
+            var baseDef = typeSystem.MainModule.TypeDefinitions.First(t => t.Name == "Base");
+            var hidden = baseDef.Methods.First(m => m.Name == "Hidden");
+
+            MemberReferenceExpression Access(Expression inner)
+            {
+                var castType = new SimpleType("Base");
+                castType.AddAnnotation(new TypeResolveResult(baseDef));
+                var mr = new MemberReferenceExpression(
+                    new ParenthesizedExpression(new CastExpression(castType, inner)), "Hidden");
+                mr.AddAnnotation(new MemberResolveResult(null, hidden));
+                return mr;
+            }
+
+            var probe = new MethodDeclaration
+            {
+                Name = "Probe",
+                ReturnType = new PrimitiveType("void"),
+                Body = new BlockStatement
+                {
+                    new ExpressionStatement(new InvocationExpression(
+                        Access(new ThisReferenceExpression()))),
+                    new ExpressionStatement(new InvocationExpression(
+                        Access(new CastExpression(new PrimitiveType("object"), new ThisReferenceExpression())))),
+                    new ExpressionStatement(new InvocationExpression(
+                        Access(new IdentifierExpression("other"))))
+                }
+            };
+            derived.Members.Add(probe);
+
+            CompileFixups.DropBaseCastThisReceivers(tree);
+
+            var output = Render(tree);
+            Assert.Contains("this.Hidden();", output);
+            Assert.Contains("((Proto.Derived)(object)this).Hidden();", output);
+            Assert.Contains("((Base)other).Hidden();", output);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void DropParameterShadowingDeclarations_CollapsesNestedAncestorBlockShadowing()
     {
         var tree = Tree(
@@ -312,6 +374,152 @@ public sealed class CompileFixupTests
         Assert.DoesNotContain("handler._pos", output);
         Assert.Contains("handler = new Handler(53, 3);", output);
         Assert.Contains("kept._pos = 7;", output);
+    }
+
+    [Fact]
+    public void RetargetInvalidValueCasts_BoxesThroughObjectForTypeParameterValueTypeAndDelegateTargets()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+
+        var stringType = compilation.FindType(KnownTypeCode.String);
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var kvp = compilation.FindType(typeof(KeyValuePair<,>)).GetDefinition() is { } kvpDef
+            ? (IType)new ParameterizedType(kvpDef, [intType, intType])
+            : compilation.FindType(typeof(KeyValuePair<int, int>));
+        var streamType = compilation.FindType(typeof(Stream));
+        var actionType = compilation.FindType(typeof(Action));
+
+        Expression Annotated(string name, IType type)
+        {
+            var id = new IdentifierExpression(name);
+            id.AddAnnotation(new ResolveResult(type));
+            return id;
+        }
+
+        // (T)stringExpression inside a generic type.
+        var genericType = new TypeDeclaration { Name = "Holder", ClassType = ClassType.Class };
+        genericType.TypeParameters.Add(new TypeParameterDeclaration { Name = "T" });
+        var genericMethod = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(new AssignmentExpression(
+                    new IdentifierExpression("t"),
+                    new CastExpression(new SimpleType("T"), Annotated("s", stringType))))
+            }
+        };
+        genericType.Members.Add(genericMethod);
+        var genericTree = new SyntaxTree();
+        genericTree.Members.Add(new NamespaceDeclaration("Proto") { Members = { genericType } });
+
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("e"),
+                new CastExpression(new MemberType(new SimpleType("System"), "Enum"), Annotated("pair", kvp)))),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("a"),
+                new CastExpression(new MemberType(new SimpleType("System"), "Action"), Annotated("stream", streamType)))),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("b"),
+                new CastExpression(new MemberType(new SimpleType("System"), "Action"),
+                    new ConditionalExpression(new IdentifierExpression("cond"),
+                        new NullReferenceExpression(),
+                        Annotated("stream", streamType))))));
+
+        CastFixups.RetargetInvalidValueCasts(genericTree, compilation);
+        CastFixups.RetargetInvalidValueCasts(tree, compilation);
+
+        var genericOutput = Render(genericTree);
+        Assert.Contains("(T)(object)s", genericOutput);
+        var output = Render(tree);
+        Assert.Contains("(System.Enum)(object)pair", output);
+        Assert.True(output.Contains("Il2CppStudio.Native.NativeIntrinsics.Reinterpret<System.Action>(stream)"), output);
+        Assert.True(output.Contains("Il2CppStudio.Native.NativeIntrinsics.Reinterpret<System.Action>(cond ? null : stream)"), output);
+    }
+
+    [Fact]
+    public void TypeFromPrinted_ResolvesDottedNestedTypeName()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+
+        var printed = new MemberType(new MemberType(new SimpleType("System"), "Environment"), "SpecialFolder");
+        var resolved = CompileFixups.TypeFromPrinted(printed, compilation, "");
+
+        Assert.NotNull(resolved);
+        Assert.Equal(TypeKind.Enum, resolved!.Kind);
+        Assert.Equal("SpecialFolder", resolved.Name);
+        Assert.Equal("Environment", resolved.GetDefinition()?.DeclaringTypeDefinition?.Name);
+    }
+
+    [Fact]
+    public void RetargetInvalidValueCasts_NullMixedConditionalPrefersDeclaredLocalTypeOverStaleAnnotation()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+        var delegateType = compilation.FindType(KnownTypeCode.Delegate);
+
+        // The branch reads a local declared as a concrete class (`Stream asset`), while the
+        // conditional carries a stale Delegate annotation that would hide CS0030.
+        var branch = new IdentifierExpression("asset");
+        branch.AddAnnotation(new ResolveResult(delegateType));
+        var cond = new ConditionalExpression(new IdentifierExpression("cond"),
+            new NullReferenceExpression(), branch);
+        cond.AddAnnotation(new ResolveResult(delegateType));
+        var streamAst = new MemberType(new MemberType(new SimpleType("System"), "IO"), "Stream");
+
+        var method = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(streamAst, "asset", new DefaultValueExpression(streamAst.Clone())),
+                new ExpressionStatement(new AssignmentExpression(
+                    new IdentifierExpression("a"),
+                    new CastExpression(new MemberType(new SimpleType("System"), "Action"), cond)))
+            }
+        };
+        var tree = new SyntaxTree();
+        tree.Members.Add(new NamespaceDeclaration("Proto") { Members = { method } });
+
+        CastFixups.RetargetInvalidValueCasts(tree, compilation);
+
+        var output = Render(tree);
+        Assert.True(output.Contains("NativeIntrinsics.Reinterpret<System.Action>(cond ? null : asset)"), output);
+    }
+
+    [Fact]
+    public void RetargetInvalidValueCasts_NonPrimitiveStructFromCastOperandReinterprets()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var value = new IdentifierExpression("value");
+        value.AddAnnotation(new ResolveResult(intType));
+
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("dt"),
+                new CastExpression(
+                    new MemberType(new SimpleType("System"), "DateTime"),
+                    new CastExpression(new PrimitiveType("long"), value)))));
+
+        CastFixups.RetargetInvalidValueCasts(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("NativeIntrinsics.Reinterpret<System.DateTime>((long)value)", output);
     }
 
     [Fact]
@@ -442,6 +650,313 @@ public sealed class CompileFixupTests
         Assert.Contains("NativeIntrinsics.Reinterpret<System.Text.StringBuilder>(go.AddComponent<System.Exception>())", output);
         Assert.Contains("NativeIntrinsics.Reinterpret<double>(default(System.Guid))", output);
         Assert.Contains("System.Guid g = default(System.Guid);", output);
+    }
+
+    [Fact]
+    public void RetargetsErasedLambdaParameterInsideDelegateCast()
+    {
+        var actionOfT = new SimpleType("Action", new SimpleType("T"));
+        var lambda = new LambdaExpression
+        {
+            Parameters = { new ParameterDeclaration { Type = new PrimitiveType("object"), Name = "v" } },
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(Invoke("Use", new IdentifierExpression("v"))),
+            },
+        };
+        var tree = Tree(new ExpressionStatement(
+            Invoke("Register", new CastExpression(actionOfT, new ParenthesizedExpression(lambda)))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("(Action<T>)((T v) =>", output);
+        Assert.DoesNotContain("(object v)", output);
+    }
+
+    [Fact]
+    public void LeavesLambdaParameterAloneWhenMutatedOrNonObject()
+    {
+        var funcType = new SimpleType("Func", new SimpleType("T"), new PrimitiveType("int"), new PrimitiveType("bool"));
+        var lambda = new LambdaExpression
+        {
+            Parameters =
+            {
+                new ParameterDeclaration { Type = new PrimitiveType("object"), Name = "v" },
+                new ParameterDeclaration { Type = new PrimitiveType("string"), Name = "other" },
+            },
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("v"), new NullReferenceExpression())),
+                new ReturnStatement(new PrimitiveExpression(true)),
+            },
+        };
+        var tree = Tree(new ExpressionStatement(
+            Invoke("Register", new CastExpression(funcType, new ParenthesizedExpression(lambda)))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("(object v, string other)", output);
+    }
+
+    [Fact]
+    public void RetargetArrayStoreCastsPreservesJaggedRankAndSpecializesErasedField()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+        var byteType = compilation.FindType(KnownTypeCode.Byte);
+        var objectType = compilation.FindType(KnownTypeCode.Object);
+        var byteArrayType = new ArrayType(compilation, byteType);
+        var byteJaggedType = new ArrayType(compilation, byteArrayType);
+        var objectArrayType = new ArrayType(compilation, objectType);
+        var listDef = compilation.FindType(new FullTypeName("System.Collections.Generic.List`1")).GetDefinition()!;
+        var listOfByteArray = new ParameterizedType(listDef, [byteArrayType]);
+
+        // Case 1: already-typed jagged field (byte[][]) with outer cast byte[][] must not become byte[][][].
+        var recv1 = new IdentifierExpression("l1");
+        recv1.AddAnnotation(new ResolveResult(listOfByteArray));
+        var lhs1 = new MemberReferenceExpression(recv1, "_items");
+        lhs1.AddAnnotation(new ResolveResult(byteJaggedType));
+        var rhs1 = new CastExpression(
+            new TypeSystemAstBuilder().ConvertType(byteJaggedType),
+            new CastExpression(new PrimitiveType("object"), new IdentifierExpression("arr")));
+
+        // Case 2: erased shared-generic field annotation (object[]) on List<byte[]> specializes to byte[][].
+        var recv2 = new IdentifierExpression("l2");
+        recv2.AddAnnotation(new ResolveResult(listOfByteArray));
+        var lhs2 = new MemberReferenceExpression(recv2, "_items");
+        lhs2.AddAnnotation(new ResolveResult(objectArrayType));
+        var rhs2 = new CastExpression(
+            new TypeSystemAstBuilder().ConvertType(objectArrayType),
+            new CastExpression(new PrimitiveType("object"), new IdentifierExpression("arr")));
+
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(lhs1, rhs1)),
+            new ExpressionStatement(new AssignmentExpression(lhs2, rhs2)));
+
+        CastFixups.RetargetArrayStoreCasts(tree);
+
+        var output = Render(tree);
+        Assert.Contains("l1._items = Il2CppStudio.Native.NativeIntrinsics.Reinterpret<byte[][]>(arr);", output);
+        Assert.Contains("l2._items = Il2CppStudio.Native.NativeIntrinsics.Reinterpret<byte[][]>(arr);", output);
+        Assert.DoesNotContain("byte[][][]", output);
+    }
+
+    [Fact]
+    public void MaterializeRefArguments_DropsInModifierOnNonRefPropertyAccess()
+    {
+        using var pe = new PEFile(typeof(PropertyHolder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var td = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(PropertyHolder));
+        var prop = td.GetProperties(p => p.Name == "Rotation").Single();
+        var field = td.GetFields(f => f.Name == "Direct").Single();
+
+        // Non-ref property passed with `in` inside an assignment expression: `in` must be dropped.
+        var propAccess = new MemberReferenceExpression(new IdentifierExpression("holder"), "Rotation");
+        propAccess.AddAnnotation(new MemberResolveResult(null, prop));
+        var call1 = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("Helper"), "Inverse"),
+            new DirectionExpression(FieldDirection.In, propAccess));
+
+        // Field passed with `in`: stays `in holder.Direct`.
+        var fieldAccess = new MemberReferenceExpression(new IdentifierExpression("holder"), "Direct");
+        fieldAccess.AddAnnotation(new MemberResolveResult(null, field));
+        var call2 = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("Helper"), "Inverse"),
+            new DirectionExpression(FieldDirection.In, fieldAccess));
+
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("a"), call1)),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("b"), call2)));
+
+        CompileFixups.MaterializeRefArguments(tree, materializeAllNonAssignable: true);
+
+        var output = Render(tree);
+        Assert.Contains("a = Helper.Inverse(holder.Rotation);", output);
+        Assert.Contains("b = Helper.Inverse(in holder.Direct);", output);
+    }
+
+    private sealed class PropertyHolder
+    {
+        public int Direct = 0;
+        public int Rotation => Direct;
+    }
+
+    [Fact]
+    public void RetargetInvalidValueCasts_ValueTupleScalarCastRecoversItem1()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(
+            corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var tupleType = new TupleType(compilation, [intType, intType], default);
+
+        // Exact-match scalar cast: `(int)(pair)` -> `pair.Item1`.
+        var pair1 = new IdentifierExpression("pair");
+        pair1.AddAnnotation(new ResolveResult(tupleType));
+        var cast1 = new CastExpression(new PrimitiveType("int"), new ParenthesizedExpression(pair1));
+
+        // Different-width scalar cast: `(long)(pair)` -> `(long)pair.Item1`.
+        var pair2 = new IdentifierExpression("pair");
+        pair2.AddAnnotation(new ResolveResult(tupleType));
+        var cast2 = new CastExpression(new PrimitiveType("long"), new ParenthesizedExpression(pair2));
+
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("a"), cast1)),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("b"), cast2)));
+
+        CastFixups.RetargetInvalidValueCasts(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("a = pair.Item1;", output);
+        Assert.Contains("b = (long)pair.Item1;", output);
+        Assert.DoesNotContain("(int)", output);
+    }
+
+    [Fact]
+    public void Apply_AnonymousMethodInObjectCreate_OnlySpellsEmptyParamsForZeroArgDelegate()
+    {
+        using var pe = new PEFile(typeof(DelegateCtorHolder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var td = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(DelegateCtorHolder));
+        var unaryCtor = td.GetConstructors().Single(c => c.Parameters.Count == 1 && c.Parameters[0].Type.TypeArguments.Count == 1);
+        var nullaryCtor = td.GetConstructors().Single(c => c.Parameters.Count == 1 && c.Parameters[0].Type.TypeArguments.Count == 0);
+
+        // 1-arg delegate ctor (`Action<int>`): must stay `delegate { }` (not `delegate()`).
+        var unaryAnon = new AnonymousMethodExpression { HasParameterList = false, Body = new BlockStatement() };
+        var unaryOce = new ObjectCreateExpression(new SimpleType(nameof(DelegateCtorHolder)), unaryAnon);
+        unaryOce.AddAnnotation(new InvocationResolveResult(null, unaryCtor));
+
+        // 0-arg delegate ctor (`Action`): keeps `delegate()` to disambiguate overloads like `new Thread(...)`.
+        var nullaryAnon = new AnonymousMethodExpression { HasParameterList = false, Body = new BlockStatement() };
+        var nullaryOce = new ObjectCreateExpression(new SimpleType(nameof(DelegateCtorHolder)), nullaryAnon);
+        nullaryOce.AddAnnotation(new InvocationResolveResult(null, nullaryCtor));
+
+        var tree = Tree(
+            new ExpressionStatement(unaryOce),
+            new ExpressionStatement(nullaryOce));
+
+        CompileFixups.Apply(tree);
+
+        Assert.False(unaryAnon.HasParameterList);
+        Assert.True(nullaryAnon.HasParameterList);
+    }
+
+    [Fact]
+    public void Apply_IteratorFactoryFold_LeavesOrdinaryResultFieldStoreAlone()
+    {
+        using var pe = new PEFile(typeof(FactoryHolder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var td = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(FactoryHolder));
+        var getSetting = td.GetMethods(m => m.Name == nameof(FactoryHolder.GetSetting)).Single();
+
+        var call = Invoke("GetSetting", new IdentifierExpression("id"));
+        call.AddAnnotation(new InvocationResolveResult(null, getSetting));
+        var decl = new VariableDeclarationStatement(new SimpleType("var"), "setting", call);
+        var store = new ExpressionStatement(new AssignmentExpression(
+            new MemberReferenceExpression(new IdentifierExpression("setting"), "id"),
+            new IdentifierExpression("id")));
+
+        var tree = Tree(decl, store);
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("GetSetting(id)", output);
+        Assert.DoesNotContain("GetSetting(id, id)", output);
+        Assert.Contains("setting.id = id", output);
+    }
+
+    [Fact]
+    public void Apply_IteratorFactoryFold_FoldsMissingArgumentsIntoIteratorFactoryCall()
+    {
+        using var pe = new PEFile(typeof(FactoryHolder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var td = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(FactoryHolder));
+        var makeEnumerator = td.GetMethods(m => m.Name == nameof(FactoryHolder.MakeEnumerator)).Single();
+
+        var call = Invoke("MakeEnumerator");
+        call.AddAnnotation(new InvocationResolveResult(null, makeEnumerator));
+        var decl = new VariableDeclarationStatement(new SimpleType("var"), "routine", call);
+        var store = new ExpressionStatement(new AssignmentExpression(
+            new MemberReferenceExpression(new IdentifierExpression("routine"), "id"),
+            new IdentifierExpression("id")));
+
+        var tree = Tree(decl, store);
+
+        CompileFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("MakeEnumerator(id)", output);
+        Assert.DoesNotContain("routine.id = id", output);
+    }
+
+    [Fact]
+    public void RetargetUnboundParameterCasts_KeepsResolvedCastTypeAndRetargetsLeakedTypeParameter()
+    {
+        using var pe = new PEFile(typeof(GenericHolder<>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var plainResult = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(PlainResult));
+        var holderTd = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(GenericHolder<>));
+        var leakedParam = holderTd.TypeParameters[0];
+
+        // A real cast type (`(PlainResult)value`) assigned to an object slot must keep its cast.
+        var realCastType = new SimpleType(nameof(PlainResult));
+        realCastType.AddAnnotation(new TypeResolveResult(plainResult));
+        var target = new IdentifierExpression("target");
+        target.AddAnnotation(new ResolveResult(compilation.FindType(KnownTypeCode.Object)));
+        var realAssign = new AssignmentExpression(target,
+            new CastExpression(realCastType, new IdentifierExpression("value")));
+
+        // A cast to a shared generic body's type parameter that the enclosing declaration does not
+        // declare (a closed instantiation) is retargeted to the assignment target's type.
+        var leakedCastType = new SimpleType("TLeak");
+        leakedCastType.AddAnnotation(new TypeResolveResult(leakedParam));
+        var slot = new IdentifierExpression("slot");
+        slot.AddAnnotation(new ResolveResult(compilation.FindType(KnownTypeCode.Int32)));
+        var leakedAssign = new AssignmentExpression(slot,
+            new CastExpression(leakedCastType, new PrimitiveExpression(0)));
+
+        var tree = Tree(
+            new ExpressionStatement(realAssign),
+            new ExpressionStatement(leakedAssign));
+
+        CompileFixups.RetargetUnboundParameterCasts(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("target = (PlainResult)value;", output);
+        Assert.Contains("slot = (int)0;", output);
+        Assert.DoesNotContain("TLeak", output);
+    }
+
+    private sealed class GenericHolder<T>
+    {
+    }
+
+    private sealed class FactoryHolder
+    {
+        public PlainResult GetSetting(int id) => new PlainResult();
+        public System.Collections.IEnumerator MakeEnumerator(int id) => null!;
+    }
+
+    private sealed class PlainResult
+    {
+        public int id { get; set; }
+    }
+
+    private sealed class DelegateCtorHolder
+    {
+        public DelegateCtorHolder(Action callback) { }
+        public DelegateCtorHolder(Action<int> callback) { }
     }
 
     private static InvocationExpression Invoke(string name, params Expression[] arguments)

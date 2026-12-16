@@ -11,6 +11,8 @@ public static class ForeachRestorer
 
     internal static void Apply(SyntaxTree tree, in TreeFlags flags)
     {
+        RestoreArrayEnumerators(tree);
+
         var whiles = AstWalk.Collect<WhileStatement>(tree);
         if (whiles.Count == 0) return;
 
@@ -182,6 +184,180 @@ public static class ForeachRestorer
     {
         for (var next = stmt.NextSibling; next is not null; next = next.NextSibling)
             if (HasIdentifier(next, name))
+                return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Collapses an inlined <c>Array.GetEnumerator()</c> scaffold:
+    /// <code>
+    /// Array.ArrayEnumerator e = new Array.ArrayEnumerator((Array)null);
+    /// e._array = arr;
+    /// e._index = -1;
+    /// e._endIndex = arr.Length;
+    /// </code>
+    /// back into <c>IEnumerator e = arr.GetEnumerator();</c>. Keeping the sealed internal
+    /// <c>Array.ArrayEnumerator</c> local type makes a subsequent <c>e is IDisposable</c>
+    /// dispose check fail with CS8121.
+    /// </summary>
+    private static void RestoreArrayEnumerators(SyntaxTree tree)
+    {
+        var hasCollectionsUsing = tree.Members.OfType<UsingDeclaration>()
+            .Any(u => u.Namespace == "System.Collections");
+
+        foreach (var decl in AstWalk.Collect<VariableDeclarationStatement>(tree))
+        {
+            if (decl.Variables.Count != 1) continue;
+            if (decl.Parent is not BlockStatement block) continue;
+            if (!IsArrayEnumeratorType(decl.Type)) continue;
+            var enumVar = decl.Variables.Single();
+            if (!IsEmptyArrayEnumeratorInit(enumVar.Initializer)) continue;
+
+            var s1 = decl.NextSibling as ExpressionStatement;
+            var s2 = s1?.NextSibling as ExpressionStatement;
+            var s3 = s2?.NextSibling as ExpressionStatement;
+            if (s1 is null || s2 is null || s3 is null) continue;
+
+            Expression? arrayExpr = null;
+            Expression? lengthArrayExpr = null;
+            var hasIndexInit = false;
+            var valid = true;
+
+            foreach (var stmt in (ReadOnlySpan<ExpressionStatement>)[s1, s2, s3])
+            {
+                if (stmt.Expression is not AssignmentExpression
+                    {
+                        Operator: AssignmentOperatorType.Assign,
+                        Left: MemberReferenceExpression { Target: IdentifierExpression targetId } member,
+                        Right: var rhs,
+                    }
+                    || targetId.Identifier != enumVar.Name)
+                {
+                    valid = false;
+                    break;
+                }
+
+                switch (member.MemberName)
+                {
+                    case "_array" when arrayExpr is null:
+                        arrayExpr = rhs;
+                        break;
+                    case "_index" when !hasIndexInit && IsMinusOne(rhs):
+                        hasIndexInit = true;
+                        break;
+                    case "_endIndex" when lengthArrayExpr is null
+                        && rhs is MemberReferenceExpression { MemberName: "Length", Target: var lenTarget }:
+                        lengthArrayExpr = lenTarget;
+                        break;
+                    default:
+                        valid = false;
+                        break;
+                }
+                if (!valid) break;
+            }
+
+            if (!valid || arrayExpr is null || !hasIndexInit || lengthArrayExpr is null) continue;
+            if (!IsPureArrayReference(arrayExpr) || !SamePureArrayReference(arrayExpr, lengthArrayExpr)) continue;
+            if (HasUnsafeEnumeratorUse(block, enumVar.Name, s1, s2, s3)) continue;
+
+            decl.Type = hasCollectionsUsing
+                ? new SimpleType("IEnumerator")
+                : new MemberType(
+                    new MemberType(
+                        new MemberType(new SimpleType("global"), "System") { IsDoubleColon = true },
+                        "Collections"),
+                    "IEnumerator");
+            enumVar.Initializer = new InvocationExpression(
+                new MemberReferenceExpression(arrayExpr.Detach(), "GetEnumerator"));
+            s1.Remove();
+            s2.Remove();
+            s3.Remove();
+        }
+    }
+
+    private static bool IsArrayEnumeratorType(AstType type) => type switch
+    {
+        MemberType { MemberName: "ArrayEnumerator", Target: SimpleType { Identifier: "Array" } } => true,
+        MemberType { MemberName: "ArrayEnumerator", Target: MemberType { MemberName: "Array" } } => true,
+        _ => false,
+    };
+
+    private static bool IsEmptyArrayEnumeratorInit(Expression init) => init switch
+    {
+        DefaultValueExpression => true,
+        ObjectCreateExpression { Type: var t, Arguments.Count: 0 } when IsArrayEnumeratorType(t) => true,
+        ObjectCreateExpression { Type: var t, Arguments.Count: 1 } oce when IsArrayEnumeratorType(t) =>
+            UnwrapCast(oce.Arguments.Single()) is NullReferenceExpression,
+        _ => false,
+    };
+
+    private static Expression UnwrapCast(Expression expr)
+    {
+        while (expr is CastExpression c) expr = c.Expression;
+        return expr;
+    }
+
+    private static bool IsMinusOne(Expression expr) => expr switch
+    {
+        PrimitiveExpression { Value: -1 or -1L } => true,
+        UnaryOperatorExpression { Operator: UnaryOperatorType.Minus, Expression: PrimitiveExpression { Value: 1 or 1L } } => true,
+        _ => false,
+    };
+
+    private static bool IsPureArrayReference(Expression expr) => expr switch
+    {
+        IdentifierExpression => true,
+        MemberReferenceExpression { Target: ThisReferenceExpression or BaseReferenceExpression or TypeReferenceExpression } => true,
+        MemberReferenceExpression { Target: var t } => IsPureArrayReference(t),
+        _ => false,
+    };
+
+    private static bool SamePureArrayReference(Expression a, Expression b) => (a, b) switch
+    {
+        (IdentifierExpression ia, IdentifierExpression ib) => ia.Identifier == ib.Identifier,
+        (ThisReferenceExpression, ThisReferenceExpression) => true,
+        (BaseReferenceExpression, BaseReferenceExpression) => true,
+        (TypeReferenceExpression ta, TypeReferenceExpression tb) => ta.Type.ToString() == tb.Type.ToString(),
+        (MemberReferenceExpression ma, MemberReferenceExpression mb) =>
+            ma.MemberName == mb.MemberName && SamePureArrayReference(ma.Target, mb.Target),
+        _ => false,
+    };
+
+    private static bool HasUnsafeEnumeratorUse(
+        BlockStatement block,
+        string varName,
+        ExpressionStatement s1,
+        ExpressionStatement s2,
+        ExpressionStatement s3)
+    {
+        var unsafeUse = false;
+        AstWalk.Visit<AstNode>(block, node =>
+        {
+            if (unsafeUse) return;
+            if (IsInside(node, s1) || IsInside(node, s2) || IsInside(node, s3)) return;
+
+            switch (node)
+            {
+                case MemberReferenceExpression { Target: IdentifierExpression id, MemberName: var name }
+                    when id.Identifier == varName:
+                    if (name is not ("MoveNext" or "Current" or "Reset" or "GetType" or "ToString" or "Equals" or "GetHashCode"))
+                        unsafeUse = true;
+                    break;
+                case AssignmentExpression { Left: IdentifierExpression assignId } when assignId.Identifier == varName:
+                    unsafeUse = true;
+                    break;
+                case DirectionExpression { Expression: IdentifierExpression dirId } when dirId.Identifier == varName:
+                    unsafeUse = true;
+                    break;
+            }
+        });
+        return unsafeUse;
+    }
+
+    private static bool IsInside(AstNode node, AstNode ancestor)
+    {
+        for (var cur = node; cur is not null; cur = cur.Parent)
+            if (ReferenceEquals(cur, ancestor))
                 return true;
         return false;
     }

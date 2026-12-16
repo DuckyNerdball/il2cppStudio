@@ -18,9 +18,13 @@ internal static class ScopeRepair
         SeparateConflictingDeclarations(body, known);
         foreach (var (name, type) in known)
         {
-            var uses = body.Descendants.OfType<IdentifierExpression>().Where(i => i.Identifier == name).ToList();
+            var uses = body.Descendants.OfType<IdentifierExpression>()
+                .Where(i => i.Identifier == name && !IsBoundInsideNestedFunction(i, body, name))
+                .ToList();
             if (uses.Count == 0) continue;
-            var decls = body.Descendants.OfType<VariableDeclarationStatement>().Where(d => d.Variables.Any(v => v.Name == name)).ToList();
+            var decls = body.Descendants.OfType<VariableDeclarationStatement>()
+                .Where(d => !IsInsideNestedFunction(d, body) && d.Variables.Any(v => v.Name == name))
+                .ToList();
             if (decls.Count == 1 && uses.All(u => InScope(u, decls[0]))) continue;
 
             var declType = decls.FirstOrDefault()?.Type.Clone() ?? type.Clone();
@@ -31,10 +35,47 @@ internal static class ScopeRepair
         }
     }
 
+    private static bool IsInsideNestedFunction(AstNode node, BlockStatement body)
+    {
+        for (var cur = node.Parent; cur is not null && cur != body; cur = cur.Parent)
+            if (cur is LambdaExpression or AnonymousMethodExpression or LocalFunctionDeclarationStatement)
+                return true;
+        return false;
+    }
+
+    private static bool IsBoundInsideNestedFunction(IdentifierExpression use, BlockStatement body, string name)
+    {
+        for (var cur = use.Parent; cur is not null && cur != body; cur = cur.Parent)
+        {
+            switch (cur)
+            {
+                case LambdaExpression lambda:
+                    if (lambda.Parameters.Any(p => p.Name == name)) return true;
+                    if (lambda.Body is BlockStatement lb && IsDeclaredInScope(use, lb, name)) return true;
+                    break;
+                case AnonymousMethodExpression anon:
+                    if (anon.Parameters.Any(p => p.Name == name)) return true;
+                    if (IsDeclaredInScope(use, anon.Body, name)) return true;
+                    break;
+                case LocalFunctionDeclarationStatement localFn:
+                    if (localFn.Declaration.Parameters.Any(p => p.Name == name)) return true;
+                    if (IsDeclaredInScope(use, localFn.Declaration.Body, name)) return true;
+                    break;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsDeclaredInScope(AstNode use, BlockStatement scopeRoot, string name) =>
+        scopeRoot.Descendants.OfType<VariableDeclarationStatement>()
+            .Any(d => d.Variables.Any(v => v.Name == name) && InScope(use, d));
+
     private static void SeparateConflictingDeclarations(BlockStatement body, IReadOnlyDictionary<string, AstType> known)
     {
         var identifiers = body.Descendants.OfType<IdentifierExpression>().ToLookup(id => id.Identifier);
-        var declarations = body.Descendants.OfType<VariableDeclarationStatement>().ToList();
+        var declarations = body.Descendants.OfType<VariableDeclarationStatement>()
+            .Where(d => !IsInsideNestedFunction(d, body))
+            .ToList();
         var taken = identifiers.Select(group => group.Key).Concat(declarations.SelectMany(d => d.Variables.Select(v => v.Name)))
             .Concat(known.Keys).ToHashSet(StringComparer.Ordinal);
         foreach (var declaration in declarations)

@@ -259,7 +259,8 @@ internal static class CallBindingRepair
             if (target.TypeArguments.Count == 0 && method.TypeArguments.Count > 0
                 && method.TypeArguments.All(t => t.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter)
                     && !t.ReflectionName.Contains("<>f__AnonymousType", StringComparison.Ordinal))
-                && call.Arguments.Any(arg => arg.Annotation<MethodGroupResolveResult>() is not null))
+                && (call.Arguments.Any(arg => arg.Annotation<MethodGroupResolveResult>() is not null)
+                    || HasUninferableTypeParameter(method, call)))
             {
                 foreach (var type in method.TypeArguments)
                     target.TypeArguments.Add(typeBuilder.ConvertType(type));
@@ -290,5 +291,50 @@ internal static class CallBindingRepair
                 target.Target = new CastExpression(typeBuilder.ConvertType(original.DeclaringType), target.Target.Detach());
             }
         }
+    }
+
+    /// <summary>True when a generic method has a type parameter whose only corresponding arguments are
+    /// typeless (<c>null</c> / untyped <c>default</c>) or omitted, so C# type inference fails (CS0411).</summary>
+    private static bool HasUninferableTypeParameter(IMethod method, InvocationExpression call)
+    {
+        if (method.MemberDefinition is not IMethod def || def.TypeParameters.Count == 0) return false;
+        var inferred = new bool[def.TypeParameters.Count];
+        for (var argIndex = 0; argIndex < call.Arguments.Count; argIndex++)
+        {
+            var rawArg = call.Arguments.ElementAt(argIndex);
+            IParameter? param = null;
+            var argExpr = rawArg;
+            if (rawArg is NamedArgumentExpression nae)
+            {
+                argExpr = nae.Expression;
+                param = def.Parameters.FirstOrDefault(p => p.Name == nae.Name);
+            }
+            else if (argIndex < def.Parameters.Count)
+            {
+                // A named in-position argument does not shift the positional argument indices.
+                param = def.Parameters[argIndex];
+            }
+            if (param is null) continue;
+            while (argExpr is ParenthesizedExpression pe) argExpr = pe.Expression;
+            if (argExpr is DirectionExpression de) argExpr = de.Expression;
+            if (argExpr is NullReferenceExpression or DefaultValueExpression { Type.IsNull: true }
+                or OutVarDeclarationExpression) continue;
+            MarkReferencedMethodTypeParameters(param.Type, inferred);
+        }
+        return inferred.Any(static ok => !ok);
+    }
+
+    private static void MarkReferencedMethodTypeParameters(IType type, bool[] inferred)
+    {
+        if (type is ITypeParameter { OwnerType: SymbolKind.Method } tp && (uint)tp.Index < (uint)inferred.Length)
+        {
+            inferred[tp.Index] = true;
+            return;
+        }
+        foreach (var arg in type.TypeArguments)
+            MarkReferencedMethodTypeParameters(arg, inferred);
+        if (type is ArrayType at) MarkReferencedMethodTypeParameters(at.ElementType, inferred);
+        else if (type is ByReferenceType br) MarkReferencedMethodTypeParameters(br.ElementType, inferred);
+        else if (type is PointerType pt) MarkReferencedMethodTypeParameters(pt.ElementType, inferred);
     }
 }

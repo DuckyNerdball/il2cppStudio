@@ -77,7 +77,7 @@ public static class CompoundFieldFold
             var trailing = byName.TryGetValue(v.Name, out var uses)
                 ? uses.Where(u => u != rhs && AstWalk.IsAttachedTo(u, block)).ToList()
                 : [];
-            if (trailing.Any(u => !CanReplaceWithField(block, nextStmt, u, fieldText))) continue;
+            if (trailing.Any(u => !CanReplaceWithField(block, store, u, fieldText))) continue;
 
             if (AstWalk.IsAttachedTo(store, block))
                 store.ReplaceWith(new AssignmentExpression(store.Left.Detach(), op, deltaExpr.Detach()));

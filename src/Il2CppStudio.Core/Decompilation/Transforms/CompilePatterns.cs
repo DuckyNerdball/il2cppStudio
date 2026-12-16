@@ -365,24 +365,41 @@ internal static class CompilePatterns
         if (propName is null) return false;
 
         var prop = declTd.GetProperties(p => p.Name.Equals(propName, StringComparison.OrdinalIgnoreCase)).FirstOrDefault();
-        if (prop is null) return false;
+        if (prop is null || prop.IsStatic) return false;
+
+        static bool IsPointerLike(IType? t) => t is not null
+            && (t.IsKnownType(KnownTypeCode.IntPtr) || t.IsKnownType(KnownTypeCode.UIntPtr)
+                || t.Kind is TypeKind.NInt or TypeKind.NUInt or TypeKind.Pointer);
 
         var args = parentInv.Arguments.ToList();
+        if (member.IsStatic)
+        {
+            if (member is IMethod sm && (sm.Parameters.Count == 0 || IsPointerLike(sm.Parameters[0].Type)))
+                return false;
+            if (args.Count > 0 && IsPointerLike(args[0].Annotation<ResolveResult>()?.Type))
+                return false;
+        }
         if (isSet && prop.CanSet && prop.Setter?.Accessibility == Accessibility.Public)
         {
             if (member.IsStatic && args.Count == 2)
             {
-                parentInv.ReplaceWith(new AssignmentExpression(new MemberReferenceExpression(args[0].Detach(), prop.Name), args[1].Detach()));
+                if (args[1] is DirectionExpression { FieldDirection: FieldDirection.Out }) return false;
+                var val = args[1] is DirectionExpression dir ? dir.Expression.Detach() : args[1].Detach();
+                parentInv.ReplaceWith(new AssignmentExpression(new MemberReferenceExpression(args[0].Detach(), prop.Name), val));
                 return true;
             }
             if (!member.IsStatic && args.Count == 1)
             {
-                parentInv.ReplaceWith(new AssignmentExpression(new MemberReferenceExpression(mr.Target.Detach(), prop.Name), args[0].Detach()));
+                if (args[0] is DirectionExpression { FieldDirection: FieldDirection.Out }) return false;
+                var val = args[0] is DirectionExpression dir ? dir.Expression.Detach() : args[0].Detach();
+                parentInv.ReplaceWith(new AssignmentExpression(new MemberReferenceExpression(mr.Target.Detach(), prop.Name), val));
                 return true;
             }
         }
         else if (!isSet && prop.CanGet && prop.Getter?.Accessibility == Accessibility.Public)
         {
+            if (IsPointerLike(member.ReturnType) && !IsPointerLike(prop.ReturnType))
+                return false;
             if (member.IsStatic && args.Count == 1)
             {
                 parentInv.ReplaceWith(new MemberReferenceExpression(args[0].Detach(), prop.Name));
@@ -583,8 +600,7 @@ internal static class CompilePatterns
             else
             {
                 oce.ReplaceWith(new InvocationExpression(
-                    new MemberReferenceExpression(new TypeReferenceExpression(new MemberType(new MemberType(new SimpleType("Il2CppStudio"), "Native"), "NativeIntrinsics")),
-                        "Reinterpret", oce.Type.Clone()),
+                    NativeIntrinsicsAst.ReinterpretReference(oce.Type.Clone()),
                     new ObjectCreateExpression(new PrimitiveType("object"))));
             }
         }

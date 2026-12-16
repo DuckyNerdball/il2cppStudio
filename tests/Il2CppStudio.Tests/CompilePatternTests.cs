@@ -160,6 +160,47 @@ public sealed class CompilePatternTests
         Assert.Contains("(float)Math.PI", Render(tree));
     }
 
+    [Fact]
+    public void TryRemapInaccessibleBindingRejectsStaticIntPtrInjectedBindings()
+    {
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(BindingFixture).Assembly.Location);
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver(
+            pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new ICSharpCode.Decompiler.TypeSystem.DecompilerTypeSystem(pe, resolver);
+        var td = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BindingFixture));
+        var staticGet = td.GetMethods(m => m.Name == "get_Value_Injected").Single();
+        var staticSet = td.GetMethods(m => m.Name == "set_Value_Injected").Single();
+        var instanceSet = td.GetMethods(m => m.Name == "SetValue").Single();
+
+        // Static *_Injected(IntPtr) getter must not remap to ptr.Value.
+        var getMr = new MemberReferenceExpression(new IdentifierExpression("BindingFixture"), "get_Value_Injected");
+        var getInv = new InvocationExpression(getMr, new IdentifierExpression("ptr"));
+        _ = new ExpressionStatement(getInv);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(getInv, getMr, staticGet, td));
+
+        // Static *_Injected(IntPtr, ref int) setter must not remap to ptr.Value = ref v.
+        var setMr = new MemberReferenceExpression(new IdentifierExpression("BindingFixture"), "set_Value_Injected");
+        var setInv = new InvocationExpression(setMr, new IdentifierExpression("ptr"),
+            new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("v")));
+        _ = new ExpressionStatement(setInv);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(setInv, setMr, staticSet, td));
+
+        // Instance SetValue(ref int) setter remaps and unwraps the ref modifier.
+        var instMr = new MemberReferenceExpression(new IdentifierExpression("self"), "SetValue");
+        var instInv = new InvocationExpression(instMr, new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("v")));
+        var stmt = new ExpressionStatement(instInv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(instInv, instMr, instanceSet, td));
+        Assert.Equal("self.Value = v;", stmt.ToString().Trim());
+    }
+
+    private sealed class BindingFixture
+    {
+        public int Value { get; set; }
+        private static IntPtr get_Value_Injected(IntPtr self) => self;
+        private static void set_Value_Injected(IntPtr self, ref int value) { }
+        private void SetValue(ref int value) => Value = value;
+    }
+
     /// <summary>A class with no metadata behind it, for the receiver type the pattern pass has to look members up on.</summary>
     private sealed class ClassStub(string name, string ns) :
         ICSharpCode.Decompiler.TypeSystem.Implementation.UnknownType(name, ns, 0, false)
