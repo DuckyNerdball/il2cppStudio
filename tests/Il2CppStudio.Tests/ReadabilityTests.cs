@@ -1,5 +1,8 @@
+using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Metadata;
+using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Diagnostics;
@@ -844,6 +847,233 @@ public sealed class ReadabilityTests(TemplateBuildFixture fx)
         Assert.DoesNotContain("return size();", output);
         Assert.DoesNotContain("return getBufferSize();", output);
         Assert.Equal(2, output.Split("return values.Length;").Length - 1);
+    }
+
+    [Theory]
+    [InlineData("num2", false)]
+    [InlineData("callerIndex", false)]
+    [InlineData("mode", true)]
+    public void InlinedCallReconstructor_RejectsArgumentReferencingTemplateLocal(string argumentName, bool shouldOutline)
+    {
+        var tree = new SyntaxTree();
+        var td = new TypeDeclaration { Name = "DispPanel", ClassType = ClassType.Class };
+
+        static Expression LoopCondition(string name) => new BinaryOperatorExpression(
+            new IdentifierExpression(name), BinaryOperatorType.LessThan, new PrimitiveExpression(32));
+        static Statement LogLoopIndex(string name) => new ExpressionStatement(new InvocationExpression(
+            new MemberReferenceExpression(new ThisReferenceExpression(), "Log"),
+            new IdentifierExpression(name)));
+        static Statement PostIncrementLoopsIndex(string name) => new ExpressionStatement(
+            new UnaryOperatorExpression(UnaryOperatorType.PostIncrement, new IdentifierExpression(name)));
+
+        // Template body mirrors SetDispAllButton(bool flag): it declares its own loop local `num2`.
+        td.Members.Add(new MethodDeclaration
+        {
+            Name = "SetDispAllButton",
+            Modifiers = Modifiers.Public,
+            ReturnType = new PrimitiveType("void"),
+            Parameters = { new ParameterDeclaration { Type = new PrimitiveType("bool"), Name = "flag" } },
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    new VariableDeclarationStatement(new PrimitiveType("int"), "num2", new PrimitiveExpression(0)),
+                    new WhileStatement
+                    {
+                        Condition = LoopCondition("num2"),
+                        EmbeddedStatement = new BlockStatement
+                        {
+                            Statements =
+                            {
+                                new IfElseStatement
+                                {
+                                    Condition = new IdentifierExpression("flag"),
+                                    TrueStatement = new BlockStatement { Statements = { LogLoopIndex("num2") } },
+                                },
+                                PostIncrementLoopsIndex("num2"),
+                            },
+                        },
+                    },
+                },
+            },
+        });
+
+        // The caller may rename the loop index or use an argument from outside the loop.
+        var callerIndex = argumentName == "num2" ? "num2" : "callerIndex";
+        var condition = new BinaryOperatorExpression(
+            new MemberReferenceExpression(
+                new IndexerExpression(
+                    new IdentifierExpression("buttons"),
+                    new BinaryOperatorExpression(
+                        new BinaryOperatorExpression(
+                            new IdentifierExpression(argumentName), BinaryOperatorType.Divide, new PrimitiveExpression(8)),
+                        BinaryOperatorType.Subtract,
+                        new PrimitiveExpression(4))),
+                "engineParam"),
+            BinaryOperatorType.Equality,
+            new IdentifierExpression("standType"));
+        td.Members.Add(new MethodDeclaration
+        {
+            Name = "SetDispButton",
+            Modifiers = Modifiers.Public,
+            ReturnType = new PrimitiveType("void"),
+            Parameters =
+            {
+                new ParameterDeclaration { Type = new PrimitiveType("uint"), Name = "standType" },
+                new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "mode" },
+            },
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    new VariableDeclarationStatement(new PrimitiveType("int"), callerIndex, new PrimitiveExpression(0)),
+                    new WhileStatement
+                    {
+                        Condition = LoopCondition(callerIndex),
+                        EmbeddedStatement = new BlockStatement
+                        {
+                            Statements =
+                            {
+                                new IfElseStatement
+                                {
+                                    Condition = condition,
+                                    TrueStatement = new BlockStatement { Statements = { LogLoopIndex(callerIndex) } },
+                                },
+                                PostIncrementLoopsIndex(callerIndex),
+                            },
+                        },
+                    },
+                },
+            },
+        });
+        tree.Members.Add(td);
+
+        Assert.Equal(shouldOutline, InlinedCallReconstructor.Apply(tree));
+        var sw = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        var output = sw.ToString();
+        Assert.Equal(shouldOutline ? 2 : 1, output.Split("SetDispAllButton(").Length - 1);
+        Assert.Contains("while", output);
+        Assert.Contains("engineParam == standType", output);
+    }
+
+    private sealed class ReceiverPanelFixture
+    {
+    }
+
+    [Fact]
+    public void InlinedCallReconstructor_RejectsReceiverReferencingTemplateLocal()
+    {
+        using var pe = new PEFile(typeof(ReceiverPanelFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var panelType = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(ReceiverPanelFixture));
+
+        var tree = new SyntaxTree();
+        var td = new TypeDeclaration { Name = "DispPanel", ClassType = ClassType.Class };
+        td.AddAnnotation(new TypeResolveResult(panelType));
+
+        static Expression LoopCondition(string name) => new BinaryOperatorExpression(
+            new IdentifierExpression(name), BinaryOperatorType.LessThan, new PrimitiveExpression(32));
+        static Statement PostIncrementLoopsIndex(string name) => new ExpressionStatement(
+            new UnaryOperatorExpression(UnaryOperatorType.PostIncrement, new IdentifierExpression(name)));
+
+        td.Members.Add(new MethodDeclaration
+        {
+            Name = "SetDispAllButton",
+            Modifiers = Modifiers.Public,
+            ReturnType = new PrimitiveType("void"),
+            Parameters = { new ParameterDeclaration { Type = new PrimitiveType("bool"), Name = "flag" } },
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    new VariableDeclarationStatement(new PrimitiveType("int"), "num2", new PrimitiveExpression(0)),
+                    new WhileStatement
+                    {
+                        Condition = LoopCondition("num2"),
+                        EmbeddedStatement = new BlockStatement
+                        {
+                            Statements =
+                            {
+                                new IfElseStatement
+                                {
+                                    Condition = new IdentifierExpression("flag"),
+                                    TrueStatement = new BlockStatement
+                                    {
+                                        Statements =
+                                        {
+                                            new ExpressionStatement(new InvocationExpression(
+                                                new MemberReferenceExpression(new ThisReferenceExpression(), "Log"),
+                                                new IdentifierExpression("num2"))),
+                                        },
+                                    },
+                                },
+                                PostIncrementLoopsIndex("num2"),
+                            },
+                        },
+                    },
+                },
+            },
+        });
+
+        var receiver = new IndexerExpression(
+            new IdentifierExpression("panels"), new IdentifierExpression("callerIndex"));
+        receiver.AddAnnotation(new ResolveResult(panelType));
+        var condition = new BinaryOperatorExpression(
+            new IdentifierExpression("standType"),
+            BinaryOperatorType.Equality,
+            new PrimitiveExpression(1u));
+        td.Members.Add(new MethodDeclaration
+        {
+            Name = "SetDispButton",
+            Modifiers = Modifiers.Public,
+            ReturnType = new PrimitiveType("void"),
+            Parameters =
+            {
+                new ParameterDeclaration { Type = new PrimitiveType("uint"), Name = "standType" },
+                new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "mode" },
+            },
+            Body = new BlockStatement
+            {
+                Statements =
+                {
+                    new VariableDeclarationStatement(new PrimitiveType("int"), "callerIndex", new PrimitiveExpression(0)),
+                    new WhileStatement
+                    {
+                        Condition = LoopCondition("callerIndex"),
+                        EmbeddedStatement = new BlockStatement
+                        {
+                            Statements =
+                            {
+                                new IfElseStatement
+                                {
+                                    Condition = condition,
+                                    TrueStatement = new BlockStatement
+                                    {
+                                        Statements =
+                                        {
+                                            new ExpressionStatement(new InvocationExpression(
+                                                new MemberReferenceExpression(receiver, "Log"),
+                                                new IdentifierExpression("callerIndex"))),
+                                        },
+                                    },
+                                },
+                                PostIncrementLoopsIndex("callerIndex"),
+                            },
+                        },
+                    },
+                },
+            },
+        });
+        tree.Members.Add(td);
+
+        Assert.False(InlinedCallReconstructor.Apply(tree));
+        var sw = new StringWriter();
+        tree.AcceptVisitor(new CSharpOutputVisitor(sw, FormattingOptionsFactory.CreateAllman()));
+        var output = sw.ToString();
+        Assert.Equal(1, output.Split("SetDispAllButton(").Length - 1);
+        Assert.Contains("panels[callerIndex].Log(callerIndex)", output);
     }
 
     [Fact]

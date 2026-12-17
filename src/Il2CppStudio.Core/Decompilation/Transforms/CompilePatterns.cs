@@ -85,11 +85,37 @@ internal static class CompilePatterns
         _ => false,
     };
 
-    internal static IType? ArgumentType(InvocationExpression inv, IMethod m, Expression arg)
+    internal static IType? ArgumentType(InvocationExpression inv, IMethod m, Expression arg) =>
+        ArgumentType(inv.Arguments, m.Parameters, arg);
+
+    internal static IType? ArgumentType(AstNodeCollection<Expression> arguments, IReadOnlyList<IParameter> parameters, Expression arg)
     {
-        var idx = inv.Arguments.TakeWhile(a => a != arg).Count();
-        if ((uint)idx >= (uint)m.Parameters.Count) return null;
-        var pt = m.Parameters[idx].Type;
+        var rawArg = arg;
+        if (rawArg is not NamedArgumentExpression)
+        {
+            foreach (var candidate in arguments)
+            {
+                if (candidate is NamedArgumentExpression named && ReferenceEquals(named.Expression, arg))
+                {
+                    rawArg = candidate;
+                    break;
+                }
+            }
+        }
+        IParameter? parameter = null;
+        if (rawArg is NamedArgumentExpression { Name: var name })
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            parameter = parameters.FirstOrDefault(p => p.Name == name);
+            if (parameter is null) return null;
+        }
+        else
+        {
+            var idx = arguments.TakeWhile(a => !ReferenceEquals(a, arg)).Count();
+            if ((uint)idx >= (uint)parameters.Count) return null;
+            parameter = parameters[idx];
+        }
+        var pt = parameter.Type;
         return pt is ByReferenceType br ? br.ElementType : pt;
     }
     public static void Apply(SyntaxTree tree, in TreeFlags flags, Func<IMember, bool>? visibleInReference)

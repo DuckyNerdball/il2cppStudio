@@ -6,6 +6,7 @@ using Il2CppStudio.Core.Decompilation.Transforms.Casts;
 using Il2CppStudio.Core.Decompilation.Transforms.ExplicitInterfaces;
 using Il2CppStudio.Core.Decompilation.Transforms.Iterators;
 using Il2CppStudio.Core.Decompilation.Transforms.Reinterprets;
+using Il2CppStudio.Core.Workspace;
 using CallInstruction = ICSharpCode.Decompiler.IL.CallInstruction;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
@@ -1036,8 +1037,6 @@ public static class CompileFixups
             if (!declarations.TryGetValue(key, out var list)) declarations[key] = list = new();
             list.Add(method.Parameters);
         });
-        if (declarations.Count == 0) return;
-
         foreach (var invocation in AstWalk.Collect<InvocationExpression>(tree))
         {
             var callee = invocation.Target switch
@@ -1049,6 +1048,21 @@ public static class CompileFixups
             };
             if (callee is null) continue;
             if (!invocation.Arguments.Any(a => a is NamedArgumentExpression)) continue;
+            // A single-parameter method on a typed receiver has no named-argument ordering
+            // ambiguity when every overload has been ruled out.
+            if (invocation.Arguments.Count == 1
+                && invocation.Arguments.Single() is NamedArgumentExpression single
+                && invocation.Target is MemberReferenceExpression { TypeArguments.Count: 0 } memberTarget
+                && CompilePatterns.InferExprType(memberTarget.Target) is { Kind: TypeKind.Class or TypeKind.Struct or TypeKind.Interface } receiver)
+            {
+                var methods = receiver.GetMethods(m => m.Name == callee).Take(2).ToArray();
+                if (methods is [ { IsStatic: false, TypeParameters.Count: 0, Parameters.Count: 1 } method ]
+                    && method.Parameters[0].Name != single.Name)
+                {
+                    single.ReplaceWith(single.Expression.Detach());
+                    continue;
+                }
+            }
             if (!declarations.TryGetValue((callee, invocation.Arguments.Count), out var candidates))
             {
                 // The callee is declared in another type of this assembly (`base.X(…)`, whose tree is printed
@@ -1060,6 +1074,21 @@ public static class CompileFixups
                 {
                     lone.ReplaceWith(lone.Expression.Detach());
                 }
+                continue;
+            }
+            // Repeated labels cannot bind. Use positional arguments only when every surviving
+            // recognized label already agrees with its slot across the declaration candidates.
+            var arguments = invocation.Arguments.ToList();
+            var names = arguments.OfType<NamedArgumentExpression>().ToList();
+            if (invocation.Target is IdentifierExpression or MemberReferenceExpression { Target: ThisReferenceExpression }
+                && names.Select(n => n.Name).Distinct(StringComparer.Ordinal).Count() != names.Count
+                && candidates.All(parameters => arguments.Select((argument, position) => (argument, position))
+                    .All(pair => pair.argument is not NamedArgumentExpression named
+                        || parameters.ElementAt(pair.position).Name == named.Name
+                        || !parameters.Any(parameter => parameter.Name == named.Name))))
+            {
+                foreach (var named in names)
+                    named.ReplaceWith(named.Expression.Detach());
                 continue;
             }
             // A list with a single label has no ordering to disturb: the call site's arguments are in declaration
@@ -3842,7 +3871,7 @@ public static class CompileFixups
             // still has to be declared before the innermost statement inside a block that contains the call
             // (`else if (F(ref 0f))`: the declaration goes in front of the whole `if`, not of its `else` branch).
             // Only a literal is taken there: any other by-ref value is a reinterpret the later by-ref passes rewrite.
-            var statement = host.GetParent<Statement>();
+            var statement = FindOwnScopeStatement(host, out var expressionLambda);
             var wholeStatement = host is InvocationExpression && statement is ExpressionStatement es && es.Expression == host;
             // A static property passed by ref (CS0206) hoists like a literal: the value is copied
             // into the temp either way, and the declaration lands before the enclosing statement.
@@ -3856,6 +3885,11 @@ public static class CompileFixups
                 if (dir.FieldDirection == FieldDirection.In) dir.ReplaceWith(dir.Expression.Detach());
                 continue;
             }
+
+            if (statement is null && expressionLambda is not null
+                && !ConditionTools.UnderShortCircuit(host, expressionLambda.Body)
+                && TryExpandExpressionLambdaToBlock(expressionLambda))
+                statement = host.GetParent<Statement>();
 
             while (statement is not null && statement.Parent is not BlockStatement)
                 statement = statement.Parent as Statement;
@@ -4600,8 +4634,58 @@ public static class CompileFixups
         }
     }
 
+    private static bool CanAccessThroughBaseCast(IMember member, ITypeDefinition enclosing)
+    {
+        var sameAssembly = member.ParentModule?.AssemblyName is not { } memberAsm
+            || enclosing.ParentModule?.AssemblyName is not { } enclosingAsm
+            || memberAsm == enclosingAsm;
+        if (sameAssembly)
+            return member.Accessibility == Accessibility.Public
+                || member.Accessibility is Accessibility.Internal or Accessibility.ProtectedOrInternal;
+        // References in _references are publicized except protected virtual methods, which stay
+        // protected so overrides in the compiled project keep matching them (CS1540 otherwise).
+        return member switch
+        {
+            IMethod method => !ReferencePublicizer.StaysProtected(method),
+            IProperty property => !((property.Getter is { } getter && ReferencePublicizer.StaysProtected(getter))
+                || (property.Setter is { } setter && ReferencePublicizer.StaysProtected(setter))),
+            _ => true,
+        };
+    }
+
+    private static List<IMember> ResolveCastTypeMembers(ITypeDefinition castDef, string name)
+    {
+        for (var type = castDef; type is not null;
+             type = type.DirectBaseTypes.FirstOrDefault(t => t.Kind == TypeKind.Class)?.GetDefinition())
+        {
+            var found = type.GetMembers(m => m.Name == name, GetMemberOptions.IgnoreInheritedMembers).ToList();
+            if (found.Count > 0) return found;
+        }
+        return [];
+    }
+
+    private static bool HasHiddenMemberBetween(ITypeDefinition enclosing, ITypeDefinition castDef, string name)
+    {
+        for (var type = enclosing; type is not null && !type.Equals(castDef);
+             type = type.DirectBaseTypes.FirstOrDefault(t => t.Kind == TypeKind.Class)?.GetDefinition())
+        {
+            var hidden = type.GetMembers(m => m.Name == name && !m.IsStatic, GetMemberOptions.IgnoreInheritedMembers)
+                .Any(m => m switch
+                {
+                    IField => true,
+                    IProperty property => !property.IsOverride,
+                    IMethod method => !method.IsOverride,
+                    _ => false,
+                });
+            if (hidden) return true;
+        }
+        return false;
+    }
+
     /// <summary><c>((Base)this).Protected()</c> does not compile (CS1540): a protected member must be
-    /// accessed through the derived type. The cast receiver is just <c>this</c>.</summary>
+    /// accessed through the derived type. The cast receiver is just <c>this</c>. A public member can
+    /// need the cast to bind a hidden base member, so the member lookup decides from the cast type
+    /// itself when the resolve result is missing (renamed backing-field stores remove it).</summary>
     internal static void DropBaseCastThisReceivers(SyntaxTree tree)
     {
         foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
@@ -4617,12 +4701,17 @@ public static class CompileFixups
                 if (b.Equals(enclosing)) break;
             }
             if (!isBase) continue;
-            if (mr.Annotation<MemberResolveResult>()?.Member is { } member
-                && (member.Accessibility == Accessibility.Public
-                    || member.Accessibility is Accessibility.Internal or Accessibility.ProtectedOrInternal
-                        && member.ParentModule?.AssemblyName == enclosing.ParentModule?.AssemblyName))
-                continue;
             var receiver = UnwrapParens(cast.Expression);
+            var annotated = mr.Annotation<MemberResolveResult>()?.Member;
+            if (annotated is not null
+                && (annotated.Accessibility == Accessibility.Public
+                    || annotated.Accessibility is Accessibility.Internal or Accessibility.ProtectedOrInternal
+                        && annotated.ParentModule?.AssemblyName == enclosing.ParentModule?.AssemblyName))
+                continue;
+            if (receiver is ThisReferenceExpression
+                && HasHiddenMemberBetween(enclosing, castDef, mr.MemberName)
+                && ResolveCastTypeMembers(castDef, mr.MemberName).Any(m => CanAccessThroughBaseCast(m, enclosing)))
+                continue;
             var throughThis = receiver is ThisReferenceExpression
                 || receiver is CastExpression { Type: PrimitiveType { Keyword: "object" } } boxedThis
                     && UnwrapParens(boxedThis.Expression) is ThisReferenceExpression;
@@ -4791,6 +4880,105 @@ public static class CompileFixups
         }
     }
 
+    /// <summary>
+    /// Finds the innermost statement around <paramref name="from"/> without crossing a function boundary.
+    /// When the host is the body of an expression-bodied lambda, returns null and hands that lambda back
+    /// so the ref temp can be declared inside a block body instead of leaking out of its scope.
+    /// </summary>
+    private static Statement? FindOwnScopeStatement(AstNode from, out LambdaExpression? expressionLambda)
+    {
+        expressionLambda = null;
+        for (AstNode? node = from; node is not null; node = node.Parent)
+        {
+            if (node is LambdaExpression lambda && lambda.Body is Expression)
+            {
+                expressionLambda = lambda;
+                return null;
+            }
+            if (node is LambdaExpression or AnonymousMethodExpression or LocalFunctionDeclarationStatement or EntityDeclaration)
+                return null;
+            if (node is Statement statement) return statement;
+        }
+        return null;
+    }
+
+    private static bool TryExpandExpressionLambdaToBlock(LambdaExpression lambda)
+    {
+        if (lambda.Body is not Expression body || lambda.IsAsync) return false;
+        var context = FindLambdaContextType(lambda);
+        if (IsExpressionTreeTarget(lambda, context)) return false;
+        var annotated = lambda.Annotation<ResolveResult>()?.Type
+            ?? lambda.Annotation<TypeResolveResult>()?.Type;
+        var delegateType = annotated is { Kind: TypeKind.Delegate }
+            ? annotated
+            : context is { Kind: TypeKind.Delegate } ? context : null;
+        if (delegateType?.GetDelegateInvokeMethod() is not { } invoke
+            || invoke.ReturnType.Kind == TypeKind.ByReference)
+            return false;
+        var returnsVoid = invoke.ReturnType.IsKnownType(KnownTypeCode.Void);
+
+        Statement bodyStatement = returnsVoid
+            ? new ExpressionStatement(body.Detach())
+            : new ReturnStatement(body.Detach());
+        var block = new BlockStatement();
+        block.Statements.Add(bodyStatement);
+        lambda.Body = block;
+        return true;
+    }
+
+    private static IType? FindLambdaContextType(LambdaExpression lambda)
+    {
+        AstNode node = lambda;
+        while (node.Parent is ParenthesizedExpression or NamedArgumentExpression)
+            node = node.Parent;
+
+        return node.Parent switch
+        {
+            AssignmentExpression assign when assign.Right == node =>
+                CompilePatterns.InferExprType(assign.Left)
+                ?? (assign.Left.GetSymbol() as IMember)?.ReturnType
+                ?? assign.Left.Annotation<MemberResolveResult>()?.Member.ReturnType,
+            VariableInitializer vi when vi.Initializer == node && vi.Parent is VariableDeclarationStatement vds =>
+                vds.Type.Annotation<TypeResolveResult>()?.Type
+                ?? vds.Variables.FirstOrDefault()?.Annotation<ResolveResult>()?.Type,
+            CastExpression cast when cast.Expression == node =>
+                cast.Type.Annotation<TypeResolveResult>()?.Type,
+            ReturnStatement ret when ret.Expression == node =>
+                (ret.GetParent<EntityDeclaration>()?.GetSymbol() as IMember)?.ReturnType,
+            InvocationExpression inv when node is Expression argExpr && inv.Arguments.Any(a => ReferenceEquals(a, node) || a is NamedArgumentExpression na && ReferenceEquals(na.Expression, argExpr)) =>
+                LambdaArgumentType(inv, argExpr),
+            ObjectCreateExpression oce when node is Expression argExpr && oce.Arguments.Any(a => ReferenceEquals(a, node) || a is NamedArgumentExpression na && ReferenceEquals(na.Expression, argExpr)) =>
+                LambdaConstructorArgumentType(oce, argExpr),
+            _ => null,
+        };
+    }
+
+    private static bool IsExpressionTreeTarget(LambdaExpression lambda, IType? context)
+    {
+        static bool IsExpressionTree(IType? type) =>
+            type?.GetDefinition()?.FullName == "System.Linq.Expressions.Expression"
+            || type?.FullName is { } name
+                && (name == "System.Linq.Expressions.Expression"
+                    || name.StartsWith("System.Linq.Expressions.Expression`", StringComparison.Ordinal)
+                    || name.StartsWith("System.Linq.Expressions.Expression<", StringComparison.Ordinal));
+        return IsExpressionTree(lambda.Annotation<ResolveResult>()?.Type)
+            || IsExpressionTree(lambda.Annotation<TypeResolveResult>()?.Type)
+            || IsExpressionTree(context);
+    }
+
+    private static IType? LambdaArgumentType(InvocationExpression inv, Expression arg)
+    {
+        var method = (inv.Annotation<InvocationResolveResult>()?.Member
+            ?? inv.Target.Annotation<MemberResolveResult>()?.Member
+            ?? inv.Target.GetSymbol()) as IMethod;
+        return method is null ? null : CompilePatterns.ArgumentType(inv, method, arg);
+    }
+
+    private static IType? LambdaConstructorArgumentType(ObjectCreateExpression oce, Expression arg) =>
+        (oce.Annotation<InvocationResolveResult>()?.Member ?? oce.GetSymbol()) is IMethod ctor
+            ? CompilePatterns.ArgumentType(oce.Arguments, ctor.Parameters, arg)
+            : null;
+
     private static void Materialize(BlockStatement block, Statement before, DirectionExpression argument,
         HashSet<string> used, ref int seq)
     {
@@ -4808,22 +4996,22 @@ public static class CompileFixups
             return true;
         var ctor = (oce.Annotation<InvocationResolveResult>()?.Member ?? oce.GetSymbol()) as IMethod;
         if (ctor is null) return false;
-        var idx = 0;
-        foreach (var arg in oce.Arguments)
-        {
-            if (arg == anon)
-                return idx < ctor.Parameters.Count
-                    && ctor.Parameters[idx].Type.GetDelegateInvokeMethod() is { Parameters.Count: > 0 };
-            idx++;
-        }
-        return false;
+        return CompilePatterns.ArgumentType(oce.Arguments, ctor.Parameters, anon)
+            ?.GetDelegateInvokeMethod() is { Parameters.Count: > 0 };
     }
 
     private static bool IsAssignableVariable(Expression e) => e switch
     {
         InvocationExpression call => call.Annotation<InlinedCallReconstructor.OutlinedReference>() is not null
             || call.Annotation<ResolveResult>()?.Type.Kind == TypeKind.ByReference
-            || call.Annotation<InvocationResolveResult>()?.Member.ReturnType.Kind == TypeKind.ByReference,
+            || call.Annotation<InvocationResolveResult>()?.Member.ReturnType.Kind == TypeKind.ByReference
+            || (call.Target is MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } target
+                && call.Arguments.Count == 1
+                && call.Arguments.Single() is DirectionExpression { FieldDirection: FieldDirection.Ref }
+                && target.Target is TypeReferenceExpression { Type: MemberType
+                    { MemberName: "Unsafe", Target: MemberType
+                        { MemberName: "CompilerServices", Target: MemberType
+                            { MemberName: "Runtime", Target: SimpleType { Identifier: "System" or "global::System" } } } } }),
         IdentifierExpression id => (id.Annotation<MemberResolveResult>()?.Member ?? id.GetSymbol() as IMember)
             is not IProperty { ReturnType.Kind: not TypeKind.ByReference },
         IndexerExpression or DeclarationExpression => true,

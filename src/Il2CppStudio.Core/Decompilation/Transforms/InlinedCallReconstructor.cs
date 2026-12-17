@@ -370,7 +370,7 @@ public static class InlinedCallReconstructor
                         continue;
                     if (!CheckAccessibilityAndThreshold(tmpl, caller, receiver, receiverIsExplicitThis, isExpr: true))
                         continue;
-                    if (!ValidateArgumentBindings(tmpl, tmpl.PureReturnExpression, bindings))
+                    if (!ValidateArgumentBindings(tmpl, tmpl.PureReturnExpression, bindings, receiver))
                         continue;
                     // Outlining must not change the static type of the expression. IL2CPP inlines a whole
                     // getter chain, so a call site written against the concrete type keeps that type in its
@@ -658,7 +658,7 @@ public static class InlinedCallReconstructor
             return false;
         if (!CheckAccessibilityAndThreshold(tmpl, caller, receiver, recvThis, isExpr: true))
             return false;
-        if (!ValidateArgumentBindings(tmpl, tmpl.PureReturnExpression!, bindings))
+        if (!ValidateArgumentBindings(tmpl, tmpl.PureReturnExpression!, bindings, receiver))
             return false;
 
         var built = BuildCallOrPropertyExpr(tmpl, caller, receiver, recvThis, bindings);
@@ -841,7 +841,7 @@ public static class InlinedCallReconstructor
                 continue;
             if (!CheckAccessibilityAndThreshold(tmpl, caller, receiver, recvThis, isExpr: false))
                 continue;
-            if (!ValidateStatementArgBindings(tmpl, bindings))
+            if (!ValidateStatementArgBindings(tmpl, bindings, receiver))
                 continue;
 
             var callStmt = BuildCallStatement(tmpl, caller, receiver, recvThis, bindings);
@@ -1057,7 +1057,7 @@ public static class InlinedCallReconstructor
 
         if (!CheckAccessibilityAndThreshold(tmpl, caller, receiver, recvThis, isExpr: false))
             return false;
-        if (!ValidateStatementArgBindings(tmpl, bindings))
+        if (!ValidateStatementArgBindings(tmpl, bindings, receiver))
             return false;
 
         var built = BuildCallStatement(tmpl, caller, receiver, recvThis, bindings);
@@ -1844,14 +1844,18 @@ public static class InlinedCallReconstructor
         return tmpl.AccessesPrivateMembers || tmpl.IsUniquePublicZeroArgConstantSetter;
     }
 
-    private static bool ValidateStatementArgBindings(CalleeTemplate tmpl, MatchBindings bindings)
+    private static bool ValidateStatementArgBindings(CalleeTemplate tmpl, MatchBindings bindings, Expression? receiver)
     {
+        if (ReferencesBoundTemplateLocal(receiver, bindings)) return false;
         if (tmpl.Parameters.Count == 0) return true;
         foreach (var p in tmpl.Parameters)
         {
             if (tmpl.FixedArgs is not null && tmpl.FixedArgs.ContainsKey(p.Index))
                 continue;
             if (!bindings.Args.TryGetValue(p.Index, out var boundExpr))
+                return false;
+
+            if (ReferencesBoundTemplateLocal(boundExpr, bindings))
                 return false;
 
             if (HasSideEffects(boundExpr))
@@ -1864,17 +1868,23 @@ public static class InlinedCallReconstructor
         return true;
     }
 
-    private static bool ValidateArgumentBindings(CalleeTemplate tmpl, Expression bodyExpr, MatchBindings bindings)
+    private static bool ValidateArgumentBindings(CalleeTemplate tmpl, Expression bodyExpr, MatchBindings bindings, Expression? receiver)
     {
+        if (ReferencesBoundTemplateLocal(receiver, bindings)) return false;
         foreach (var p in tmpl.Parameters)
         {
             if (!bindings.Args.TryGetValue(p.Index, out var boundExpr))
+                return false;
+            if (ReferencesBoundTemplateLocal(boundExpr, bindings))
                 return false;
             if (HasSideEffects(boundExpr) && CountIdentifierOccurrences(bodyExpr, p.Name) != 1)
                 return false;
         }
         return true;
     }
+
+    private static bool ReferencesBoundTemplateLocal(Expression? expr, MatchBindings bindings) =>
+        expr is not null && bindings.LocalRenames.Values.Any(name => ReferencesIdentifier(expr, name));
 
     private static int CountTemplateParamUses(IReadOnlyList<Statement> stmts, string paramName)
     {

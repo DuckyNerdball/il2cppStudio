@@ -113,9 +113,7 @@ public static class ReferencePublicizer
             foreach (var m in type.Methods)
             {
                 // protected / protected internal stay as they are: overrides in the compiled project must match them.
-                var access = m.Attributes & MethodAttributes.MemberAccessMask;
-                if (access is MethodAttributes.Family or MethodAttributes.FamilyOrAssembly && m.IsVirtual
-                    && m.Name != "GetTextContainerLocalCorners") continue;
+                if (StaysProtected(m)) continue;
                 m.Attributes = (m.Attributes & ~MethodAttributes.MemberAccessMask) | MethodAttributes.Public;
             }
             foreach (var m in type.Methods)
@@ -125,6 +123,25 @@ public static class ReferencePublicizer
         module.Write(ms);
         return ms.ToArray();
     }
+
+    /// <summary>
+    /// Protected virtual methods stay protected in publicized references so overrides in the compiled
+    /// project keep matching them (CS1540 otherwise). The one exception is kept publicized because a
+    /// generated override must match its publicized base signature.
+    /// </summary>
+    internal static bool StaysProtected(MethodDefinition method) =>
+        StaysProtected(method.IsVirtual,
+            (method.Attributes & MethodAttributes.MemberAccessMask) is MethodAttributes.Family or MethodAttributes.FamilyOrAssembly,
+            method.Name?.Value);
+
+    internal static bool StaysProtected(ICSharpCode.Decompiler.TypeSystem.IMethod method) =>
+        StaysProtected(method.IsVirtual,
+            method.Accessibility is ICSharpCode.Decompiler.TypeSystem.Accessibility.Protected
+                or ICSharpCode.Decompiler.TypeSystem.Accessibility.ProtectedOrInternal,
+            method.Name);
+
+    private static bool StaysProtected(bool isVirtual, bool isProtectedOrProtectedInternal, string? name) =>
+        isVirtual && isProtectedOrProtectedInternal && name != "GetTextContainerLocalCorners";
 
     // Compiler-generated member names (state-machine fields like <>1__state) are
     // referenced from generated C# by their escaped spelling, in source and in
