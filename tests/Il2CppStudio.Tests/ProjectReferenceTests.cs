@@ -1,3 +1,4 @@
+using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Tests;
@@ -10,6 +11,31 @@ namespace Il2CppStudio.Tests;
 [Collection(TemplateBuildCollection.Name)]
 public sealed class ProjectReferenceTests(TemplateBuildFixture fx)
 {
+    private static TypeModel Type(string ns, string name, string image) => new()
+    {
+        Index = 0, Name = name, Namespace = ns, Token = 0, Flags = 0, Raw = default,
+        GenericParameters = [], ImageName = image,
+    };
+
+    [Fact]
+    public void PreferredDuplicateHomes_AddsAccessibleHomeForReferencedNonHomeCopy()
+    {
+        var stats = new MetadataStatistics("39", "6000.0", 0, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        var model = new MetadataModel(
+            [
+                new AssemblyModel(0, "MiniJSON", "1.0.0.0", "", "", "MiniJSON.dll", [],
+                    [new NamespaceModel("MiniJSON", [Type("MiniJSON", "Json", "MiniJSON.dll")])], 1),
+                new AssemblyModel(1, "Assembly-CSharp-firstpass", "1.0.0.0", "", "", "Assembly-CSharp-firstpass.dll", [],
+                    [new NamespaceModel("MiniJSON", [Type("MiniJSON", "Json", "Assembly-CSharp-firstpass.dll")])], 1),
+            ], [], stats);
+
+        var homes = ProjectReferences.PreferredDuplicateHomes(model, "Consumer",
+            [("MiniJSON.Json", "MiniJSON"), ("MiniJSON.Json", "Assembly-CSharp-firstpass"), ("Other.Type", "MiniJSON")]);
+
+        Assert.Equal(["Assembly-CSharp-firstpass"], homes);
+        Assert.Empty(ProjectReferences.PreferredDuplicateHomes(model, "Assembly-CSharp-firstpass", [("MiniJSON.Json", "MiniJSON")]));
+    }
+
     [Fact]
     public void DependenciesOf_AddsSignatureScopeAssembliesBeyondMetadataClosure()
     {

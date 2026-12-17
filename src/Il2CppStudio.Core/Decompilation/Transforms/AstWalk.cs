@@ -241,4 +241,36 @@ internal static class AstWalk
             if (a == ancestor) return true;
         return false;
     }
+
+    /// <summary>
+    /// Namespaces of the using directives in the compilation unit that contains <paramref name="node"/>,
+    /// in document order. C# permits using directives only at compilation-unit and namespace level, so
+    /// this descends into namespace declarations only instead of scanning every node in the tree.
+    /// </summary>
+    public static IEnumerable<string> UsingNamespaces(AstNode node)
+    {
+        var root = node;
+        while (root.Parent is not null) root = root.Parent;
+        var stack = new Stack<AstNode>(4);
+        PushUsingScopeChildren(root, stack);
+        while (stack.Count > 0)
+        {
+            var next = stack.Pop();
+            if (next is UsingDeclaration usingDecl)
+            {
+                if (usingDecl.Namespace is { Length: > 0 } ns) yield return ns;
+            }
+            else
+            {
+                PushUsingScopeChildren(next, stack);
+            }
+        }
+
+        static void PushUsingScopeChildren(AstNode scope, Stack<AstNode> stack)
+        {
+            for (var child = scope.LastChild; child is not null; child = child.PrevSibling)
+                if (child is UsingDeclaration or NamespaceDeclaration)
+                    stack.Push(child);
+        }
+    }
 }

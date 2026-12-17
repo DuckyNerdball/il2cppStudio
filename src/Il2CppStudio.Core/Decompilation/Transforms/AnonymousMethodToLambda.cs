@@ -18,7 +18,7 @@ public static class AnonymousMethodToLambda
 {
     public static void Apply(AstNode root)
     {
-        foreach (var method in AstWalk.Collect<AnonymousMethodExpression>(root).ToList())
+        foreach (var method in AstWalk.Collect<AnonymousMethodExpression>(root))
         {
             if (!AstWalk.IsAttachedTo(method, root)) continue;
             if (method.Parameters.Count == 0) continue;

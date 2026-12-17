@@ -109,7 +109,7 @@ public static class CrossTypeAccessScanner
                             if (tr.Resolve(module.RuntimeContext, out TypeDefinition? resolvedTd) == ResolutionStatus.Success)
                                 parentTd = resolvedTd;
                         }
-                        catch (ArgumentException) { }
+                        catch (ArgumentException) { /* best-effort: duplicate registration throws instead of returning failure */ }
                     }
                     if (parentTd is not null)
                     {

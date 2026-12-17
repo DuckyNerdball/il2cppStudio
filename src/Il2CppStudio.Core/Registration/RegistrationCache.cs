@@ -153,7 +153,7 @@ internal static class RegistrationCache
         }
         catch
         {
-            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { /* best-effort temp cleanup */ }
         }
     }
 }

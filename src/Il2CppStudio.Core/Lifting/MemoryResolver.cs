@@ -296,9 +296,10 @@ public sealed class MemoryResolver
             fields.Add(new ResolvedField(fi, typeDef, off, fd.TypeIndex, isStatic));
         }
         // An open generic definition can report an unusable table: zero for every instance field. Duplicate offsets
-        // cannot describe distinct slots.
+        // cannot describe distinct slots there, but explicit-layout unions intentionally overlap their fields.
+        var explicitLayout = (def.Flags & 0x18) == 0x10;
         var instanceOffsets = fields.Where(f => !f.IsStatic).Select(f => f.Offset).ToList();
-        if (instanceOffsets.Count > 1 && instanceOffsets.Distinct().Count() < instanceOffsets.Count)
+        if (!explicitLayout && instanceOffsets.Count > 1 && instanceOffsets.Distinct().Count() < instanceOffsets.Count)
             needsNaturalLayout = true;
         // A definition can also report offsets relative to the instance fields' start (0, 8, …) instead of absolutely
         // (0x10, 0x18, …). No instance field lives in the object header, so a non-negative offset below it, with the
@@ -504,11 +505,12 @@ public sealed class MemoryResolver
     }
 
     /// <summary>Field of a value type that starts at <paramref name="offset"/>, descending into nested structs.</summary>
-    public Expr? StructField(Expr structValue, int typeDef, long offset, int depth = 0, int desiredSize = 0)
+    public Expr? StructField(Expr structValue, int typeDef, long offset, int depth = 0, int desiredSize = 0, ValueKind? desiredKind = null)
     {
         if (depth > 6) return null;
         if ((uint)typeDef < (uint)_md.TypeDefinitions.Length && _md.TypeDefinitions[typeDef].IsEnum) return null;
         var fields = FieldsOf(typeDef, structValue.Type).Where(f => !f.IsStatic).OrderBy(f => f.Offset).ToList();
+        (FieldExpr Field, TypeSignature Type, int Size)? firstExact = null;
         foreach (var f in fields)
         {
             var ft = FieldType(f, structValue.Type);
@@ -516,11 +518,16 @@ public sealed class MemoryResolver
             if (f.Offset == offset && FieldRef(f, structValue.Type) is { } fr)
             {
                 var fe = new FieldExpr(structValue, fr, ft);
+                if (desiredKind is { } dk && Expr.KindOf(ft) != dk)
+                {
+                    firstExact ??= (fe, ft, size);
+                    continue;
+                }
                 // Offset 0 of a nested struct: prefer the innermost scalar unless caller asked for the whole nested struct size.
                 var inner = TypeDefOf(ft);
                 return inner >= 0 && _md.TypeDefinitions[inner].IsValueType && Expr.KindOf(ft) == ValueKind.Struct
                     && (desiredSize == 0 || desiredSize < size)
-                    ? StructField(fe, inner, 0, depth + 1, desiredSize) ?? fe
+                    ? StructField(fe, inner, 0, depth + 1, desiredSize, desiredKind) ?? fe
                     : fe;
             }
             if (offset > f.Offset && offset < f.Offset + size && FieldRef(f, structValue.Type) is { } nr)
@@ -528,7 +535,7 @@ public sealed class MemoryResolver
                 if (Expr.KindOf(ft) == ValueKind.Struct)
                 {
                     var inner = TypeDefOf(ft);
-                    if (inner >= 0) return StructField(new FieldExpr(structValue, nr, ft), inner, offset - f.Offset, depth + 1, desiredSize);
+                    if (inner >= 0) return StructField(new FieldExpr(structValue, nr, ft), inner, offset - f.Offset, depth + 1, desiredSize, desiredKind);
                 }
                 if (Expr.KindOf(ft) is ValueKind.I4 or ValueKind.I8)
                 {
@@ -536,6 +543,14 @@ public sealed class MemoryResolver
                     return new BinaryExpr(CilOpCodes.Shr_Un, new FieldExpr(structValue, nr, ft), new ConstExpr((int)((offset - f.Offset) * 8), ValueKind.I4), k);
                 }
             }
+        }
+        if (firstExact is { } exact)
+        {
+            var inner = TypeDefOf(exact.Type);
+            return inner >= 0 && _md.TypeDefinitions[inner].IsValueType && Expr.KindOf(exact.Type) == ValueKind.Struct
+                && (desiredSize == 0 || desiredSize < exact.Size)
+                ? StructField(exact.Field, inner, 0, depth + 1, desiredSize, desiredKind) ?? exact.Field
+                : exact.Field;
         }
         return null;
     }
@@ -583,27 +598,53 @@ public sealed class MemoryResolver
         }
     }
 
-    /// <summary>Matches a value-type receiver address to a field of the enclosing struct's reported layout.</summary>
+    /// <summary>Matches a value-type receiver address to a field (possibly nested) of the enclosing struct's reported layout.</summary>
     internal AddressExpr? ResolveThisFieldAddress(Expr receiver, TypeSignature expectedType)
     {
-        var (instance, offset) = receiver switch
-        {
-            AddressExpr { Target: ThisStructExpr self } => (self, 0L),
-            // A bare struct-this receiver already is the address at offset zero;
-            // the field address differs only in the type it names.
-            ThisStructExpr self => (self, 0L),
-            BinaryExpr
-            {
-                Op.Code: CilCode.Add, Kind: ValueKind.I8,
-                Left: AddressExpr { Target: ThisStructExpr self },
-                Right: ConstExpr { Value: >= 0 and var displacement },
-            } => (self, displacement),
-            _ => (null, 0L),
-        };
-        if (instance?.Type is not { IsValueType: true } owner
+        if (!TryGetThisOffset(receiver, out var instance, out var offset)
+            || instance.Type is not { IsValueType: true } owner
             || SignatureComparer.Default.Equals(owner, expectedType))
             return null;
+        if (ResolveFieldAtOffset(instance, owner, offset, 0) is not { } resolved
+            || !SignatureComparer.Default.Equals(resolved.Type, expectedType))
+            return null;
+        return new AddressExpr(resolved.Field);
+    }
 
+    /// <summary>The concrete field type reached by a value-type receiver offset, or null.</summary>
+    internal TypeSignature? ResolveThisFieldType(Expr receiver)
+    {
+        if (!TryGetThisOffset(receiver, out var instance, out var offset)
+            || instance.Type is not { IsValueType: true } owner)
+            return null;
+        return ResolveFieldAtOffset(instance, owner, offset, 0)?.Type;
+    }
+
+    private static bool TryGetThisOffset(Expr receiver, out ThisStructExpr instance, out long offset)
+    {
+        switch (receiver)
+        {
+            case AddressExpr { Target: ThisStructExpr self }:
+                instance = self; offset = 0; return true;
+            // A bare struct-this receiver already is the address at offset zero.
+            case ThisStructExpr self:
+                instance = self; offset = 0; return true;
+            case BinaryExpr { Op.Code: CilCode.Add, Left: var left, Right: ConstExpr { Value: >= 0 and var displacement } } when
+                (left is AddressExpr { Target: ThisStructExpr } || left is ThisStructExpr):
+                instance = left is AddressExpr { Target: ThisStructExpr l } ? l : (ThisStructExpr)left;
+                offset = displacement; return true;
+            case BinaryExpr { Op.Code: CilCode.Add, Left: ConstExpr { Value: >= 0 and var displacement2 }, Right: var right } when
+                (right is AddressExpr { Target: ThisStructExpr } || right is ThisStructExpr):
+                instance = right is AddressExpr { Target: ThisStructExpr r } ? r : (ThisStructExpr)right;
+                offset = displacement2; return true;
+            default:
+                instance = null!; offset = 0; return false;
+        }
+    }
+
+    private (FieldExpr Field, TypeSignature Type)? ResolveFieldAtOffset(Expr instance, TypeSignature owner, long offset, int depth)
+    {
+        if (depth > 8) return null;
         var td = TypeDefOf(owner);
         if (td < 0 || _md.TypeDefinitions[td].IsEnum) return null;
         var (fields, needsNaturalLayout) = DeclaredFields(td);
@@ -611,20 +652,39 @@ public sealed class MemoryResolver
         {
             // An open generic definition reports an unusable offset table (zero for
             // every instance field); sequential layout still puts the first declared
-            // instance field at offset zero, which is all a bare-this receiver needs.
+            // instance field at offset zero.
             if (offset != 0) return null;
             var first = fields.FirstOrDefault(f => !f.IsStatic);
-            if (first == default || !SignatureComparer.Default.Equals(FieldType(first, owner), expectedType)
-                || FieldRef(first, owner) is not { } firstMember)
-                return null;
-            return new AddressExpr(new FieldExpr(instance, firstMember, expectedType));
+            if (first == default || FieldRef(first, owner) is not { } firstMember) return null;
+            var firstType = FieldType(first, owner);
+            return (new FieldExpr(instance, firstMember, firstType), firstType);
         }
-        var field = fields.FirstOrDefault(f => !f.IsStatic && f.Offset == offset);
-        if (field == default || !SignatureComparer.Default.Equals(FieldType(field, owner), expectedType)
-            || FieldRef(field, owner) is not { } member)
-            return null;
-
-        return new AddressExpr(new FieldExpr(instance, member, expectedType));
+        // Prefer a field that starts exactly at the offset, matching its declared type.
+        foreach (var field in fields)
+        {
+            if (field.IsStatic || field.Offset != offset) continue;
+            var fieldType = FieldType(field, owner);
+            if (FieldRef(field, owner) is { } member)
+                return (new FieldExpr(instance, member, fieldType), fieldType);
+        }
+        // Otherwise descend into the struct field whose extent contains the offset.
+        foreach (var field in fields)
+        {
+            if (field.IsStatic || field.Offset > offset) continue;
+            var fieldType = FieldType(field, owner);
+            var subTd = TypeDefOf(fieldType);
+            if (subTd < 0 || _md.TypeDefinitions[subTd].IsEnum || !fieldType.IsValueType
+                || TypeDefOf(fieldType) == td && offset == field.Offset)
+                continue;
+            var fieldSize = ValueSize(fieldType);
+            var relative = offset - field.Offset;
+            if (fieldSize > 0 && relative >= fieldSize) continue;
+            if (FieldRef(field, owner) is not { } member) continue;
+            var outer = new FieldExpr(instance, member, fieldType);
+            if (ResolveFieldAtOffset(outer, fieldType, relative, depth + 1) is { } nested)
+                return nested;
+        }
+        return null;
     }
 
     /// <summary>Address of an instance field at <c>baseExpr + disp</c> when <paramref name="baseExpr"/> is an object reference.</summary>
@@ -722,11 +782,11 @@ public sealed class MemoryResolver
     /// <summary>
     /// Value loaded from [base + index*scale + disp] with the given access size, or null when unrecognized.
     /// </summary>
-    public Expr? Load(Expr baseExpr, Expr? index, int scale, long disp, int size)
+    public Expr? Load(Expr baseExpr, Expr? index, int scale, long disp, int size, ValueKind? desiredKind = null)
     {
         if (index is null && disp != 0 && TryRebaseFieldAddress(baseExpr, disp, out var rb, out var rd)
             && (!ReferenceEquals(rb, baseExpr) || rd != disp))
-            return Load(rb, null, scale, rd, size);
+            return Load(rb, null, scale, rd, size, desiredKind);
         // Address of a struct lvalue → its field (or a chunk for wide copies).
         if (baseExpr is AddressExpr addr && index is null && disp == 0 && addr.Target.Type is { } att)
         {
@@ -738,7 +798,7 @@ public sealed class MemoryResolver
         if (baseExpr is AddressExpr { Target: var addrTarget } && TypeDefOf(addrTarget.Type) is var std and >= 0)
         {
             if (index is not null) return null;
-            var field = StructField(addrTarget, std, disp, desiredSize: size);
+            var field = StructField(addrTarget, std, disp, desiredSize: size, desiredKind: desiredKind);
             if (field is not null && (size <= ValueSize(field.Type!) || size <= 4))
             {
                 if (field.Type is not null && ValueSize(field.Type) > size && Expr.KindOf(field.Type) is ValueKind.I4 or ValueKind.I8)
@@ -761,14 +821,14 @@ public sealed class MemoryResolver
             if (TypeDefOf(elem) is var btd and >= 0 && Expr.KindOf(elem) == ValueKind.Struct && !IsEnumType(elem))
             {
                 var indStruct = new IndirectStructExpr(elem, baseExpr);
-                var field = StructField(indStruct, btd, disp, desiredSize: size);
+                var field = StructField(indStruct, btd, disp, desiredSize: size, desiredKind: desiredKind);
                 if (field is not null && (size <= ValueSize(field.Type!) || size <= 4)) return field;
                 return new StructChunkExpr(indStruct, (int)disp, size);
             }
         }
         if (baseExpr is IndirectStructExpr indirect && index is null && TypeDefOf(indirect.Type) is var itd and >= 0)
         {
-            var field = StructField(indirect, itd, disp, desiredSize: size);
+            var field = StructField(indirect, itd, disp, desiredSize: size, desiredKind: desiredKind);
             if (field is not null && (size <= ValueSize(field.Type!) || size <= 4)) return field;
             return new StructChunkExpr(indirect, (int)disp, size);
         }
@@ -918,6 +978,9 @@ public sealed class MemoryResolver
             }
         }
         if (td < 0 || index is not null) return null;
+        if (desiredKind is { } wanted
+            && StructField(baseExpr, td, disp, desiredSize: size, desiredKind: wanted) is { } unionField)
+            return unionField;
         if (FindInstanceField(td, disp, type) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
         {
             var ft = FieldType(f, type);

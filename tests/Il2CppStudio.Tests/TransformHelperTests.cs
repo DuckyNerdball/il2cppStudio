@@ -295,7 +295,7 @@ public sealed class TransformHelperTests
         var tree = Tree(new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("x"), redundant)));
         RedundantCastRemover.Apply(tree);
         Assert.DoesNotContain("(Stream)", Render(tree));
-        Assert.Single(tree.Descendants.OfType<IdentifierExpression>().Where(i => i.Identifier == "s"));
+        Assert.Single(tree.Descendants.OfType<IdentifierExpression>(), i => i.Identifier == "s");
 
         // An unrelated target cast (to object is skipped) and an unannotated tree are left alone.
         var source2 = Annotated(new IdentifierExpression("t"), memoryStream);
@@ -802,6 +802,52 @@ public sealed class TransformHelperTests
 
             var output = Render(tree);
             Assert.Contains("r = a * 2f;", output);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void VectorOperatorRecognizer_DoesNotCollapseScalarCallsOverVectors()
+    {
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "il2cppstudio-vector-abs-" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            var path = Path.Combine(dir.FullName, "Scratch.dll");
+            BuildVectorModule(path);
+            using var pe = new PEFile(path);
+            using var resolver = new AccessRelaxerTests.TestResolver(dir.FullName);
+            var settings = DecompilerService.CreateSettings();
+            var compilation = new DecompilerTypeSystem(pe, resolver, settings);
+            var v3 = compilation.FindType(new FullTypeName("UnityEngine.Vector3"));
+            Assert.False(v3.Kind == ICSharpCode.Decompiler.TypeSystem.TypeKind.Unknown);
+
+            MemberReferenceExpression Lane(string root, string lane)
+            {
+                var target = new IdentifierExpression(root);
+                target.AddAnnotation(new ResolveResult(v3));
+                return new MemberReferenceExpression(target, lane);
+            }
+            Expression Comp(string lane)
+            {
+                var abs = new InvocationExpression(
+                    new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("Math")), "Abs"),
+                    Lane("scale", lane));
+                var corner = new BinaryOperatorExpression(abs, BinaryOperatorType.Multiply, Lane("cornerSize", lane));
+                var half = new BinaryOperatorExpression(corner, BinaryOperatorType.Multiply, new PrimitiveExpression(0.5f));
+                return new BinaryOperatorExpression(half, BinaryOperatorType.Add, Lane("pos", lane));
+            }
+            var create = new ObjectCreateExpression(new SimpleType("Vector2"), Comp("x"), Comp("y"));
+            var tree = Tree(new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("r"), create)));
+
+            VectorOperatorRecognizer.Apply(tree, AstWalk.ScanFlags(tree));
+
+            var output = Render(tree);
+            Assert.Contains("new Vector2", output);
+            Assert.Contains("Math.Abs", output);
         }
         finally
         {

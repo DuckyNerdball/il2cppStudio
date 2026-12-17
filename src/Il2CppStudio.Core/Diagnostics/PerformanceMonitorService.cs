@@ -135,10 +135,10 @@ public sealed class PerformanceMonitorService : IDisposable
         }
         if (cts is not null)
         {
-            try { cts.Cancel(); } catch { }
+            try { cts.Cancel(); } catch { /* cancellation tokens from a finished loop may already be disposed */ }
             if (task is not null)
             {
-                try { task.Wait(TimeSpan.FromSeconds(1)); } catch { }
+                try { task.Wait(TimeSpan.FromSeconds(1)); } catch { /* loop already faulted or timed out */ }
             }
             cts.Dispose();
         }
@@ -229,7 +229,7 @@ public sealed class PerformanceMonitorService : IDisposable
 
     private async Task MonitorLoopAsync(CancellationToken ct)
     {
-        try { SampleNow(); } catch { }
+        try { SampleNow(); } catch { /* diagnostics sampling must not stop the monitor */ }
         while (!ct.IsCancellationRequested)
         {
             var delayMs = Math.Clamp(IntervalSeconds, 1, 60) * 1000;
@@ -242,7 +242,7 @@ public sealed class PerformanceMonitorService : IDisposable
                 break;
             }
             if (ct.IsCancellationRequested) break;
-            try { SampleNow(); } catch { }
+            try { SampleNow(); } catch { /* diagnostics sampling must not stop the monitor */ }
         }
     }
 
@@ -290,7 +290,7 @@ public sealed class PerformanceMonitorService : IDisposable
             _peakProcessMb = Math.Max(_peakProcessMb, procMb);
             peakMb = _peakProcessMb;
         }
-        catch { }
+        catch { /* process metrics may be unavailable when the process exits */ }
 
         if (!_processPeakUnsupported)
         {
@@ -313,7 +313,7 @@ public sealed class PerformanceMonitorService : IDisposable
             }
         }
 
-        try { privMb = _process.PrivateMemorySize64 / BytesPerMb; } catch { }
+        try { privMb = _process.PrivateMemorySize64 / BytesPerMb; } catch { /* process may have exited */ }
 
         if (!_processThreadsDenied)
         {
@@ -331,7 +331,7 @@ public sealed class PerformanceMonitorService : IDisposable
             }
             _lastProcCpuTime = cpuNow;
         }
-        catch { }
+        catch { /* process CPU sample may be unavailable */ }
 
         double managedMb = GC.GetTotalMemory(forceFullCollection: false) / BytesPerMb;
         int gen0 = GC.CollectionCount(0);
@@ -442,7 +442,7 @@ public sealed class PerformanceMonitorService : IDisposable
                 _lastIoWriteBytes = writeBytes;
             }
         }
-        catch { }
+        catch { /* Windows process I/O counters may be unavailable */ }
     }
 
     private void CollectLinuxMetrics(
@@ -547,14 +547,14 @@ public sealed class PerformanceMonitorService : IDisposable
                     totalBytes += d.AvailableFreeSpace;
                     hasFixed = true;
                 }
-                catch { }
+                catch { /* drive may not be ready */ }
             }
             if (hasFixed) return totalBytes / BytesPerGb;
 
             if (TryProbeDriveFreeGb(logDir, out var rootFreeGb))
                 return rootFreeGb;
         }
-        catch { }
+        catch { /* drive enumeration failed; report unknown */ }
         return 0.0;
     }
 
@@ -585,6 +585,7 @@ public sealed class PerformanceMonitorService : IDisposable
         }
         catch
         {
+            /* missing or inaccessible mount reports unknown */
             return false;
         }
     }
@@ -605,7 +606,7 @@ public sealed class PerformanceMonitorService : IDisposable
                 _csvWriter?.WriteLine(row);
                 _csvWriter?.Flush();
             }
-            catch { }
+            catch { /* logging must not break the sampler */ }
         }
     }
 
@@ -633,8 +634,8 @@ public sealed class PerformanceMonitorService : IDisposable
 
     private void CloseCsvWriterLocked()
     {
-        try { _csvWriter?.Flush(); } catch { }
-        try { _csvWriter?.Dispose(); } catch { }
+        try { _csvWriter?.Flush(); } catch { /* best-effort close */ }
+        try { _csvWriter?.Dispose(); } catch { /* best-effort close */ }
         _csvWriter = null;
     }
 
@@ -867,6 +868,6 @@ public sealed class PerformanceMonitorService : IDisposable
         _disposed = true;
         Stop();
         StopCsvLogging();
-        try { _process.Dispose(); } catch { }
+        try { _process.Dispose(); } catch { /* process may already be disposed */ }
     }
 }

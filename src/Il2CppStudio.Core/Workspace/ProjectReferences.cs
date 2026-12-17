@@ -147,13 +147,20 @@ public static class ProjectReferences
     /// Collects the full names of types from the given stub-discovered assemblies that this module
     /// references, from signatures and from method-body member references.
     /// </summary>
-    private static void CollectReferencedTypes(ModuleDefinition module, HashSet<string> stubDepNames, HashSet<string> typeFullNames)
+    private static void CollectReferencedTypes(ModuleDefinition module, HashSet<string> stubDepNames, HashSet<string> typeFullNames,
+        Dictionary<string, string>? duplicateHomes = null, string? rootAssemblyName = null, HashSet<string>? preferredHomes = null)
     {
-        WalkTypeSignatures(module, null, tr =>
+        void NoteType(string? fullName, string? scopeName)
         {
-            if (AssemblyScopeName(tr.Scope) is { } n && stubDepNames.Contains(n))
-                typeFullNames.Add(tr.FullName);
-        }, null);
+            if (fullName is null || scopeName is null) return;
+            if (stubDepNames.Contains(scopeName)) typeFullNames.Add(fullName);
+            if (duplicateHomes is null || preferredHomes is null || rootAssemblyName is null) return;
+            if (!duplicateHomes.TryGetValue(fullName, out var home)) return;
+            if (home.Equals(rootAssemblyName, StringComparison.OrdinalIgnoreCase)) return;
+            if (home.Equals(scopeName, StringComparison.OrdinalIgnoreCase)) return;
+            preferredHomes.Add(home);
+        }
+        WalkTypeSignatures(module, null, tr => NoteType(tr.FullName, AssemblyScopeName(tr.Scope)), null);
         foreach (var type in module.GetAllTypes())
         {
             foreach (var m in type.Methods)
@@ -164,8 +171,7 @@ public static class ProjectReferences
                     if (ins.Operand is IMemberDescriptor md && md.DeclaringType is { } dt)
                     {
                         var (fullName, scopeName) = DeclaringKey(dt);
-                        if (fullName is not null && scopeName is not null && stubDepNames.Contains(scopeName))
-                            typeFullNames.Add(fullName);
+                        NoteType(fullName, scopeName);
                     }
                 }
             }
@@ -333,7 +339,9 @@ public static class ProjectReferences
             var directDeps = closure.Where(d => !ReferenceEquals(d, asm)).ToList();
             var directNames = directDeps.Select(d => d.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var referencedTypes = new HashSet<string>(StringComparer.Ordinal);
-            CollectReferencedTypes(module, directNames, referencedTypes);
+            var duplicateHomes = DuplicateTypeHomesFor(ws.Model);
+            var preferredHomes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            CollectReferencedTypes(module, directNames, referencedTypes, duplicateHomes, asm.Name, preferredHomes);
             foreach (var dep in directDeps)
             {
                 var depImage = ws.Stubs.FindImage(dep.ImageName);
@@ -353,6 +361,15 @@ public static class ProjectReferences
                     if (bySimpleName.TryGetValue(scopeName, out var dep2) && dep2.Name != asm.Name)
                         closure.Add(dep2);
                 }
+            }
+            // A type duplicated across assemblies is publicized only in its home assembly; the other copies stay
+            // internal. Add the home assembly when this stub references a non-home copy, so the compiler binds the
+            // accessible definition instead of failing with CS0122 (or CS0433 if both copies were public).
+            foreach (var homeName in preferredHomes)
+            {
+                if (!known.Add(homeName)) continue;
+                if (bySimpleName.TryGetValue(homeName, out var home) && home.Name != asm.Name)
+                    closure.Add(home);
             }
         }
         return closure;
@@ -435,9 +452,8 @@ public static class ProjectReferences
     // ReferencePublicizer's skip set) so consumers referencing both assemblies see no CS0433 ambiguity.
     private static readonly ConditionalWeakTable<MetadataModel, Dictionary<string, string>> DuplicateTypeHomes = new();
 
-    private static HashSet<string> SkipPublicizingFor(MetadataModel model, string assemblyName)
-    {
-        var homes = DuplicateTypeHomes.GetValue(model, static m =>
+    internal static Dictionary<string, string> DuplicateTypeHomesFor(MetadataModel model) =>
+        DuplicateTypeHomes.GetValue(model, static m =>
         {
             var byFullName = new Dictionary<string, List<AssemblyModel>>(StringComparer.Ordinal);
             foreach (var asm in m.Assemblies)
@@ -462,6 +478,26 @@ public static class ProjectReferences
             }
             return result;
         });
+
+    /// <summary>Home assemblies to add for referenced duplicated types whose copy in the referenced scope is not the home.</summary>
+    internal static HashSet<string> PreferredDuplicateHomes(MetadataModel model, string rootAssemblyName,
+        IEnumerable<(string FullName, string ScopeName)> referenced)
+    {
+        var homes = DuplicateTypeHomesFor(model);
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (fullName, scopeName) in referenced)
+        {
+            if (!homes.TryGetValue(fullName, out var home)) continue;
+            if (home.Equals(rootAssemblyName, StringComparison.OrdinalIgnoreCase)) continue;
+            if (home.Equals(scopeName, StringComparison.OrdinalIgnoreCase)) continue;
+            result.Add(home);
+        }
+        return result;
+    }
+
+    private static HashSet<string> SkipPublicizingFor(MetadataModel model, string assemblyName)
+    {
+        var homes = DuplicateTypeHomesFor(model);
         var skip = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (fullName, home) in homes)
             if (!home.Equals(assemblyName, StringComparison.OrdinalIgnoreCase)) skip.Add(fullName);
@@ -501,7 +537,7 @@ public static class ProjectReferences
         }
         finally
         {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* best-effort temp cleanup */ }
         }
     }
 }

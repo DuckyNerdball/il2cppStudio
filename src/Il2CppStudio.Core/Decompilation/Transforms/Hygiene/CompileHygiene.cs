@@ -166,11 +166,35 @@ public static class CompileHygiene
             if (Unwrap(u.Expression) is CastExpression { Type: ComposedType { PointerRank: 1 } ct } cast
                 && u.Parent is not DirectionExpression && !(u.Parent is AssignmentExpression a && a.Left == u))
                 u.ReplaceWith(Reinterpret(ct, cast.Expression.Detach()));
-        foreach (var statement in AstWalk.Collect<Statement>(member, s => s is ExpressionStatement or ReturnStatement))
+        foreach (var statement in AstWalk.Collect<Statement>(member, s => s is ExpressionStatement or ReturnStatement or VariableDeclarationStatement))
         {
             if (statement.Parent is not BlockStatement block || statement.GetParent<UnsafeStatement>() is not null
                 || !UsesPointers(statement, null))
                 continue;
+            if (statement is VariableDeclarationStatement vds)
+            {
+                // A local must keep its scope: declare it outside the unsafe block and assign its
+                // pointer-using initializer inside. A pointer-typed local or multi-variable
+                // declaration cannot be split without changing its meaning.
+                if (vds.Variables.Count != 1 || vds.Type is ComposedType { PointerRank: > 0 }
+                    || UsesPointers(vds.Type, null))
+                    continue;
+                var variable = vds.Variables.Single();
+                if (variable.Initializer.IsNull || !UsesPointers(variable.Initializer, null)) continue;
+                var outer = new VariableDeclarationStatement(vds.Type.Clone(), variable.Name);
+                var assignment = new UnsafeStatement
+                {
+                    Body = new BlockStatement
+                    {
+                        new ExpressionStatement(new AssignmentExpression(
+                            new IdentifierExpression(variable.Name), variable.Initializer.Detach()))
+                    }
+                };
+                block.Statements.InsertBefore(statement, outer);
+                block.Statements.InsertBefore(statement, assignment);
+                statement.Remove();
+                continue;
+            }
             // C# allows isolated unsafe blocks in iterators. Keep the pointer operation within the
             // statement, with any yields and locals referenced by a resume arm in their existing scope.
             var unsafeBlock = new UnsafeStatement { Body = new BlockStatement() };
@@ -183,12 +207,8 @@ public static class CompileHygiene
 
     private static Expression Unwrap(Expression e) => e is ParenthesizedExpression p ? Unwrap(p.Expression) : e;
 
-    private static Expression Reinterpret(ComposedType pointerType, Expression address)
-    {
-        var elem = pointerType.BaseType.Clone();
-        var target = NativeIntrinsicsAst.ReinterpretReference(elem);
-        return new InvocationExpression(target, address);
-    }
+    private static Expression Reinterpret(ComposedType pointerType, Expression address) =>
+        NativeIntrinsicsAst.Reinterpret(pointerType.BaseType.Clone(), address);
 
     private static void QualifyAmbiguous(SyntaxTree tree)
     {

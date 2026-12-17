@@ -21,7 +21,7 @@ public static class AccessRelaxer
         Apply(tree, tokens, in flags);
     }
 
-    internal static void Apply(SyntaxTree tree, IReadOnlySet<uint> tokens, in TreeFlags flags)
+    internal static List<(uint Token, string DeclaringTypeFullName)> Apply(SyntaxTree tree, IReadOnlySet<uint> tokens, in TreeFlags flags)
     {
         // A protected member accessed through a qualifier the C# protected rules reject (a
         // base-typed or sibling-typed receiver inside a derived type) is a per-tree error, so
@@ -33,10 +33,16 @@ public static class AccessRelaxer
             foreach (var (token, _) in scanned) merged.Add(token);
             tokens = merged;
         }
-        if (tokens.Count > 0) RelaxTokens(tree, tokens);
+        var indirectWidened = tokens.Count > 0 ? RelaxTokens(tree, tokens) : null;
         WidenAstCrossTypeAccesses(tree);
         if (flags.HasCompilerGeneratedTypes) WidenSurvivingStateMachines(tree);
         WidenReferencedNestedTypes(tree);
+        if (indirectWidened is { Count: > 0 })
+        {
+            if (scanned.Count == 0) return indirectWidened;
+            scanned.AddRange(indirectWidened);
+        }
+        return scanned;
     }
 
     /// <summary>
@@ -82,10 +88,93 @@ public static class AccessRelaxer
 
     private static IMember? AccessedMember(MemberReferenceExpression mr)
     {
+        var invocation = mr.Parent as InvocationExpression;
         var resolution = mr.Annotation<MemberResolveResult>()
-            ?? (mr.Parent as InvocationExpression)?.Annotation<MemberResolveResult>();
-        return resolution?.Member
+            ?? invocation?.Annotation<MemberResolveResult>();
+        var resolved = resolution?.Member
+            ?? invocation?.Annotation<InvocationResolveResult>()?.Member
             ?? mr.GetSymbol() as IMember;
+        if (resolved is not null) return resolved;
+
+        // Synthesized member references (inlined call reconstruction, property restoration) can
+        // lose their member annotations while the receiver still carries its type. Resolve the
+        // printed name against the receiver hierarchy so cross-type widening still sees them.
+        var enclosingDef = mr.GetParent<TypeDeclaration>()?.GetSymbol() is IType enclosing
+            ? enclosing.GetDefinition()
+            : null;
+        if (enclosingDef is null) return null;
+        var receiverType = ResolveReceiverType(mr.Target, mr, enclosingDef, resolution);
+        if (receiverType is null or { Kind: TypeKind.Unknown or TypeKind.TypeParameter }) return null;
+        return ResolveMemberByReceiverType(receiverType, mr);
+    }
+
+    private static IMember? ResolveMemberByReceiverType(IType receiverType, MemberReferenceExpression mr)
+    {
+        var invocation = mr.Parent as InvocationExpression;
+        var isInvocation = invocation is not null && invocation.Target == mr;
+        foreach (var type in MemberLookupTypes(receiverType))
+        {
+            var candidates = type.GetMembers(m => m.Name == mr.MemberName)
+                .Where(m => m is (IField or IProperty) || m is IMethod { IsConstructor: false })
+                .ToList();
+            if (candidates.Count == 0) continue;
+            if (isInvocation)
+            {
+                var methods = candidates.OfType<IMethod>().ToList();
+                if (methods.Count == 0) return null;
+                if (methods.Count == 1) return methods[0];
+                var byArity = methods.Where(m => m.Parameters.Count == invocation!.Arguments.Count).ToList();
+                return byArity.Count == 1 ? byArity[0] : null;
+            }
+            var values = candidates.Where(m => m is IField or IProperty).ToList();
+            if (values.Count == 1) return values[0];
+            if (values.Count > 1) return null;
+            return candidates.Count == 1 ? candidates[0] : null;
+        }
+        return null;
+    }
+
+    private static IEnumerable<IType> MemberLookupTypes(IType receiverType)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<IType>();
+        string Key(IType t) => t.FullName + "#" + t.TypeArguments.Count;
+        for (var cur = receiverType; cur is not null && seen.Add(Key(cur)); )
+        {
+            result.Add(cur);
+            if (cur.Kind == TypeKind.Interface) break;
+            cur = cur.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class);
+        }
+        foreach (var iface in receiverType.GetAllBaseTypes())
+            if (iface.Kind == TypeKind.Interface && seen.Add(Key(iface)))
+                result.Add(iface);
+        return result;
+    }
+
+    private static IType? ResolveReceiverType(Expression? target, MemberReferenceExpression mr,
+        ITypeDefinition enclosingDef, MemberResolveResult? resolution)
+    {
+        target = UnwrapParens(target);
+        IType? receiverType = null;
+        if (target is CastExpression cast)
+        {
+            // The printed cast may have been retargeted by an earlier pass while the node's
+            // resolution annotation still names the original receiver, so resolve the printed
+            // type from a fresh node first.
+            var printed = CompileFixups.TypeFromPrinted(new SimpleType(cast.Type.ToString()), enclosingDef.ParentModule?.Compilation, enclosingDef.Namespace);
+            var annotated = cast.Type.Annotation<TypeResolveResult>()?.Type;
+            receiverType = printed is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) }
+                ? printed
+                : annotated;
+        }
+        receiverType ??= target?.Annotation<ResolveResult>()?.Type
+            ?? target?.Annotation<LocalResolveResult>()?.Type
+            ?? resolution?.TargetResult?.Type;
+        if (receiverType is null or { Kind: TypeKind.Unknown or TypeKind.TypeParameter })
+            receiverType = ResolvePrintedQualifierType(target, mr, enclosingDef);
+        return receiverType is null or { Kind: TypeKind.Unknown or TypeKind.TypeParameter }
+            ? null
+            : receiverType;
     }
 
     /// <summary>C# rejects <c>protected</c> access through a qualifier that is not the accessing
@@ -104,26 +193,9 @@ public static class AccessRelaxer
         if (context.Equals(declaringDef)) return false;
         var resolution = mr.Annotation<MemberResolveResult>()
             ?? (mr.Parent as InvocationExpression)?.Annotation<MemberResolveResult>();
-        var target = UnwrapParens(mr.Target);
         // The printed receiver can carry a later-retargeted concrete cast (a shared generic
         // body's cast replaced by the closed derived type); its syntactic type is authoritative.
-        IType? receiverType = null;
-        if (target is CastExpression cast)
-        {
-            // The printed cast may have been retargeted by an earlier pass while the node's
-            // resolution annotation still names the original receiver, so resolve the printed
-            // type from a fresh node first.
-            var printed = CompileFixups.TypeFromPrinted(new SimpleType(cast.Type.ToString()), enclosingDef.ParentModule?.Compilation, enclosingDef.Namespace);
-            var annotated = cast.Type.Annotation<TypeResolveResult>()?.Type;
-            receiverType = printed is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) }
-                ? printed
-                : annotated;
-        }
-        receiverType ??= target?.Annotation<ResolveResult>()?.Type
-            ?? target?.Annotation<LocalResolveResult>()?.Type
-            ?? resolution?.TargetResult?.Type;
-        if (receiverType is null or { Kind: TypeKind.Unknown or TypeKind.TypeParameter })
-            receiverType = ResolvePrintedQualifierType(target, mr, enclosingDef);
+        var receiverType = ResolveReceiverType(mr.Target, mr, enclosingDef, resolution);
         if (receiverType is null or { Kind: TypeKind.Unknown or TypeKind.TypeParameter }) return false;
         var receiverDef = receiverType.GetDefinition();
         if (receiverDef is null) return false;
@@ -235,7 +307,7 @@ public static class AccessRelaxer
         var widened = new HashSet<uint>();
         foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
         {
-            var member = mr.Annotation<MemberResolveResult>()?.Member ?? mr.GetSymbol() as IMember;
+            var member = AccessedMember(mr);
             if (member is not (IField or IProperty) || member.Accessibility != Accessibility.Private) continue;
             if (member.DeclaringType is null || member.MetadataToken.IsNil) continue;
             if (member.DeclaringType.Kind == TypeKind.Enum) continue;
@@ -255,7 +327,7 @@ public static class AccessRelaxer
         }
     }
 
-    private static void RelaxTokens(SyntaxTree tree, IReadOnlySet<uint> tokens)
+    private static List<(uint Token, string DeclaringTypeFullName)>? RelaxTokens(SyntaxTree tree, IReadOnlySet<uint> tokens)
     {
         var decls = AstWalk.Collect<EntityDeclaration>(tree);
         var widenedProtectedMethodNames = new HashSet<string>(StringComparer.Ordinal);
@@ -264,6 +336,30 @@ public static class AccessRelaxer
                 && md.Modifiers.HasFlag(Modifiers.Protected) && !md.Modifiers.HasFlag(Modifiers.Override)
                 && md.GetSymbol() is IEntity ent && tokens.Contains((uint)MetadataTokens.GetToken(ent.MetadataToken)))
                 widenedProtectedMethodNames.Add(md.Name);
+
+        // The name heuristic widens sibling overloads in the declaring type even when only
+        // one overload is in `tokens`. Record those implicitly widened tokens so overrides
+        // in other types (base overload widened -> override must widen too) are retried and
+        // do not stay protected and fail with CS0507. Precompute them so an override in the
+        // same tree sees the widened base regardless of declaration order.
+        List<(uint Token, string DeclaringTypeFullName)>? indirect = null;
+        HashSet<uint>? indirectTokens = null;
+        if (widenedProtectedMethodNames.Count > 0)
+        {
+            foreach (var decl in decls)
+            {
+                if (decl is not MethodDeclaration md || !md.Modifiers.HasFlag(Modifiers.Protected)
+                    || md.Modifiers.HasFlag(Modifiers.Override)
+                    || !widenedProtectedMethodNames.Contains(md.Name)
+                    || md.GetSymbol() is not IEntity ent
+                    || HasExternalProtectedBase(decl, ent))
+                    continue;
+                var token = (uint)MetadataTokens.GetToken(ent.MetadataToken);
+                if (tokens.Contains(token) || !(indirectTokens ??= new HashSet<uint>()).Add(token)) continue;
+                indirect ??= new List<(uint Token, string DeclaringTypeFullName)>();
+                indirect.Add((token, ent.DeclaringTypeDefinition?.FullName ?? ""));
+            }
+        }
 
         foreach (var decl in decls)
         {
@@ -309,7 +405,8 @@ public static class AccessRelaxer
                 if (decl is MethodDeclaration md2 && md2.Modifiers.HasFlag(Modifiers.Protected) && entity is IMethod m)
                     baseProtectedWidened = InheritanceHelper.GetBaseMembers(m, includeImplementedInterfaces: false)
                         .Any(bm => !bm.IsOverride && bm.ParentModule == m.ParentModule
-                            && tokens.Contains((uint)MetadataTokens.GetToken(bm.MetadataToken)));
+                            && (tokens.Contains((uint)MetadataTokens.GetToken(bm.MetadataToken))
+                                || (indirectTokens?.Contains((uint)MetadataTokens.GetToken(bm.MetadataToken)) ?? false)));
                 else if (decl is PropertyDeclaration pd2 && pd2.Modifiers.HasFlag(Modifiers.Protected) && entity is IProperty prop)
                     baseProtectedWidened = InheritanceHelper.GetBaseMembers(prop, includeImplementedInterfaces: false)
                         .Any(bp => !bp.IsOverride && bp.ParentModule == prop.ParentModule
@@ -322,10 +419,7 @@ public static class AccessRelaxer
                 continue;
             }
 
-            if (!isOverride && decl is MethodDeclaration or PropertyDeclaration && decl.Modifiers.HasFlag(Modifiers.Protected)
-                && (decl.Modifiers.HasFlag(Modifiers.Virtual) || decl.Modifiers.HasFlag(Modifiers.Abstract))
-                && entity is IMember em
-                && InheritanceHelper.GetBaseMembers(em, includeImplementedInterfaces: false).Any(bm => bm.ParentModule != em.ParentModule))
+            if (!isOverride && HasExternalProtectedBase(decl, entity))
                 continue;
 
             // Only a virtual/abstract member has to keep `protected` (an override elsewhere must match it). For the rest
@@ -341,7 +435,15 @@ public static class AccessRelaxer
                 decl.Parent?.InsertChildBefore(decl, comment, Roles.Comment);
             }
         }
+        return indirect;
     }
+
+    private static bool HasExternalProtectedBase(EntityDeclaration decl, IEntity entity) =>
+        decl is MethodDeclaration or PropertyDeclaration
+        && decl.Modifiers.HasFlag(Modifiers.Protected)
+        && (decl.Modifiers.HasFlag(Modifiers.Virtual) || decl.Modifiers.HasFlag(Modifiers.Abstract))
+        && entity is IMember em
+        && InheritanceHelper.GetBaseMembers(em, includeImplementedInterfaces: false).Any(bm => bm.ParentModule != em.ParentModule);
 
     private static bool HasExplicitInterface(EntityDeclaration decl) => decl switch
     {

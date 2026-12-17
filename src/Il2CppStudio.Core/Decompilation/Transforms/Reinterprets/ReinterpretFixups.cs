@@ -265,11 +265,20 @@ internal static class ReinterpretFixups
             ?? (UnwrapParens(e) as TypeReferenceExpression)?.Annotation<TypeResolveResult>()?.Type;
         if (DeclaredTypeOf(e) is { } declared && IsRefLikeAstType(declared)) return true;
         if (t is null || t.Kind != TypeKind.Struct) return false;
-        var def = t.GetDefinition();
-        if (def is null) return false;
-        // A struct holding a managed reference (a ref field) or a span-shaped member is by-ref-like: it can never be boxed.
+        return IsRefLikeDefinition(t.GetDefinition(), 0);
+    }
+
+    private static bool IsRefLikeDefinition(ITypeDefinition? def, int depth)
+    {
+        if (def is null || depth > 8) return false;
+        try { if (def.IsByRefLike) return true; }
+        catch (InvalidOperationException) { /* unsupported signature shape falls back to the structural check */ }
+        // A struct holding a managed reference (a ref field) or a span-shaped member (directly or through
+        // a nested ref struct) is by-ref-like: it can never be boxed.
         return def.Fields.Any(f => !f.IsStatic
-            && (f.ReturnType.Kind == TypeKind.ByReference || f.ReturnType.Name is "ByReference" or "Span" or "ReadOnlySpan"));
+            && (f.ReturnType.Kind == TypeKind.ByReference
+                || f.ReturnType.Name is "ByReference" or "Span" or "ReadOnlySpan"
+                || f.ReturnType.Kind == TypeKind.Struct && IsRefLikeDefinition(f.ReturnType.GetDefinition(), depth + 1)));
     }
 
     private static bool IsRefLikeType(AstType t) => t switch

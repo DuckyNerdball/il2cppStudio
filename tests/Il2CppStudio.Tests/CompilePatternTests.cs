@@ -1,5 +1,8 @@
 using System.Reflection;
 using System.Text;
+using ICSharpCode.Decompiler.Metadata;
+using ICSharpCode.Decompiler.Semantics;
+using ICSharpCode.Decompiler.TypeSystem;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using Il2CppStudio.Core.Decompilation.Transforms;
@@ -38,7 +41,46 @@ public sealed class CompilePatternTests
         "RepairFunctionPointerDelegates",
         "NormalizeSwitchLabelTypes",
         "RenameCollidingEventBackingFields",
+        "RepairInlinedHashCore",
     ];
+
+    [Fact]
+    public void RepairAsExpressions_WrapsArraySourceInObjectCastForClassTarget()
+    {
+        using var pe = new PEFile(typeof(string).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var arrayType = new ArrayType(compilation, compilation.FindType(KnownTypeCode.String));
+        var targetType = compilation.FindType(new FullTypeName("System.Text.StringBuilder"));
+        var source = new IdentifierExpression("values");
+        source.AddAnnotation(new ResolveResult(arrayType));
+        var asType = new SimpleType("StringBuilder");
+        asType.AddAnnotation(new TypeResolveResult(targetType));
+        var tree = Tree(new ExpressionStatement(new AsExpression(source, asType)));
+
+        CompilePatterns.Apply(tree, default, null);
+
+        var output = Render(tree);
+        Assert.Contains("(object)values", output);
+        Assert.Contains("as StringBuilder", output);
+    }
+
+    [Fact]
+    public void RepairAsExpressions_LeavesObjectSourceAlone()
+    {
+        using var pe = new PEFile(typeof(string).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var source = new IdentifierExpression("value");
+        source.AddAnnotation(new ResolveResult(compilation.FindType(KnownTypeCode.Object)));
+        var asType = new SimpleType("StringBuilder");
+        asType.AddAnnotation(new TypeResolveResult(compilation.FindType(new FullTypeName("System.Text.StringBuilder"))));
+        var tree = Tree(new ExpressionStatement(new AsExpression(source, asType)));
+
+        CompilePatterns.Apply(tree, default, null);
+
+        Assert.DoesNotContain("(object)value", Render(tree));
+    }
 
     [Fact]
     public void RepairsRunInThePinnedOrder()
@@ -529,10 +571,10 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
-    public void SanitizerFoldsGlobalAsmOperandsInPredicates()
+    public void SanitizerKeepsGlobalAsmOperandsVisibleInPredicates()
     {
-        // Unresolved global reads carry no type information; their predicates fold as before
-        // instead of exposing the surrounding (already erased) body behind a kept comparison.
+        // An unresolved global read stays visible in its predicate; only the bit-test
+        // reinterpretation wrapper drops, never the native provenance itself.
         var globalValue = Invoke("Reinterpret", Invoke("Asm", new PrimitiveExpression("global_123")),
             typeArgument: new SimpleType("MyRef"));
         var tree = Tree(new IfElseStatement(
@@ -542,13 +584,15 @@ public sealed class CompilePatternTests
         NativeEscapeSanitizer.Apply(tree);
 
         var output = Render(tree);
-        Assert.Contains("default(MyRef) != null", output);
-        Assert.DoesNotContain("global_123", output);
+        Assert.Contains("NativeIntrinsics.Asm(\"global_123\") != 0L", output);
+        Assert.DoesNotContain("default(MyRef)", output);
     }
 
     [Fact]
-    public void SanitizerStillCollapsesAReinterpretInValuePosition()
+    public void SanitizerKeepsAReinterpretInValuePositionVisible()
     {
+        // An unresolved reinterpretation in value position keeps its Asm source instead of
+        // turning into default(MyRef), which the program never produced.
         var tree = Tree(new ExpressionStatement(new AssignmentExpression(
             new IdentifierExpression("value"), AssignmentOperatorType.Assign,
             Invoke("Reinterpret", Invoke("Asm", new PrimitiveExpression("*(local + 0x90)")),
@@ -558,8 +602,29 @@ public sealed class CompilePatternTests
         NativeEscapeSanitizer.Apply(tree);
 
         var output = Render(tree);
-        Assert.Contains("default(MyRef)", output);
-        Assert.DoesNotContain("Reinterpret<MyRef>", output);
+        Assert.Contains("Reinterpret<MyRef>(NativeIntrinsics.Asm(\"*(local + 0x90)\"))", output);
+        Assert.DoesNotContain("Reinterpret<MyRef>(default", output);
+    }
+
+    [Fact]
+    public void SanitizerKeepsNativeStatementsAndSpilledReinterpretsVisible()
+    {
+        // Stmt statements stay in place, integral casts of Asm stay legal casts, and a spilled
+        // Asm local keeps its declaration and its Reinterpret read instead of collapsing to default.
+        var tree = Tree(
+            new ExpressionStatement(Invoke("Stmt", new PrimitiveExpression("mov byte ptr [rdx], 0"))),
+            new VariableDeclarationStatement(new PrimitiveType("long"), "slot",
+                Invoke("Asm", new PrimitiveExpression("stack[8]"))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("value"), AssignmentOperatorType.Assign,
+                Invoke("Reinterpret", new IdentifierExpression("slot"), typeArgument: new SimpleType("MyRef")))));
+        AddLocal(tree, new SimpleType("MyRef"), "value");
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("NativeIntrinsics.Stmt(\"mov byte ptr [rdx], 0\")", output);
+        Assert.Contains("long slot = NativeIntrinsics.Asm(\"stack[8]\")", output);
+        Assert.Contains("value = NativeIntrinsics.Reinterpret<MyRef>(slot);", output);
     }
 
     [Fact]
@@ -579,6 +644,132 @@ public sealed class CompilePatternTests
         Assert.Contains("Reinterpret<MyRef>", output);
         Assert.Contains("Asm(", output);
         Assert.DoesNotContain("default(MyRef)", output);
+    }
+
+    private static ComposedType ByteArrayType()
+    {
+        var t = new ComposedType { BaseType = new SimpleType("byte") };
+        t.ArraySpecifiers.Add(new ArraySpecifier(1));
+        return t;
+    }
+
+    private static InvocationExpression HashCoreCall()
+    {
+        var call = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "CallNative"));
+        call.Arguments.Add(new PrimitiveExpression("inaccessible:HMAC.HashCore"));
+        call.Arguments.Add(new PrimitiveExpression(0L));
+        call.Arguments.Add(new PrimitiveExpression(0L));
+        return call;
+    }
+
+    private static SyntaxTree HashTree(bool twoStage, bool withByteArrayParam)
+    {
+        var body = new BlockStatement();
+        body.Statements.Add(new VariableDeclarationStatement(new SimpleType("HMACSHA256"), "hash",
+            new ObjectCreateExpression(new SimpleType("HMACSHA256"), new IdentifierExpression("key"))));
+        body.Statements.Add(new ExpressionStatement(HashCoreCall()));
+        body.Statements.Add(new VariableDeclarationStatement(
+            ByteArrayType(), "result",
+            new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("hash"), "CaptureHashCodeAndReinitialize"))));
+        if (twoStage)
+        {
+            body.Statements.Add(new ExpressionStatement(HashCoreCall()));
+            body.Statements.Add(new VariableDeclarationStatement(
+                ByteArrayType(), "result2",
+                new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("hash"), "CaptureHashCodeAndReinitialize"))));
+        }
+        body.Statements.Add(new ReturnStatement(new IdentifierExpression("result")));
+        var method = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = ByteArrayType(),
+            Body = body,
+        };
+        if (withByteArrayParam)
+            method.Parameters.Add(new ParameterDeclaration { Type = ByteArrayType(), Name = "data" });
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(method);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+        return tree;
+    }
+
+    [Fact]
+    public void InlinedHashCoreBecomesComputeHash()
+    {
+        // The inlined ComputeHash shape: an inaccessible HashCore intrinsic whose data argument was
+        // lost, then CaptureHashCodeAndReinitialize on the algorithm local. The method's single
+        // byte[] parameter is the data.
+        var tree = HashTree(twoStage: false, withByteArrayParam: true);
+
+        CompilePatterns.Apply(tree, default, null);
+        var once = Render(tree);
+        CompilePatterns.Apply(tree, default, null);
+
+        Assert.Contains("hash.ComputeHash(data)", once);
+        Assert.DoesNotContain("HashCore", once);
+        Assert.DoesNotContain("CaptureHashCodeAndReinitialize", once);
+        Assert.Equal(once, Render(tree));
+    }
+
+    [Fact]
+    public void DirectHashCoreBecomesComputeHash()
+    {
+        // The remapped form an earlier repair produces: a direct ((HMAC)h).HashCore(data, 0, len)
+        // call whose data argument survived. The pair still collapses to ComputeHash(data), and
+        // the recorded declaring type "HMAC" matches the derived HMACSHA256 local.
+        var body = new BlockStatement();
+        body.Statements.Add(new VariableDeclarationStatement(new SimpleType("HMACSHA256"), "hash",
+            new ObjectCreateExpression(new SimpleType("HMACSHA256"), new IdentifierExpression("key"))));
+        var direct = new InvocationExpression(new MemberReferenceExpression(
+            new ParenthesizedExpression(new CastExpression(new SimpleType("HMAC"), new IdentifierExpression("hash"))), "HashCore"));
+        direct.Arguments.Add(new IdentifierExpression("data"));
+        direct.Arguments.Add(new PrimitiveExpression(0));
+        direct.Arguments.Add(new MemberReferenceExpression(new IdentifierExpression("data"), "Length"));
+        body.Statements.Add(new ExpressionStatement(direct));
+        body.Statements.Add(new VariableDeclarationStatement(
+            ByteArrayType(), "result",
+            new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("hash"), "CaptureHashCodeAndReinitialize"))));
+        body.Statements.Add(new ReturnStatement(new IdentifierExpression("result")));
+        var method = new MethodDeclaration { Name = "Run", ReturnType = ByteArrayType(), Body = body };
+        method.Parameters.Add(new ParameterDeclaration { Type = ByteArrayType(), Name = "data" });
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(method);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompilePatterns.Apply(tree, default, null);
+
+        var output = Render(tree);
+        Assert.Contains("hash.ComputeHash(data)", output);
+        Assert.DoesNotContain("HashCore", output);
+        Assert.DoesNotContain("CaptureHashCodeAndReinitialize", output);
+    }
+
+    [Fact]
+    public void MultiStageHashCoreIsLeftAlone()
+    {
+        // Two HashCore/capture pairs are a manual multi-stage construction (hand-rolled HMAC),
+        // not one ComputeHash: the repair must not fire.
+        var tree = HashTree(twoStage: true, withByteArrayParam: true);
+
+        CompilePatterns.Apply(tree, default, null);
+
+        Assert.Contains("HashCore", Render(tree));
+        Assert.Contains("CaptureHashCodeAndReinitialize", Render(tree));
+    }
+
+    [Fact]
+    public void HashCoreWithoutByteArrayParameterIsLeftAlone()
+    {
+        // Without a byte[] parameter to infer the lost data argument from, the pair stays as-is
+        // rather than guessing an argument.
+        var tree = HashTree(twoStage: false, withByteArrayParam: false);
+
+        CompilePatterns.Apply(tree, default, null);
+
+        Assert.Contains("HashCore", Render(tree));
+        Assert.Contains("CaptureHashCodeAndReinitialize", Render(tree));
     }
 
     private static void AddLocal(SyntaxTree tree, AstType type, string name)

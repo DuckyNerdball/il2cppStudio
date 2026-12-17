@@ -72,9 +72,8 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             return ReadGlobal(ArgumentLocations.PointerSize == 4 ? ins.MemoryDisplacement32 : ins.MemoryDisplacement64, ins.MemorySize);
         var disp = unchecked((long)ins.MemoryDisplacement64);
         if (ArgumentLocations.PointerSize == 4 && disp > int.MaxValue) disp = unchecked((int)ins.MemoryDisplacement32);
-        var scalarFloat = ins.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd;
-        ValueKind? floatMemKind = ins.MemorySize == MemorySize.Float32 ? ValueKind.R4
-            : ins.MemorySize == MemorySize.Float64 ? ValueKind.R8 : null;
+        ValueKind? floatMemKind = FloatMemoryKind(ins);
+        var scalarFloat = floatMemKind is not null && ins.MemorySize.GetSize() is 4 or 8;
         if (ins.MemoryBase is Register.RSP or Register.ESP && ins.MemoryIndex == Register.None) return ReadStack(regs.SlotKey(disp), size, scalarFloat, floatMemKind);
         var baseExpr = regs.Get(ins.MemoryBase);
         if (baseExpr is StackAddrPlaceholder p && ins.MemoryIndex == Register.None) return ReadStack(p.Key + disp, size, scalarFloat, floatMemKind);
@@ -88,11 +87,29 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             && mem.TryLoadFloatPair(receiver, disp) is { } floatPair)
             return floatPair;
         var fallbackKind = floatMemKind ?? (size == 4 || ArgumentLocations.PointerSize == 4 && size != 8 ? ValueKind.I4 : ValueKind.I8);
-        return mem.Load(receiver, index, ins.MemoryIndexScale, disp, size)
+        return mem.Load(receiver, index, ins.MemoryIndexScale, disp, size, floatMemKind)
                ?? new NativeExpr($"*({baseExpr.Describe()} + 0x{disp:X})", fallbackKind)
                {
                    AsmText = $"*({baseExpr.DescribeAddress()} + 0x{disp:X})",
                };
+    }
+
+    private static ValueKind? FloatMemoryKind(in Instruction ins)
+    {
+        if (ins.MemorySize == MemorySize.Float32) return ValueKind.R4;
+        if (ins.MemorySize == MemorySize.Float64) return ValueKind.R8;
+        return ins.Mnemonic switch
+        {
+            Mnemonic.Movss or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss
+                or Mnemonic.Sqrtss or Mnemonic.Minss or Mnemonic.Maxss or Mnemonic.Comiss or Mnemonic.Ucomiss
+                or Mnemonic.Cvtss2si or Mnemonic.Cvttss2si or Mnemonic.Cvtss2sd
+                or Mnemonic.Cvtsi2ss or Mnemonic.Cvtdq2ps => ValueKind.R4,
+            Mnemonic.Movsd or Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd
+                or Mnemonic.Sqrtsd or Mnemonic.Minsd or Mnemonic.Maxsd or Mnemonic.Comisd or Mnemonic.Ucomisd
+                or Mnemonic.Cvtsd2si or Mnemonic.Cvttsd2si or Mnemonic.Cvtsd2ss
+                or Mnemonic.Cvtsi2sd => ValueKind.R8,
+            _ => null,
+        };
     }
 
     /// <summary>Scalar slot value, field of a struct-typed slot, or an opaque stack read.</summary>

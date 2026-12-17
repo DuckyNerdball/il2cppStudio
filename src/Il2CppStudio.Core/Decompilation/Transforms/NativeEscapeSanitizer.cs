@@ -5,8 +5,8 @@ using ICSharpCode.Decompiler.TypeSystem;
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
 /// <summary>
-/// Eliminates remaining native escape constructs (<c>NativeIntrinsics.Asm</c>, <c>NativeIntrinsics.Stmt</c>,
-/// <c>out *(T*)...</c> stack-slot dereferences) so every generated method compiles cleanly in a safe C# context.
+/// Rewrites remaining native escape constructs into visible <c>NativeIntrinsics</c> calls and safe pointer
+/// spellings. Unresolved native values stay visible instead of being replaced with fabricated zero/default values.
 /// </summary>
 internal static class NativeEscapeSanitizer
 {
@@ -24,7 +24,6 @@ internal static class NativeEscapeSanitizer
         if (flags.HasNativeIntrinsics)
         {
             DropIdentityReinterprets(tree);
-            RemoveAsmStatements(tree);
             ReplaceInlineAsmCalls(tree);
         }
     }
@@ -166,44 +165,22 @@ internal static class NativeEscapeSanitizer
         }
     }
 
-    private static void RemoveAsmStatements(SyntaxTree tree)
-    {
-        foreach (var es in tree.Descendants.OfType<ExpressionStatement>().ToList())
-        {
-            if (es.Parent is null) continue;
-            var inner = es.Expression is AssignmentExpression { Left: IdentifierExpression { Identifier: "_" } } da ? Unwrap(da.Right) : Unwrap(es.Expression);
-            if (!IsAsmCall(inner, out var text)) continue;
-            if (text?.StartsWith("unlifted-body: ", StringComparison.Ordinal) == true)
-                es.Parent.InsertChildBefore(es, new Comment(" Il2CppStudio: " + text), Roles.Comment);
-            es.Remove();
-        }
-    }
-
     private static void ReplaceInlineAsmCalls(SyntaxTree tree)
     {
         var predicateSources = CollapseSpilledAsmReinterprets(tree);
         foreach (var inv in tree.Descendants.OfType<InvocationExpression>().ToList())
         {
-            if (inv.Parent is null || !IsAsmCall(inv, out var asmText)) continue;
+            if (inv.Parent is null || !IsAsmCall(inv, out _)) continue;
             if (predicateSources.Contains(inv)) continue;
             AstNode anchor = inv;
             while (anchor.Parent is ParenthesizedExpression paren) anchor = paren;
             // A token passed to CallNative is already a `long`: keeping it costs nothing and keeps the metadata item
-            // (TypeInfo / MethodInfo / vtable entry) or the unmodelled instruction visible, instead of printing a
-            // zero or a `default(T)` the program never produced.
+            // (TypeInfo / MethodInfo / vtable entry) or the unmodelled instruction visible.
             var reinterp = ReinterpretOf(anchor);
             if (IsCallNativeArgument(anchor) || (reinterp is not null && IsCallNativeArgument(reinterp))) continue;
-            // Replacing an unresolved divisor with zero invents a trap and can
-            // make the C# constant expression itself illegal.
             if (IsDivisor(anchor)) continue;
-            // A reinterpretation in receiver position stays visible as `Reinterpret<T>(Asm("…"))`: `default(T)`
-            // there reads as a deliberate default local the program never produced, and erases which native
-            // value the member access actually went through. The same shape in a value position still collapses.
             var enclosing = EnclosingReinterpret(inv);
-            // Unresolved global reads carry no type information at all; folding them as before
-            // avoids exposing whole erasure-broken bodies behind their comparisons.
-            var isPredicateOperand = IsPredicateOperand(anchor)
-                && asmText?.StartsWith("global_", StringComparison.Ordinal) != true;
+            var isPredicateOperand = IsPredicateOperand(anchor);
             if (enclosing is not null && IsMemberTarget(enclosing)) continue;
             if (enclosing is not null && isPredicateOperand)
             {
@@ -214,36 +191,17 @@ internal static class NativeEscapeSanitizer
                 body.InsertChildBefore(ret, new Comment(" Il2CppStudio: unrecovered native return value."), Roles.Comment);
             if (anchor.Parent is CastExpression cast)
             {
-                if (cast.Type is not ComposedType { PointerRank: > 0 })
-                {
-                    // `(T)Asm("…")` cannot be a receiver (a long does not cast to a managed T), so the member
-                    // target keeps the reinterpretation spelling instead of collapsing to `default(T)`.
-                    if (isPredicateOperand && cast.Type is PrimitiveType { Keyword: not ("bool" or "object" or "string") })
-                        continue;
-                    if (IsMemberTarget(cast))
-                        cast.ReplaceWith(MakeReinterpret(cast.Type.Clone(), inv.Detach()));
-                    else if (isPredicateOperand)
-                    {
-                        // An object/string cast compared for equality against null is a bit test:
-                        // the bare operand against 0L says the same thing without the reinterpretation.
-                        if (cast.Type is not PrimitiveType { Keyword: "object" or "string" }
-                            || !DropReinterpretForEqualityComparison(cast, (Expression)anchor, cast.Type))
-                            cast.ReplaceWith(MakeReinterpret(cast.Type.Clone(), inv.Detach()));
-                    }
-                    else
-                        cast.ReplaceWith(new DefaultValueExpression(cast.Type.Clone()));
-                }
-                else if (!isPredicateOperand)
-                    inv.ReplaceWith(new PrimitiveExpression(0L));
+                if (cast.Type is ComposedType { PointerRank: > 0 }) continue;
+                // `(T)Asm("…")`: integral casts are legal conversions from the raw long; every other
+                // target type becomes a visible reinterpretation instead of disappearing into default(T).
+                if (NativeEscapeSanitizer.IsIntegralPrimitive(cast.Type)) continue;
+                if (isPredicateOperand && cast.Type is PrimitiveType { Keyword: "object" or "string" }
+                    && DropReinterpretForEqualityComparison(cast, (Expression)anchor, cast.Type))
+                    continue;
+                cast.ReplaceWith(MakeReinterpret(cast.Type.Clone(), inv.Detach()));
                 continue;
             }
-            if (anchor.Parent is InvocationExpression outerCall && outerCall.Target is MemberReferenceExpression { MemberName: "Reinterpret" } mre && mre.TypeArguments.Count == 1)
-            {
-                outerCall.ReplaceWith(new DefaultValueExpression(mre.TypeArguments.First().Clone()));
-                continue;
-            }
-            if (!isPredicateOperand)
-                inv.ReplaceWith(new PrimitiveExpression(0L));
+            // `Reinterpret<T>(Asm("…"))` and bare `Asm("…")` stay visible in every remaining position.
         }
     }
 
@@ -425,12 +383,8 @@ internal static class NativeEscapeSanitizer
     }
 
     /// <summary><c>NativeIntrinsics.Reinterpret&lt;T&gt;(arg)</c> spelled the way the delegate repair builds it.</summary>
-    private static InvocationExpression MakeReinterpret(AstType type, Expression arg)
-    {
-        var inv = new InvocationExpression(NativeIntrinsicsAst.ReinterpretReference(type));
-        inv.Arguments.Add(arg);
-        return inv;
-    }
+    private static InvocationExpression MakeReinterpret(AstType type, Expression arg) =>
+        NativeIntrinsicsAst.Reinterpret(type, arg);
 
     /// <summary>True when the node is an argument of a <c>NativeIntrinsics.CallNative</c> call.</summary>
     private static bool IsCallNativeArgument(AstNode anchor) =>
@@ -471,9 +425,7 @@ internal static class NativeEscapeSanitizer
             var uses = body.Descendants.OfType<IdentifierExpression>()
                 .Where(id => id.Identifier == varName && id.TypeArguments.Count == 0).ToList();
             if (uses.Any(id => (id.Parent is not AssignmentExpression assignment || assignment.Left != id)
-                    && IsPredicateOperand(id))
-                && sources.Any(s => IsAsmCall(s, out var sourceText)
-                    && sourceText?.StartsWith("global_", StringComparison.Ordinal) != true))
+                    && IsPredicateOperand(id)))
             {
                 predicateSources.UnionWith(sources);
                 foreach (var id in uses)
@@ -486,69 +438,7 @@ internal static class NativeEscapeSanitizer
                         && IsPredicateOperand(outerCall))
                         TryDropReinterpretChain(outerCall);
                 }
-                continue;
             }
-
-            var valid = true;
-            foreach (var decl in decls)
-            {
-                foreach (var vi in decl.Variables)
-                {
-                    if (vi.Name != varName || vi.Initializer.IsNull) continue;
-                    var u = Unwrap(vi.Initializer);
-                    if (!IsAsmCall(u, out _) && u is not DefaultValueExpression && u is not PrimitiveExpression { Value: 0 or 0L })
-                    {
-                        valid = false;
-                        break;
-                    }
-                }
-                if (!valid) break;
-            }
-            if (!valid) continue;
-
-            var writesToRemove = new List<ExpressionStatement>();
-            var readsToReplace = new List<(InvocationExpression Call, AstType TypeArg)>();
-            foreach (var id in uses)
-            {
-                if (id.Parent is AssignmentExpression { Operator: AssignmentOperatorType.Assign } ae && ae.Left == id)
-                {
-                    var rhs = Unwrap(ae.Right);
-                    if ((IsAsmCall(rhs, out _) || rhs is DefaultValueExpression or PrimitiveExpression { Value: 0 or 0L })
-                        && ae.Parent is ExpressionStatement es)
-                    {
-                        writesToRemove.Add(es);
-                        continue;
-                    }
-                    valid = false;
-                    break;
-                }
-                AstNode p = id;
-                while (p.Parent is ParenthesizedExpression pe) p = pe;
-                if (p.Parent is InvocationExpression outerCall
-                    && outerCall.Arguments.Count == 1 && outerCall.Arguments.Single() == p
-                    && outerCall.Target is MemberReferenceExpression { MemberName: "Reinterpret" } mre
-                    && mre.TypeArguments.Count == 1 && IsNativeIntrinsicsTarget(mre.Target))
-                {
-                    // A read in receiver position keeps the spilled form (and its Asm provenance) rather than
-                    // collapsing to `default(T)`; aborting the collapse leaves the declaration in place.
-                    if (IsMemberTarget(outerCall)) { valid = false; break; }
-                    readsToReplace.Add((outerCall, mre.TypeArguments.First()));
-                    continue;
-                }
-                valid = false;
-                break;
-            }
-            if (!valid || readsToReplace.Count == 0) continue;
-
-            foreach (var (call, typeArg) in readsToReplace)
-                if (call.Parent is not null)
-                    call.ReplaceWith(new DefaultValueExpression(typeArg.Clone()));
-            foreach (var es in writesToRemove)
-                if (es.Parent is not null)
-                    es.Remove();
-            foreach (var decl in decls)
-                if (decl.Parent is not null && decl.Variables.Count == 1)
-                    decl.Remove();
         }
         return predicateSources;
     }

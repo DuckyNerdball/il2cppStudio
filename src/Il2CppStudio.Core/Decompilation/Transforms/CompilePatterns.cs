@@ -85,11 +85,37 @@ internal static class CompilePatterns
         _ => false,
     };
 
-    internal static IType? ArgumentType(InvocationExpression inv, IMethod m, Expression arg)
+    internal static IType? ArgumentType(InvocationExpression inv, IMethod m, Expression arg) =>
+        ArgumentType(inv.Arguments, m.Parameters, arg);
+
+    internal static IType? ArgumentType(AstNodeCollection<Expression> arguments, IReadOnlyList<IParameter> parameters, Expression arg)
     {
-        var idx = inv.Arguments.TakeWhile(a => a != arg).Count();
-        if ((uint)idx >= (uint)m.Parameters.Count) return null;
-        var pt = m.Parameters[idx].Type;
+        var rawArg = arg;
+        if (rawArg is not NamedArgumentExpression)
+        {
+            foreach (var candidate in arguments)
+            {
+                if (candidate is NamedArgumentExpression named && ReferenceEquals(named.Expression, arg))
+                {
+                    rawArg = candidate;
+                    break;
+                }
+            }
+        }
+        IParameter? parameter = null;
+        if (rawArg is NamedArgumentExpression { Name: var name })
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            parameter = parameters.FirstOrDefault(p => p.Name == name);
+            if (parameter is null) return null;
+        }
+        else
+        {
+            var idx = arguments.TakeWhile(a => !ReferenceEquals(a, arg)).Count();
+            if ((uint)idx >= (uint)parameters.Count) return null;
+            parameter = parameters[idx];
+        }
+        var pt = parameter.Type;
         return pt is ByReferenceType br ? br.ElementType : pt;
     }
     public static void Apply(SyntaxTree tree, in TreeFlags flags, Func<IMember, bool>? visibleInReference)
@@ -128,6 +154,7 @@ internal static class CompilePatterns
         (nameof(PatternBclRepair.RepairFunctionPointerDelegates), () => PatternBclRepair.RepairFunctionPointerDelegates(bcl.FunctionPointerDelegates)),
         (nameof(NormalizeSwitchLabelTypes), () => NormalizeSwitchLabelTypes(tree)),
         (nameof(RenameCollidingEventBackingFields), () => { if (bcl.HasCustomEvents) RenameCollidingEventBackingFields(tree); }),
+        (nameof(RepairInlinedHashCore), () => RepairInlinedHashCore(nodes.Invocs, nodes.VarDecls, nodes.Methods)),
     ];
 
     /// <summary>The nodes the repairs run over. The up-front walk keeps every later repair a single flat loop.</summary>
@@ -144,6 +171,8 @@ internal static class CompilePatterns
         public List<AssignmentExpression> ReadonlyPropAssigns { get; } = [];
         public List<AssignmentExpression> RefRhsAssigns { get; } = [];
         public List<InvocationExpression> Invocs { get; } = [];
+        public List<VariableDeclarationStatement> VarDecls { get; } = [];
+        public List<MethodDeclaration> Methods { get; } = [];
         public List<ReturnStatement> RefReturns { get; } = [];
         public List<MemberReferenceExpression> StringFieldMrs { get; } = [];
 
@@ -187,6 +216,12 @@ internal static class CompilePatterns
                         break;
                     case InvocationExpression inv:
                         nodes.Invocs.Add(inv);
+                        break;
+                    case VariableDeclarationStatement vds:
+                        nodes.VarDecls.Add(vds);
+                        break;
+                    case MethodDeclaration md:
+                        nodes.Methods.Add(md);
                         break;
                     case ReturnStatement { Expression: DirectionExpression { FieldDirection: FieldDirection.Ref, Expression: IdentifierExpression } } ret:
                         nodes.RefReturns.Add(ret);
@@ -699,7 +734,7 @@ internal static class CompilePatterns
             var srcT = ae.Expression.Annotation<ResolveResult>()?.Type
                 ?? (ae.Expression is ThisReferenceExpression ? ae.GetParent<TypeDeclaration>()?.GetSymbol() as IType : null);
             var dstT = ae.Type.Annotation<TypeResolveResult>()?.Type;
-            if (srcT is { Kind: TypeKind.Class } && dstT is { Kind: TypeKind.Class }
+            if (srcT is { Kind: TypeKind.Class or TypeKind.Array } && dstT is { Kind: TypeKind.Class }
                 && !srcT.IsKnownType(KnownTypeCode.Object) && !dstT.IsKnownType(KnownTypeCode.Object)
                 && !srcT.Equals(dstT) && !IsStrictDerivedType(srcT, dstT) && !IsStrictDerivedType(dstT, srcT))
             {
@@ -800,6 +835,101 @@ internal static class CompilePatterns
                 foreach (var ta in id.TypeArguments.ToList()) mr2.TypeArguments.Add(ta.Detach());
                 id.ReplaceWith(mr2);
             }
+        }
+    }
+
+    /// <summary>
+    /// An inlined <c>HashAlgorithm.ComputeHash</c> reaches the tree as a <c>HashCore</c> call
+    /// (inaccessible-intrinsic form with its data argument lost to the inliner, or the remapped
+    /// direct form <c>((HMAC)h).HashCore(data, 0, data.Length)</c>) followed by
+    /// <c>CaptureHashCodeAndReinitialize()</c> on the algorithm local. When the enclosing
+    /// method has exactly one of each, the pair is one ComputeHash call whose data is the
+    /// surviving identifier argument, else the method's single byte[] parameter. Multi-stage
+    /// manual constructions (two HashCore/two captures, e.g. hand-rolled HMAC) are left alone.
+    /// </summary>
+    private static void RepairInlinedHashCore(
+        List<InvocationExpression> invocs,
+        List<VariableDeclarationStatement> varDecls,
+        List<MethodDeclaration> methods)
+    {
+        // (isHashCore, declaringTypeName) — the type name is the recorded HashCore declaring
+        // type ("HMAC", "SHA256Managed", …), from the inaccessible string or the direct
+        // form's receiver cast; null when a direct call carries no cast (decl gate then
+        // relies on the annotation hierarchy alone).
+        (bool Match, string? TypeName) HashCoreInfo(InvocationExpression inv)
+        {
+            if (inv.Target is not MemberReferenceExpression mr) return (false, null);
+            if (mr.MemberName == "HashCore")
+            {
+                var castType = mr.Target is ParenthesizedExpression p && UnwrapParens(p.Expression) is CastExpression c
+                    ? SimpleTypeName(c.Type)
+                    : null;
+                return (true, castType);
+            }
+            if (mr.MemberName != "CallNative") return (false, null);
+            if (inv.Arguments.Count == 0 || UnwrapParens(inv.Arguments.First()) is not PrimitiveExpression { Value: string s }) return (false, null);
+            const string prefix = "inaccessible:";
+            if (!s.StartsWith(prefix, StringComparison.Ordinal)) return (false, null);
+            var dot = s.LastIndexOf('.');
+            if (dot <= prefix.Length || s[(dot + 1)..] != "HashCore") return (false, null);
+            return (true, s[prefix.Length..dot]);
+        }
+
+        string? CaptureReceiver(InvocationExpression inv) =>
+            inv.Target is MemberReferenceExpression { MemberName: "CaptureHashCodeAndReinitialize", Target: IdentifierExpression id }
+                ? id.Identifier
+                : null;
+
+        string? SimpleTypeName(AstType t) => t switch
+        {
+            SimpleType st => st.Identifier,
+            MemberType mt => mt.MemberName,
+            _ => null,
+        };
+
+        foreach (var method in methods)
+        {
+            if (method.Body.IsNull) continue;
+            var hashCores = invocs.Where(i => ReferenceEquals(i.GetParent<MethodDeclaration>(), method) && HashCoreInfo(i).Match).ToList();
+            if (hashCores.Count != 1) continue;
+            var captures = invocs.Where(i => ReferenceEquals(i.GetParent<MethodDeclaration>(), method) && CaptureReceiver(i) is not null).ToList();
+            if (captures.Count != 1) continue;
+            var hashCore = hashCores[0];
+            var capture = captures[0];
+            if (hashCore.Parent is not ExpressionStatement hashCoreStatement) continue;
+            var receiverName = CaptureReceiver(capture)!;
+            var hashType = HashCoreInfo(hashCore).TypeName;
+            // The capture receiver must be a local declared with the hashed algorithm's type
+            // (or a type derived from it: HashCore is recorded against its declaring base,
+            // e.g. "HMAC" for an HMACSHA256 local). With no recorded type name (direct call
+            // without a cast), the annotation hierarchy must show a base of the local's type.
+            var decl = varDecls.FirstOrDefault(v => ReferenceEquals(v.GetParent<MethodDeclaration>(), method)
+                && v.Variables.Any(x => x.Name == receiverName));
+            if (decl is null) continue;
+            var declTypeName = SimpleTypeName(decl.Type);
+            var declAnnotationType = decl.Type.Annotation<TypeResolveResult>()?.Type;
+            var declMatches = hashType is not null
+                ? declTypeName == hashType
+                    || declTypeName is not null && declTypeName.StartsWith(hashType, StringComparison.Ordinal)
+                    || declAnnotationType is not null && declAnnotationType.GetAllBaseTypes().Any(b => b.Name == hashType)
+                : declAnnotationType is not null && declTypeName is not null
+                    && declAnnotationType.GetAllBaseTypes().Any(b => declTypeName.StartsWith(b.Name, StringComparison.Ordinal));
+            if (!declMatches) continue;
+            var dataName = hashCore.Arguments
+                .OfType<IdentifierExpression>().Select(id => id.Identifier).FirstOrDefault();
+            if (dataName is null)
+            {
+                var byteArrayParams = method.Parameters.Where(p =>
+                    p.Type is ComposedType { PointerRank: 0, ArraySpecifiers.Count: 1 } ct
+                    && ct.ArraySpecifiers.First().Dimensions == 1
+                    && SimpleTypeName(ct.BaseType) == "byte").ToList();
+                if (byteArrayParams.Count != 1) continue;
+                dataName = byteArrayParams[0].Name;
+            }
+            var computeHash = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression(receiverName), "ComputeHash"));
+            computeHash.Arguments.Add(new IdentifierExpression(dataName));
+            capture.ReplaceWith(computeHash);
+            hashCoreStatement.Remove();
         }
     }
 

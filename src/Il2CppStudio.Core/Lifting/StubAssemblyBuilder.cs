@@ -308,7 +308,7 @@ public sealed class StubAssemblyBuilder
         if (addToRuntimeContext && assembly.RuntimeContext is null)
         {
             try { rtCtx.AddAssembly(assembly); }
-            catch (ArgumentException) { }
+            catch (ArgumentException) { /* assembly already registered in this runtime context */ }
         }
 
         // Pass 3: custom attributes (after stub registration so intra-image attribute ctors do not recurse).
@@ -914,7 +914,7 @@ public sealed class StubAssemblyBuilder
                     if (allowMultiple) break;
                 }
             }
-            catch { }
+            catch { /* malformed attribute blob is skipped */ }
         }
         _attrAllowMultipleCache[attrDeclTd] = allowMultiple;
         return allowMultiple;
@@ -1093,7 +1093,7 @@ public sealed class StubAssemblyBuilder
                     }
                     if (ok) target.CustomAttributes.Add(new CustomAttribute(ctor, caSig));
                 }
-                catch { }
+                catch { /* malformed custom attribute is skipped */ }
             }
         }
     }

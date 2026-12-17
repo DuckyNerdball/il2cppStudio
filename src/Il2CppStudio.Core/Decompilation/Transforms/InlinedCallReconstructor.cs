@@ -48,12 +48,14 @@ public static class InlinedCallReconstructor
 
         var initialLocalTemplatesByType = new Dictionary<string, IReadOnlyList<CalleeTemplate>>(StringComparer.Ordinal);
         var referencedTypes = new HashSet<string>(StringComparer.Ordinal);
+        var localTypeNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var td in callerTypes)
         {
             if (td.Name.Contains('<') || td.Name.Contains('>')) continue;
             var fullName = (td.GetSymbol() as ITypeDefinition)?.FullName ?? GetTypeFullName(td);
+            localTypeNames.Add(fullName);
             referencedTypes.Add(fullName);
-            var list = TemplateExtractor.ExtractFromType(tree, fullName);
+            var list = TemplateExtractor.ExtractFromTypes(callerTypes, fullName);
             if (list.Count > 0)
                 initialLocalTemplatesByType[fullName] = list;
         }
@@ -92,10 +94,11 @@ public static class InlinedCallReconstructor
         var externalTemplatesByType = new Dictionary<string, IReadOnlyList<CalleeTemplate>>(StringComparer.Ordinal);
         if (provider is not null)
         {
+            var singleMemberCaller = callerTypes.Sum(static t => t.Members.Count) <= 1;
             foreach (var typeName in referencedTypes)
             {
                 if (!initialLocalTemplatesByType.ContainsKey(typeName)
-                    || (declaringTypeFullName == typeName && callerTypes.Sum(static t => t.Members.Count) <= 1))
+                    || (declaringTypeFullName == typeName && singleMemberCaller))
                 {
                     var ext = provider.GetTemplatesForType(typeName);
                     if (ext.Count > 0)
@@ -108,7 +111,9 @@ public static class InlinedCallReconstructor
             return false;
 
         var anyChanged = false;
-        foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
+        // Outlining changes bodies and statements only; it never adds or removes entity declarations.
+        var entities = AstWalk.Collect<EntityDeclaration>(tree);
+        foreach (var entity in entities)
         {
             if (entity is MethodDeclaration m && !m.Body.IsNull)
                 anyChanged |= DuplicateSingleStatementGotoTails(m.Body);
@@ -128,7 +133,9 @@ public static class InlinedCallReconstructor
 
                 var curList = typeRound == 0 && initialLocalTemplatesByType.TryGetValue(typeName, out var initFirst)
                     ? initFirst
-                    : TemplateExtractor.ExtractFromType(tree, typeName);
+                    : localTypeNames.Contains(typeName)
+                        ? TemplateExtractor.ExtractFromTypes(callerTypes, typeName)
+                        : [];
                 if (initialLocalTemplatesByType.TryGetValue(typeName, out var initList))
                     roundTemplates.AddRange(TemplateExtractor.MergeTemplates(curList, initList));
                 else
@@ -155,7 +162,7 @@ public static class InlinedCallReconstructor
                 break;
 
             var roundChanged = false;
-            foreach (var entity in AstWalk.Collect<EntityDeclaration>(tree))
+            foreach (var entity in entities)
             {
                 if (entity is ConstructorDeclaration) continue;
                 BlockStatement body;
@@ -218,6 +225,7 @@ public static class InlinedCallReconstructor
                     body.Statements.Count,
                     TemplateExtractor.CountAllStatements(body.Statements),
                     body.Statements.Count * 20 + CountBodyNodes(body),
+                    body.Statements.Count == 1 && body.Statements.FirstOrDefault() is ReturnStatement,
                     CollectDeclaredMemberNames(ownerTd, ownerDef),
                     CollectLocalNames(body, callerParamNames));
 
@@ -259,6 +267,7 @@ public static class InlinedCallReconstructor
         int callerStmtCount,
         int callerTotalStmtCount,
         int callerWeight,
+        bool isSingleReturnBody,
         HashSet<string> ownerMemberNames,
         HashSet<string> callerLocalAndParamNames)
     {
@@ -273,6 +282,7 @@ public static class InlinedCallReconstructor
         public int CallerStmtCount { get; set; } = callerStmtCount;
         public int CallerTotalStmtCount { get; set; } = callerTotalStmtCount;
         public int CallerWeight { get; set; } = callerWeight;
+        public bool IsSingleReturnBody { get; } = isSingleReturnBody;
         public HashSet<string> OwnerMemberNames { get; } = ownerMemberNames;
         public HashSet<string> CallerLocalAndParamNames { get; } = callerLocalAndParamNames;
     }
@@ -352,6 +362,7 @@ public static class InlinedCallReconstructor
                 {
                     if (!budget.Spend()) return changed;
                     if (IsSameCallee(tmpl, caller) || tmpl.PureReturnExpression is null) continue;
+                    if (IsSingleReturnPeerOutline(tmpl, caller, node)) continue;
                     var bindings = new MatchBindings();
                     Expression? receiver = null;
                     bool receiverIsExplicitThis = false;
@@ -359,7 +370,7 @@ public static class InlinedCallReconstructor
                         continue;
                     if (!CheckAccessibilityAndThreshold(tmpl, caller, receiver, receiverIsExplicitThis, isExpr: true))
                         continue;
-                    if (!ValidateArgumentBindings(tmpl, tmpl.PureReturnExpression, bindings))
+                    if (!ValidateArgumentBindings(tmpl, tmpl.PureReturnExpression, bindings, receiver))
                         continue;
                     // Outlining must not change the static type of the expression. IL2CPP inlines a whole
                     // getter chain, so a call site written against the concrete type keeps that type in its
@@ -439,6 +450,7 @@ public static class InlinedCallReconstructor
                             if (!budget.Spend()) return changed;
                             if (IsSameCallee(tmpl, caller) || tmpl.PureReturnExpression is not BinaryOperatorExpression tBin)
                                 continue;
+                            if (IsSingleReturnPeerOutline(tmpl, caller, curBin)) continue;
 
                             if (op == BinaryOperatorType.ConditionalAnd && tBin.Operator == BinaryOperatorType.ConditionalAnd)
                             {
@@ -646,7 +658,7 @@ public static class InlinedCallReconstructor
             return false;
         if (!CheckAccessibilityAndThreshold(tmpl, caller, receiver, recvThis, isExpr: true))
             return false;
-        if (!ValidateArgumentBindings(tmpl, tmpl.PureReturnExpression!, bindings))
+        if (!ValidateArgumentBindings(tmpl, tmpl.PureReturnExpression!, bindings, receiver))
             return false;
 
         var built = BuildCallOrPropertyExpr(tmpl, caller, receiver, recvThis, bindings);
@@ -829,7 +841,7 @@ public static class InlinedCallReconstructor
                 continue;
             if (!CheckAccessibilityAndThreshold(tmpl, caller, receiver, recvThis, isExpr: false))
                 continue;
-            if (!ValidateStatementArgBindings(tmpl, bindings))
+            if (!ValidateStatementArgBindings(tmpl, bindings, receiver))
                 continue;
 
             var callStmt = BuildCallStatement(tmpl, caller, receiver, recvThis, bindings);
@@ -1045,7 +1057,7 @@ public static class InlinedCallReconstructor
 
         if (!CheckAccessibilityAndThreshold(tmpl, caller, receiver, recvThis, isExpr: false))
             return false;
-        if (!ValidateStatementArgBindings(tmpl, bindings))
+        if (!ValidateStatementArgBindings(tmpl, bindings, receiver))
             return false;
 
         var built = BuildCallStatement(tmpl, caller, receiver, recvThis, bindings);
@@ -1803,6 +1815,7 @@ public static class InlinedCallReconstructor
         if (!tmpl.IsStatic && receiver is null && !recvThis)
             return false;
 
+
         // Same-type cycle guard & minimum-weight threshold.
         if (isSameType && (recvThis || receiver is ThisReferenceExpression))
         {
@@ -1831,14 +1844,18 @@ public static class InlinedCallReconstructor
         return tmpl.AccessesPrivateMembers || tmpl.IsUniquePublicZeroArgConstantSetter;
     }
 
-    private static bool ValidateStatementArgBindings(CalleeTemplate tmpl, MatchBindings bindings)
+    private static bool ValidateStatementArgBindings(CalleeTemplate tmpl, MatchBindings bindings, Expression? receiver)
     {
+        if (ReferencesBoundTemplateLocal(receiver, bindings)) return false;
         if (tmpl.Parameters.Count == 0) return true;
         foreach (var p in tmpl.Parameters)
         {
             if (tmpl.FixedArgs is not null && tmpl.FixedArgs.ContainsKey(p.Index))
                 continue;
             if (!bindings.Args.TryGetValue(p.Index, out var boundExpr))
+                return false;
+
+            if (ReferencesBoundTemplateLocal(boundExpr, bindings))
                 return false;
 
             if (HasSideEffects(boundExpr))
@@ -1851,17 +1868,23 @@ public static class InlinedCallReconstructor
         return true;
     }
 
-    private static bool ValidateArgumentBindings(CalleeTemplate tmpl, Expression bodyExpr, MatchBindings bindings)
+    private static bool ValidateArgumentBindings(CalleeTemplate tmpl, Expression bodyExpr, MatchBindings bindings, Expression? receiver)
     {
+        if (ReferencesBoundTemplateLocal(receiver, bindings)) return false;
         foreach (var p in tmpl.Parameters)
         {
             if (!bindings.Args.TryGetValue(p.Index, out var boundExpr))
+                return false;
+            if (ReferencesBoundTemplateLocal(boundExpr, bindings))
                 return false;
             if (HasSideEffects(boundExpr) && CountIdentifierOccurrences(bodyExpr, p.Name) != 1)
                 return false;
         }
         return true;
     }
+
+    private static bool ReferencesBoundTemplateLocal(Expression? expr, MatchBindings bindings) =>
+        expr is not null && bindings.LocalRenames.Values.Any(name => ReferencesIdentifier(expr, name));
 
     private static int CountTemplateParamUses(IReadOnlyList<Statement> stmts, string paramName)
     {
@@ -2211,6 +2234,13 @@ public static class InlinedCallReconstructor
         }
         return assigns.Count > 0;
     }
+
+    /// <summary>A whole-body single-return expression matching a same-type peer method is an ICF duplicate,
+    /// not evidence of a former call: outlining it makes the peers call each other. Property getters stay
+    /// outlineable because an inlined field/expression read recovered to a property call is expected.</summary>
+    private static bool IsSingleReturnPeerOutline(CalleeTemplate tmpl, CallerContext caller, Expression node) =>
+        caller.IsSingleReturnBody && !tmpl.IsPropertyGetter && IsCallerSameType(tmpl, caller)
+        && node.Parent is ReturnStatement;
 
     private static bool IsSameCallee(CalleeTemplate tmpl, CallerContext caller)
     {

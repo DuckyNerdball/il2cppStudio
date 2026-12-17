@@ -363,7 +363,7 @@ public static class UnityInlineRecognizer
                     || v.Initializer.IsNull)
                     continue;
                 if (stmts[i + 1] is not (VariableDeclarationStatement or ExpressionStatement)) continue;
-                if (AstWalk.Collect<IdentifierExpression>(block, id => id.Identifier == v.Name).ToList() is not [var use]) continue;
+                if (AstWalk.Collect<IdentifierExpression>(block, id => id.Identifier == v.Name) is not [var use]) continue;
                 if (!IsDescendantOf(use, stmts[i + 1])) continue;
                 if (use.Parent is AssignmentExpression a && a.Left == use) continue;
                 if (use.Parent is DirectionExpression) continue;
@@ -1116,7 +1116,7 @@ public static class UnityInlineRecognizer
         var floatNames = CollectFloatLocalAndParamNames(entity, methodBody);
 
         // 1. Direct (int)Math.Round(floatExpr) -> Mathf.RoundToInt(floatExpr)
-        foreach (var cast in AstWalk.Collect<CastExpression>(methodBody).ToList())
+        foreach (var cast in AstWalk.Collect<CastExpression>(methodBody))
         {
             if (cast.Parent is null || !IsInt32Type(cast.Type)) continue;
             if (!TryMatchMathCall(cast.Expression, "Round", out var roundArg)) continue;
@@ -1141,7 +1141,7 @@ public static class UnityInlineRecognizer
                 if (!IsSingleTyped(floatExpr, floatNames)) continue;
 
                 var isDecl = stmts[i] is VariableDeclarationStatement;
-                var refs = AstWalk.Collect<IdentifierExpression>(methodBody, id => id.Identifier == roundVar).ToList();
+                var refs = AstWalk.Collect<IdentifierExpression>(methodBody, id => id.Identifier == roundVar);
                 var writes = 0;
                 IdentifierExpression? soleRead = null;
                 foreach (var r in refs)

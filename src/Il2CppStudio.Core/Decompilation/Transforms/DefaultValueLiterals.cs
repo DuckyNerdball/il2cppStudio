@@ -17,7 +17,7 @@ public static class DefaultValueLiterals
     /// <summary>Rewrites every <c>default(T)</c> under <paramref name="root"/> — the node about to be printed.</summary>
     public static void Apply(AstNode root)
     {
-        foreach (var node in AstWalk.Collect<DefaultValueExpression>(root).ToList())
+        foreach (var node in AstWalk.Collect<DefaultValueExpression>(root))
             if (Literal(node) is { } literal) node.ReplaceWith(literal);
     }
 

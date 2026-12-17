@@ -47,7 +47,8 @@ public static class InlineCopyMatcher
 
         // One original per copy (identical-code folding may give several equivalent originals: prefer non-generic).
         var result = matches.GroupBy(m => m.Va)
-            .Select(g => g.OrderBy(m => m.Original.MethodSpecIndex >= 0 ? 1 : 0).ThenBy(m => m.Original.DisplayName.Length).First())
+            .Select(g => ChooseOriginal(g))
+            .OrderBy(m => m.Va)
             .ToList();
         if (map is not null)
         {
@@ -59,8 +60,9 @@ public static class InlineCopyMatcher
             stillUnmatched = stillUnmatched.Except(result.Select(m => m.Va)).ToList();
             result.AddRange(MatchForwardingWrappers(sym, disasm, stillUnmatched));
         }
+        result.Sort((a, b) => a.Va.CompareTo(b.Va));
         var imageBase = sym.Registration.Reader.ImageBase;
-        foreach (var m in result.OrderBy(m => m.Va))
+        foreach (var m in result)
             sink.Debug(DiagnosticCategory.Registration, DiagnosticCodes.InlineCopyMatched,
                 $"sub_{m.Va - imageBase:X} is an out-of-line copy of {m.Original.DisplayName} ({m.Instructions} instructions, exact fingerprint match)",
                 new() { Rva = m.Va - imageBase });
@@ -68,6 +70,13 @@ public static class InlineCopyMatcher
             $"Matched {result.Count} of {wanted.Count} non-metadata call targets to managed method bodies in {sw.Elapsed.TotalSeconds:F1}s.");
         return result;
     }
+
+    internal static InlineCopyMatch ChooseOriginal(IEnumerable<InlineCopyMatch> matches) =>
+        matches.OrderBy(m => m.Original.MethodSpecIndex >= 0 ? 1 : 0)
+            .ThenBy(m => m.Original.DisplayName.Length)
+            .ThenBy(m => m.Original.DisplayName, StringComparer.Ordinal)
+            .ThenBy(m => m.Original.MethodIndex)
+            .First();
 
     private static int CountBodyInstructions(IReadOnlyList<Iced.Intel.Instruction> ins)
     {

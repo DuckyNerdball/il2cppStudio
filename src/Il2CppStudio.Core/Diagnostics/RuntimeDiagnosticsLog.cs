@@ -457,8 +457,8 @@ public sealed class RuntimeDiagnosticsLog : IDisposable
 
     private void CloseWriterLocked()
     {
-        try { _fileWriter?.Flush(); } catch { }
-        try { _fileWriter?.Dispose(); } catch { }
+        try { _fileWriter?.Flush(); } catch { /* best-effort close */ }
+        try { _fileWriter?.Dispose(); } catch { /* best-effort close */ }
         _fileWriter = null;
     }
 
