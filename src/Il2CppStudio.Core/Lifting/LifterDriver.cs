@@ -700,6 +700,15 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             }
 
             ConstantArithmeticFolder.Apply(body);
+            // Completed-body witness propagation, as on ARM64: a proven
+            // zero spill local flowing into a reference slot is ldnull,
+            // and a reinterpretation whose producer and target slot are
+            // both proven carries no missing identity. Declines keep the
+            // visible residue; nothing here guesses an identity the body
+            // does not already prove.
+            ProvenNullLocals.Apply(body, stub.Intrinsics);
+            SlotWitnessPropagation.Apply(body, stub.Intrinsics, stub.Module,
+                shape.Parameters, shape.IsStatic);
             body.Instructions.OptimizeMacros();
             if (donorSpec >= 0)
             {

@@ -402,7 +402,14 @@ internal static class ReinterpretFixups
     private static bool IsZeroLiteral(Expression e)
     {
         if (e is DefaultValueExpression) return true;
+        // A null argument is the all-zero reference value: its bits are
+        // exactly the zero the numeric spellings above stand for, so
+        // Reinterpret<T>(null) is default(T) for primitive, struct and
+        // reference targets alike. A conditional with a null arm is not:
+        // only the literal itself reaches this check.
+        if (e is NullReferenceExpression) return true;
         if (e is not PrimitiveExpression p) return false;
+        if (p.Value is null) return true;
         return p.Value switch
         {
             int v => v == 0,

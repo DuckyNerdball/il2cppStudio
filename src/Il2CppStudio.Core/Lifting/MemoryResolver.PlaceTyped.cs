@@ -117,25 +117,31 @@ public sealed partial class MemoryResolver
                 return PlaceSelection.PackedFields;
         }
 
-        // Access strictly inside one primitive field.
+        // Access inside one primitive field: strictly interior, or at the
+        // field's own offset with a narrower width (the low bytes of the
+        // field, exactly as a narrow register load/store names them). An
+        // exact-width field at the offset is the caller's plain case and
+        // blocks the override; two containing fields are ambiguous.
         var inside = -1;
         var insideCount = 0;
+        var exactWidth = false;
         for (var i = 0; i < fields.Count; i++)
         {
             var f = fields[i];
-            if (f.Offset < offset && offset + size <= f.Offset + f.Size
+            if (f.Offset == offset && f.Size == size) exactWidth = true;
+            if (f.Offset <= offset && offset + size <= f.Offset + f.Size && size < f.Size
                 && f.Kind is ValueKind.I4 or ValueKind.I8)
             {
                 inside = i;
                 insideCount++;
             }
         }
-        if (insideCount == 1 && firstExact < 0)
+        if (insideCount == 1 && !exactWidth)
         {
             chosen = inside;
             return PlaceSelection.InsidePrimitive;
         }
-        return insideCount > 1 ? PlaceSelection.Ambiguous : PlaceSelection.None;
+        return insideCount > 1 && !exactWidth ? PlaceSelection.Ambiguous : PlaceSelection.None;
     }
 
     private static bool IsPurePlaceBase(Expr e) => e switch

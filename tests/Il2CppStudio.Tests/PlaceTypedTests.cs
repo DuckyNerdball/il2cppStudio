@@ -103,6 +103,28 @@ public sealed class PlaceTypedTests
     }
 
     [Fact]
+    public void NarrowerAccessAtFieldOffset_IsInsidePrimitive()
+    {
+        // The low bytes of a wider primitive field at its own offset: a
+        // narrow load masks them, a narrow store read-modify-writes them.
+        PlaceCandidate[] fields = [new(0x10, 8, ValueKind.I8), new(0x18, 4, ValueKind.I4)];
+        Assert.Equal(PlaceSelection.InsidePrimitive, Select(fields, 0x10, 4, null, out var chosen));
+        Assert.Equal(0, chosen);
+        Assert.Equal(PlaceSelection.InsidePrimitive, Select(fields, 0x18, 1, ValueKind.I4, out chosen));
+        Assert.Equal(1, chosen);
+        // An exact-width field at the offset is the plain case, even with a
+        // wider overlapping field behind it.
+        PlaceCandidate[] exact = [new(0x10, 8, ValueKind.I8), new(0x10, 4, ValueKind.I4)];
+        Assert.Equal(PlaceSelection.None, Select(exact, 0x10, 4, null, out _));
+        // Two wider fields containing the access cannot be separated.
+        PlaceCandidate[] ambiguous = [new(0x10, 8, ValueKind.I8), new(0x10, 8, ValueKind.I8)];
+        Assert.Equal(PlaceSelection.Ambiguous, Select(ambiguous, 0x10, 4, null, out _));
+        // A float field's low bytes are not an integer place.
+        PlaceCandidate[] floatField = [new(0x10, 8, ValueKind.R8)];
+        Assert.Equal(PlaceSelection.None, Select(floatField, 0x10, 4, null, out _));
+    }
+
+    [Fact]
     public void PlainExactField_KeepsExistingResolution()
     {
         PlaceCandidate[] fields = [new(0x10, 4, ValueKind.I4), new(0x14, 4, ValueKind.R4)];

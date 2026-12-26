@@ -486,6 +486,13 @@ public sealed partial class MemoryResolver
                     $"struct-field-store:value={value.GetType().Name}/{value.Kind}:valuetype={TypeCategory(value.Type)}"
                     + $":target={TypeCategory(ft)}:size{size}:targetsize{ValueSize(ft)}"
                     + $":fields{(TypeDefOf(ft) is var tfd and >= 0 ? Math.Min(FieldsOf(tfd, ft).Count(x => !x.IsStatic), 8) : -1)}");
+            // A store narrower than the primitive field at its offset
+            // writes only the field's low bytes and preserves the rest:
+            // read-modify-write, never a whole-field store of the widened
+            // value (which would zero bytes the native store left alone).
+            if (size < ValueSize(ft) && Expr.KindOf(ft) is ValueKind.I4 or ValueKind.I8
+                && TryPlaceTypedInsideStore(ctx, baseExpr, td, baseExpr.Type, disp, size, value))
+                return true;
             var feObj = new FieldExpr(baseExpr, fr, ft);
             BeforeFieldStored?.Invoke(ctx, value, feObj);
             baseExpr.Emit(ctx);

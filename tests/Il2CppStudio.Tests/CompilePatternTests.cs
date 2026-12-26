@@ -513,6 +513,43 @@ public sealed class CompilePatternTests
         Assert.DoesNotContain("Reinterpret<float>", output);
     }
 
+    [Theory]
+    [InlineData("int")]
+    [InlineData("long")]
+    [InlineData("float")]
+    public void ReinterpretOfANullLiteralFoldsToTheDefaultOfTheTargetType(string target)
+    {
+        // A null argument is the all-zero value: default(T) for a primitive
+        // place exactly as for a reference or struct target. Only the
+        // literal folds; a conditional with a null arm keeps its residue.
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("value"), AssignmentOperatorType.Assign,
+            Invoke("Reinterpret", new NullReferenceExpression(), typeArgument: new PrimitiveType(target)))));
+        AddLocal(tree, new PrimitiveType(target), "value");
+
+        ReinterpretFixups.FoldZeroes(tree);
+
+        var output = Render(tree);
+        Assert.Contains($"default({target})", output);
+        Assert.DoesNotContain("Reinterpret<", output);
+    }
+
+    [Fact]
+    public void ReinterpretOfAConditionalNullArmIsLeftAlone()
+    {
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("value"), AssignmentOperatorType.Assign,
+            Invoke("Reinterpret",
+                new ConditionalExpression(new IdentifierExpression("cond"),
+                    new NullReferenceExpression(), new IdentifierExpression("other")),
+                typeArgument: new PrimitiveType("int")))));
+        AddLocal(tree, new PrimitiveType("int"), "value");
+
+        ReinterpretFixups.FoldZeroes(tree);
+
+        Assert.Contains("Reinterpret<int>", Render(tree));
+    }
+
     [Fact]
     public void ReinterpretOfANonZeroLiteralIsLeftAlone()
     {
