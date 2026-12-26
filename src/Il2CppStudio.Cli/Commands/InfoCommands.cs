@@ -213,6 +213,7 @@ internal static class InfoCommands
                 }
             }
             ShapeCounters.DumpToStderr();
+            Core.Evidence.EvidenceShadow.DumpToStderr();
             return 0;
         }));
         return cmd;

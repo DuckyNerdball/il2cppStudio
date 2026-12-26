@@ -215,6 +215,7 @@ internal static class CodeCommands
             if (pr.GetValue(json)) CliHost.WriteJson(census, CliHost.JsonContext.CensusReport);
             else Console.Write(census.SummaryText());
             ShapeCounters.DumpToStderr();
+            Core.Evidence.EvidenceShadow.DumpToStderr();
             return sink.HasErrors ? 1 : 0;
         }));
         return cmd;

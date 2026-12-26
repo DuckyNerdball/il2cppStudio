@@ -6,6 +6,7 @@ using AsmResolver.PE.DotNet.Metadata.Tables;
 using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Diagnostics;
+using Il2CppStudio.Core.Evidence;
 using Il2CppStudio.Core.Disassembly;
 using Il2CppStudio.Core.Provenance;
 using Il2CppStudio.Core.Registration;
@@ -746,6 +747,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 LoadsMaterialized = loads.Materialized,
                 Ledger = BuildLedger(fn, graph, blocks, calls, writer, probeElided, icallScan?.PreElided, inlinedSites, inlinedImports),
             };
+            ObserveEvidenceShadow(fn, graph, calls, writer, handlerInputs, result.Ledger);
             sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted,
                 $"{result.NativeInstructions} native -> {result.CilInstructions} CIL, {result.NativeFallbacks} unsupported, " +
                 $"{result.UnresolvedCalls} unresolved calls, {result.ElidedRuntimeChecks} runtime checks elided.", loc(va));
@@ -792,6 +794,69 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     /// Detailed unresolved evidence is capped per method, with the remainder aggregated under its
     /// own reason code so the count stays exact.
     /// </summary>
+    /// <summary>
+    /// Shared-evidence batch 0 shadow: state facts for this body, predict the
+    /// place/call/guard decisions from facts alone, and count disagreements
+    /// against the decisions this lift already made. Observation only — the
+    /// result above is already final, and the shadow cannot change it.
+    /// </summary>
+    private void ObserveEvidenceShadow(Disassembly.DisassembledFunction fn, BlockGraph graph,
+        CallDispatcher calls, OperandWriter writer, List<HandlerRegionInput> handlerInputs,
+        MethodLedger? ledger)
+    {
+        if (!EvidenceShadow.Enabled) return;
+        HashSet<ulong>? unresolvedIps = calls.UnresolvedSites.Count > 0
+            ? new HashSet<ulong>(calls.UnresolvedSites.Select(site => site.Ip)) : null;
+        HashSet<ulong>? boilerplateIps = calls.BoilerplateCallSites.Count > 0
+            ? new HashSet<ulong>(calls.BoilerplateCallSites) : null;
+        HashSet<ulong>? fallbackIps = writer.FallbackSites.Count > 0
+            ? new HashSet<ulong>(writer.FallbackSites) : null;
+        var current = new List<EvidenceDecision>(fn.Instructions.Count / 2);
+        for (var i = 0; i < fn.Instructions.Count; i++)
+        {
+            var ins = fn.Instructions[i];
+            if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                current.Add(new EvidenceDecision(EvidenceDecisionKind.CallResolution, i,
+                    unresolvedIps?.Contains(ins.IP) == true ? EvidenceOutcomes.Unresolved
+                    : boilerplateIps?.Contains(ins.IP) == true ? EvidenceOutcomes.Elided
+                    : EvidenceOutcomes.Resolved));
+            }
+            else if (ins.FlowControl == FlowControl.ConditionalBranch)
+            {
+                current.Add(new EvidenceDecision(EvidenceDecisionKind.GuardDisposition, i,
+                    graph.Elided.Contains(i) ? EvidenceOutcomes.Elided : EvidenceOutcomes.Emitted));
+            }
+            else if (HasMemoryOperand(ins))
+            {
+                current.Add(new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, i,
+                    fallbackIps?.Contains(ins.IP) == true ? EvidenceOutcomes.Declined : EvidenceOutcomes.Bound));
+            }
+        }
+
+        var imageBase = sym.Registration.Reader.ImageBase;
+        var indexOfVa = new Dictionary<ulong, int>();
+        for (var i = 0; i < fn.Instructions.Count; i++) indexOfVa.TryAdd(fn.Instructions[i].IP, i);
+        var regions = new List<(RegionKind, int, int)>();
+        foreach (var input in handlerInputs)
+        {
+            if (indexOfVa.TryGetValue(imageBase + input.Clause.HandlerRva, out var handlerIndex))
+                regions.Add((RegionKind.Catch, handlerIndex, fn.Instructions.Count));
+        }
+
+        EvidenceShadow.Observe(fn.Instructions.Count,
+            () => X64ShadowEvidence.Build(fn.Instructions, regions, ledger),
+            current,
+            ledger is null ? 0 : ledger.Accounted - ledger.Unaccounted);
+    }
+
+    private static bool HasMemoryOperand(Instruction ins)
+    {
+        for (var op = 0; op < ins.OpCount; op++)
+            if (ins.GetOpKind(op) == OpKind.Memory) return true;
+        return false;
+    }
+
     private MethodLedger BuildLedger(Disassembly.DisassembledFunction fn, BlockGraph graph, BlockLifter blocks,
         CallDispatcher calls, OperandWriter writer, HashSet<int>? probeElided, HashSet<int>? icallElided,
         List<Runtime.PInvokeStubReader.InlinedSite>? inlinedSites, Dictionary<ulong, int>? inlinedImports)

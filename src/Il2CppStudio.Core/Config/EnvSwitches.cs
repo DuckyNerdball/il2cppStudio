@@ -77,6 +77,7 @@ public static class EnvSwitches
     public const string NoDelegateGenericScope = "IL2CPPSTUDIO_NO_DELEGATE_GENERIC_SCOPE";
     public const string NoDelegateReturnBuffer = "IL2CPPSTUDIO_NO_DELEGATE_RETURN_BUFFER";
     public const string NoDelegateScalarForward = "IL2CPPSTUDIO_NO_DELEGATE_SCALAR_FORWARD";
+    public const string NoEvidenceShadow = "IL2CPPSTUDIO_NO_EVIDENCE_SHADOW";
     public const string NoExactBox = "IL2CPPSTUDIO_NO_EXACT_BOX";
     public const string NoExactKlassCast = "IL2CPPSTUDIO_NO_EXACT_KLASS_CAST";
     public const string NoGenericMarkerOnly = "IL2CPPSTUDIO_NO_GENERIC_MARKER_ONLY";
@@ -146,6 +147,7 @@ public static class EnvSwitches
         new(NoDelegateGenericScope, EnvSwitchKind.KillSwitch, "Disable delegate generic-scope recovery.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoDelegateReturnBuffer, EnvSwitchKind.KillSwitch, "Disable delegate return-buffer recovery.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoDelegateScalarForward, EnvSwitchKind.KillSwitch, "Disable delegate scalar forwarding.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoEvidenceShadow, EnvSwitchKind.KillSwitch, "Disable shared-evidence shadow fact production and decision differ (batch 0; no behaviour change either way).", "shadow enabled", "Evidence layer", "shared-evidence batch 0", "Remove once batch 1 place binding decides from facts and the shadow differ is retired for that family, or earlier if shadow overhead exceeds its budget on gated subsets.", false),
         new(NoExactBox, EnvSwitchKind.KillSwitch, "Disable exact-box recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoExactKlassCast, EnvSwitchKind.KillSwitch, "Disable exact class-cast recovery.", "mechanism enabled", "Memory resolution", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoGenericMarkerOnly, EnvSwitchKind.KillSwitch, "Disable marker-only generic-spec attribution.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
