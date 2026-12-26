@@ -15,6 +15,11 @@ namespace Il2CppStudio.Tests;
 
 public sealed class SharedIrPassesTests
 {
+    // ArgumentLocations.Abi is thread-static and workspace loads set it per
+    // platform; pin the ABI these tests assume so pooled threads cannot leak
+    // another platform's ABI into them.
+    public SharedIrPassesTests() => ArgumentLocations.Abi = NativeAbi.Win64;
+
     private static ModuleDefinition CreateScratchModule(out TypeReference vec2, out TypeReference vec3, out TypeReference quat)
     {
         var mod = new ModuleDefinition("TestMod", KnownCorLibs.SystemRuntime_v8_0_0_0);

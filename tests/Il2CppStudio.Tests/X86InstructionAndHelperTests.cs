@@ -12,6 +12,11 @@ namespace Il2CppStudio.Tests;
 
 public sealed class X86InstructionAndHelperTests
 {
+    // ArgumentLocations.Abi is thread-static and workspace loads set it per
+    // platform; pin the ABI these tests assume so pooled threads cannot leak
+    // another platform's ABI into them.
+    public X86InstructionAndHelperTests() => ArgumentLocations.Abi = NativeAbi.Win64;
+
     private static List<Instruction> Decode32(params byte[] code)
     {
         var list = new List<Instruction>();

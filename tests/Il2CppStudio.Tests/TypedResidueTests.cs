@@ -20,8 +20,19 @@ namespace Il2CppStudio.Tests;
 /// emits field-wise packed bits at a numeric consumer, while an uncovered
 /// chunk or a reference lane stays native residue. Generic shapes only.
 /// </summary>
+// InterfaceRegistry is process-global and reset by every workspace attach,
+// so these tests must not run beside workspace-loading tests.
+[CollectionDefinition(nameof(TypedResidueTests), DisableParallelization = true)]
+public sealed class TypedResidueTestCollection { }
+
+[Collection(nameof(TypedResidueTests))]
 public sealed class TypedResidueTests
 {
+    // ArgumentLocations.Abi is thread-static and workspace loads set it per
+    // platform; pin the ABI these tests assume so pooled threads cannot leak
+    // another platform's ABI into them.
+    public TypedResidueTests() => ArgumentLocations.Abi = NativeAbi.Win64;
+
     private const ulong BaseVa = 0x180001000;
     private const ulong TypeInfoVa = 0x180100000;
 
