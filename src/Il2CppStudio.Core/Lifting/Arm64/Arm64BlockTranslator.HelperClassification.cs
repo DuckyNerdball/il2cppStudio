@@ -80,6 +80,13 @@ internal sealed partial class Arm64BlockTranslator
                 break;
             }
         }
+        if (depth == 0 && !EnvSwitches.IsOn(EnvSwitches.NoArm64GuardHelpers))
+        {
+            var guardBody = DecodeGuardBody(reader, impl);
+            if (NullCheckShape(guardBody)) return Arm64HelperKind.NullCheck;
+            if (ArrayStoreCheckShape(guardBody)) return Arm64HelperKind.ArrayCheck;
+            if (ArrayElementStoreShape(guardBody)) return Arm64HelperKind.ArrayElementStore;
+        }
         var head = reader.Slice(scanVa, 160);
         if (head.Length >= 8)
         {
@@ -358,6 +365,187 @@ internal sealed partial class Arm64BlockTranslator
         return i1.Mnemonic == Arm64Mnemonic.CBNZ
             && i2.Mnemonic == Arm64Mnemonic.B
             && i3.Mnemonic == Arm64Mnemonic.RET;
+    }
+
+    // ---- guard-helper exact body shapes ---------------------------------
+    //
+    // Three out-of-line runtime guards whose whole body is the proof.
+    // Each matcher is an exact instruction sequence (optional link
+    // register save/restore, register choice for the descriptor load,
+    // and the two store/barrier argument orders are the only freedoms);
+    // any other instruction declines. The cold leg must end in a call
+    // with no return path after it in the shape: a call that returned
+    // would fall into whatever follows the helper, so the cold leg is
+    // noreturn by construction, and an epilogue after it declines.
+
+    private static List<Arm64Insn> DecodeGuardBody(Binary.VirtualReader reader, ulong va)
+    {
+        var list = new List<Arm64Insn>();
+        var bytes = reader.Slice(va, 96);
+        for (var off = 0; off + 4 <= bytes.Length; off += 4)
+        {
+            var ins = Arm64Instruction.Decode(BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(off, 4)));
+            if (ins.Id == Arm64InstructionId.Invalid) break;
+            if (ins.Mnemonic is Arm64Mnemonic.BTI or Arm64Mnemonic.PACIASP
+                or Arm64Mnemonic.HINT or Arm64Mnemonic.NOP) continue;
+            list.Add(new Arm64Insn(va + (ulong)off, ins));
+        }
+        return list;
+    }
+
+    private static int GuardReg(in Arm64Instruction ins, int operand) =>
+        ins.OperandCount > operand && ins.GetOperand(operand).Kind == Arm64OperandKind.Register
+            ? Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(operand)) : -2;
+
+    private static bool GuardMem(in Arm64Instruction ins, int operand, int baseReg, long immediate) =>
+        ins.OperandCount > operand && ins.GetOperand(operand).Kind == Arm64OperandKind.Memory
+        && ((Arm64MemoryOperand)ins.GetOperand(operand)).Accessor is { } acc
+        && !acc.HasIndexRegister && !acc.IsPreIncrement
+        && Arm64Lifter.RawRegKey(acc.BaseRegister) == baseReg && acc.Immediate == immediate;
+
+    private static bool IsLinkSave(in Arm64Instruction ins) =>
+        ins.Mnemonic == Arm64Mnemonic.STR && GuardReg(ins, 0) == 30
+        && ins.OperandCount >= 2 && ins.GetOperand(1).Kind == Arm64OperandKind.Memory
+        && ((Arm64MemoryOperand)ins.GetOperand(1)).Accessor is
+            { BaseRegister.Kind: Arm64RegisterKind.SP, IsPreIncrement: true, Immediate: -16 };
+
+    private static bool IsLinkRestore(in Arm64Instruction ins) =>
+        ins.Mnemonic == Arm64Mnemonic.LDR && GuardReg(ins, 0) == 30
+        && GuardMem(ins, 1, 99, 0)
+        && ins.OperandCount >= 3 && ins.GetOperand(2).Kind == Arm64OperandKind.Immediate
+        && ((Arm64ImmediateOperand)ins.GetOperand(2)).Value == 16;
+
+    private static bool IsMovReg(in Arm64Instruction ins, int dst, int src) =>
+        ins.Mnemonic is Arm64Mnemonic.MOV or Arm64Mnemonic.ORR
+        && GuardReg(ins, 0) == dst && GuardReg(ins, 1) == src
+        && (ins.OperandCount < 3 || GuardReg(ins, 2) == -1);
+
+    // cbz x0, cold; ret; cold: str x30, [sp, #-16]!; bl throw
+    // The value is only tested against zero; the fast path returns it
+    // untouched and the cold path never returns.
+    internal static bool NullCheckShape(IReadOnlyList<Arm64Insn> insns)
+    {
+        if (insns.Count < 4) return false;
+        var (a0, i0) = insns[0];
+        if (i0.Mnemonic != Arm64Mnemonic.CBZ || GuardReg(i0, 0) != 0) return false;
+        if (Arm64Lifter.BranchTarget(a0, i0, 1) != insns[2].Address) return false;
+        if (insns[1].Ins.Mnemonic != Arm64Mnemonic.RET) return false;
+        if (!IsLinkSave(insns[2].Ins)) return false;
+        if (insns[3].Ins.Mnemonic != Arm64Mnemonic.BL) return false;
+        // A return path after the cold call would make it a plain
+        // conditional call, not a guard: decline.
+        return insns.Count < 5
+            || (insns[4].Ins.Mnemonic != Arm64Mnemonic.RET && !IsLinkRestore(insns[4].Ins));
+    }
+
+    // [str x30, [sp, #-16]!]; cbz x1, done; ldr xK, [x0];
+    // mov x0, x1; ldr xM, [xK, #64]; [mov x1, xM]; bl isinst;
+    // cbz x0, cold; done: [ldr x30, [sp], #16]; ret;
+    // cold: bl factory; mov x1, xzr; bl raise
+    // x0 is the array, x1 the value: a null value passes, otherwise
+    // the value must be an instance of the array descriptor's element
+    // descriptor (offset 64) or the cold leg throws. That is exactly
+    // the covariance check a reference element store performs.
+    internal static bool ArrayStoreCheckShape(IReadOnlyList<Arm64Insn> insns)
+    {
+        var i = 0;
+        if (i < insns.Count && IsLinkSave(insns[i].Ins)) i++;
+        if (insns.Count < i + 8) return false;
+        var cbz = insns[i];
+        if (cbz.Ins.Mnemonic != Arm64Mnemonic.CBZ || GuardReg(cbz.Ins, 0) != 1) return false;
+        var done = Arm64Lifter.BranchTarget(cbz.Address, cbz.Ins, 1);
+        var klassLoad = insns[i + 1].Ins;
+        if (klassLoad.Mnemonic != Arm64Mnemonic.LDR || !GuardMem(klassLoad, 1, 0, 0)) return false;
+        var klassReg = GuardReg(klassLoad, 0);
+        if (klassReg < 2) return false;
+        if (!IsMovReg(insns[i + 2].Ins, 0, 1)) return false;
+        var elemLoad = insns[i + 3].Ins;
+        if (elemLoad.Mnemonic != Arm64Mnemonic.LDR || !GuardMem(elemLoad, 1, klassReg, 64)) return false;
+        var elemReg = GuardReg(elemLoad, 0);
+        var j = i + 4;
+        if (elemReg != 1)
+        {
+            if (j >= insns.Count || !IsMovReg(insns[j].Ins, 1, elemReg)) return false;
+            j++;
+        }
+        if (insns.Count < j + 4) return false;
+        if (insns[j].Ins.Mnemonic != Arm64Mnemonic.BL) return false;
+        var resultTest = insns[j + 1];
+        if (resultTest.Ins.Mnemonic != Arm64Mnemonic.CBZ || GuardReg(resultTest.Ins, 0) != 0) return false;
+        var cold = Arm64Lifter.BranchTarget(resultTest.Address, resultTest.Ins, 1);
+        var k = j + 2;
+        if (insns[k].Address != done) return false;
+        if (IsLinkRestore(insns[k].Ins)) k++;
+        if (k >= insns.Count || insns[k].Ins.Mnemonic != Arm64Mnemonic.RET) return false;
+        k++;
+        if (k >= insns.Count || insns[k].Address != cold) return false;
+        // Cold leg: at least one call and no return in the shape.
+        var coldCall = false;
+        for (; k < insns.Count && k < j + 8; k++)
+        {
+            if (insns[k].Ins.Mnemonic == Arm64Mnemonic.BL) coldCall = true;
+            if (insns[k].Ins.Mnemonic == Arm64Mnemonic.RET) return false;
+        }
+        return coldCall;
+    }
+
+    // [str x30, [sp, #-16]!]; ldr wK, [x0, #24]; cmp w1, wK;
+    // b.hs cold; add x0, x0, x1, lsl #3;
+    // (str x2, [x0, #32]!; mov x1, x2 | mov x1, x2; str x2, [x0, #32]!);
+    // b barrier; cold: [str x30, [sp, #-16]!]; bl throw
+    // Bounds-checked reference element store: length at +24, elements
+    // at +32 with 8-byte stride, then the write barrier tail call
+    // with (element address, value). Exactly a reference stelem.
+    internal static bool ArrayElementStoreShape(IReadOnlyList<Arm64Insn> insns)
+    {
+        var i = 0;
+        if (i < insns.Count && IsLinkSave(insns[i].Ins)) i++;
+        if (insns.Count < i + 8) return false;
+        var lengthLoad = insns[i].Ins;
+        if (lengthLoad.Mnemonic != Arm64Mnemonic.LDR || !GuardMem(lengthLoad, 1, 0, 24)) return false;
+        var lengthReg = GuardReg(lengthLoad, 0);
+        if (lengthReg < 2) return false;
+        var cmp = insns[i + 1].Ins;
+        if (cmp.Mnemonic is not (Arm64Mnemonic.CMP or Arm64Mnemonic.SUBS)
+            || GuardReg(cmp, 0) is not (-1 or 31) && cmp.Mnemonic == Arm64Mnemonic.SUBS
+            || GuardReg(cmp, cmp.Mnemonic == Arm64Mnemonic.CMP ? 0 : 1) != 1
+            || GuardReg(cmp, cmp.Mnemonic == Arm64Mnemonic.CMP ? 1 : 2) != lengthReg)
+            return false;
+        var bounds = insns[i + 2];
+        if (bounds.Ins.Mnemonic != Arm64Mnemonic.B || bounds.Ins.OperandCount != 2) return false;
+        // b.hs (unsigned above-or-same): index >= length.
+        if (((Arm64EnumOperand)bounds.Ins.GetOperand(0)).AsConditional
+            != Arm64ConditionalKind.HS) return false;
+        var cold = Arm64Lifter.BranchTarget(bounds.Address, bounds.Ins, 1);
+        var address = insns[i + 3].Ins;
+        if (address.Mnemonic != Arm64Mnemonic.ADD || GuardReg(address, 0) != 0
+            || GuardReg(address, 1) != 0 || GuardReg(address, 2) != 1
+            || address.OperandCount < 4
+            || address.GetOperand(3).Kind != Arm64OperandKind.Shift
+            || ((Arm64ShiftOperand)address.GetOperand(3)).Amount != 3) return false;
+        // str x2, [x0, #32]! — pre-indexed element address writeback.
+        bool IsStore(in Arm64Instruction ins) =>
+            ins.Mnemonic == Arm64Mnemonic.STR && GuardReg(ins, 0) == 2
+            && ins.OperandCount >= 2 && ins.GetOperand(1).Kind == Arm64OperandKind.Memory
+            && ((Arm64MemoryOperand)ins.GetOperand(1)).Accessor is { } storeAcc
+            && !storeAcc.HasIndexRegister && storeAcc.IsPreIncrement
+            && Arm64Lifter.RawRegKey(storeAcc.BaseRegister) == 0
+            && storeAcc.Immediate == 32;
+        var first = insns[i + 4].Ins;
+        var second = insns[i + 5].Ins;
+        if (!((IsStore(first) && IsMovReg(second, 1, 2))
+                || (IsMovReg(first, 1, 2) && IsStore(second))))
+            return false;
+        var tailIndex = i + 6;
+        if (tailIndex < insns.Count && IsLinkRestore(insns[tailIndex].Ins)) tailIndex++;
+        if (tailIndex >= insns.Count) return false;
+        var tail = insns[tailIndex].Ins;
+        if (tail.Mnemonic != Arm64Mnemonic.B || tail.OperandCount != 1) return false;
+        var k = tailIndex + 1;
+        if (k >= insns.Count || insns[k].Address != cold) return false;
+        if (insns[k].Ins.Mnemonic == Arm64Mnemonic.BL) return true;
+        return IsLinkSave(insns[k].Ins) && k + 1 < insns.Count
+            && insns[k + 1].Ins.Mnemonic == Arm64Mnemonic.BL;
     }
 
     internal static string HeadShape(Binary.VirtualReader reader, ulong va)

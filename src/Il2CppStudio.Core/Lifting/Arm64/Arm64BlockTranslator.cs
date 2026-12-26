@@ -12,7 +12,7 @@ using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Core.Lifting.Arm64;
 
-internal enum Arm64HelperKind { Unknown, NoReturn, WriteBarrier, ClassInit, ObjectNew, ArrayCheck, Unbox, MathfRoundToInt, Vector3Distance, Cast, IsInst }
+internal enum Arm64HelperKind { Unknown, NoReturn, WriteBarrier, ClassInit, ObjectNew, ArrayCheck, Unbox, MathfRoundToInt, Vector3Distance, Cast, IsInst, NullCheck, ArrayElementStore }
 
 internal sealed partial class Arm64BlockTranslator
 {

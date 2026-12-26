@@ -198,6 +198,58 @@ internal sealed partial class Arm64BlockTranslator
             Counter($"arm64-call:direct:body-proven-{(detectedKind == Arm64HelperKind.Cast ? "cast" : "isinst")}");
             return;
         }
+        // Body-proven null guard: the argument is only tested against
+        // zero and the cold leg never returns, so the faithful managed
+        // form is the guard itself. An untyped argument declines: the
+        // test would need a reinterpretation to express.
+        if (detectedKind == Arm64HelperKind.NullCheck)
+        {
+            var guarded = GetRegRaw(0);
+            if (guarded.Kind == ValueKind.Ref && guarded.Type is { IsValueType: false }
+                && guarded is not MarkerExpr and not NativeExpr)
+            {
+                Elided++;
+                var okLabel = new CilInstructionLabel();
+                Expr.EmitAs(ctx, guarded, _f.Object);
+                ctx.IL.Add(CilOpCodes.Brtrue, okLabel);
+                ctx.IL.Add(CilOpCodes.Ldnull);
+                ctx.IL.Add(CilOpCodes.Throw);
+                okLabel.Instruction = ctx.IL.Add(CilOpCodes.Nop);
+                ClobberVolatiles();
+                _regs[0] = guarded;
+                Counter("arm64-call:direct:body-proven-null-check");
+                return;
+            }
+            Counter("arm64-call:direct:null-check-decline:untyped");
+        }
+        // Body-proven bounds-checked reference element store. The
+        // element type must be a reference type and the value already
+        // assignable to it (the native store performs no covariance
+        // check of its own; that leg is the separate store check), so
+        // stelem.ref adds no check the native code did not perform.
+        if (detectedKind == Arm64HelperKind.ArrayElementStore)
+        {
+            var array = GetRegRaw(0);
+            var index = GetRegRaw(1);
+            var value = GetRegRaw(2);
+            if (array.Type is SzArrayTypeSignature { BaseType: { IsValueType: false } element }
+                && array.Kind == ValueKind.Ref && array is not MarkerExpr and not NativeExpr
+                && index.Kind is ValueKind.I4 or ValueKind.I8
+                && value.Kind == ValueKind.Ref && value.Type is { IsValueType: false }
+                && value is not MarkerExpr and not NativeExpr
+                && IsAssignableToElement(value.Type, element))
+            {
+                Elided++;
+                Expr.EmitAs(ctx, array, array.Type);
+                Expr.EmitAs(ctx, index, _f.Int32);
+                Expr.EmitAs(ctx, value, element);
+                ctx.IL.Add(CilOpCodes.Stelem_Ref);
+                ClobberVolatiles();
+                Counter("arm64-call:direct:body-proven-array-store");
+                return;
+            }
+            Counter("arm64-call:direct:array-store-decline:untyped");
+        }
         if (detectedKind is Arm64HelperKind.WriteBarrier or Arm64HelperKind.ClassInit or Arm64HelperKind.ArrayCheck)
         {
             Elided++;
@@ -402,6 +454,17 @@ internal sealed partial class Arm64BlockTranslator
         _ = pc;
     }
 
+
+
+    private bool IsAssignableToElement(TypeSignature value, TypeSignature element)
+    {
+        if (SignatureComparer.Default.Equals(value, element)) return true;
+        if (element.FullName == "System.Object") return !value.IsValueType;
+        var valueDef = _mem.TypeDefOf(value);
+        var elementDef = _mem.TypeDefOf(element);
+        return valueDef >= 0 && elementDef >= 0
+            && _mem.IsDerivedFromOrImplements(valueDef, elementDef);
+    }
 
     private IEnumerable<(MarkerExpr Marker, Arm64NamedCall.ArgAlloc Alloc)> MethodInfoMarkers()
     {
