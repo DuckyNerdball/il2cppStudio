@@ -14,8 +14,10 @@ namespace Il2CppStudio.Tests;
 /// proven zero, null) and whose target slot type is known rewrites to
 /// castclass / ldnull, and an integer spill local whose
 /// stores are all proven references (or zero) and whose loads all flow
-/// into one agreed reference slot is retyped to that slot type. Any
-/// unclassified producer or store, mixed target types, an
+/// into one agreed reference slot is retyped to that slot type. An
+/// asm producer recovers only when its payload proves the value (a
+/// zero register, or a concrete allocation naming exactly the slot
+/// type). Any unclassified producer or store, mixed target types, an
 /// address-taken local, or a jump into the sequence declines and keeps
 /// the visible residue. Generic shapes only.
 /// </summary>
@@ -52,6 +54,13 @@ public sealed class SlotWitnessPropagationTests
             if (box) Body.Instructions.Add(CilOpCodes.Box, CorLib.Int64.Type);
             Body.Instructions.Add(CilOpCodes.Call, new MethodSpecification(
                 Intrinsics.Reinterpret, new GenericInstanceMethodSignature([target])));
+        }
+
+        public void EmitAsm(string payload, TypeSignature target, bool box = false)
+        {
+            Body.Instructions.Add(CilOpCodes.Ldstr, payload);
+            Body.Instructions.Add(CilOpCodes.Call, Intrinsics.Asm);
+            EmitReinterpret(target, box);
         }
 
         public int Apply() => SlotWitnessPropagation.Apply(
@@ -397,5 +406,133 @@ public sealed class SlotWitnessPropagationTests
         Assert.Equal(1, f.Apply());
         Assert.True(f.Has(CilCode.Ldnull));
         Assert.False(f.Has(CilCode.Castclass));
+    }
+
+    [Fact]
+    public void ConcreteAllocationMarker_BecomesUninitializedObject()
+    {
+        // The allocation payload names exactly the slot type and the
+        // definition is concrete: the value is a zeroed allocation of
+        // that type before any constructor runs, nothing more.
+        var f = NewFixture();
+        var target = f.Holder.ToTypeSignature(false);
+        var local = f.AddLocal(target);
+        f.EmitAsm($"il2cpp_codegen_object_new({target.FullName})", target);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, f.Apply());
+        Assert.True(f.Has(CilCode.Ldtoken));
+        Assert.True(f.Has(CilCode.Castclass));
+        Assert.DoesNotContain(f.Body.Instructions,
+            i => i.Operand is IMethodDescriptor m
+                && (m.Name == "Asm" || m.Name == "Reinterpret"));
+    }
+
+    [Fact]
+    public void DelegateAllocationMarker_Declines()
+    {
+        // A delegate allocation has no uninitialized-object form and
+        // its target/method identity is not in the payload.
+        var f = NewFixture();
+        var multicast = new TypeReference(f.Module, f.CorLib.CorLibScope,
+            "System", "MulticastDelegate");
+        var handler = new TypeDefinition("Handler", "Synthetic",
+            TypeAttributes.Public, multicast);
+        f.Module.TopLevelTypes.Add(handler);
+        var target = handler.ToTypeSignature(false);
+        f.EmitAsm($"il2cpp_codegen_object_new({target.FullName})", target);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.False(f.Has(CilCode.Ldtoken));
+    }
+
+    [Fact]
+    public void AbstractAllocationMarker_Declines()
+    {
+        var f = NewFixture();
+        var shape = new TypeDefinition("Shape", "Synthetic",
+            TypeAttributes.Public | TypeAttributes.Abstract, f.CorLib.Object.Type);
+        f.Module.TopLevelTypes.Add(shape);
+        var target = shape.ToTypeSignature(false);
+        f.EmitAsm($"il2cpp_codegen_object_new({target.FullName})", target);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.False(f.Has(CilCode.Ldtoken));
+    }
+
+    [Fact]
+    public void AllocationMarkerNamingAnotherType_Declines()
+    {
+        var f = NewFixture();
+        var target = f.Holder.ToTypeSignature(false);
+        f.EmitAsm("il2cpp_codegen_object_new(Synthetic.Other)", target);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.False(f.Has(CilCode.Ldtoken));
+    }
+
+    [Fact]
+    public void StringAllocationMarker_Declines()
+    {
+        var f = NewFixture();
+        f.EmitAsm("il2cpp_codegen_object_new(System.String)", f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.False(f.Has(CilCode.Ldtoken));
+    }
+
+    [Fact]
+    public void ZeroRegisterMarker_BecomesLdnull()
+    {
+        var f = NewFixture();
+        f.EmitAsm("xzr", f.CorLib.String, box: true);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, f.Apply());
+        Assert.True(f.Has(CilCode.Ldnull));
+        Assert.False(f.Has(CilCode.Call));
+        Assert.False(f.Has(CilCode.Box));
+    }
+
+    [Fact]
+    public void RegisterReadMarkerIntoReferenceSlot_Declines()
+    {
+        // The slot type alone does not prove what a register held.
+        var f = NewFixture();
+        f.EmitAsm("x19", f.CorLib.String, box: true);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.True(f.Has(CilCode.Call));
+    }
+
+    [Fact]
+    public void DereferenceMarkerIntoReferenceSlot_Declines()
+    {
+        var f = NewFixture();
+        f.EmitAsm("*(x19+0x10)", f.CorLib.String, box: true);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.True(f.Has(CilCode.Call));
+    }
+
+    [Fact]
+    public void JumpIntoAllocationMarker_Declines()
+    {
+        var f = NewFixture();
+        var target = f.Holder.ToTypeSignature(false);
+        f.EmitAsm($"il2cpp_codegen_object_new({target.FullName})", target);
+        var asmCall = f.Body.Instructions[1];
+        f.Body.Instructions.Add(CilOpCodes.Br, new CilInstructionLabel { Instruction = asmCall });
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.False(f.Has(CilCode.Ldtoken));
     }
 }

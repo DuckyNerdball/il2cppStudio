@@ -21,10 +21,17 @@ namespace Il2CppStudio.Core.Lifting;
 /// load is consumed by a reinterpretation into one agreed reference
 /// type: the local was a reference that lost its identity in a
 /// register spill, and retyping it (with a cast at each store whose
-/// proven type differs) restores exactly that.
+/// proven type differs) restores exactly that. An asm producer is
+/// recovered only when its payload itself proves the value: a zero
+/// register read is null, and an allocation marker naming exactly
+/// the target type is a zeroed allocation of that type, materialised
+/// as an uninitialized object when the target definition is present
+/// and concrete.
 ///
 /// Declines keep the visible residue: any unclassified producer or
-/// store (unresolved-call and asm results included), a jump into the
+/// store (unresolved-call results, register reads, dereferences and
+/// delegate/abstract/interface/string/array or unresolved
+/// allocations included), a jump into the
 /// middle of a rewritten sequence, an address-taken local, mixed
 /// target types across a local's loads, a load consumed by anything
 /// but the witnessed slot, generic-parameter producers, and
@@ -105,12 +112,20 @@ public static class SlotWitnessPropagation
                 ShapeCounters.Hit($"slot-witness-compare:target={target.ElementType}");
                 continue;
             }
+            if (kind == Producer.None && !target.IsValueType
+                && TryRewriteAsmProducer(body, intrinsics, module, i, box, call, target, jumpTargets))
+            {
+                rewritten++;
+                continue;
+            }
             if (kind == Producer.None)
             {
                 if (ShapeCounters.Enabled)
                     ShapeCounters.Hit($"slot-witness-decline:producer={ProducerForm(body, producer)}"
                         + $":target={(target.IsValueType ? "value" : "ref")}:{target.ElementType}"
-                        + $":box={(box is null ? "no" : "yes")}");
+                        + $":box={(box is null ? "no" : "yes")}"
+                        + AsmDeclineDetail(body, intrinsics, i, target,
+                            i + (box is null ? 2 : 3)));
                 continue;
             }
 
@@ -154,6 +169,79 @@ public static class SlotWitnessPropagation
             // it declines and keeps the visible residue.
         }
         return rewritten;
+    }
+
+    // An asm producer whose payload itself proves the value: a zero
+    // register read is exactly null, and an allocation marker naming
+    // exactly the target slot type is exactly a zeroed allocation of
+    // that type before any constructor runs. The allocation form is
+    // materialised as an uninitialized object only when the target
+    // definition is present and concrete: delegate, abstract,
+    // interface, string and array allocations have no such form and
+    // decline, as does every other asm payload (register reads,
+    // dereferences and unresolved allocations carry no identity the
+    // slot alone can prove). No constructor is recreated.
+    private static bool TryRewriteAsmProducer(CilMethodBody body, NativeIntrinsics intrinsics,
+        ModuleDefinition module, int producerIndex, CilInstruction? box, CilInstruction call,
+        TypeSignature target, HashSet<CilInstruction> jumpTargets)
+    {
+        var instructions = body.Instructions;
+        if (producerIndex <= 0 || jumpTargets.Contains(instructions[producerIndex])
+            || instructions[producerIndex].Operand is not IMethodDescriptor method
+            || !ReferenceEquals(method, intrinsics.Asm)
+            || instructions[producerIndex - 1].OpCode.Code != CilCode.Ldstr
+            || instructions[producerIndex - 1].Operand is not string payload)
+            return false;
+        var payloadInstruction = instructions[producerIndex - 1];
+        if (payload is "xzr" or "wzr" or "0" or "0x0")
+        {
+            payloadInstruction.OpCode = CilOpCodes.Ldnull;
+            payloadInstruction.Operand = null;
+            Nop(instructions[producerIndex]);
+            Nop(box);
+            Nop(call);
+            ShapeCounters.Hit($"slot-witness-asm-zero:target={target.ElementType}");
+            return true;
+        }
+        if (!payload.StartsWith("il2cpp_codegen_object_new(", StringComparison.Ordinal)
+            || !payload.EndsWith(")", StringComparison.Ordinal)
+            || payload[26..^1] != target.FullName
+            || target is GenericParameterSignature or SzArrayTypeSignature or ArrayTypeSignature
+            || target.FullName == "System.String")
+            return false;
+        var definition = (target as GenericInstanceTypeSignature)?.GenericType as TypeDefinition
+            ?? target.ToTypeDefOrRef() as TypeDefinition;
+        if (definition is null || definition.IsAbstract || definition.IsInterface
+            || definition.BaseType?.FullName == "System.MulticastDelegate")
+            return false;
+        var corlib = module.CorLibTypeFactory;
+        var typeRef = corlib.CorLibScope.CreateTypeReference("System", "Type");
+        payloadInstruction.OpCode = CilOpCodes.Ldtoken;
+        payloadInstruction.Operand = Expr.TypeToken(target);
+        instructions[producerIndex].OpCode = CilOpCodes.Call;
+        instructions[producerIndex].Operand = new MemberReference(typeRef, "GetTypeFromHandle",
+            MethodSignature.CreateStatic(typeRef.ToTypeSignature(false),
+                [corlib.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)]));
+        var runtimeHelpers = corlib.CorLibScope.CreateTypeReference(
+            "System.Runtime.CompilerServices", "RuntimeHelpers");
+        var getUninitialized = new MemberReference(runtimeHelpers, "GetUninitializedObject",
+            MethodSignature.CreateStatic(corlib.Object, [typeRef.ToTypeSignature(false)]));
+        if (box is not null)
+        {
+            box.OpCode = CilOpCodes.Call;
+            box.Operand = getUninitialized;
+            call.OpCode = CilOpCodes.Castclass;
+            call.Operand = Expr.TypeToken(target);
+        }
+        else
+        {
+            call.OpCode = CilOpCodes.Call;
+            call.Operand = getUninitialized;
+            instructions.Insert(producerIndex + 2,
+                new CilInstruction(CilOpCodes.Castclass, Expr.TypeToken(target)));
+        }
+        ShapeCounters.Hit($"slot-witness-asm-alloc:target={target.ElementType}");
+        return true;
     }
 
     // ---- integer spill local retyping -----------------------------------
@@ -219,7 +307,11 @@ public static class SlotWitnessPropagation
                 if (!TryStoreProducer(body, i, module, parameters, isStatic, jumpTargets, provenZero,
                         out var producerIndex, out var kind, out var source))
                 {
-                    decline = "store-" + (i > 0 ? ProducerForm(body, instructions[i - 1]) : "none");
+                    decline = "store-" + (i > 0 ? ProducerForm(body, instructions[i - 1]) : "none")
+                        + (ShapeCounters.Enabled
+                            ? AsmDeclineDetail(body, intrinsics,
+                                producerIndex >= 0 ? producerIndex : i - 1, target, i)
+                            : "");
                     return false;
                 }
                 stores.Add((producerIndex, i, kind, source));
@@ -539,6 +631,171 @@ public static class SlotWitnessPropagation
             var code => code.ToString().ToLowerInvariant(),
         };
     }
+
+    // Generic payload class of a declined asm producer, for the
+    // opt-in shape counters only: the payload text itself (which can
+    // carry identifiers) never enters a counter key, only its form,
+    // whether an allocation payload names exactly the target slot
+    // type, and the form of the consumer behind the reinterpretation.
+    // This ranks which asm shapes a proof could ever cover instead of
+    // treating every asm result as one undifferentiated bucket.
+    private static string AsmDeclineDetail(CilMethodBody body, NativeIntrinsics intrinsics,
+        int producerIndex, TypeSignature? target, int consumerIndex)
+    {
+        var instructions = body.Instructions;
+        if (producerIndex <= 0
+            || instructions[producerIndex].Operand is not IMethodDescriptor method
+            || !ReferenceEquals(method, intrinsics.Asm)
+            || instructions[producerIndex - 1].OpCode.Code != CilCode.Ldstr
+            || instructions[producerIndex - 1].Operand is not string payload)
+            return "";
+        var consumer = consumerIndex < instructions.Count
+            ? instructions[consumerIndex].OpCode.Code.ToString().ToLowerInvariant()
+            : "end";
+        var namesTarget = payload.StartsWith("il2cpp_codegen_object_new(", StringComparison.Ordinal)
+            && payload.EndsWith(")", StringComparison.Ordinal)
+            && target is not null && payload[26..^1] == target.FullName;
+        return $":asm={AsmPayloadClass(payload)}"
+            + (namesTarget ? ":names-target=yes" : "")
+            + AsmPayloadDetail(payload, target)
+            + $":consumer={consumer}"
+            + FollowingForms(body, intrinsics, payload, consumerIndex);
+    }
+
+    private static string AsmPayloadClass(string payload) =>
+        payload.StartsWith("il2cpp_codegen_object_new(", StringComparison.Ordinal) ? "object-new"
+        : payload.StartsWith("*(", StringComparison.Ordinal) ? "deref"
+        : payload.StartsWith("stack[", StringComparison.Ordinal)
+            || payload.StartsWith("&stack[", StringComparison.Ordinal) ? "stack"
+        : payload.StartsWith("global_", StringComparison.Ordinal) ? "global"
+        : payload.StartsWith("unhandled:", StringComparison.Ordinal) ? "unhandled"
+        : payload.StartsWith("arm64_cond", StringComparison.Ordinal) ? "cond"
+        : payload.StartsWith("stack_arg", StringComparison.Ordinal) ? "stack-arg"
+        : payload.Length > 3 && payload.StartsWith("arg", StringComparison.Ordinal)
+            && payload[3..].All(char.IsDigit) ? "arg"
+        : payload.Length is >= 2 and <= 4
+            && payload[0] is 'x' or 'v' or 'w' or 'd' or 's' or 'q'
+            && payload[1..].All(char.IsDigit) ? "register"
+        : payload.StartsWith("&", StringComparison.Ordinal) ? "address-of"
+        : payload.Contains('(') ? "call-shape"
+        : payload.Contains(' ') ? "instruction"
+        : "bare-id";
+
+    // Sub-form of a declined asm payload, counters only: an
+    // allocation payload by the category of type it names (delegate,
+    // abstract and interface allocations have no uninitialized-object
+    // form, a concrete one does), a dereference by the form of its
+    // base and offset class, and a register read by register class.
+    private static string AsmPayloadDetail(string payload, TypeSignature? target)
+    {
+        switch (AsmPayloadClass(payload))
+        {
+            case "object-new":
+            {
+                var definition = (target as GenericInstanceTypeSignature)?.GenericType as TypeDefinition
+                    ?? target?.ToTypeDefOrRef() as TypeDefinition;
+                var category = target?.FullName == "System.String" ? "string"
+                    : target is SzArrayTypeSignature or ArrayTypeSignature ? "array"
+                    : definition is null && IsFrameworkDelegateName(target, payload) ? "framework-delegate"
+                    : definition is null ? "unresolved"
+                    : definition.BaseType?.FullName == "System.MulticastDelegate" ? "delegate"
+                    : definition.IsInterface ? "interface"
+                    : definition.IsAbstract ? "abstract"
+                    : "concrete";
+                return $":alloc={category}"
+                    + (target is not null && ContainsGenericParameter(target) ? ":open-generic=yes" : "");
+            }
+            case "deref":
+            {
+                var inner = payload[2..].TrimEnd(')');
+                var plus = inner.LastIndexOf("+0x", StringComparison.Ordinal);
+                var baseForm = plus >= 0 ? inner[..plus].TrimEnd() : inner;
+                var offset = plus >= 0
+                    && long.TryParse(inner[(plus + 3)..].Trim(),
+                        System.Globalization.NumberStyles.HexNumber, null, out var parsed)
+                    ? parsed : -1;
+                var baseClass = baseForm.StartsWith("V_", StringComparison.Ordinal)
+                        && baseForm[2..].All(char.IsDigit) ? "local"
+                    : baseForm.EndsWith("Expr", StringComparison.Ordinal)
+                        && baseForm.All(char.IsLetter) ? baseForm[..^4].ToLowerInvariant()
+                    : baseForm.Contains("::", StringComparison.Ordinal) ? "field"
+                    : baseForm.Contains("TypeInfo", StringComparison.Ordinal)
+                        || baseForm.Contains("static_fields", StringComparison.Ordinal) ? "marker"
+                    : AsmPayloadClass(baseForm);
+                return $":deref-base={baseClass}"
+                    + $":deref-offset={(offset < 0 ? "none" : offset == 0 ? "zero" : offset <= 0x40 ? "small" : "large")}";
+            }
+            case "register":
+            {
+                var number = int.TryParse(payload[1..], out var n) ? n : -1;
+                var registerClass = payload[0] != 'x' ? "vector"
+                    : number <= 7 ? "arg"
+                    : number is >= 19 and <= 28 ? "callee-saved"
+                    : "caller-saved";
+                return $":register={registerClass}";
+            }
+            default:
+                return "";
+        }
+    }
+
+    // Framework delegate type names are fixed vocabulary; any other
+    // unresolved allocation type stays anonymous in counters.
+    private static bool IsFrameworkDelegateName(TypeSignature? target, string payload)
+    {
+        var name = (target as GenericInstanceTypeSignature)?.GenericType.FullName
+            ?? target?.FullName
+            ?? (payload.EndsWith(")", StringComparison.Ordinal) ? payload[26..^1] : payload);
+        var tick = name.IndexOf('<');
+        if (tick >= 0) name = name[..tick];
+        return name is "System.Action" or "System.Func" or "System.Predicate"
+            or "System.Comparison" or "System.Converter" or "System.EventHandler"
+            || name.StartsWith("System.Action`", StringComparison.Ordinal)
+            || name.StartsWith("System.Func`", StringComparison.Ordinal);
+    }
+
+    // Opcode forms following an allocation store, counters only:
+    // whether the inlined constructor body that follows an allocation
+    // is visible as field stores / calls on the allocation local, or
+    // only as further residue. Generic opcode names only.
+    private static string FollowingForms(CilMethodBody body, NativeIntrinsics intrinsics,
+        string payload, int consumerIndex)
+    {
+        if (AsmPayloadClass(payload) != "object-new"
+            || consumerIndex >= body.Instructions.Count
+            || StoreLocalOf(body, body.Instructions[consumerIndex]) is not { } local)
+            return "";
+        var forms = new List<string>();
+        for (var i = consumerIndex + 1;
+             i < body.Instructions.Count && i <= consumerIndex + 24 && forms.Count < 8; i++)
+        {
+            var ins = body.Instructions[i];
+            var form = ins.OpCode.Code switch
+            {
+                CilCode.Stfld => "stfld",
+                CilCode.Call or CilCode.Callvirt => ins.Operand is IMethodDescriptor m
+                    && ReferenceEquals(m, intrinsics.Stmt) ? "stmt"
+                    : ins.Operand is IMethodDescriptor ctor && ctor.Name == ".ctor" ? "ctor-call"
+                    : "call",
+                _ => null,
+            };
+            if (form is not null && (forms.Count == 0 || forms[^1] != form))
+                forms.Add(form);
+            if (IsLoadOf(ins, body, local) && forms.Count == 0)
+                forms.Add("load-alloc");
+        }
+        return forms.Count == 0 ? ":following=none" : $":following={string.Join("-", forms)}";
+    }
+
+    private static bool ContainsGenericParameter(TypeSignature type) => type switch
+    {
+        GenericParameterSignature => true,
+        GenericInstanceTypeSignature generic =>
+            generic.TypeArguments.Any(ContainsGenericParameter),
+        SzArrayTypeSignature array => ContainsGenericParameter(array.BaseType),
+        ByReferenceTypeSignature byRef => ContainsGenericParameter(byRef.BaseType),
+        _ => false,
+    };
 
     private static bool IsIntegerLocal(CilLocalVariable local) =>
         local.VariableType.ElementType is ElementType.I8 or ElementType.U8
