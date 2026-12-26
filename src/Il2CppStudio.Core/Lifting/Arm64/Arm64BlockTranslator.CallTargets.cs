@@ -565,8 +565,131 @@ internal sealed partial class Arm64BlockTranslator
         return true;
     }
 
+    // Bounded byte copy/zero of a proven struct place. The copy is an
+    // assignment only when the source place proves a struct type of
+    // exactly the copied size and the destination is a stack slot or
+    // address of that same type (or an unbound stack slot, which the
+    // copy itself binds). Any other shape stays named residue:
+    // copying bytes into an unproven destination would hide the field
+    // semantics the census keeps visible.
+    internal static bool IsStructCopyName(string name) =>
+        name is "memcpy" or "memmove" or "memset";
+
+    internal static bool IsExactStructCopySize(long copySize, int structSize) =>
+        copySize > 0 && copySize == structSize;
+
+    private bool TryEmitCopyHelper(EmitContext ctx, string name)
+    {
+        if (EnvSwitches.IsOn(EnvSwitches.NoArm64StructCopy)) return false;
+        var dst = GetRegRaw(0);
+        var sizeExpr = GetRegRaw(2);
+        if (sizeExpr is not ConstExpr { Value: > 0 and <= 4096 } sizeConst)
+        {
+            Counter($"arm64-copy-decline:{name}:size");
+            return false;
+        }
+        var size = (int)sizeConst.Value;
+
+        (TypeSignature Type, Expr Value)? ResolveSource(Expr expr) => expr switch
+        {
+            StackAddrPlaceholder sp when TryFindStackStruct(sp.Key, out var start, out var entry)
+                && start == sp.Key && Expr.KindOf(entry.Type) == ValueKind.Struct
+                => (entry.Type, new LocalExpr(entry.Local)),
+            AddressExpr { Target: { Type: { } targetType } target }
+                when Expr.KindOf(targetType) == ValueKind.Struct
+                => (targetType, target),
+            _ => null,
+        };
+
+        if (name == "memset")
+        {
+            if (GetRegRaw(1) is not ConstExpr { Value: 0 }
+                || dst is not StackAddrPlaceholder memsetDst
+                || !TryFindStackStruct(memsetDst.Key, out var memsetStart, out var memsetEntry)
+                || memsetStart != memsetDst.Key
+                || Expr.KindOf(memsetEntry.Type) != ValueKind.Struct
+                || !IsExactStructCopySize(size, _mem.ValueSize(memsetEntry.Type)))
+            {
+                Counter("arm64-copy-decline:memset:place");
+                return false;
+            }
+            Elided++;
+            ctx.IL.Add(CilOpCodes.Ldloca, memsetEntry.Local);
+            ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(memsetEntry.Type));
+            ClobberVolatiles();
+            _regs[0] = dst;
+            Counter("arm64-copy:memset-struct");
+            return true;
+        }
+
+        var source = ResolveSource(GetRegRaw(1));
+        if (source is null && dst is StackAddrPlaceholder boundDst
+            && GetRegRaw(1) is StackAddrPlaceholder unboundSrc
+            && TryFindStackStruct(boundDst.Key, out var boundStart, out var boundEntry)
+            && boundStart == boundDst.Key
+            && Expr.KindOf(boundEntry.Type) == ValueKind.Struct
+            && IsExactStructCopySize(size, _mem.ValueSize(boundEntry.Type))
+            && !TryFindStackStruct(unboundSrc.Key, out _, out _))
+        {
+            // The destination place proves the type; the source stack
+            // slot is bound to it and populated from its field slots.
+            var srcLocal = BindStackStruct(ctx, unboundSrc.Key, boundEntry.Type);
+            source = (boundEntry.Type, new LocalExpr(srcLocal));
+            Counter($"arm64-copy:{name}-src-bound-by-dst");
+        }
+        if (source is null || !IsExactStructCopySize(size, _mem.ValueSize(source.Value.Type)))
+        {
+            Counter($"arm64-copy-decline:{name}:src-{GetRegRaw(1).GetType().Name}"
+                + $":{(source is null ? "unproven" : "size")}");
+            return false;
+        }
+        var (srcType, srcValue) = source.Value;
+        if (dst is StackAddrPlaceholder dstSp)
+        {
+            CilLocalVariable dstLocal;
+            if (TryFindStackStruct(dstSp.Key, out var dstStart, out var dstEntry))
+            {
+                if (dstStart != dstSp.Key
+                    || !SignatureComparer.Default.Equals(dstEntry.Type, srcType))
+                {
+                    Counter($"arm64-copy-decline:{name}:dst-bound-other");
+                    return false;
+                }
+                dstLocal = dstEntry.Local;
+            }
+            else
+            {
+                dstLocal = NewLocal(srcType);
+                ClearSlotRange(dstSp.Key, size);
+                _stackStructs[dstSp.Key] = (dstLocal, srcType, size);
+            }
+            Elided++;
+            Expr.EmitAs(ctx, srcValue, srcType);
+            ctx.IL.Add(CilOpCodes.Stloc, dstLocal);
+            _copiedStructSources[dstSp.Key] = srcValue;
+            ClobberVolatiles();
+            _regs[0] = dst;
+            Counter($"arm64-copy:{name}-struct-stack");
+            return true;
+        }
+        if (dst is AddressExpr { Target: { Type: { } dstType } }
+            && SignatureComparer.Default.Equals(dstType, srcType)
+            && _mem.Store(ctx, (AddressExpr)dst, null, 1, 0, size, srcValue))
+        {
+            Elided++;
+            ClobberVolatiles();
+            _regs[0] = dst;
+            Counter($"arm64-copy:{name}-struct-address");
+            return true;
+        }
+        Counter($"arm64-copy-decline:{name}:dst-{dst.GetType().Name}");
+        return false;
+    }
+
     private bool TryEmitNamedHelper(EmitContext ctx, string name)
     {
+        if (IsStructCopyName(name))
+            return TryEmitCopyHelper(ctx, name);
         if (name.Contains("wbarrier", StringComparison.OrdinalIgnoreCase)
             || name.Contains("runtime_class_init", StringComparison.OrdinalIgnoreCase)
             || name.Contains("metadata_init", StringComparison.OrdinalIgnoreCase))

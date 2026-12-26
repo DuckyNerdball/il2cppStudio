@@ -68,6 +68,7 @@ public static class EnvSwitches
     public const string McpMaxResponseChars = "IL2CPPSTUDIO_MCP_MAX_RESPONSE_CHARS";
     public const string McpTimeoutSeconds = "IL2CPPSTUDIO_MCP_TIMEOUT_SECONDS";
     public const string NoArm64GuardHelpers = "IL2CPPSTUDIO_NO_ARM64_GUARD_HELPERS";
+    public const string NoArm64StructCopy = "IL2CPPSTUDIO_NO_ARM64_STRUCT_COPY";
     public const string NoArm64TypeTest = "IL2CPPSTUDIO_NO_ARM64_TYPE_TEST";
     public const string NoAstTransforms = "IL2CPPSTUDIO_NO_AST_TRANSFORMS";
     public const string NoBarrierGenericAddress = "IL2CPPSTUDIO_NO_BARRIER_GENERIC_ADDRESS";
@@ -139,6 +140,7 @@ public static class EnvSwitches
         new(McpMaxResponseChars, EnvSwitchKind.Operational, "Override the MCP per-tool response character cap.", "65536", "MCP server", "pre-registry", null, true),
         new(McpTimeoutSeconds, EnvSwitchKind.Operational, "Override the MCP per-tool timeout in seconds.", "300", "MCP server", "pre-registry", null, true),
         new(NoArm64GuardHelpers, EnvSwitchKind.KillSwitch, "Disable ARM64 guard-helper body-shape recovery (null check, array store check and store).", "mechanism enabled", "ARM64 lifting", "guard helper body shapes", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoArm64StructCopy, EnvSwitchKind.KillSwitch, "Disable ARM64 bounded struct copy/zero recovery.", "mechanism enabled", "ARM64 lifting", "bounded struct copy", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoArm64TypeTest, EnvSwitchKind.KillSwitch, "Disable ARM64 inlined type-test recovery.", "mechanism enabled", "ARM64 lifting", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoAstTransforms, EnvSwitchKind.KillSwitch, "Print the raw syntax tree without AST transforms.", "mechanism enabled", "Decompilation", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoBarrierGenericAddress, EnvSwitchKind.KillSwitch, "Disable generic-address write-barrier elision.", "mechanism enabled", "Lifting write barrier", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
