@@ -28,15 +28,29 @@ namespace Il2CppStudio.Core.Lifting;
 /// as an uninitialized object when the target definition is present
 /// and concrete.
 ///
-/// Declines keep the visible residue: any unclassified producer or
-/// store (unresolved-call results, register reads, dereferences and
+/// A spill or join local may also carry an unresolved-call arm:
+/// when every load flows into one agreed reference slot and every
+/// store is a proven reference of that slot type (or object), zero,
+/// or an unresolved-call result (directly or through an integer
+/// temp whose every store is one), the local is retyped to the slot
+/// type and the reinterpretation moves from each load to each
+/// unresolved store, where it stays visible. The agreed slot across
+/// all loads is the witness and no arm contradicts it; the
+/// unresolved bits are never claimed to be that type, only
+/// converted at the store exactly as they were converted at every
+/// load. Relocation must not increase the intrinsic count, so
+/// witnessed loads must at least match unresolved stores.
+///
+/// Declines keep the visible residue: any other unclassified
+/// producer or store (asm register reads, dereferences and
 /// delegate/abstract/interface/string/array or unresolved
-/// allocations included), a jump into the
-/// middle of a rewritten sequence, an address-taken local, mixed
-/// target types across a local's loads, a load consumed by anything
-/// but the witnessed slot, generic-parameter producers, and
-/// by-reference targets. Nothing here guesses an identity the body
-/// does not already prove.
+/// allocations, arithmetic and non-zero constant arms included), a
+/// proven reference arm of another role beside an unresolved arm, a
+/// jump into the middle of a rewritten sequence, an address-taken
+/// local, mixed target types across a local's loads, a load consumed
+/// by anything but the witnessed slot, generic-parameter producers,
+/// and by-reference targets. Nothing here guesses an identity the
+/// body does not already prove.
 /// </summary>
 public static class SlotWitnessPropagation
 {
@@ -58,7 +72,7 @@ public static class SlotWitnessPropagation
         {
             var jumpTargets = JumpTargets(body);
             var provenZero = ProvenZeroLocals(body, jumpTargets);
-            var rewritten = RetypeSpillLocals(body, intrinsics, module, parameters, isStatic, jumpTargets, provenZero)
+            var rewritten = RetypeSpillLocals(body, intrinsics, module, parameters, isStatic, jumpTargets, provenZero, round)
                 + RewriteDirectProducers(body, intrinsics, module, parameters, isStatic, jumpTargets, provenZero)
                 + RewriteProvenZeroConsumptions(body, jumpTargets, provenZero);
             total += rewritten;
@@ -248,38 +262,40 @@ public static class SlotWitnessPropagation
 
     private static int RetypeSpillLocals(CilMethodBody body, NativeIntrinsics intrinsics,
         ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
-        HashSet<CilInstruction> jumpTargets, HashSet<CilLocalVariable> provenZero)
+        HashSet<CilInstruction> jumpTargets, HashSet<CilLocalVariable> provenZero, int round)
     {
         if (!body.InitializeLocals) return 0;
         var rewritten = 0;
         foreach (var local in body.LocalVariables.ToList())
         {
             if (!IsIntegerLocal(local)) continue;
-            if (TryRetypeLocal(body, intrinsics, module, parameters, isStatic, jumpTargets, provenZero, local,
-                    out var decline))
+            if (TryRetypeLocal(body, intrinsics, module, parameters, isStatic, jumpTargets, provenZero, local, round))
                 rewritten++;
-            else if (decline is not null && ShapeCounters.Enabled)
-                ShapeCounters.Hit($"slot-witness-retype-decline:{decline}");
         }
         return rewritten;
     }
 
+    private sealed record StoreInfo(int ProducerIndex, int StoreIndex, Producer Kind,
+        TypeSignature? Source, string Form, TypeSignature? BoxType);
+
     private static bool TryRetypeLocal(CilMethodBody body, NativeIntrinsics intrinsics,
         ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
         HashSet<CilInstruction> jumpTargets, HashSet<CilLocalVariable> provenZero,
-        CilLocalVariable local, out string? decline)
+        CilLocalVariable local, int round)
     {
-        decline = null;
         var instructions = body.Instructions;
         TypeSignature? target = null;
         var loads = new List<(CilInstruction? Box, CilInstruction Call)>();
-        var stores = new List<(int ProducerIndex, int StoreIndex, Producer Kind, TypeSignature? Source)>();
+        var stores = new List<StoreInfo>();
         var forwardingLoads = 0;
+        var addressTaken = false;
+        var mixedTargets = false;
+        string? otherLoadUse = null;
 
         for (var i = 0; i < instructions.Count; i++)
         {
             var ins = instructions[i];
-            if (IsAddressOf(ins, body, local)) { decline = "address-taken"; return false; }
+            if (IsAddressOf(ins, body, local)) addressTaken = true;
             if (IsLoadOf(ins, body, local))
             {
                 if (TryMatchReinterpret(body, intrinsics, i, out var box, out var call, out var loadTarget)
@@ -288,7 +304,7 @@ public static class SlotWitnessPropagation
                     && (box is null || !jumpTargets.Contains(box)) && !jumpTargets.Contains(call))
                 {
                     if (target is null) target = loadTarget;
-                    else if (!SignatureComparer.Default.Equals(target, loadTarget)) { decline = "mixed-targets"; return false; }
+                    else if (!SignatureComparer.Default.Equals(target, loadTarget)) mixedTargets = true;
                     loads.Add((box, call));
                 }
                 else if (i + 1 < instructions.Count
@@ -299,36 +315,48 @@ public static class SlotWitnessPropagation
                     // keeps flowing toward its witnessed slot there.
                     forwardingLoads++;
                 }
-                else { decline = "load-use-" + (i + 1 < instructions.Count
-                    ? instructions[i + 1].OpCode.Code.ToString().ToLowerInvariant() : "end"); return false; }
+                else otherLoadUse ??= i + 1 < instructions.Count
+                    ? instructions[i + 1].OpCode.Code.ToString().ToLowerInvariant() : "end";
             }
             if (IsStoreTo(ins, body, local))
-            {
-                if (!TryStoreProducer(body, i, module, parameters, isStatic, jumpTargets, provenZero,
-                        out var producerIndex, out var kind, out var source))
-                {
-                    decline = "store-" + (i > 0 ? ProducerForm(body, instructions[i - 1]) : "none")
-                        + (ShapeCounters.Enabled
-                            ? AsmDeclineDetail(body, intrinsics,
-                                producerIndex >= 0 ? producerIndex : i - 1, target, i)
-                            : "");
-                    return false;
-                }
-                stores.Add((producerIndex, i, kind, source));
-            }
+                stores.Add(ClassifyStore(body, intrinsics, i, module, parameters, isStatic,
+                    jumpTargets, provenZero, local));
         }
 
         // The witness is the agreed slot type across real loads; a
         // local that only forwards has no witness of its own yet.
-        if (target is null || loads.Count == 0) { decline = loads.Count == 0 && forwardingLoads == 0 ? null : "forward-only"; return false; }
-        // A cast inserted before a store must not be skippable by a
-        // jump straight to that store.
-        foreach (var store in stores)
+        if (target is null || loads.Count == 0) return false;
+
+        var unresolved = stores.Count(s => s.Kind == Producer.Unresolved);
+        // Beside an unresolved arm, a proven reference of another
+        // role contradicts the slot witness: casting it to the slot
+        // type would invent a checked cast the body does not prove.
+        var wrongRoleArm = unresolved > 0 && stores.Any(s => s.Kind == Producer.Reference
+            && s.Source is not null
+            && !SignatureComparer.Default.Equals(s.Source, target)
+            && s.Source.ElementType != ElementType.Object);
+        string? decline =
+            addressTaken ? "address-taken"
+            : mixedTargets ? "mixed-targets"
+            : otherLoadUse is not null ? "load-use-" + otherLoadUse
+            : stores.Any(s => s.Kind == Producer.None) ? "other-store"
+            : wrongRoleArm ? "wrong-role-arm"
+            : loads.Count < unresolved ? "net-increase"
+            : null;
+        if (decline is not null)
         {
-            if (store.Kind == Producer.Reference && store.Source is not null
-                && !SignatureComparer.Default.Equals(store.Source, target)
-                && jumpTargets.Contains(instructions[store.StoreIndex]))
-            { decline = "store-jump-target"; return false; }
+            // Count only witnessed locals, once, in the first round:
+            // the shape that still blocks a join, by store arms.
+            if (round == 0 && ShapeCounters.Enabled
+                && stores.Any(s => s.Kind is Producer.Unresolved or Producer.None))
+                ShapeCounters.Hit(
+                    $"slot-witness-join-decline:target={TargetCategory(target)}:reason={decline}"
+                    + $":stores={StoreArms(stores, target)}:loads{Math.Min(loads.Count, 8)}"
+                    + $":forward{Math.Min(forwardingLoads, 8)}"
+                    + (stores.FirstOrDefault(s => s.Kind == Producer.None) is { } other
+                        ? AsmDeclineDetail(body, intrinsics, other.ProducerIndex, target, other.StoreIndex)
+                        : ""));
+            return false;
         }
 
         // Apply store rewrites back-to-front so insertions do not
@@ -343,11 +371,27 @@ public static class SlotWitnessPropagation
                 for (var j = store.ProducerIndex + 1; j < store.StoreIndex; j++)
                     Nop(instructions[j]);
             }
-            else if (store.Kind == Producer.Reference && store.Source is not null
-                && !SignatureComparer.Default.Equals(store.Source, target))
+            else if (store.Kind == Producer.Reference && store.Source is not null)
             {
+                // A numeric conversion between a reference producer
+                // and the store is a lifter artifact over the same
+                // bits; the proven reference needs no conversion.
+                for (var j = store.ProducerIndex + 1; j < store.StoreIndex; j++)
+                    Nop(instructions[j]);
+                if (!SignatureComparer.Default.Equals(store.Source, target))
+                    instructions.Insert(store.StoreIndex, new CilInstruction(
+                        target is GenericParameterSignature ? CilOpCodes.Unbox_Any : CilOpCodes.Castclass,
+                        Expr.TypeToken(target)));
+            }
+            else if (store.Kind == Producer.Unresolved && store.BoxType is not null)
+            {
+                // The reinterpretation each load carried moves to
+                // this store and stays visible there.
+                instructions.Insert(store.StoreIndex, new CilInstruction(CilOpCodes.Call,
+                    new MethodSpecification(intrinsics.Reinterpret,
+                        new GenericInstanceMethodSignature([target]))));
                 instructions.Insert(store.StoreIndex,
-                    new CilInstruction(CilOpCodes.Castclass, Expr.TypeToken(target)));
+                    new CilInstruction(CilOpCodes.Box, Expr.TypeToken(store.BoxType)));
             }
         }
         foreach (var (box, call) in loads)
@@ -356,39 +400,130 @@ public static class SlotWitnessPropagation
             Nop(call);
         }
         local.VariableType = target;
-        ShapeCounters.Hit(
-            $"slot-witness-retype:target={target.ElementType}:loads{Math.Min(loads.Count, 8)}"
-            + $":stores{Math.Min(stores.Count, 8)}:forward{Math.Min(forwardingLoads, 8)}");
+        if (unresolved > 0)
+            ShapeCounters.Hit(
+                $"slot-witness-join:target={TargetCategory(target)}:loads{Math.Min(loads.Count, 8)}"
+                + $":unresolved{Math.Min(unresolved, 8)}:forward{Math.Min(forwardingLoads, 8)}"
+                + $":stores={StoreArms(stores, target)}");
+        else
+            ShapeCounters.Hit(
+                $"slot-witness-retype:target={target.ElementType}:loads{Math.Min(loads.Count, 8)}"
+                + $":stores{Math.Min(stores.Count, 8)}:forward{Math.Min(forwardingLoads, 8)}");
         return true;
     }
 
-    private static bool TryStoreProducer(CilMethodBody body, int storeIndex,
+    private static string TargetCategory(TypeSignature target) =>
+        target.FullName == "System.Type" ? "type"
+        : target.ElementType.ToString().ToLowerInvariant();
+
+    private static string StoreArms(List<StoreInfo> stores, TypeSignature target)
+    {
+        string Arm(StoreInfo s) => s.Kind switch
+        {
+            Producer.Zero => "zero",
+            Producer.Unresolved => "unresolved",
+            Producer.Reference when s.Source is not null
+                && SignatureComparer.Default.Equals(s.Source, target) => "ref-exact",
+            Producer.Reference when s.Source?.ElementType == ElementType.Object => "ref-object",
+            Producer.Reference => "ref-other",
+            _ => "other-" + s.Form,
+        };
+        return string.Join("+", stores.GroupBy(Arm).OrderBy(g => g.Key, StringComparer.Ordinal)
+            .Select(g => $"{g.Key}{Math.Min(g.Count(), 8)}"));
+    }
+
+    private static StoreInfo ClassifyStore(CilMethodBody body, NativeIntrinsics intrinsics, int storeIndex,
         ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
         HashSet<CilInstruction> jumpTargets, HashSet<CilLocalVariable> provenZero,
-        out int producerIndex, out Producer kind, out TypeSignature? source)
+        CilLocalVariable local)
     {
-        producerIndex = -1;
-        kind = Producer.None;
-        source = null;
-        if (jumpTargets.Contains(body.Instructions[storeIndex])) return false;
+        var instructions = body.Instructions;
+        StoreInfo Other(int producerIndex, string form) =>
+            new(producerIndex, storeIndex, Producer.None, null, form, null);
+        // A conversion or cast inserted before the store must not be
+        // skippable by a jump straight to that store, and a jump into
+        // a conversion would execute it on an unknown stack value.
+        if (jumpTargets.Contains(instructions[storeIndex]))
+            return Other(storeIndex - 1, "jump-target");
         var i = storeIndex - 1;
-        while (i >= 0 && IsNumericConversion(body.Instructions[i].OpCode.Code))
+        while (i >= 0 && IsNumericConversion(instructions[i].OpCode.Code))
         {
-            if (jumpTargets.Contains(body.Instructions[i])) return false;
+            if (jumpTargets.Contains(instructions[i])) return Other(i, "jump-target");
             i--;
         }
-        if (i < 0) return false;
-        producerIndex = i;
-        kind = ProducerKind(body, body.Instructions[i], module, parameters, isStatic, provenZero, out source);
-        // A numeric conversion between a reference producer and the
-        // store is a lifter artifact over the same bits; it is only
-        // removable when the producer itself is proven.
-        return kind != Producer.None;
+        if (i < 0) return Other(-1, "none");
+        var producer = instructions[i];
+        var kind = ProducerKind(body, producer, module, parameters, isStatic, provenZero, out var source);
+        if (kind != Producer.None)
+            return new StoreInfo(i, storeIndex, kind, source, "", null);
+        if (IsUnresolvedCallProducer(body, intrinsics, producer, local, out var boxType)
+            && TryBoxTypeAfterConversions(body, i, storeIndex, module, boxType, out var storeBoxType))
+            return new StoreInfo(i, storeIndex, Producer.Unresolved, null, "", storeBoxType);
+        return Other(i, ProducerForm(body, producer));
+    }
+
+    // An unresolved-call result: the call itself, or a load of an
+    // integer temp whose every store is such a call and whose address
+    // is never taken. Anything else (asm, arithmetic, a managed call
+    // returning an integer, a mixed temp) is not this arm.
+    private static bool IsUnresolvedCallProducer(CilMethodBody body, NativeIntrinsics intrinsics,
+        CilInstruction producer, CilLocalVariable local, out TypeSignature? boxType)
+    {
+        boxType = null;
+        if (IsCallNative(intrinsics, producer)) return true;
+        var temp = LoadLocalOf(body, producer);
+        if (temp is null || ReferenceEquals(temp, local) || !IsIntegerLocal(temp)) return false;
+        var stores = 0;
+        for (var i = 0; i < body.Instructions.Count; i++)
+        {
+            if (IsAddressOf(body.Instructions[i], body, temp)) return false;
+            if (!IsStoreTo(body.Instructions[i], body, temp)) continue;
+            stores++;
+            var j = i - 1;
+            while (j >= 0 && IsNumericConversion(body.Instructions[j].OpCode.Code)) j--;
+            if (j < 0 || !IsCallNative(intrinsics, body.Instructions[j])) return false;
+        }
+        if (stores == 0) return false;
+        boxType = temp.VariableType;
+        return true;
+    }
+
+    private static bool IsCallNative(NativeIntrinsics intrinsics, CilInstruction ins) =>
+        ins.OpCode.Code == CilCode.Call && ReferenceEquals(ins.Operand, intrinsics.CallNative);
+
+    // The stack type an unresolved arm carries into the store: the
+    // producer's 64-bit integer type, narrowed only by a 64-bit
+    // conversion. A truncating or floating conversion changes the
+    // bits the load reinterpretation saw, so it declines.
+    private static bool TryBoxTypeAfterConversions(CilMethodBody body, int producerIndex, int storeIndex,
+        ModuleDefinition module, TypeSignature? producerType, out TypeSignature? boxType)
+    {
+        var corLib = module.CorLibTypeFactory;
+        boxType = producerType?.ElementType switch
+        {
+            ElementType.U8 => corLib.UInt64,
+            ElementType.I => corLib.IntPtr,
+            ElementType.U => corLib.UIntPtr,
+            _ => corLib.Int64,
+        };
+        for (var j = producerIndex + 1; j < storeIndex; j++)
+        {
+            boxType = body.Instructions[j].OpCode.Code switch
+            {
+                CilCode.Conv_I8 => corLib.Int64,
+                CilCode.Conv_U8 => corLib.UInt64,
+                CilCode.Conv_I => corLib.IntPtr,
+                CilCode.Conv_U => corLib.UIntPtr,
+                _ => null,
+            };
+            if (boxType is null) return false;
+        }
+        return true;
     }
 
     // ---- producer classification ----------------------------------------
 
-    private enum Producer { None, Zero, Reference }
+    private enum Producer { None, Zero, Reference, Unresolved }
 
     private static Producer ProducerKind(CilMethodBody body, CilInstruction ins,
         ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,

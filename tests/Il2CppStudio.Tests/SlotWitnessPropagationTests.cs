@@ -17,9 +17,12 @@ namespace Il2CppStudio.Tests;
 /// into one agreed reference slot is retyped to that slot type. An
 /// asm producer recovers only when its payload proves the value (a
 /// zero register, or a concrete allocation naming exactly the slot
-/// type). Any unclassified producer or store, mixed target types, an
-/// address-taken local, or a jump into the sequence declines and keeps
-/// the visible residue. Generic shapes only.
+/// type). A join with an unresolved-call arm retypes when no arm
+/// contradicts the agreed slot, with the reinterpretation relocated
+/// to the unresolved store. Any other unclassified producer or
+/// store, a wrong-role arm, mixed target types, an address-taken
+/// local, or a jump into the sequence declines and keeps the visible
+/// residue. Generic shapes only.
 /// </summary>
 public sealed class SlotWitnessPropagationTests
 {
@@ -61,6 +64,16 @@ public sealed class SlotWitnessPropagationTests
             Body.Instructions.Add(CilOpCodes.Ldstr, payload);
             Body.Instructions.Add(CilOpCodes.Call, Intrinsics.Asm);
             EmitReinterpret(target, box);
+        }
+
+        public void EmitCallNative()
+        {
+            Body.Instructions.Add(CilOpCodes.Ldstr, "sub_0");
+            Body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
+            Body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
+            Body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
+            Body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
+            Body.Instructions.Add(CilOpCodes.Call, Intrinsics.CallNative);
         }
 
         public int Apply() => SlotWitnessPropagation.Apply(
@@ -218,7 +231,7 @@ public sealed class SlotWitnessPropagationTests
     }
 
     [Fact]
-    public void UnresolvedCallStore_DeclinesRetype()
+    public void UnresolvedCallStore_RelocatesReinterpret()
     {
         var f = NewFixture();
         var local = f.AddLocal(f.CorLib.Int64);
@@ -233,9 +246,11 @@ public sealed class SlotWitnessPropagationTests
         f.EmitReinterpret(f.CorLib.String);
         f.Body.Instructions.Add(CilOpCodes.Ret);
 
-        Assert.Equal(0, f.Apply());
-        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
-        Assert.True(f.Has(CilCode.Call));
+        // The slot witness retypes the spill local; the unresolved
+        // conversion stays visible at the store.
+        Assert.Equal(1, f.Apply());
+        Assert.Equal(ElementType.String, local.VariableType.ElementType);
+        Assert.Equal(2, f.Body.Instructions.Count(i => i.OpCode.Code == CilCode.Call));
     }
 
     [Fact]
@@ -534,5 +549,273 @@ public sealed class SlotWitnessPropagationTests
 
         Assert.Equal(0, f.Apply());
         Assert.False(f.Has(CilCode.Ldtoken));
+    }
+
+    [Fact]
+    public void ExactArmPlusUnresolvedCallJoin_IsRetyped()
+    {
+        // One arm proves exactly the slot type, the other is an
+        // unresolved call; both loads flow into that slot. The local
+        // retypes and the reinterpretation moves to the unresolved
+        // store, where it stays visible.
+        var f = NewFixture();
+        var field = f.AddField(f.Holder.ToTypeSignature(false), isStatic: true);
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.Holder.ToTypeSignature(false));
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.Holder.ToTypeSignature(false));
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, f.Apply());
+        Assert.Equal(ElementType.Class, local.VariableType.ElementType);
+        // CallNative plus the one relocated reinterpretation remain;
+        // the two load reinterpretations are gone.
+        Assert.Equal(2, f.Body.Instructions.Count(i => i.OpCode.Code == CilCode.Call));
+        Assert.Equal(1, f.Body.Instructions.Count(i => i.OpCode.Code == CilCode.Box));
+        Assert.False(f.Has(CilCode.Castclass));
+    }
+
+    [Fact]
+    public void ExactArmPlusUnresolvedTempAndZeroJoin_IsRetyped()
+    {
+        var f = NewFixture();
+        var field = f.AddField(f.CorLib.String, isStatic: true);
+        var temp = f.AddLocal(f.CorLib.Int64);
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, temp);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, temp);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        // The join retypes first; its relocated reinterpretation
+        // then witnesses the temp, which retypes in the next round.
+        Assert.Equal(2, f.Apply());
+        Assert.Equal(ElementType.String, local.VariableType.ElementType);
+        Assert.Equal(ElementType.String, temp.VariableType.ElementType);
+        Assert.True(f.Has(CilCode.Ldnull));
+        Assert.Equal(2, f.Body.Instructions.Count(i => i.OpCode.Code == CilCode.Call));
+    }
+
+    [Fact]
+    public void UnresolvedJoinForwardingIntoSecondLocal_RetypesBoth()
+    {
+        var f = NewFixture();
+        var field = f.AddField(f.CorLib.String, isStatic: true);
+        var first = f.AddLocal(f.CorLib.Int64);
+        var second = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, first);
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, first);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, first);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, second);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, first);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, second);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(2, f.Apply());
+        Assert.Equal(ElementType.String, first.VariableType.ElementType);
+        Assert.Equal(ElementType.String, second.VariableType.ElementType);
+        // CallNative plus the relocated reinterpretation only.
+        Assert.Equal(2, f.Body.Instructions.Count(i => i.OpCode.Code == CilCode.Call));
+    }
+
+    [Theory]
+    [InlineData("object-arm")]
+    [InlineData("zero-arm")]
+    [InlineData("no-arm")]
+    public void UnresolvedJoinWithoutContradictoryArm_Relocates(string variant)
+    {
+        // The agreed slot across all loads is the witness; an object
+        // arm, a zero arm, or no other arm does not contradict it.
+        // The reinterpretation relocates to the unresolved store.
+        var f = NewFixture();
+        var local = f.AddLocal(f.CorLib.Int64);
+        if (variant != "no-arm")
+        {
+            if (variant == "object-arm")
+            {
+                var field = f.AddField(f.CorLib.Object, isStatic: true);
+                f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+            }
+            else f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
+            f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        }
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.Holder.ToTypeSignature(false));
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, f.Apply());
+        Assert.Equal(ElementType.Class, local.VariableType.ElementType);
+        Assert.Equal(2, f.Body.Instructions.Count(i => i.OpCode.Code == CilCode.Call));
+    }
+
+    [Fact]
+    public void UnresolvedJoinWrongRoleArm_Declines()
+    {
+        // A proven string arm beside an unresolved arm contradicts
+        // the class slot: casting it there would invent a checked
+        // cast the body does not prove.
+        var f = NewFixture();
+        var field = f.AddField(f.CorLib.String, isStatic: true);
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.Holder.ToTypeSignature(false));
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+    }
+
+    [Fact]
+    public void UnresolvedJoinNetIncrease_Declines()
+    {
+        // Two unresolved stores and one witnessed load: relocation
+        // would add an intrinsic, so the residue stays at the load.
+        var f = NewFixture();
+        var field = f.AddField(f.CorLib.String, isStatic: true);
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+    }
+
+    [Theory]
+    [InlineData("arithmetic-arm")]
+    [InlineData("constant-arm")]
+    [InlineData("asm-arm")]
+    [InlineData("mixed-temp")]
+    public void UnresolvedJoinWithUnclassifiedArm_Declines(string variant)
+    {
+        var f = NewFixture();
+        var field = f.AddField(f.CorLib.String, isStatic: true);
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        switch (variant)
+        {
+            case "arithmetic-arm":
+                f.EmitCallNative();
+                f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 1L);
+                f.Body.Instructions.Add(CilOpCodes.Add);
+                break;
+            case "constant-arm":
+                f.Body.Instructions.Add(CilOpCodes.Ldc_I8, -1L);
+                break;
+            case "asm-arm":
+                f.Body.Instructions.Add(CilOpCodes.Ldstr, "insn");
+                f.Body.Instructions.Add(CilOpCodes.Call, f.Intrinsics.Asm);
+                break;
+            default:
+                var temp = f.AddLocal(f.CorLib.Int64);
+                f.EmitCallNative();
+                f.Body.Instructions.Add(CilOpCodes.Stloc, temp);
+                f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 7L);
+                f.Body.Instructions.Add(CilOpCodes.Stloc, temp);
+                f.Body.Instructions.Add(CilOpCodes.Ldloc, temp);
+                break;
+        }
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+    }
+
+    [Fact]
+    public void UnresolvedJoinWithMixedTargets_Declines()
+    {
+        var f = NewFixture();
+        var field = f.AddField(f.CorLib.String, isStatic: true);
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.Holder.ToTypeSignature(false));
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+    }
+
+    [Fact]
+    public void UnresolvedJoinAddressTaken_Declines()
+    {
+        var f = NewFixture();
+        var field = f.AddField(f.CorLib.String, isStatic: true);
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloca, local);
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+    }
+
+    [Fact]
+    public void UnresolvedJoinArithmeticLoadUse_Declines()
+    {
+        var f = NewFixture();
+        var field = f.AddField(f.CorLib.String, isStatic: true);
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 1L);
+        f.Body.Instructions.Add(CilOpCodes.Add);
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
     }
 }
