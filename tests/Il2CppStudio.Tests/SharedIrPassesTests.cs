@@ -2244,6 +2244,57 @@ public sealed class SharedIrPassesTests
         }
     }
 
+    [Theory]
+    [InlineData("arm-def", true)]       // mov r8b, 1 inside the arm, then mov [flag], r8b
+    [InlineData("interleaved-def", true)] // mov r12b, 1 between cmp and jne, kept verbatim
+    [InlineData("clobbered-def", false)]  // volatile def before the init call proves nothing
+    [InlineData("live-after", false)]     // arm def read after the join must not be elided
+    [InlineData("wrong-value", false)]    // mov r8b, 2 is not the flag value
+    public void BlockGraph_MetadataInitGuard_RegisterFlagStore(string shape, bool elides)
+    {
+        const ulong baseVa = 0x1000;
+        const ulong flagVa = 0x2000;
+        const ulong usageVa = 0x2100;
+        const ulong initHelperVa = 0x1080;
+
+        var instructions = Assemble64(baseVa, a =>
+        {
+            var skip = a.CreateLabel();
+            a.cmp(AssemblerRegisters.__byte_ptr[flagVa], AssemblerRegisters.bl);
+            if (shape == "interleaved-def") a.mov(AssemblerRegisters.r12b, 1);
+            a.jne(skip);
+            if (shape == "clobbered-def") a.mov(AssemblerRegisters.r8b, 1);
+            a.lea(AssemblerRegisters.rcx, AssemblerRegisters.__qword_ptr[usageVa]);
+            a.call(initHelperVa);
+            if (shape is "arm-def" or "live-after") a.mov(AssemblerRegisters.r8b, 1);
+            if (shape == "wrong-value") a.mov(AssemblerRegisters.r8b, 2);
+            a.mov(AssemblerRegisters.__byte_ptr[flagVa],
+                shape == "interleaved-def" ? AssemblerRegisters.r12b : AssemblerRegisters.r8b);
+            a.Label(ref skip);
+            if (shape == "live-after") a.movzx(AssemblerRegisters.eax, AssemblerRegisters.r8b);
+            a.ret();
+        });
+
+        using var img = new TestCodeBinaryImage(baseVa, new byte[0x200], withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var metaUsages = new Dictionary<ulong, MetadataUsage> { [usageVa] = new(0, MetadataUsageKind.TypeInfo, 0) };
+        typeof(Il2CppRegistration).GetProperty(nameof(Il2CppRegistration.MetadataUsages))!.SetValue(reg, metaUsages);
+
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, va => va == initHelperVa ? RuntimeHelperKind.MetadataInit : RuntimeHelperKind.Unknown, elideColdGuards: false);
+            Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
+            if (shape == "interleaved-def")
+                Assert.DoesNotContain(1, graph.Elided); // mov r12b, 1 preserved
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
     [Fact]
     public void RuntimeHelperMap_IncomingArgumentProof_TracksReadsUntilClobberOrReturn()
     {

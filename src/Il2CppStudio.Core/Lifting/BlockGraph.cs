@@ -608,7 +608,24 @@ public sealed class BlockGraph
             return false;
         var store = Instructions[end - 1];
         if (store.Mnemonic != Mnemonic.Mov || store.Op0Kind != OpKind.Memory || store.MemorySize != MemorySize.UInt8
-            || DirectGlobalAddr(store) != flag || store.Op1Kind != OpKind.Immediate8 || store.Immediate8 != 1)
+            || DirectGlobalAddr(store) != flag)
+            return false;
+        // The flag store writes 1 either as an immediate or through a byte
+        // register the guard itself set to 1 (interleaved between compare
+        // and branch, where it is kept, or inside the arm, where it is
+        // elided with the store). A register form declines unless that
+        // definition is the nearest write, no call clobbers it on the way
+        // to the store, and nothing reads it after the join before a
+        // rewrite — otherwise the value stored is not proven to be 1, or
+        // eliding its definition would be observable.
+        var flagDef = -1;
+        if (store.Op1Kind == OpKind.Register)
+        {
+            if (!TryProveFlagRegisterOne(store.Op1Register.GetFullRegister(), start, end, out flagDef))
+                return false;
+            Diagnostics.ShapeCounters.Hit("init-guard:register-flag-store");
+        }
+        else if (store.Op1Kind != OpKind.Immediate8 || store.Immediate8 != 1)
             return false;
 
         var pairs = 0;
@@ -616,7 +633,7 @@ public sealed class BlockGraph
         var i = brIndex + 1;
         while (i < end - 1)
         {
-            if (IsMemoryFenceOrNop(Instructions[i]))
+            if (i == flagDef || IsMemoryFenceOrNop(Instructions[i]))
             {
                 i++;
                 continue;
@@ -656,6 +673,85 @@ public sealed class BlockGraph
         Elided.Add(brIndex);
         for (var k = brIndex + 1; k < end; k++)
             if (!keep.Contains(k)) Elided.Add(k);
+        return true;
+    }
+
+    /// <summary>
+    /// Proves a byte-register flag store writes 1: the nearest write to the
+    /// register at or after the guard compare is <c>mov reg, 1</c>, no call
+    /// between that definition and the store clobbers a volatile register,
+    /// and (when the definition sits inside the elided arm) no later
+    /// instruction reads the register before rewriting it. Anything else
+    /// declines and the store stays visible residue.
+    /// </summary>
+    private bool TryProveFlagRegisterOne(Register full, int start, int end, out int defIndex)
+    {
+        defIndex = -1;
+        var volatileReg = full is Register.RAX or Register.RCX or Register.RDX
+            or Register.R8 or Register.R9 or Register.R10 or Register.R11;
+        for (var j = end - 2; j >= start; j--)
+        {
+            var x = Instructions[j];
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                if (volatileReg) return false;
+                continue;
+            }
+            if (x.Op0Kind != OpKind.Register || x.Op0Register.GetFullRegister() != full)
+                continue;
+            if (x.Mnemonic != Mnemonic.Mov || x.GetOpKind(1) is not (OpKind.Immediate8
+                    or OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate64)
+                || x.GetImmediate(1) != 1)
+                return false;
+            defIndex = j;
+            break;
+        }
+        if (defIndex < 0) return false;
+        // A definition before the branch is kept verbatim, so its value
+        // remains observable exactly as written; only an arm definition
+        // needs the after-join liveness check.
+        var branchIndex = -1;
+        for (var j = start; j < end; j++)
+            if (Instructions[j].FlowControl == FlowControl.ConditionalBranch) { branchIndex = j; break; }
+        if (defIndex < branchIndex) return true;
+        for (var j = end; j < Instructions.Count; j++)
+        {
+            var x = Instructions[j];
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                // A call reads the argument registers and clobbers the
+                // volatile ones; either way the elided definition would
+                // have been observable through it.
+                if (volatileReg) return false;
+                continue;
+            }
+            var reads = false;
+            var writes = false;
+            for (var op = 0; op < x.OpCount; op++)
+            {
+                if (x.GetOpKind(op) == OpKind.Register
+                    && x.GetOpRegister(op).GetFullRegister() == full)
+                {
+                    if (op == 0 && x.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx
+                        or Mnemonic.Movsxd or Mnemonic.Lea or Mnemonic.Pop)
+                        writes = true;
+                    else
+                        reads = true;
+                }
+                else if (x.GetOpKind(op) == OpKind.Memory
+                    && (x.MemoryBase.GetFullRegister() == full
+                        || x.MemoryIndex.GetFullRegister() == full))
+                    reads = true;
+            }
+            if (reads) return false;
+            if (writes) return true;
+            if (x.FlowControl == FlowControl.Return) return true;
+            // A branch before any rewrite can reach a read this linear
+            // scan would order after a fallthrough rewrite: decline.
+            if (x.FlowControl is FlowControl.ConditionalBranch
+                or FlowControl.UnconditionalBranch or FlowControl.IndirectBranch)
+                return false;
+        }
         return true;
     }
 
