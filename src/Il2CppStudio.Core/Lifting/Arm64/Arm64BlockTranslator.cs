@@ -507,6 +507,11 @@ internal sealed partial class Arm64BlockTranslator
             ctx.IL.Add(CilOpCodes.Br, b.Successors[0].Label);
     }
 
+    // Only whole-pointer equality tests are initialisation guards;
+    // ordering or sign tests on the context pointer are real values.
+    internal static bool IsRgctxGuardCondition(Arm64ConditionalKind condition) =>
+        condition is Arm64ConditionalKind.EQ or Arm64ConditionalKind.NE;
+
     private bool TryEmitBranch(EmitContext ctx, Arm64Block b, in Arm64Instruction ins, ulong pc, Arm64Block? nextInEmit, HashSet<Arm64Block> emitted)
     {
         var m = ins.Mnemonic;
@@ -519,6 +524,42 @@ internal sealed partial class Arm64BlockTranslator
             : Arm64Lifter.BranchTarget(pc, ins, 1);
         Arm64Block? target = b.Successors.FirstOrDefault(s => s.Va == targetVa);
         if (target is not null && !emitted.Contains(target)) target = null;
+
+        // A generic-context data pointer is runtime initialisation
+        // state, not a managed value: the context is present whenever
+        // the managed body runs, so a zero test on it is the same
+        // initialisation guard as the method-initialised flag and the
+        // already-initialised edge is the managed path. Bit tests on
+        // the pointer decline; only whole-pointer zero tests elide.
+        if (!EnvSwitches.IsOn(EnvSwitches.NoArm64RgctxGuard)
+            && m is Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ
+            && GetReg((Arm64RegisterOperand)ins.GetOperand(0))
+                is MarkerExpr { Marker: MarkerKind.RgctxData })
+        {
+            Elided++;
+            Counter("arm64-rgctx-guard:cbz");
+            SpillLiveOut(ctx, b);
+            var dest = m == Arm64Mnemonic.CBZ ? fallthrough : target;
+            if (dest is not null && dest != nextInEmit)
+                ctx.IL.Add(CilOpCodes.Br, dest.Label);
+            return true;
+        }
+        if (!EnvSwitches.IsOn(EnvSwitches.NoArm64RgctxGuard)
+            && m == Arm64Mnemonic.B && ins.OperandCount == 2
+            && _flagKind == FlagKind.Compare
+            && _flagLeft is MarkerExpr { Marker: MarkerKind.RgctxData }
+            && _flagRight is ConstExpr { Value: 0 }
+            && IsRgctxGuardCondition(((Arm64EnumOperand)ins.GetOperand(0)).AsConditional))
+        {
+            Elided++;
+            Counter("arm64-rgctx-guard:cmp");
+            SpillLiveOut(ctx, b);
+            var dest = ((Arm64EnumOperand)ins.GetOperand(0)).AsConditional
+                == Arm64ConditionalKind.EQ ? fallthrough : target;
+            if (dest is not null && dest != nextInEmit)
+                ctx.IL.Add(CilOpCodes.Br, dest.Label);
+            return true;
+        }
 
         // Guard branches testing s_Il2CppMethodInitialized jump forward over init helpers when already initialized.
         if (m is Arm64Mnemonic.TBNZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.CBZ)
