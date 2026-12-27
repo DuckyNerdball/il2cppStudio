@@ -53,7 +53,7 @@ jobs:
       - name: Build CLI (Release)
         shell: pwsh
         run: |
-          $macArgs = if ($IsMacOS) { @('-m:1') } else { @() }
+          [string[]]$macArgs = @(); if ($IsMacOS) { $macArgs = @('-m:1') }
           dotnet build src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj -c Release `
             -p:PublishAot=false `
             -p:UseSharedCompilation=false `
@@ -62,7 +62,7 @@ jobs:
       - name: Build GUI (Release)
         shell: pwsh
         run: |
-          $macArgs = if ($IsMacOS) { @('-m:1') } else { @() }
+          [string[]]$macArgs = @(); if ($IsMacOS) { $macArgs = @('-m:1') }
           dotnet build src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release `
             -p:PublishAot=false `
             -p:UseSharedCompilation=false `
@@ -76,7 +76,7 @@ jobs:
         shell: pwsh
         run: |
           $ceiling = 7
-          $macArgs = if ($IsMacOS) { @('-m:1') } else { @() }
+          [string[]]$macArgs = @(); if ($IsMacOS) { $macArgs = @('-m:1') }
           $output = dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release `
             -p:PublishAot=false `
             -p:UseSharedCompilation=false `
@@ -96,7 +96,7 @@ jobs:
       - name: Check CLI AOT / Trim / Single-File analyzers
         shell: pwsh
         run: |
-          $macArgs = if ($IsMacOS) { @('-m:1') } else { @() }
+          [string[]]$macArgs = @(); if ($IsMacOS) { $macArgs = @('-m:1') }
           $output = dotnet build src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj -c Release `
             -p:EnableAotAnalyzer=true `
             -p:EnableTrimAnalyzer=true `
@@ -118,7 +118,7 @@ jobs:
       - name: Check GUI AOT / Trim / Single-File analyzers
         shell: pwsh
         run: |
-          $macArgs = if ($IsMacOS) { @('-m:1') } else { @() }
+          [string[]]$macArgs = @(); if ($IsMacOS) { $macArgs = @('-m:1') }
           $output = dotnet build src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release `
             -p:EnableAotAnalyzer=true `
             -p:EnableTrimAnalyzer=true `
