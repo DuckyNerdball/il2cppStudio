@@ -45,6 +45,37 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
     Runtime.RuntimeHelperMap? helpers = null, IReadOnlyDictionary<ulong, string>? symbolNames = null) : IMethodLifter
 {
     private readonly Dictionary<string, int> _typeIndex = MemoryResolver.BuildTypeIndex(sym.Model);
+    private readonly IReadOnlyDictionary<ulong, string>? _anchoredNames = BuildAnchoredNames(sym, symbolNames);
+
+    // Exported runtime helpers are branch thunks; generated code
+    // usually calls the implementation directly, where the name is
+    // otherwise lost. Anchor each implementation to its export name
+    // when exactly one runtime-API export thunks to it: two names
+    // for one body would make the identity ambiguous, so a
+    // conflicted implementation stays anonymous.
+    internal static IReadOnlyDictionary<ulong, string>? BuildAnchoredNames(
+        NativeSymbolizer sym, IReadOnlyDictionary<ulong, string>? symbolNames)
+    {
+        if (symbolNames is null) return null;
+        var merged = new Dictionary<ulong, string>(symbolNames);
+        var implNames = new Dictionary<ulong, string>();
+        var conflicted = new HashSet<ulong>();
+        foreach (var (va, name) in symbolNames)
+        {
+            if (!name.StartsWith("il2cpp_", StringComparison.Ordinal)) continue;
+            var impl = Runtime.RuntimeHelperAnchors.Arm64BranchThunkTarget(
+                sym.Registration.Reader.Slice(va, 12), va);
+            if (impl is null || impl == va) continue;
+            if (implNames.TryGetValue(impl.Value, out var existing) && existing != name)
+                conflicted.Add(impl.Value);
+            else
+                implNames[impl.Value] = name;
+        }
+        foreach (var (impl, name) in implNames)
+            if (!conflicted.Contains(impl))
+                merged.TryAdd(impl, name);
+        return merged;
+    }
     private readonly ConcurrentDictionary<ulong, Arm64HelperKind> _helperCache = SeedHelperCache(sym, symbolNames);
     private readonly IcfCrossCallerProfile _icfProfile = BuildIcfProfile(sym);
 
@@ -173,7 +204,7 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             var ctx = new EmitContext(body.Instructions, stub.Module, stub.Intrinsics) { Log = notes.Add };
             var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex, pointerSize: 8, hasTypeObjectField: sym.HasTypeObjectField);
             var shape = MethodShape.Create(md, sym.Registration, stubs, mem, stub.Module, methodIndex, -1);
-            var tr = new Arm64BlockTranslator(sym, stubs, stub.Module, method, shape, mem, body, helpers, loc, sink, notes, start, end, _helperCache, symbolNames, _icfProfile, typeTests);
+            var tr = new Arm64BlockTranslator(sym, stubs, stub.Module, method, shape, mem, body, helpers, loc, sink, notes, start, end, _helperCache, _anchoredNames, _icfProfile, typeTests);
 
             var order = TopologicalOrder(blocks);
             var emitted = order.ToHashSet();

@@ -17,6 +17,20 @@ internal sealed partial class Arm64BlockTranslator
     private void EmitCallTarget(EmitContext ctx, ulong targetVa, ulong pc)
     {
         Counter($"arm64-call:direct:symbol{(_sym.Map.SymbolAt(targetVa) is null ? "no" : "yes")}:cands{Math.Min(_sym.Map.CandidatesAt(targetVa).Count, 9)}");
+        // Proven runtime-call identity first: an exported helper thunk
+        // (or its anchored implementation) names the call, and thunk
+        // following below would discard that name. Only the kinds
+        // whose managed form is proven by name plus argument shape
+        // dispatch here; a decline falls through to every existing
+        // path and keeps the visible residue.
+        var identityName = _helpers?.ExportNames.GetValueOrDefault(targetVa)
+            ?? _symbolNames?.GetValueOrDefault(targetVa)
+            ?? WrapperAnchoredName(targetVa);
+        var identityKind = NamedIdentityKind(identityName,
+            _helpers?.KindOf(targetVa) ?? Runtime.RuntimeHelperKind.Unknown);
+        if (identityKind != Runtime.RuntimeHelperKind.Unknown
+            && TryEmitIdentityHelper(ctx, identityKind))
+            return;
         // Thunk following: a proven b-only thunk names its implementation;
         // an adjustor thunk (add x0,x0,#16; b impl) additionally proves
         // the receiver is boxed and the implementation takes the unboxed
@@ -474,6 +488,10 @@ internal sealed partial class Arm64BlockTranslator
         Counter($"arm64-call:direct:unresolved-args:head{HeadShape(_sym.Registration.Reader, targetVa)}:x0{GetRegRaw(0).GetType().Name}{(GetRegRaw(0) is MarkerExpr mx0 ? "/" + mx0.Marker : "")}:x1{GetRegRaw(1).GetType().Name}{(GetRegRaw(1) is MarkerExpr mx1 ? "/" + mx1.Marker : "")}:x2{GetRegRaw(2).GetType().Name}");
         Counter($"arm64-call:direct:unresolved-head:{HeadShape(_sym.Registration.Reader, targetVa)}:export{(_helpers?.ExportNames.ContainsKey(targetVa) == true || _symbolNames?.ContainsKey(targetVa) == true ? "yes" : "no")}");
         Counter($"arm64-call:direct:unresolved:symbol{(_sym.Map.SymbolAt(targetVa) is null ? "no" : "yes")}:export{(_helpers?.ExportNames.ContainsKey(targetVa) == true || _symbolNames?.ContainsKey(targetVa) == true ? "yes" : "no")}:helper{ClassifyNativeHelper(targetVa)}:x0{GetRegRaw(0).GetType().Name}:x1{GetRegRaw(1).GetType().Name}");
+        // Runtime-API export names are fixed vocabulary; any other
+        // name stays anonymous so the next identity slice is ranked
+        // by proven name, not by shape alone.
+        Counter($"arm64-call:direct:unresolved-name:{(pltName is not null && pltName.StartsWith("il2cpp_", StringComparison.Ordinal) ? pltName : pltName is null ? "none" : "other-export")}:kind={_helpers?.KindOf(targetVa) ?? Runtime.RuntimeHelperKind.Unknown}:x0{GetRegRaw(0).GetType().Name}");
         Unresolved++;
         var name = _helpers?.ExportNames.GetValueOrDefault(targetVa)
             ?? _symbolNames?.GetValueOrDefault(targetVa)
@@ -719,6 +737,298 @@ internal sealed partial class Arm64BlockTranslator
         Counter($"arm64-copy-decline:{name}:dst-{dst.GetType().Name}");
         return false;
     }
+
+    /// <summary>
+    /// The runtime-call kinds whose identity alone (export name or
+    /// anchored implementation kind) plus a proven argument shape
+    /// determines the managed form. Every other kind returns
+    /// <see cref="Runtime.RuntimeHelperKind.Unknown"/> here: naming
+    /// it would not prove an emission, so existing paths own it.
+    /// A name and a kind that disagree decline outright — one of
+    /// them is not this call's identity.
+    /// </summary>
+    internal static Runtime.RuntimeHelperKind NamedIdentityKind(string? name,
+        Runtime.RuntimeHelperKind kind)
+    {
+        var byName = name switch
+        {
+            "il2cpp_string_new" or "il2cpp_string_new_wrapper" => Runtime.RuntimeHelperKind.StringNew,
+            "il2cpp_string_new_len" => Runtime.RuntimeHelperKind.StringNewLength,
+            "il2cpp_string_intern" => Runtime.RuntimeHelperKind.StringIntern,
+            "il2cpp_type_get_object" => Runtime.RuntimeHelperKind.TypeObject,
+            "il2cpp_class_from_type" or "il2cpp_class_from_il2cpp_type"
+                => Runtime.RuntimeHelperKind.ClassFromType,
+            "il2cpp_monitor_enter" => Runtime.RuntimeHelperKind.MonitorEnter,
+            "il2cpp_monitor_exit" => Runtime.RuntimeHelperKind.MonitorExit,
+            "il2cpp_value_box" => Runtime.RuntimeHelperKind.Box,
+            _ => Runtime.RuntimeHelperKind.Unknown,
+        };
+        var byKind = kind is Runtime.RuntimeHelperKind.StringNew
+            or Runtime.RuntimeHelperKind.StringNewLength
+            or Runtime.RuntimeHelperKind.StringIntern
+            or Runtime.RuntimeHelperKind.TypeObject
+            or Runtime.RuntimeHelperKind.ClassFromType
+            or Runtime.RuntimeHelperKind.MonitorEnter
+            or Runtime.RuntimeHelperKind.MonitorExit
+            or Runtime.RuntimeHelperKind.Box
+            ? kind : Runtime.RuntimeHelperKind.Unknown;
+        if (byName != Runtime.RuntimeHelperKind.Unknown
+            && byKind != Runtime.RuntimeHelperKind.Unknown && byName != byKind)
+            return Runtime.RuntimeHelperKind.Unknown;
+        return byName != Runtime.RuntimeHelperKind.Unknown ? byName : byKind;
+    }
+
+    // Proven-identity emission: the call is a named runtime helper
+    // and the argument shape proves the managed value. A string
+    // allocation from a proven literal buffer is that literal; a
+    // type-object call on a proven descriptor is typeof (or
+    // GetType on a proven receiver); class-from-type returns the
+    // descriptor marker downstream loads already resolve against.
+    // Any other argument shape declines with the shape counted:
+    // the identity is known but the value is not, so the call
+    // stays visible residue rather than a fabricated literal,
+    // type or interned string.
+    private bool TryEmitIdentityHelper(EmitContext ctx, Runtime.RuntimeHelperKind kind)
+    {
+        if (EnvSwitches.IsOn(EnvSwitches.NoArm64CallIdentity)) return false;
+        var x0 = GetRegRaw(0);
+        bool Decline()
+        {
+            Counter($"arm64-call:identity-decline:kind={kind}:x0{x0.GetType().Name}"
+                + $"{(x0 is MarkerExpr m ? "/" + m.Marker : "")}:x1{GetRegRaw(1).GetType().Name}");
+            return false;
+        }
+        void Result(TypeSignature type)
+        {
+            var local = NewLocal(type);
+            ctx.IL.Add(CilOpCodes.Stloc, local);
+            ClobberVolatiles();
+            _regs[0] = new LocalExpr(local);
+            Elided++;
+            Counter($"arm64-call:identity:{kind}");
+        }
+        string? LiteralBuffer(Expr expr) => expr switch
+        {
+            StringExpr literal => literal.Value,
+            ConstExpr { Value: > 0 } address
+                when _sym.Registration.Reader.ReadCString((ulong)address.Value) is { } text
+                && text.All(c => c is >= ' ' and <= '~') => text,
+            _ => null,
+        };
+        switch (kind)
+        {
+            case Runtime.RuntimeHelperKind.StringNew:
+            {
+                if (LiteralBuffer(x0) is not { } literal) return Decline();
+                ctx.IL.Add(CilOpCodes.Ldstr, literal);
+                Result(_f.String);
+                return true;
+            }
+            case Runtime.RuntimeHelperKind.StringNewLength:
+            {
+                if (LiteralBuffer(x0) is not { } buffer
+                    || GetRegRaw(1) is not ConstExpr { Value: >= 0 } length
+                    || length.Value > buffer.Length)
+                    return Decline();
+                ctx.IL.Add(CilOpCodes.Ldstr, buffer[..(int)length.Value]);
+                Result(_f.String);
+                return true;
+            }
+            case Runtime.RuntimeHelperKind.StringIntern:
+            {
+                if (x0.Kind != ValueKind.Ref || x0 is MarkerExpr or NativeExpr
+                    || x0.Type?.FullName != "System.String")
+                    return Decline();
+                Expr.EmitAs(ctx, x0, _f.String);
+                ctx.IL.Add(CilOpCodes.Call, new MemberReference(
+                    _f.String.ToTypeDefOrRef(), "Intern",
+                    MethodSignature.CreateStatic(_f.String, [_f.String])));
+                Result(_f.String);
+                return true;
+            }
+            case Runtime.RuntimeHelperKind.TypeObject:
+            {
+                var typeRef = _f.CorLibScope.CreateTypeReference("System", "Type");
+                var typeSig = typeRef.ToTypeSignature(false);
+                if (DescriptorType(x0) is { } reflected)
+                {
+                    ctx.IL.Add(CilOpCodes.Ldtoken, Expr.TypeToken(reflected));
+                    ctx.IL.Add(CilOpCodes.Call, new MemberReference(typeRef, "GetTypeFromHandle",
+                        MethodSignature.CreateStatic(typeSig,
+                            [_f.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle")
+                                .ToTypeSignature(true)])));
+                    Result(typeSig);
+                    return true;
+                }
+                // klass->byval_arg of a proven receiver is its runtime
+                // type: GetType, never typeof of the static type.
+                if (ByvalArgInner(x0) is MarkerExpr { Marker: MarkerKind.Klass, Base: { } receiver }
+                    && receiver.Kind == ValueKind.Ref && receiver is not MarkerExpr)
+                {
+                    Expr.EmitAs(ctx, receiver, _f.Object);
+                    ctx.IL.Add(CilOpCodes.Callvirt, new MemberReference(
+                        _f.Object.ToTypeDefOrRef(), "GetType",
+                        MethodSignature.CreateInstance(typeSig)));
+                    Result(typeSig);
+                    return true;
+                }
+                return Decline();
+            }
+            case Runtime.RuntimeHelperKind.ClassFromType:
+            {
+                var marker = x0 switch
+                {
+                    MarkerExpr { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } usage }
+                        when _stubs.ToSig(_module, usage.Index) is { } sig
+                        && _mem.TypeDefOf(sig) is >= 0 and var def
+                        => new MarkerExpr(MarkerKind.TypeInfo, def, $"{sig.FullName}_TypeInfo",
+                            usage: new MetadataUsage(0, MetadataUsageKind.TypeInfo, def)),
+                    _ => ByvalArgInner(x0) as MarkerExpr,
+                };
+                if (marker is null) return Decline();
+                Elided++;
+                ClobberVolatiles();
+                _regs[0] = marker;
+                Counter($"arm64-call:identity:{kind}");
+                return true;
+            }
+            case Runtime.RuntimeHelperKind.MonitorEnter or Runtime.RuntimeHelperKind.MonitorExit:
+            {
+                if (x0.Kind != ValueKind.Ref || x0 is MarkerExpr or NativeExpr
+                    || x0.Type is not { IsValueType: false })
+                    return Decline();
+                Expr.EmitAs(ctx, x0, _f.Object);
+                var monitor = new TypeReference(_module, _f.CorLibScope,
+                    "System.Threading", "Monitor");
+                ctx.IL.Add(CilOpCodes.Call, new MemberReference(monitor,
+                    kind == Runtime.RuntimeHelperKind.MonitorEnter ? "Enter" : "Exit",
+                    MethodSignature.CreateStatic(_f.Void, [_f.Object])));
+                Elided++;
+                ClobberVolatiles();
+                Counter($"arm64-call:identity:{kind}");
+                return true;
+            }
+            case Runtime.RuntimeHelperKind.Box:
+            {
+                // Box(klass, &value): the value place proves the
+                // boxed type exactly when it is a value-type place;
+                // the descriptor argument must be descriptor-shaped
+                // (marker or native klass load), never a managed
+                // reference or constant that would make this some
+                // other call wearing the anchored name.
+                var value = GetRegRaw(1);
+                var valueType = value switch
+                {
+                    AddressExpr { Target: { Type: { IsValueType: true } place } }
+                        when place is not GenericParameterSignature => place,
+                    StackAddrPlaceholder slot
+                        when TryFindStackStruct(slot.Key, out var start, out var entry)
+                        && start == slot.Key && entry.Type.IsValueType
+                        && entry.Type is not GenericParameterSignature => entry.Type,
+                    _ => null,
+                };
+                if (valueType is null || x0 is not (MarkerExpr or NativeExpr))
+                    return Decline();
+                if (value is AddressExpr address)
+                    Expr.EmitAs(ctx, address.Target, valueType);
+                else
+                    Expr.EmitAs(ctx, LoadStackSlot(((StackAddrPlaceholder)value).Key,
+                        Math.Max(1, _mem.ValueSize(valueType)), MethodShape.IsFloat(valueType)), valueType);
+                ctx.IL.Add(CilOpCodes.Box, Expr.TypeToken(valueType));
+                Result(_f.Object);
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    // A tail wrapper around an anchored implementation: register
+    // moves that preserve the first argument, then an unconditional
+    // branch to a uniquely named implementation. The wrapper may
+    // set up extra arguments, but every identity kind here reads
+    // only the preserved first argument (box also reads the second,
+    // so a move writing x1 declines for it by name check below).
+    // Anything else — a move overwriting x0 from another register,
+    // a memory operation, a conditional branch — declines.
+    private string? WrapperAnchoredName(ulong targetVa, int depth = 0)
+    {
+        if (_symbolNames is null || depth > 3) return null;
+        var code = _sym.Registration.Reader.Slice(targetVa, 24);
+        var wroteSecond = false;
+        for (var off = 0; off + 4 <= code.Length; off += 4)
+        {
+            var ins = Arm64Instruction.Decode(
+                BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(off, 4)));
+            if (ins.Id == Arm64InstructionId.Invalid) return null;
+            switch (ins.Mnemonic)
+            {
+                case Arm64Mnemonic.BTI or Arm64Mnemonic.PACIASP
+                    or Arm64Mnemonic.HINT or Arm64Mnemonic.NOP:
+                    continue;
+                case Arm64Mnemonic.MOV or Arm64Mnemonic.ORR
+                    when ins.OperandCount >= 2
+                    && ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                    && ins.GetOperand(1).Kind == Arm64OperandKind.Register:
+                {
+                    var dst = Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0));
+                    var src = Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(1));
+                    // mov rd, rm encodes as orr rd, xzr, rm: the move
+                    // source is the third operand and the second must
+                    // be the zero register, else this is arithmetic.
+                    if (ins.Mnemonic == Arm64Mnemonic.ORR)
+                    {
+                        if (src != 31 || ins.OperandCount < 3
+                            || ins.GetOperand(2).Kind != Arm64OperandKind.Register)
+                            return null;
+                        src = Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(2));
+                    }
+                    if (dst == 0 && src != 0) return null;
+                    if (dst == 1) wroteSecond = true;
+                    continue;
+                }
+                case Arm64Mnemonic.B when ins.OperandCount == 1:
+                {
+                    var impl = Arm64Lifter.BranchTarget(targetVa + (ulong)off, ins, 0);
+                    if (impl == 0 || impl == targetVa) return null;
+                    // A wrapper may tail into another wrapper; the
+                    // identity is the anchored name at the end of
+                    // the bounded chain, with every hop preserving
+                    // the first argument.
+                    var name = _symbolNames.GetValueOrDefault(impl)
+                        ?? WrapperAnchoredName(impl, depth + 1);
+                    if (name is null
+                        || NamedIdentityKind(name, Runtime.RuntimeHelperKind.Unknown)
+                            == Runtime.RuntimeHelperKind.Unknown
+                        || wroteSecond && name == "il2cpp_value_box")
+                        return null;
+                    Counter($"arm64-call:identity-wrapper:{name}");
+                    return name;
+                }
+                default:
+                    return null;
+            }
+        }
+        return null;
+    }
+
+    // The type a descriptor argument proves: a runtime-type marker
+    // directly, or a TypeInfo marker's embedded descriptor
+    // (byval_arg at four pointers into the class descriptor).
+    private TypeSignature? DescriptorType(Expr expr) => expr switch
+    {
+        MarkerExpr { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } usage }
+            => _stubs.ToSig(_module, usage.Index),
+        _ when ByvalArgInner(expr) is MarkerExpr
+            { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } usage }
+            => _stubs.ToSig(_module, usage.Index),
+        _ => null,
+    };
+
+    private static Expr? ByvalArgInner(Expr expr) =>
+        expr is BinaryExpr { Op.Code: CilCode.Add, Left: var inner, Right: ConstExpr { Value: 32 } }
+            && inner is not (ConstExpr or NativeExpr)
+            ? inner : null;
 
     private bool TryEmitNamedHelper(EmitContext ctx, string name)
     {

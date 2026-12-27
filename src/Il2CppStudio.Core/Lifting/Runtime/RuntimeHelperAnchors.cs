@@ -70,8 +70,35 @@ public static class RuntimeHelperAnchors
         return va;
     }
 
+    /// <summary>
+    /// ARM64 unconditional-branch thunk target: an optional landing-pad
+    /// hint, then <c>b impl</c> (imm26 scaled by 4). Exported runtime
+    /// helpers on ELF are exactly this shape; anything else (a real
+    /// body, a conditional branch, an adjustor) declines, so the
+    /// anchor identity is never invented from a coincidental word.
+    /// </summary>
+    internal static ulong? Arm64BranchThunkTarget(ReadOnlySpan<byte> code, ulong va)
+    {
+        for (var off = 0; off + 4 <= code.Length && off < 12; off += 4)
+        {
+            var word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(off, 4));
+            // nop / hint / bti landing pads carry no identity.
+            if (word is 0xD503201F or 0xD503233F or 0xD50323BF or 0xD503241F or 0xD503245F
+                or 0xD503247F or 0xD50324BF or 0xD50324DF or 0xD50324FF)
+                continue;
+            if ((word & 0xFC000000) != 0x14000000) return null;
+            var imm = (long)(word & 0x03FFFFFF);
+            if ((imm & 0x02000000) != 0) imm -= 0x04000000;
+            var target = (ulong)((long)(va + (ulong)off) + imm * 4);
+            return target == va ? null : target;
+        }
+        return null;
+    }
+
     private static ulong? ThunkTarget(VirtualReader reader, ulong va)
     {
+        if (reader.Architecture == CpuArchitecture.Arm64)
+            return Arm64BranchThunkTarget(reader.Slice(va, 12), va);
         var mem = reader.SliceMemory(va, 48);
         if (mem.IsEmpty) return null;
         var is32 = reader.PointerSize == 4;
