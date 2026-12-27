@@ -14,11 +14,17 @@ namespace Il2CppStudio.Core.Lifting.Arm64;
 
 internal sealed partial class Arm64BlockTranslator
 {
-    private void SpillLiveOut(EmitContext ctx, Arm64Block block, int branchReadReg = -1)
+    private void SpillLiveOut(EmitContext ctx, Arm64Block block, int branchReadReg = -1,
+        IReadOnlyCollection<int>? excludeRegs = null)
     {
         var exit = _exit[block] = [];
         _exitSpDelta[block] = _spDelta;
-        var liveOutList = block.LiveOut.ToList();
+        // Excluded registers carry proven walk scratch (a descriptor
+        // depth or interface-offset count) whose value no successor
+        // reads before redefinition; spilling it would emit the
+        // descriptor load as residue for a dead value.
+        var liveOutList = block.LiveOut
+            .Where(r => excludeRegs is null || !excludeRegs.Contains(r)).ToList();
         for (var idx = 0; idx < liveOutList.Count; idx++)
         {
             var r = liveOutList[idx];

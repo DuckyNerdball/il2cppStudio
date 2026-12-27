@@ -46,11 +46,12 @@ public sealed class Arm64InterfaceDiamondTests
 
     private static (List<Arm64Insn> Insns, List<Arm64Block> Blocks,
         Arm64Block Header, Arm64Block Call) Build(
-        uint[]? slow = null, uint[]? fast = null, uint[]? call = null)
+        uint[]? slow = null, uint[]? fast = null, uint[]? call = null,
+        uint[]? header = null)
     {
         var parts = new[]
         {
-            Header, slow ?? SlowSlot2, LoopInit, LoopHead,
+            header ?? Header, slow ?? SlowSlot2, LoopInit, LoopHead,
             fast ?? FastSlot2, LoopTail, call ?? VariantCall,
         };
         var words = parts.SelectMany(p => p).ToArray();
@@ -78,9 +79,10 @@ public sealed class Arm64InterfaceDiamondTests
     }
 
     private static Arm64InterfaceCall? Collapse(
-        uint[]? slow = null, uint[]? fast = null, uint[]? call = null)
+        uint[]? slow = null, uint[]? fast = null, uint[]? call = null,
+        uint[]? header = null)
     {
-        var (insns, blocks, hdr, callB) = Build(slow, fast, call);
+        var (insns, blocks, hdr, callB) = Build(slow, fast, call, header);
         Arm64Lifter.CollapseInterfaceDiamonds(insns, blocks);
         if (callB.InterfaceCall is null)
         {
@@ -106,6 +108,18 @@ public sealed class Arm64InterfaceDiamondTests
         Assert.False(ic.IsTail);
         Assert.NotEqual(0UL, ic.SkipAddVa);
         Assert.True(ic.SkipLdpVa > ic.SkipAddVa);
+    }
+
+    [Fact]
+    public void ExactCountPlaceLoad_RecordedForSkip()
+    {
+        // Header: ldrh w9,[x8,#302]; cbz w9,slow — the exact
+        // interface_offsets_count place feeding the zero test is
+        // walk plumbing the translator skips and never spills.
+        var ic = Collapse(header: [0x79425D09, 0x34000049]);
+        Assert.NotNull(ic);
+        Assert.Equal(9, ic.CountReg);
+        Assert.Equal(0x1000UL, ic.CountLoadVa);
     }
 
     [Fact]

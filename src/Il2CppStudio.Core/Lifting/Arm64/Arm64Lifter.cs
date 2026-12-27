@@ -15,7 +15,8 @@ internal sealed record Arm64Insn(ulong Address, Arm64Instruction Ins);
 internal sealed record Arm64JumpTable(int IndexReg, ulong[] Targets, ulong DefaultTargetVa);
 
 internal sealed record Arm64InterfaceCall(int IfaceReg, int Slot, int CallReg, ulong SkipLdpVa,
-    ulong SkipAddVa = 0, int ReceiverReg = -1, bool IsTail = false);
+    ulong SkipAddVa = 0, int ReceiverReg = -1, bool IsTail = false,
+    int CountReg = -1, ulong CountLoadVa = 0);
 
 internal sealed class Arm64Block(int start, ulong va)
 {
@@ -684,14 +685,41 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
 
             // Header loads interface_offsets_count (ldrh w_, [rClass, #260..340]) before cbz -> slowBlock.
             var foundCountLoad = false;
+            var countReg = -1;
+            ulong countLoadVa = 0;
+            var cbzReg = last.OperandCount >= 1 && last.GetOperand(0).Kind == Arm64OperandKind.Register
+                ? RegKey((Arm64RegisterOperand)last.GetOperand(0)) : -1;
             for (var i = hdr.Start; i < hdr.End - 1; i++)
             {
                 var ins = insns[i].Ins;
                 if (ins.Mnemonic == Arm64Mnemonic.LDRH && ins.OperandCount >= 2 && ins.GetOperand(1).Kind == Arm64OperandKind.Memory
-                    && ((Arm64MemoryOperand)ins.GetOperand(1)).Accessor is { BaseRegister.Kind: not Arm64RegisterKind.SP, Immediate: >= 260 and <= 340 })
+                    && ((Arm64MemoryOperand)ins.GetOperand(1)).Accessor is { BaseRegister.Kind: not Arm64RegisterKind.SP, Immediate: >= 260 and <= 340 } acc)
                 {
                     foundCountLoad = true;
-                    break;
+                    // The exact count place (interfaces_count /
+                    // interface_offsets_count in the 64-bit layout)
+                    // feeding the zero test, with no redefinition
+                    // before it, is walk plumbing: the translator
+                    // skips the load and never spills the count.
+                    if (cbzReg >= 0 && acc.Immediate is 0x12C or 0x12E
+                        && ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                        && RegKey((Arm64RegisterOperand)ins.GetOperand(0)) == cbzReg
+                        && !acc.HasIndexRegister && !acc.IsPreIncrement)
+                    {
+                        var redefined = false;
+                        for (var j = i + 1; j < hdr.End - 1 && !redefined; j++)
+                        {
+                            var defs = new List<int>(2);
+                            var reads = new List<int>(4);
+                            ClassifyOperands(insns[j].Ins, defs, reads);
+                            redefined = defs.Contains(cbzReg);
+                        }
+                        if (!redefined)
+                        {
+                            countReg = cbzReg;
+                            countLoadVa = insns[i].Address;
+                        }
+                    }
                 }
             }
             if (!foundCountLoad) continue;
@@ -775,7 +803,10 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             }
             if (!prefixOk || ldpIdx < 0)
             {
-                Decline("call-prefix");
+                Decline("call-prefix:"
+                    + string.Join(",", Enumerable.Range(callBlock.Start,
+                        Math.Min(8, callBlock.End - callBlock.Start))
+                        .Select(i => insns[i].Ins.Mnemonic.ToString())));
                 continue;
             }
 
@@ -953,7 +984,8 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             hdr.Successors.Add(callBlock);
             hdr.InterfaceRedirect = callBlock;
             callBlock.InterfaceCall = new Arm64InterfaceCall(
-                ifaceReg, slot, callReg, insns[ldpIdx].Address, skipAddVa, receiverReg, isTail);
+                ifaceReg, slot, callReg, insns[ldpIdx].Address, skipAddVa, receiverReg, isTail,
+                countReg, countLoadVa);
         }
     }
 

@@ -75,7 +75,7 @@ jobs:
       - name: Build Tests (Release)
         shell: pwsh
         run: |
-          $ceiling = 7
+          $ceiling = 6
           [string[]]$macArgs = @(); if ($IsMacOS) { $macArgs = @('-m:1') }
           $output = dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release `
             -p:PublishAot=false `

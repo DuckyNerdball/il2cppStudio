@@ -19,7 +19,8 @@ namespace Il2CppStudio.Core.Lifting.Arm64;
 internal sealed record Arm64HierarchyTypeTest(
     int ObjReg, int TargetReg, int KlassReg, ulong FailVa,
     int HeaderBranchIdx, int SecondStartIdx, Arm64Block? FailBlock,
-    int HierReg, int DepthTargetReg, Arm64Block? SuccessBlock);
+    int HierReg, int DepthTargetReg, Arm64Block? SuccessBlock,
+    int DepthObjReg = -1);
 
 internal static class Arm64TypeTestRecovery
 {
@@ -44,7 +45,7 @@ internal static class Arm64TypeTestRecovery
         {
             if (!TryMatchHeader(insns, branchIdx, depthOffset,
                     out var objReg, out var targetReg, out var klassReg,
-                    out var depthTargetReg, out var failVa, out var shapeStart))
+                    out var depthTargetReg, out var depthObjReg, out var failVa, out var shapeStart))
                 continue;
             ShapeCounters.Hit("arm64-type-test:header-matched");
             // No branch may enter the shape mid-way: a block starting
@@ -81,53 +82,114 @@ internal static class Arm64TypeTestRecovery
             // Scratch values the walk computes must be dead on both
             // exits, or skipping it would delete a value a successor
             // still reads. The object and target registers are only
-            // read by the recovered test, never written.
-            var scratch = new[] { hierReg, depthTargetReg };
+            // read by the recovered test, never written. Liveness
+            // alone over-approximates here: a call in the fail block
+            // marks every argument register live-in whether or not
+            // the scratch value is read, so the proof is a precise
+            // read-before-redefinition scan over real operands. On
+            // the success path a hierarchy register that is the
+            // descriptor register holds exactly the target
+            // descriptor, which the translator restores, so its
+            // read is proven; a depth read, a fail-path read, or a
+            // hierarchy register distinct from the descriptor
+            // declines.
             var containing = blocks.LastOrDefault(b => b.Start <= branchIdx + 5 && branchIdx + 5 < b.End);
-            var hierLiveOut = containing?.LiveOut.Contains(hierReg) ?? false;
-            var depthLiveOut = containing?.LiveOut.Contains(depthTargetReg) ?? false;
-            var failLiveIn = (fail?.LiveIn.Contains(hierReg) ?? false)
-                || (fail?.LiveIn.Contains(depthTargetReg) ?? false);
-            var depthReadsAfter = ReadsScratchAfter(
-                insns, containing, branchIdx + 6, [depthTargetReg]);
-            // A live hierarchy register that is the descriptor register
-            // is recoverable: on the success path its value is exactly
-            // the target descriptor, which the translator restores. A
-            // live depth, a fail-path read, or a hierarchy register
-            // distinct from the descriptor declines.
-            if (failLiveIn || (depthLiveOut && depthTargetReg != hierReg)
-                || (depthReadsAfter && depthTargetReg != hierReg)
-                || (hierLiveOut && hierReg != klassReg))
+            var failHierRead = fail is not null
+                && ReadsBeforeDef(insns, fail, fail.Start, hierReg, null);
+            var failDepthRead = fail is not null
+                && (ReadsBeforeDef(insns, fail, fail.Start, depthTargetReg, null)
+                    || ReadsBeforeDef(insns, fail, fail.Start, depthObjReg, null));
+            var successHierRead = containing is null
+                || ReadsBeforeDef(insns, containing, branchIdx + 6, hierReg, fail);
+            var successDepthRead = containing is null
+                || ReadsBeforeDef(insns, containing, branchIdx + 6, depthTargetReg, fail)
+                || ReadsBeforeDef(insns, containing, branchIdx + 6, depthObjReg, fail);
+            if (failHierRead || failDepthRead
+                || (successDepthRead && depthTargetReg != hierReg && depthObjReg != hierReg)
+                || (successHierRead && hierReg != klassReg))
             {
                 ShapeCounters.Hit("arm64-type-test-decline:scratch-live:"
-                    + $"hierLiveOut{(hierLiveOut ? "yes" : "no")}"
-                    + $":depthLiveOut{(depthLiveOut ? "yes" : "no")}"
-                    + $":failLiveIn{(failLiveIn ? "yes" : "no")}"
+                    + $"failHier{(failHierRead ? "yes" : "no")}"
+                    + $":failDepth{(failDepthRead ? "yes" : "no")}"
+                    + $":successHier{(successHierRead ? "yes" : "no")}"
+                    + $":successDepth{(successDepthRead ? "yes" : "no")}"
                     + $":hierIsKlass{(hierReg == klassReg ? "yes" : "no")}");
                 continue;
             }
             tests.Add(new Arm64HierarchyTypeTest(objReg, targetReg, klassReg, failVa,
-                branchIdx, branchIdx + 1, fail, hierReg, depthTargetReg, success));
+                branchIdx, branchIdx + 1, fail, hierReg, depthTargetReg, success, depthObjReg));
             ShapeCounters.Hit("arm64-type-test:annotated");
             branchIdx += 5;
         }
         return tests;
     }
 
-    private static bool ReadsScratchAfter(
-        List<Arm64Insn> insns, Arm64Block? containing, int start, int[] scratch)
+    /// <summary>
+    /// True when <paramref name="reg"/> is read on some path from
+    /// (<paramref name="startBlock"/>, <paramref name="startIdx"/>)
+    /// before being redefined. Only real operand reads count: a call
+    /// reads its target register and clobbers the caller-saved set
+    /// (so a caller-saved scratch is dead after it, a callee-saved
+    /// one is preserved and the scan continues), a return reads the
+    /// result register, and a tail transfer out of the function
+    /// reads the argument registers. The first edge into
+    /// <paramref name="excludeFirstEdge"/> is not taken (the fail
+    /// edge of the second stage, already proven separately); later
+    /// entries into that block are scanned like any other.
+    /// </summary>
+    private static bool ReadsBeforeDef(
+        List<Arm64Insn> insns, Arm64Block startBlock, int startIdx,
+        int reg, Arm64Block? excludeFirstEdge)
     {
-        if (containing is null) return true;
-        var live = scratch.ToHashSet();
+        if (reg < 0) return false;
+        var visited = new HashSet<Arm64Block>();
+        var work = new Stack<(Arm64Block Block, int Idx)>();
+        work.Push((startBlock, startIdx));
         var defs = new List<int>(2);
         var reads = new List<int>(4);
-        for (var i = start; i < containing.End && live.Count > 0; i++)
+        while (work.Count > 0)
         {
-            defs.Clear();
-            reads.Clear();
-            Arm64Lifter.ClassifyOperands(insns[i].Ins, defs, reads);
-            if (reads.Any(live.Contains)) return true;
-            live.ExceptWith(defs);
+            var (block, idx) = work.Pop();
+            if (idx == block.Start && !visited.Add(block)) continue;
+            if (block.IsTrap) continue;
+            var alive = true;
+            for (var i = idx; i < block.End && alive; i++)
+            {
+                var ins = insns[i].Ins;
+                defs.Clear();
+                reads.Clear();
+                Arm64Lifter.ClassifyOperands(ins, defs, reads);
+                if (reads.Contains(reg)) return true;
+                if (ins.Mnemonic == Arm64Mnemonic.RET)
+                {
+                    if (reg == 0) return true;
+                    alive = false;
+                }
+                else if (ins.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR)
+                {
+                    // Caller-saved registers are clobbered by the
+                    // call; callee-saved ones keep the scratch value.
+                    if (reg <= 18 || reg >= 32) alive = false;
+                }
+                else if (defs.Contains(reg))
+                    alive = false;
+            }
+            if (!alive) continue;
+            if (block.Successors.Count == 0)
+            {
+                // Tail transfer or fallthrough out of the function:
+                // argument registers may be read by the callee.
+                if (reg <= 7 || reg is >= 32 and <= 39) return true;
+                continue;
+            }
+            foreach (var succ in block.Successors)
+            {
+                if (block == startBlock && idx != block.Start
+                    && succ == excludeFirstEdge)
+                    continue;
+                if (!visited.Contains(succ))
+                    work.Push((succ, succ.Start));
+            }
         }
         return false;
     }
@@ -144,9 +206,9 @@ internal static class Arm64TypeTestRecovery
     private static bool TryMatchHeader(
         List<Arm64Insn> insns, int branchIdx, long depthOffset,
         out int objReg, out int targetReg, out int klassReg,
-        out int depthTargetReg, out ulong failVa, out int shapeStart)
+        out int depthTargetReg, out int depthObjReg, out ulong failVa, out int shapeStart)
     {
-        objReg = targetReg = klassReg = depthTargetReg = -1;
+        objReg = targetReg = klassReg = depthTargetReg = depthObjReg = -1;
         failVa = 0;
         shapeStart = branchIdx;
         var end = branchIdx + 1;
@@ -162,7 +224,7 @@ internal static class Arm64TypeTestRecovery
             || cmp.GetOperand(1).Kind != Arm64OperandKind.Register
             || !IsUnshifted(cmp, 2))
             return false;
-        var depthObjReg = Arm64Lifter.RegKey((Arm64RegisterOperand)cmp.GetOperand(0));
+        depthObjReg = Arm64Lifter.RegKey((Arm64RegisterOperand)cmp.GetOperand(0));
         depthTargetReg = Arm64Lifter.RegKey((Arm64RegisterOperand)cmp.GetOperand(1));
         if (depthObjReg < 0 || depthTargetReg < 0 || depthObjReg == depthTargetReg)
             return false;

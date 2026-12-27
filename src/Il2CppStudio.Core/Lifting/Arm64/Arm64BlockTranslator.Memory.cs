@@ -138,7 +138,13 @@ internal sealed partial class Arm64BlockTranslator
                 : ""));
         return new NativeExpr($"*({baseExpr.Describe()}+0x{disp:X})",
             isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4)
-            : dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4);
+            : dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4)
+        {
+            Producer = baseExpr is MarkerExpr { Marker: MarkerKind.Klass or MarkerKind.TypeInfo }
+                && disp is 0xA8 or 0xB0 or 0xC8 or 0x12C or 0x12E or 0x130
+                ? $"klasswalk-disp{disp:X}"
+                : null,
+        };
     }
 
     /// <summary>

@@ -355,6 +355,16 @@ internal sealed partial class Arm64BlockTranslator
                 && (pc == ic.SkipLdpVa || (ic.SkipAddVa != 0 && pc == ic.SkipAddVa)))
                 continue;
 
+            // The interface-offset count load in a collapsed diamond
+            // header is walk plumbing proven by the collapse; the
+            // managed call replaces the whole walk.
+            if (b.InterfaceRedirect?.InterfaceCall is { CountLoadVa: not 0 } countIc
+                && pc == countIc.CountLoadVa)
+            {
+                Elided++;
+                continue;
+            }
+
             // Proven hierarchy type test: the header already emitted the
             // whole test, so the second-stage walk is skipped.
             if (_provenTypeTestSkip.Contains(i))
@@ -377,7 +387,9 @@ internal sealed partial class Arm64BlockTranslator
                 // spill/reload or argument marshalling reuse the register.
                 if (redir.InterfaceCall is { } redirIc && !_interfaceMarkers.ContainsKey(redir))
                     _interfaceMarkers[redir] = GetRegRaw(redirIc.IfaceReg);
-                SpillLiveOut(ctx, b);
+                SpillLiveOut(ctx, b, excludeRegs:
+                    redir.InterfaceCall is { CountReg: >= 0 } spillIc
+                        ? [spillIc.CountReg] : null);
                 if (redir != nextInEmit)
                     ctx.IL.Add(CilOpCodes.Br, redir.Label);
                 return;
@@ -447,7 +459,7 @@ internal sealed partial class Arm64BlockTranslator
             if (isLast && b.Successors.Count == 0 && m == Arm64Mnemonic.BR)
             {
                 var targetExpr = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
-                Counter($"arm64-call:tail-br:spDelta{_spDelta}:expr{targetExpr.GetType().Name}{(targetExpr is MarkerExpr tbm ? "/" + tbm.Marker : "")}{(targetExpr is FieldExpr tbf ? "/" + tbf.Field.Name.ToString() : "")}");
+                Counter($"arm64-call:tail-br:spDelta{_spDelta}:expr{targetExpr.GetType().Name}{(targetExpr is MarkerExpr tbm ? "/" + tbm.Marker : "")}{(targetExpr is FieldExpr tbf ? "/" + tbf.Field?.Name : "")}");
                 // A collapsed interface diamond ending in a tail branch
                 // is the same proven dispatch as the blr form; the
                 // managed call's result is this method's result.

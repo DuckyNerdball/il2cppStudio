@@ -28,10 +28,11 @@ public sealed class Arm64TypeTestTests
 
     private static (List<Arm64Insn> Insns, List<Arm64Block> Blocks,
         Arm64Block Header, Arm64Block Second, Arm64Block Fail) Build(
-        uint[]? header = null, uint[]? second = null, bool eqForm = false)
+        uint[]? header = null, uint[]? second = null, bool eqForm = false,
+        uint[]? tail = null)
     {
         var words = (header ?? Header).Concat(second ?? Second)
-            .Concat([Ret, Ret, Ret]).ToArray();
+            .Concat(tail ?? [Ret, Ret, Ret]).ToArray();
         var insns = words.Select((w, i) =>
             new Arm64Insn(0x1000UL + (ulong)(4 * i), Arm64Instruction.Decode(w))).ToList();
         var headerBlock = new Arm64Block(0, 0x1000) { End = 5 };
@@ -159,18 +160,34 @@ public sealed class Arm64TypeTestTests
     }
 
     [Fact]
-    public void LiveDepthAfterSecondStage_Declines()
+    public void DepthReadAfterSecondStage_Declines()
     {
-        var (insns, blocks, _, second, _) = Build();
-        second.LiveOut.Add(9); // target depth still read by a successor
+        // Success block reads the target depth (cmp w9,w9) before
+        // redefining it: skipping the walk would delete that value.
+        var (insns, blocks, _, _, _) = Build(tail: [0x6B09013F, Ret, Ret]);
         Assert.Empty(Arm64TypeTestRecovery.Annotate(insns, blocks, Depth, Hierarchy));
     }
 
     [Fact]
-    public void LiveScratchIntoFailBlock_Declines()
+    public void ScratchReadInFailBlock_Declines()
     {
-        var (insns, blocks, header, _, fail) = Build();
-        fail.LiveIn.Add(9); // target depth still read on the fail path
+        // Fail block reads the hierarchy register (cmp w8,w8): its
+        // value differs between the depth-fail and entry-fail edges,
+        // so the recovered branch cannot reproduce it.
+        var (insns, blocks, _, _, _) = Build(tail: [Ret, Ret, 0x6B08011F]);
         Assert.Empty(Arm64TypeTestRecovery.Annotate(insns, blocks, Depth, Hierarchy));
+    }
+
+    [Fact]
+    public void ConservativeLivenessAlone_Annotates()
+    {
+        // A call in the fail block marks argument registers live-in
+        // whether or not the scratch is read; with no real operand
+        // read before redefinition the walk is still proven.
+        var (insns, blocks, _, second, fail) = Build();
+        fail.LiveIn.Add(8);
+        fail.LiveIn.Add(9);
+        second.LiveOut.Add(9);
+        Assert.Single(Arm64TypeTestRecovery.Annotate(insns, blocks, Depth, Hierarchy));
     }
 }
