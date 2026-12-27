@@ -614,7 +614,7 @@ public sealed class DecompilerService : IDisposable
         if (IsSubstitutedBcl(image) && TryPristine(image) is { } pristine)
         {
             ct.ThrowIfCancellationRequested();
-            return Guard(() => Header(image, true) + Finish(NewDecompiler(image, pristine, isPristine: true, ct).DecompileType(new FullTypeName(TopLevelOf(type).FullName)), image, annotate: false), type.FullName);
+            return Guard(() => Header(image, true) + Finish(DecompileTopLevelType(NewDecompiler(image, pristine, isPristine: true, ct), pristine, TopLevelOf(type)), image, annotate: false), type.FullName);
         }
 
         LiftType(type, ct);
@@ -623,7 +623,7 @@ public sealed class DecompilerService : IDisposable
         ct.ThrowIfCancellationRequested();
         var provider = new TemplateProvider(this, image, GetOrCreateTypeSystem(image, file, isPristine: false), ct);
         var dc = NewDecompiler(image, file, isPristine: false, ct);
-        return Guard(() => Header(image, false) + Finish(dc.DecompileType(new FullTypeName(TopLevelOf(type).FullName)), image, annotate: true, templateProvider: provider, declaringTypeFullName: type.FullName, compilation: dc.TypeSystem), type.FullName);
+        return Guard(() => Header(image, false) + Finish(DecompileTopLevelType(dc, file, TopLevelOf(type)), image, annotate: true, templateProvider: provider, declaringTypeFullName: type.FullName, compilation: dc.TypeSystem), type.FullName);
     }
 
     public string DecompileMethod(TypeModel type, MethodModel method, CancellationToken ct = default)
@@ -661,7 +661,7 @@ public sealed class DecompilerService : IDisposable
         ct.ThrowIfCancellationRequested();
         var provider = new TemplateProvider(this, image, GetOrCreateTypeSystem(image, file, isPristine: false), ct);
         var dc = NewDecompiler(image, file, isPristine: false, ct);
-        return Guard(() => Header(image, false) + Finish(dc.DecompileType(new FullTypeName(TopLevelOf(type).FullName)), image,
+        return Guard(() => Header(image, false) + Finish(DecompileTopLevelType(dc, file, TopLevelOf(type)), image,
             annotate: true, select: t => MemberExtractor.Extract(t, type.Name, method.Name, method.ParameterNames), templateProvider: provider, declaringTypeFullName: type.FullName, compilation: dc.TypeSystem), $"{type.FullName}::{method.Name}");
     }
 
@@ -846,7 +846,7 @@ public sealed class DecompilerService : IDisposable
             cs = Guard(() =>
             {
                 var tNat = ExportProfiler.Start();
-                var syntax = decompiler.DecompileType(new FullTypeName(t.FullName));
+                var syntax = DecompileTopLevelType(decompiler, file, t);
                 ExportProfiler.RecordIlspyNative(tNat);
                 return Finish(syntax, imageIndex, annotate: true, crossTypeTokens: crossTypeTokens, noAstTransforms: noAstTransforms, templateProvider: templateProvider, declaringTypeFullName: t.FullName, compilation: decompiler.TypeSystem);
             }, t.FullName);
@@ -1267,7 +1267,7 @@ public sealed class DecompilerService : IDisposable
                 try
                 {
                     var tNat = ExportProfiler.Start();
-                    var syntax = decompiler.DecompileType(new FullTypeName(t.FullName));
+                    var syntax = DecompileTopLevelType(decompiler, file, t);
                     ExportProfiler.RecordIlspyNative(tNat);
                     var (flags, skip) = PrepareTree(syntax, imageIndex, annotate: true, noAstTransforms, t.FullName, decompiler.TypeSystem);
                     prepared[i] = (syntax, flags, skip, null);
@@ -1435,7 +1435,7 @@ public sealed class DecompilerService : IDisposable
                     {
                         var decompiler = CreateDecompiler(ts, CreateSettings(), isPristine: false, ct);
                         var tDec = ExportProfiler.Start();
-                        var syntax = decompiler.DecompileType(new FullTypeName(TopLevelOf(tm).FullName));
+                        var syntax = DecompileTopLevelType(decompiler, owner.GetStubFile(imageIndex), TopLevelOf(tm));
                         ExportProfiler.RecordTemplateDecompile(tDec);
                         var flags = Transforms.AstWalk.ScanFlags(syntax);
                         // Diagnostic: IL2CPPSTUDIO_TEMPLATE_MODE=raw|pre skips template-preparation
@@ -1745,6 +1745,25 @@ public sealed class DecompilerService : IDisposable
                 map.TryAdd(h.GetFullTypeName(reader).ReflectionName, h);
             return map;
         });
+
+    /// <summary>
+    /// Decompiles a top-level type. A metadata name containing angle brackets
+    /// (<c>&lt;PrivateImplementationDetails&gt;</c>, <c>&lt;Module&gt;</c>) cannot round-trip
+    /// through <see cref="FullTypeName"/> — it parses as a generic name, finds nothing, and
+    /// yields an empty tree, so callers of its members (ComputeStringHash) dangle (CS0103).
+    /// Those types decompile by definition handle instead.
+    /// </summary>
+    private static ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree DecompileTopLevelType(
+        CSharpDecompiler decompiler, MetadataFile file, TypeModel type)
+    {
+        if (type.FullName.Contains('<') || type.FullName.Contains('>'))
+        {
+            var handle = FindType(file, type);
+            if (!handle.IsNil)
+                return decompiler.Decompile(new[] { (EntityHandle)handle });
+        }
+        return decompiler.DecompileType(new FullTypeName(type.FullName));
+    }
 
     private static TypeDefinitionHandle FindType(MetadataFile file, TypeModel type) =>
         TypeMapFor(file).GetValueOrDefault(type.FullName);

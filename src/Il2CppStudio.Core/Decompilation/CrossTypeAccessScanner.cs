@@ -36,6 +36,11 @@ public static class CrossTypeAccessScanner
                         MethodSpecification { Method: { } ms } => ms.DeclaringType,
                         MemberReference mr => mr.Parent as TypeDefinition
                             ?? (mr.Parent is TypeSpecification { Signature: GenericInstanceTypeSignature { GenericType: TypeDefinition g } } ? g : null),
+                        // ldtoken/castclass of a generic state machine names it through a
+                        // TypeSpecification; missing it lets the machine be hidden behind a
+                        // reconstructed coroutine while this reference stays dangling (CS0426).
+                        TypeSpecification { Signature: GenericInstanceTypeSignature { GenericType: TypeDefinition g } } => g,
+                        TypeSpecification { Signature: TypeDefOrRefSignature { Type: TypeDefinition td } } => td,
                         _ => null,
                     };
                     if (owner is not TypeDefinition { IsNested: true } nested) continue;
