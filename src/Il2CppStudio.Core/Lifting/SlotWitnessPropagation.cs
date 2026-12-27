@@ -28,18 +28,25 @@ namespace Il2CppStudio.Core.Lifting;
 /// as an uninitialized object when the target definition is present
 /// and concrete.
 ///
-/// A spill or join local may also carry an unresolved-call arm:
+/// A spill or join local may also carry an unproven integer arm:
 /// when every load flows into one agreed reference slot and every
 /// store is a proven reference of that slot type (or object), zero,
-/// or an unresolved-call result (directly or through an integer
-/// temp whose every store is one), the local is retyped to the slot
-/// type and the reinterpretation moves from each load to each
-/// unresolved store, where it stays visible. The agreed slot across
-/// all loads is the witness and no arm contradicts it; the
-/// unresolved bits are never claimed to be that type, only
-/// converted at the store exactly as they were converted at every
-/// load. Relocation must not increase the intrinsic count, so
-/// witnessed loads must at least match unresolved stores.
+/// or a proven-integer producer whose identity is unproven (an
+/// unresolved-call result, a non-zero constant, arithmetic, an asm
+/// dereference, an integer field/local/argument/call result), the
+/// local is retyped to the slot type and the reinterpretation moves
+/// from each load to each unproven store, where it stays visible.
+/// The agreed slot across all loads is the witness and no arm
+/// contradicts it; the unproven bits are never claimed to be that
+/// type, only converted at the store exactly as they were converted
+/// at every load. The producer must prove an integer stack value of
+/// exactly the width the load reinterpretation boxed: a 64-bit
+/// producer, or a narrower one behind a 64-bit conversion. A
+/// reference, generic, by-reference, floating or unknown-width
+/// producer declines, as does a jump straight to the store, which
+/// would skip the relocated conversion. Relocation must not
+/// increase the intrinsic count, so witnessed loads must at least
+/// match relocated stores.
 ///
 /// A load of an integer local also inherits the identity of the
 /// stores that can reach it: when every control-flow path to the
@@ -51,10 +58,9 @@ namespace Il2CppStudio.Core.Lifting;
 /// handler entry, or an address-taken local declines.
 ///
 /// Declines keep the visible residue: any other unclassified
-/// producer or store (asm register reads, dereferences and
-/// delegate/abstract/interface/string/array or unresolved
-/// allocations, arithmetic and non-zero constant arms included), a
-/// proven reference arm of another role beside an unresolved arm, a
+/// producer or store (delegate/abstract/interface/string/array or
+/// unresolved allocations included), a
+/// proven reference arm of another role beside a relocated arm, a
 /// jump into the middle of a rewritten sequence, an address-taken
 /// local, mixed target types across a local's loads, a load consumed
 /// by anything but the witnessed slot, generic-parameter producers,
@@ -82,9 +88,15 @@ public static class SlotWitnessPropagation
             var jumpTargets = JumpTargets(body);
             var graph = BodyGraph.Build(body);
             var provenZero = ProvenZeroLocals(body, jumpTargets);
-            var rewritten = RetypeSpillLocals(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero, round)
-                + RewriteDirectProducers(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero)
-                + RewriteProvenZeroConsumptions(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero);
+            // Relocation and allocation rewrites insert instructions,
+            // which invalidates the index-based control-flow graph;
+            // rebuild it between phases whenever a phase rewrote.
+            var rewritten = RetypeSpillLocals(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero, round);
+            if (rewritten > 0) graph = BodyGraph.Build(body);
+            var direct = RewriteDirectProducers(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero);
+            rewritten += direct;
+            if (direct > 0) graph = BodyGraph.Build(body);
+            rewritten += RewriteProvenZeroConsumptions(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero);
             total += rewritten;
             if (rewritten == 0) break;
         }
@@ -442,6 +454,7 @@ public static class SlotWitnessPropagation
         string Arm(StoreInfo s) => s.Kind switch
         {
             Producer.Zero => "zero",
+            Producer.Unresolved when s.Form.Length > 0 => "relocated-" + s.Form,
             Producer.Unresolved => "unresolved",
             Producer.Reference when s.Source is not null
                 && SignatureComparer.Default.Equals(s.Source, target) => "ref-exact",
@@ -484,7 +497,127 @@ public static class SlotWitnessPropagation
         if (IsUnresolvedCallProducer(body, intrinsics, producer, local, out var boxType)
             && TryBoxTypeAfterConversions(body, i, storeIndex, module, boxType, out var storeBoxType))
             return new StoreInfo(i, storeIndex, Producer.Unresolved, null, "", storeBoxType);
+        // Any other proven-integer producer arm relocates the same
+        // way: the conversion each load carried moves to this store
+        // and stays visible there, converting exactly the bits the
+        // loads converted. The producer form is kept for counters.
+        if (!ReferenceEquals(LoadLocalOf(body, producer), local)
+            && RelocatableProducerWidth(body, intrinsics, i, parameters, isStatic) is { } width
+            && (width == ProducerWidth.Exact64 || storeIndex > i + 1)
+            && TryBoxTypeAfterConversions(body, i, storeIndex, module, null, out var relocatedBoxType))
+            return new StoreInfo(i, storeIndex, Producer.Unresolved, null,
+                ProducerForm(body, producer), relocatedBoxType);
         return Other(i, ProducerForm(body, producer));
+    }
+
+    private enum ProducerWidth { Exact64, NarrowOrUnknown }
+
+    private static ProducerWidth? SinglePushWidth(CilMethodBody body,
+        NativeIntrinsics intrinsics, int index,
+        IReadOnlyList<TypeSignature> parameters, bool isStatic) =>
+        body.Instructions[index].OpCode.Code is CilCode.Add or CilCode.Sub
+            or CilCode.Mul or CilCode.Div or CilCode.Div_Un or CilCode.Rem
+            or CilCode.Rem_Un or CilCode.And or CilCode.Or or CilCode.Xor
+            or CilCode.Shl or CilCode.Shr or CilCode.Shr_Un or CilCode.Neg
+            or CilCode.Not or CilCode.Ceq or CilCode.Cgt or CilCode.Cgt_Un
+            or CilCode.Clt or CilCode.Clt_Un
+            ? null
+            : RelocatableProducerWidth(body, intrinsics, index, parameters, isStatic);
+
+    // Stack width of a store producer that proves an integer value:
+    // exact 64-bit, or narrower/unknown integer arithmetic that only
+    // relocates behind a 64-bit conversion (the conversion chain is
+    // validated by TryBoxTypeAfterConversions). Reference, generic,
+    // by-reference and floating producers prove no integer bits and
+    // decline, as do address-of, token and duplicate forms whose
+    // stack value this classification cannot name exactly.
+    private static ProducerWidth? RelocatableProducerWidth(CilMethodBody body,
+        NativeIntrinsics intrinsics, int producerIndex,
+        IReadOnlyList<TypeSignature> parameters, bool isStatic)
+    {
+        var producer = body.Instructions[producerIndex];
+        static ProducerWidth? OfElement(ElementType element) => element switch
+        {
+            ElementType.I8 or ElementType.U8 or ElementType.I or ElementType.U
+                => ProducerWidth.Exact64,
+            ElementType.Boolean or ElementType.Char or ElementType.I1 or ElementType.U1
+                or ElementType.I2 or ElementType.U2 or ElementType.I4 or ElementType.U4
+                => ProducerWidth.NarrowOrUnknown,
+            _ => null,
+        };
+        switch (producer.OpCode.Code)
+        {
+            case CilCode.Ldc_I8:
+                return ProducerWidth.Exact64;
+            case CilCode.Ldc_I4 or CilCode.Ldc_I4_S or CilCode.Ldc_I4_M1
+                or CilCode.Ldc_I4_0 or CilCode.Ldc_I4_1 or CilCode.Ldc_I4_2
+                or CilCode.Ldc_I4_3 or CilCode.Ldc_I4_4 or CilCode.Ldc_I4_5
+                or CilCode.Ldc_I4_6 or CilCode.Ldc_I4_7 or CilCode.Ldc_I4_8:
+                return ProducerWidth.NarrowOrUnknown;
+            case CilCode.Ldloc or CilCode.Ldloc_S or CilCode.Ldloc_0 or CilCode.Ldloc_1
+                or CilCode.Ldloc_2 or CilCode.Ldloc_3:
+                return LoadLocalOf(body, producer) is { } local
+                    ? OfElement(local.VariableType.ElementType) : null;
+            case CilCode.Ldarg or CilCode.Ldarg_S or CilCode.Ldarg_0 or CilCode.Ldarg_1
+                or CilCode.Ldarg_2 or CilCode.Ldarg_3:
+            {
+                if (producer.Operand is AsmResolver.DotNet.Collections.Parameter parameter)
+                    return OfElement(parameter.ParameterType.ElementType);
+                var parameterIndex = isStatic ? ArgumentIndex(producer) : ArgumentIndex(producer) - 1;
+                return parameterIndex >= 0 && parameterIndex < parameters.Count
+                    ? OfElement(parameters[parameterIndex].ElementType) : null;
+            }
+            case CilCode.Ldfld or CilCode.Ldsfld:
+                return producer.Operand is IFieldDescriptor field
+                    && field.Signature?.FieldType is { } fieldType
+                    ? OfElement(fieldType.ElementType) : null;
+            case CilCode.Call or CilCode.Callvirt:
+            {
+                if (producer.Operand is not IMethodDescriptor method) return null;
+                if (ReferenceEquals(method, intrinsics.Asm)
+                    || ReferenceEquals(method, intrinsics.CallNative))
+                    return ProducerWidth.Exact64;
+                if (method is MethodSpecification spec
+                    && ReferenceEquals(spec.Method, intrinsics.Reinterpret)
+                    && spec.Signature is GenericInstanceMethodSignature generic
+                    && generic.TypeArguments.Count == 1)
+                    return OfElement(generic.TypeArguments[0].ElementType);
+                if (method.DeclaringType?.FullName == Accuracy.CilFeatures.IntrinsicTypeFullName)
+                    return null;
+                return method.Signature?.ReturnType is { } returnType
+                    ? OfElement(returnType.ElementType) : null;
+            }
+            case CilCode.Ldlen:
+                return ProducerWidth.Exact64;
+            case CilCode.Ldelem_I8 or CilCode.Ldelem_I:
+                return ProducerWidth.Exact64;
+            case CilCode.Ldelem_I1 or CilCode.Ldelem_U1 or CilCode.Ldelem_I2
+                or CilCode.Ldelem_U2 or CilCode.Ldelem_I4 or CilCode.Ldelem_U4:
+                return ProducerWidth.NarrowOrUnknown;
+            case CilCode.Ldelem or CilCode.Unbox_Any:
+                return TypeOperandSignature(producer.Operand) is { } operandType
+                    ? OfElement(operandType.ElementType) : null;
+            case CilCode.Add or CilCode.Sub or CilCode.Mul or CilCode.Div
+                or CilCode.Div_Un or CilCode.Rem or CilCode.Rem_Un
+                or CilCode.And or CilCode.Or or CilCode.Xor
+                or CilCode.Shl or CilCode.Shr or CilCode.Shr_Un:
+                // Exact only when both operands are the immediately
+                // preceding single pushes and both prove 64-bit;
+                // any wider expression boundary is unproven here.
+                return producerIndex >= 2
+                    && SinglePushWidth(body, intrinsics, producerIndex - 2, parameters, isStatic) == ProducerWidth.Exact64
+                    && SinglePushWidth(body, intrinsics, producerIndex - 1, parameters, isStatic) == ProducerWidth.Exact64
+                    ? ProducerWidth.Exact64 : ProducerWidth.NarrowOrUnknown;
+            case CilCode.Neg or CilCode.Not:
+                return producerIndex >= 1
+                    && SinglePushWidth(body, intrinsics, producerIndex - 1, parameters, isStatic) == ProducerWidth.Exact64
+                    ? ProducerWidth.Exact64 : ProducerWidth.NarrowOrUnknown;
+            case CilCode.Ceq or CilCode.Cgt or CilCode.Cgt_Un
+                or CilCode.Clt or CilCode.Clt_Un:
+                return ProducerWidth.NarrowOrUnknown;
+            default:
+                return null;
+        }
     }
 
     // Control-flow predecessors of a body, built once per round:
@@ -575,6 +708,7 @@ public static class SlotWitnessPropagation
             return Producer.None;
         }
         if (depth > 4) return Decline("depth");
+        if (loadIndex < 0 || loadIndex >= graph.Predecessors.Length) return Decline("stale-graph");
         if (graph.AddressTaken.Contains(local)) return Decline("address-taken");
         var visited = new HashSet<int>();
         var stack = new Stack<int>(graph.Predecessors[loadIndex]);

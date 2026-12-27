@@ -502,6 +502,7 @@ internal sealed partial class Arm64BlockTranslator
         // name stays anonymous so the next identity slice is ranked
         // by proven name, not by shape alone.
         Counter($"arm64-call:direct:unresolved-name:{(pltName is not null && pltName.StartsWith("il2cpp_", StringComparison.Ordinal) ? pltName : pltName is null ? "none" : "other-export")}:kind={_helpers?.KindOf(targetVa) ?? Runtime.RuntimeHelperKind.Unknown}:x0{GetRegRaw(0).GetType().Name}");
+        Counter($"arm64-call:direct:unresolved-head-name:{HeadShape(_sym.Registration.Reader, targetVa)}:name={(pltName is not null && pltName.StartsWith("il2cpp_", StringComparison.Ordinal) ? pltName : pltName is null ? "none" : "other-export")}:x0{GetRegRaw(0).GetType().Name}/{GetRegRaw(0).Kind}:x1{GetRegRaw(1).GetType().Name}/{GetRegRaw(1).Kind}");
         Unresolved++;
         var name = _helpers?.ExportNames.GetValueOrDefault(targetVa)
             ?? _symbolNames?.GetValueOrDefault(targetVa)

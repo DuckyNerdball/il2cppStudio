@@ -17,9 +17,10 @@ namespace Il2CppStudio.Tests;
 /// into one agreed reference slot is retyped to that slot type. An
 /// asm producer recovers only when its payload proves the value (a
 /// zero register, or a concrete allocation naming exactly the slot
-/// type). A join with an unresolved-call arm retypes when no arm
+/// type). A join with an unproven integer arm (unresolved call,
+/// constant, arithmetic, asm, integer temp) retypes when no arm
 /// contradicts the agreed slot, with the reinterpretation relocated
-/// to the unresolved store. Any other unclassified producer or
+/// to that store. Any other unclassified producer or
 /// store, a wrong-role arm, mixed target types, an address-taken
 /// local, or a jump into the sequence declines and keeps the visible
 /// residue. Generic shapes only.
@@ -363,10 +364,11 @@ public sealed class SlotWitnessPropagationTests
     }
 
     [Fact]
-    public void BoxIntoClassSlot_Declines()
+    public void BoxIntoClassSlot_RelocatesToConstantStore()
     {
-        // Boxing an integer is not a string: bits-as-reference stays
-        // visible residue.
+        // Boxing an integer is not a string: the bits-as-reference
+        // conversion stays visible, relocated to the constant store
+        // that produced the witnessed load's value.
         var f = NewFixture();
         var local = f.AddLocal(f.CorLib.Int64);
         f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 7L);
@@ -377,8 +379,9 @@ public sealed class SlotWitnessPropagationTests
             f.Intrinsics.Reinterpret, new GenericInstanceMethodSignature([f.CorLib.String])));
         f.Body.Instructions.Add(CilOpCodes.Ret);
 
-        Assert.Equal(0, f.Apply());
-        Assert.True(f.Has(CilCode.Call));
+        Assert.Equal(1, f.Apply());
+        Assert.Equal(ElementType.String, local.VariableType.ElementType);
+        Assert.Equal(1, f.Body.Instructions.Count(i => i.OpCode.Code == CilCode.Call));
     }
 
     [Fact]
@@ -722,8 +725,13 @@ public sealed class SlotWitnessPropagationTests
     [InlineData("constant-arm")]
     [InlineData("asm-arm")]
     [InlineData("mixed-temp")]
-    public void UnresolvedJoinWithUnclassifiedArm_Declines(string variant)
+    public void IntegerArmJoin_RelocatesReinterpretToStore(string variant)
     {
+        // A proven-integer arm of unproven identity (arithmetic over
+        // 64-bit operands, a non-zero constant, an asm result, an
+        // integer temp) relocates exactly like an unresolved call:
+        // the local retypes to the witnessed slot and the
+        // reinterpretation stays visible at that store.
         var f = NewFixture();
         var field = f.AddField(f.CorLib.String, isStatic: true);
         var local = f.AddLocal(f.CorLib.Int64);
@@ -755,6 +763,113 @@ public sealed class SlotWitnessPropagationTests
         f.Body.Instructions.Add(CilOpCodes.Stloc, local);
         f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
         f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, f.Apply());
+        Assert.Equal(ElementType.String, local.VariableType.ElementType);
+        // The relocated reinterpretation is the one box in the body.
+        Assert.Equal(1, f.Body.Instructions.Count(i => i.OpCode.Code == CilCode.Box));
+    }
+
+    [Theory]
+    [InlineData("float-arm")]
+    [InlineData("narrow-constant-arm")]
+    [InlineData("unknown-width-arithmetic-arm")]
+    [InlineData("self-forwarding-arm")]
+    public void IntegerArmJoinUnprovenWidth_Declines(string variant)
+    {
+        // A floating producer, a narrow constant with no 64-bit
+        // conversion, arithmetic whose operand width is unproven,
+        // and a load of the local itself prove no exact 64-bit
+        // integer bits to relocate.
+        var f = NewFixture();
+        var field = f.AddField(f.CorLib.String, isStatic: true);
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        switch (variant)
+        {
+            case "float-arm":
+                f.Body.Instructions.Add(CilOpCodes.Ldc_R8, 1.5);
+                break;
+            case "narrow-constant-arm":
+                f.Body.Instructions.Add(CilOpCodes.Ldc_I4, -1);
+                break;
+            case "unknown-width-arithmetic-arm":
+                var intLocal = f.AddLocal(f.CorLib.Int32);
+                f.Body.Instructions.Add(CilOpCodes.Ldloc, intLocal);
+                f.Body.Instructions.Add(CilOpCodes.Ldc_I4_1);
+                f.Body.Instructions.Add(CilOpCodes.Add);
+                break;
+            default:
+                f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+                break;
+        }
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+    }
+
+    [Fact]
+    public void ConstantArmManyLoads_ReducesIntrinsics()
+    {
+        // One constant arm and one unresolved arm beside eight
+        // witnessed loads: two relocated reinterpretations replace
+        // eight load reinterpretations.
+        var f = NewFixture();
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, -1L);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        for (var i = 0; i < 8; i++)
+        {
+            f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+            f.EmitReinterpret(f.Holder.ToTypeSignature(false));
+            f.Body.Instructions.Add(CilOpCodes.Pop);
+        }
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, f.Apply());
+        Assert.Equal(ElementType.Class, local.VariableType.ElementType);
+        Assert.Equal(2, f.Body.Instructions.Count(i => i.OpCode.Code == CilCode.Box));
+    }
+
+    [Fact]
+    public void ConstantArmWrongRoleArm_Declines()
+    {
+        // A proven string arm beside a constant arm contradicts the
+        // class slot exactly as beside an unresolved call.
+        var f = NewFixture();
+        var field = f.AddField(f.CorLib.String, isStatic: true);
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, -1L);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.Holder.ToTypeSignature(false));
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+    }
+
+    [Fact]
+    public void ConstantAndUnresolvedArmsNetIncrease_Declines()
+    {
+        var f = NewFixture();
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, -1L);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.Holder.ToTypeSignature(false));
         f.Body.Instructions.Add(CilOpCodes.Ret);
 
         Assert.Equal(0, f.Apply());
@@ -806,9 +921,9 @@ public sealed class SlotWitnessPropagationTests
     public void DominatingZeroStore_BecomesLdnullDespiteLaterStore()
     {
         // The zero store is the only write reaching the load; the
-        // later constant store writes a value this load never sees,
-        // so the global proven-zero proof declines but the
-        // dominating-store proof does not.
+        // later constant store writes a value this load never sees.
+        // The join retype relocates the reinterpretation to that
+        // constant store and the zero store becomes a null store.
         var f = NewFixture();
         var local = f.AddLocal(f.CorLib.Int64);
         f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
@@ -822,8 +937,8 @@ public sealed class SlotWitnessPropagationTests
 
         Assert.Equal(1, f.Apply());
         Assert.True(f.Has(CilCode.Ldnull));
-        Assert.False(f.Has(CilCode.Call));
-        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+        Assert.Equal(1, f.Body.Instructions.Count(i => i.OpCode.Code == CilCode.Box));
+        Assert.Equal(ElementType.String, local.VariableType.ElementType);
     }
 
     [Fact]
@@ -874,10 +989,12 @@ public sealed class SlotWitnessPropagationTests
     }
 
     [Fact]
-    public void BackEdgeUnprovenStore_DeclinesDominating()
+    public void BackEdgeConstantStore_Relocates()
     {
         // The back edge reaches the load carrying the later
-        // constant store, so not every path is proven zero.
+        // constant store, so not every path is proven zero and the
+        // dominating-store proof declines; the join retype instead
+        // relocates the reinterpretation to the constant store.
         var f = NewFixture();
         var local = f.AddLocal(f.CorLib.Int64);
         f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
@@ -893,8 +1010,9 @@ public sealed class SlotWitnessPropagationTests
             new CilInstructionLabel { Instruction = entry });
         f.Body.Instructions.Add(CilOpCodes.Ret);
 
-        Assert.Equal(0, f.Apply());
-        Assert.True(f.Has(CilCode.Call));
+        Assert.Equal(1, f.Apply());
+        Assert.Equal(ElementType.String, local.VariableType.ElementType);
+        Assert.Equal(1, f.Body.Instructions.Count(i => i.OpCode.Code == CilCode.Box));
     }
 
     [Fact]
@@ -951,8 +1069,11 @@ public sealed class SlotWitnessPropagationTests
     }
 
     [Fact]
-    public void InterveningUnprovenStore_DeclinesDominating()
+    public void InterveningConstantStore_Relocates()
     {
+        // The constant store intervenes between the zero store and
+        // the load, so the dominating-store proof declines; the
+        // join retype relocates the reinterpretation to it instead.
         var f = NewFixture();
         var local = f.AddLocal(f.CorLib.Int64);
         f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
@@ -963,8 +1084,9 @@ public sealed class SlotWitnessPropagationTests
         f.EmitReinterpret(f.CorLib.String);
         f.Body.Instructions.Add(CilOpCodes.Ret);
 
-        Assert.Equal(0, f.Apply());
-        Assert.True(f.Has(CilCode.Call));
+        Assert.Equal(1, f.Apply());
+        Assert.Equal(ElementType.String, local.VariableType.ElementType);
+        Assert.Equal(1, f.Body.Instructions.Count(i => i.OpCode.Code == CilCode.Box));
     }
 
     [Fact]

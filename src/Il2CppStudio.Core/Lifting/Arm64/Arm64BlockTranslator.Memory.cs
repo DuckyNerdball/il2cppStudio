@@ -132,6 +132,9 @@ internal sealed partial class Arm64BlockTranslator
             + (baseExpr is BinaryExpr bb
                 ? $":bin={bb.Op.Code}({bb.Left.GetType().Name}/{bb.Left.Kind}/{_mem.SpecialTypeCategory(bb.Left.Type)}"
                   + $",{bb.Right.GetType().Name}/{bb.Right.Kind}/{_mem.SpecialTypeCategory(bb.Right.Type)})"
+                : "")
+            + (baseExpr is LocalExpr provLocal
+                ? $":prov={(_gotLocalValues.ContainsKey(provLocal.Local) ? "got-marker" : _gotLocals.Contains(provLocal.Local) ? "got" : _derefedRefLocals.Contains(provLocal.Local) ? "derefed-ref" : _byRefOffsetBias.ContainsKey(provLocal.Local) ? "byref-bias" : "none")}"
                 : ""));
         return new NativeExpr($"*({baseExpr.Describe()}+0x{disp:X})",
             isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4)
