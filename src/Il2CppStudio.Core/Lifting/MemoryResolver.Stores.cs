@@ -228,6 +228,26 @@ public sealed partial class MemoryResolver
     /// </summary>
     public bool Store(EmitContext ctx, Expr baseExpr, Expr? index, int scale, long disp, int size, Expr value)
     {
+        // A stack address stored as a value, ranked by the storing
+        // path and place form: a bound-slot interception can only
+        // live where the lifter that owns the slot table calls in.
+        if (value is StackAddrPlaceholder && Diagnostics.ShapeCounters.Enabled)
+        {
+            var trace = new System.Diagnostics.StackTrace(1, false);
+            var caller = "unknown";
+            for (var i = 0; i < trace.FrameCount; i++)
+            {
+                var info = System.Diagnostics.DiagnosticMethodInfo.Create(trace.GetFrame(i)!);
+                if (info is not null && info.DeclaringTypeName != typeof(MemoryResolver).FullName)
+                { caller = info.DeclaringTypeName + "." + info.Name; break; }
+            }
+            Diagnostics.ShapeCounters.Hit(
+                $"stackaddr-store-value:caller={caller}:size{size}"
+                + $":base={baseExpr.GetType().Name}/{baseExpr.Kind}"
+                + $":basetype={SpecialTypeCategory(baseExpr.Type)}"
+                + $":disp{(disp is >= 0 and <= 0x100 ? disp.ToString("X") : "other")}"
+                + $":idx={(index is null ? "none" : index.GetType().Name)}");
+        }
         if (value is PackedFloatsExpr packed && size == 8)
             return Store(ctx, baseExpr, index, scale, disp, 4, packed.Lane0)
                 && Store(ctx, baseExpr, index, scale, disp + 4, 4, packed.Lane1);

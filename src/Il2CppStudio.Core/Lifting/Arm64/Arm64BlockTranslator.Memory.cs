@@ -368,6 +368,21 @@ internal sealed partial class Arm64BlockTranslator
         int scale = acc.HasExtend && acc.Extend.Amount > 0 ? 1 << acc.Extend.Amount : 1;
         if (indexExpr is not null && acc.HasExtend)
             indexExpr = NormalizeIndexExtend(acc, indexExpr);
+        // A stack address stored as a value: whether its slot is
+        // already bound to a typed local ranks the interception
+        // proof (bound address is that local's address; unbound
+        // declines rather than inventing a type).
+        if (value is StackAddrPlaceholder valueSp)
+        {
+            Counter($"arm64-stackaddr-store:slot={StackAddrSlotForm(valueSp.Key)}"
+                + $":size{size}:base={baseExpr.GetType().Name}/{baseExpr.Kind}"
+                + $":basetype={_mem.SpecialTypeCategory(baseExpr.Type)}"
+                + $":idx={(indexExpr is null ? "none" : indexExpr.GetType().Name)}");
+            // A bound slot's address stored as a value is the bound
+            // local's address; an unbound slot declines in place.
+            if (ResolveBoundStackAddr(value) is { } boundValue)
+                value = boundValue;
+        }
         if (_mem.Store(ctx, baseExpr, indexExpr, scale, disp, size, value)) return true;
         if (TryStoreStructArrayByteOffset(ctx, baseExpr, indexExpr, scale, disp, size, value)) return true;
         ShapeCounters.Hit(
@@ -461,6 +476,17 @@ internal sealed partial class Arm64BlockTranslator
 
     private void StoreStackSlot(EmitContext ctx, long key, int size, Expr value)
     {
+        if (value is StackAddrPlaceholder valueSp)
+        {
+            // A stack address stored into a stack slot (often a
+            // field of a bound struct local): rank by the value
+            // slot's binding and the destination slot's form, then
+            // substitute the proven bound address when there is one.
+            Counter($"arm64-stackaddr-store-slot:value={StackAddrSlotForm(valueSp.Key)}"
+                + $":dst={StackAddrSlotForm(key)}:size{size}");
+            if (ResolveBoundStackAddr(value) is { } boundValue)
+                value = boundValue;
+        }
         if (value is MarkerExpr { Marker: MarkerKind.TypeInfo })
         {
             foreach (var k in _stackStructs.Where(kv => kv.Key < key + 24 && key < kv.Key + kv.Value.Size).Select(kv => kv.Key).ToList())
@@ -681,6 +707,19 @@ internal sealed partial class Arm64BlockTranslator
     // Unbound slots decline — the consumer alone does not prove
     // what the slot holds, and inventing a local type from it
     // would be a wrong-role guess.
+    // The proven address value of a bound stack slot, or null when
+    // the slot is unbound. Consumers that emit the address as a
+    // value (a store, a conditional select) substitute this for
+    // the placeholder; the placeholder itself stays residue.
+    private BoundStackAddressExpr? ResolveBoundStackAddr(Expr expr)
+    {
+        if (expr is not StackAddrPlaceholder sp) return null;
+        if (!TryFindStackStruct(sp.Key, out var start, out var entry)) return null;
+        Counter($"arm64-stackaddr-bound-value:{(sp.Key == start ? "exact" : "interior")}"
+            + $":type={_mem.SpecialTypeCategory(entry.Type)}");
+        return new BoundStackAddressExpr(entry.Local, sp.Key - start);
+    }
+
     private bool TryEmitBoundStackAddr(EmitContext ctx, Expr expr)
     {
         if (expr is not StackAddrPlaceholder sp) return false;

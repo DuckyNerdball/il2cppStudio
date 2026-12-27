@@ -1259,6 +1259,43 @@ internal sealed partial class Arm64BlockTranslator
             ? (dst.Value.VKind == Arm64RegisterVKind.D ? _f.Double : _f.Single)
             : (dst.Value.Kind == Arm64RegisterKind.X ? _f.Int64 : _f.Int32);
         var type = vTrue.Type ?? vFalse.Type ?? fallbackType;
+        if (vTrue is StackAddrPlaceholder || vFalse is StackAddrPlaceholder)
+        {
+            var spArm = (StackAddrPlaceholder)(vTrue is StackAddrPlaceholder ? vTrue : vFalse);
+            var otherArm = vTrue is StackAddrPlaceholder ? vFalse : vTrue;
+            Counter($"arm64-stackaddr-condselect:arm={(vTrue is StackAddrPlaceholder ? "true" : "false")}"
+                + $":slot={StackAddrSlotForm(spArm.Key)}"
+                + $":other={otherArm.GetType().Name}/{otherArm.Kind}"
+                + $":othertype={_mem.SpecialTypeCategory(otherArm.Type)}"
+                + $":type={_mem.SpecialTypeCategory(type)}");
+            // One arm is a stack address, the other a typed value:
+            // the select's own type decides which abstraction the
+            // address arm must take. A numeric select takes the
+            // proven bound address; a typed select whose slot holds
+            // exactly one value of the select type takes that value
+            // (the shared-generic form, where both arms name the
+            // storage of a value of that type and the other arm is
+            // already abstracted as the value). Anything else
+            // declines and stays visible residue.
+            Expr ResolveArm(Expr arm)
+            {
+                if (arm is not StackAddrPlaceholder sp) return arm;
+                if (Expr.KindOf(type) is ValueKind.I4 or ValueKind.I8 or ValueKind.Native
+                    && ResolveBoundStackAddr(arm) is { } bound)
+                    return bound;
+                if (_slots.TryGetValue(sp.Key, out var held)
+                    && held is ArgExpr or LocalExpr
+                    && held.Type is { } heldType
+                    && SignatureComparer.Default.Equals(heldType, type))
+                {
+                    Counter("arm64-stackaddr-condselect:slot-content");
+                    return held;
+                }
+                return arm;
+            }
+            vTrue = ResolveArm(vTrue);
+            vFalse = ResolveArm(vFalse);
+        }
         if (vTrue is ConstExpr && vFalse is ConstExpr)
         {
             SetReg(Arm64Lifter.RegKey(dst), new CondSelectExpr(condExpr, vTrue, vFalse, type));
