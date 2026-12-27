@@ -164,7 +164,7 @@ public static partial class InlinedCallReconstructor
         return MatchStatementBranch(tfor.EmbeddedStatement, cfor.EmbeddedStatement, ctx, ref receiver, ref recvThis);
     }
 
-    private static bool MatchStatementBranch(Statement tBranch, Statement cBranch, MatchContext ctx, ref Expression? receiver, ref bool recvThis)
+    private static bool MatchStatementBranch(Statement? tBranch, Statement? cBranch, MatchContext ctx, ref Expression? receiver, ref bool recvThis)
     {
         if (tBranch is null && cBranch is null) return true;
         if (tBranch is null || cBranch is null) return false;
@@ -479,7 +479,7 @@ public static partial class InlinedCallReconstructor
 
     private static bool MatchReceiverMember(
         string memberName,
-        Expression cExpr,
+        Expression? cExpr,
         CalleeTemplate tmpl,
         CallerContext caller,
         Dictionary<string, Expression> aliases,

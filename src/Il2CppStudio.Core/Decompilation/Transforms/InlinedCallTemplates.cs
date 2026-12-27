@@ -689,7 +689,7 @@ public static class TemplateExtractor
         public readonly HashSet<string> StaticNames = new(StringComparer.Ordinal);
         public readonly HashSet<string> NonPublicNames = new(StringComparer.Ordinal);
         public readonly HashSet<string> PureReadOnlyMethodNames = new(StringComparer.Ordinal);
-        public readonly Dictionary<string, (List<string> Params, Expression Body)> PureReadOnlyMethods = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, (List<string?> Params, Expression Body)> PureReadOnlyMethods = new(StringComparer.Ordinal);
     }
 
     private static TypeMemberInfo CollectTypeMemberInfo(TypeDeclaration td, ITypeDefinition? typeDef)

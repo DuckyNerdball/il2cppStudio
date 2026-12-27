@@ -412,7 +412,7 @@ public static partial class CompileFixups
         }
     }
 
-    private static IEnumerable<(string Name, AstType Type)> InScopeLocals(AstNode origin)
+    private static IEnumerable<(string? Name, AstType? Type)> InScopeLocals(AstNode origin)
     {
         for (var node = origin; node.Parent is { } parent; node = parent)
         {

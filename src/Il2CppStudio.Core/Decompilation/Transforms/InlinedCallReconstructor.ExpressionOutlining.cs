@@ -470,8 +470,8 @@ public static partial class InlinedCallReconstructor
     }
 
     private static bool TryMatchAdjacentPair(
-        Expression tLeft,
-        Expression tRight,
+        Expression? tLeft,
+        Expression? tRight,
         Expression cLeft,
         Expression cRight,
         bool negated,
@@ -485,7 +485,8 @@ public static partial class InlinedCallReconstructor
         Expression? receiver = null;
         var recvThis = false;
 
-        Expression tl, tr, cl, cr;
+        Expression? tl, tr;
+        Expression cl, cr;
         if (!negated)
         {
             tl = tLeft;
@@ -514,7 +515,7 @@ public static partial class InlinedCallReconstructor
         return true;
     }
 
-    private static bool StripNegationForDeMorgan(Expression tExpr, Expression cExpr, out Expression effectiveT, out Expression effectiveC)
+    private static bool StripNegationForDeMorgan(Expression? tExpr, Expression cExpr, out Expression? effectiveT, out Expression effectiveC)
     {
         if (StripOuterNot(cExpr) is { } cInner)
         {
@@ -555,10 +556,10 @@ public static partial class InlinedCallReconstructor
         chain = updated;
     }
 
-    private static Expression? StripOuterNot(Expression e)
+    private static Expression? StripOuterNot(Expression? e)
     {
-        e = Unparen(e);
-        if (e is UnaryOperatorExpression { Operator: UnaryOperatorType.Not } u)
+        var inner = Unparen(e);
+        if (inner is UnaryOperatorExpression { Operator: UnaryOperatorType.Not } u)
             return Unparen(u.Expression);
         return null;
     }

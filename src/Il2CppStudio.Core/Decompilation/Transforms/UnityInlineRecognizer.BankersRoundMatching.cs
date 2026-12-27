@@ -183,7 +183,7 @@ public static partial class UnityInlineRecognizer
     }
 
     private static bool TryMatchHalfRoundStmt(
-        Statement stmt, string copyVar, bool isCeiling, double expectedHalf, out string resVar)
+        Statement? stmt, string copyVar, bool isCeiling, double expectedHalf, out string resVar)
     {
         resVar = "";
         var roundStmt = stmt switch

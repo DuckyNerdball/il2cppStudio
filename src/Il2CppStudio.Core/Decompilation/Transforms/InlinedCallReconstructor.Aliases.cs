@@ -233,6 +233,7 @@ public static partial class InlinedCallReconstructor
     private static Expression? UnwrapLosslessIntCast(Expression? e) =>
         Unparen(e) is CastExpression { Type: PrimitiveType { Keyword: "int" } } ce ? Unparen(ce.Expression) : Unparen(e);
 
+    [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(e))]
     private static Expression? Unparen(Expression? e)
     {
         while (e is ParenthesizedExpression p) e = p.Expression;
