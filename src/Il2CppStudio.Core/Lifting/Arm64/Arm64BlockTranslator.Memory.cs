@@ -22,9 +22,18 @@ internal sealed partial class Arm64BlockTranslator
         if (bk == 99 && !acc.HasIndexRegister)
             return LoadStackSlot(disp - _spDelta, size, isFloat);
         var baseExpr = bk < 0 ? new ConstExpr(0, ValueKind.I8) : GetRegRaw(bk);
-        if (baseExpr is MarkerExpr { Marker: MarkerKind.TypeInfo } && !acc.HasIndexRegister
+        if (baseExpr is MarkerExpr { Marker: MarkerKind.TypeInfo } typeInfoBase && !acc.HasIndexRegister
             && ((size == 1 && disp is >= 200 and <= 360) || (size == 4 && disp is >= 200 and <= 260)))
+        {
+            // Descriptor places in this range (initialisation flag,
+            // stack-slot size) resolve through the shared place
+            // table so the marker identity travels with the value;
+            // only a load the table declines keeps the legacy
+            // anonymous flag form.
+            if (_mem.Load(typeInfoBase, null, 1, disp, size) is { } descriptorPlace)
+                return descriptorPlace;
             return new MarkerExpr(MarkerKind.InitFlag, -1, "cctor_init");
+        }
         if (baseExpr is ConstExpr cb && !acc.HasIndexRegister)
             return ReadGlobal(unchecked((ulong)(cb.Value + disp)), size, isFloat);
         if (baseExpr is StackAddrPlaceholder sp && !acc.HasIndexRegister)
