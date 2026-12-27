@@ -6,8 +6,8 @@ using Il2CppStudio.Core.Provenance;
 namespace Il2CppStudio.Tests;
 
 /// <summary>
-/// Shared-evidence batches 0-2: fact schema, shape-aware place (batch 1)
-/// and call/dispatch (batch 2) shadow predictions and facts-alone predictions with
+/// Shared-evidence batches 0-3: fact schema, shape-aware place (batch 1),
+/// call/dispatch (batch 2) and helper-cascade (batch 3) shadow predictions with
 /// proof obligations, the decision differ, and x64 fact production over
 /// synthetic instruction bytes. Shadow mode must never change behaviour, so
 /// these tests pin the vocabulary and the decline discipline, not emission.
@@ -419,5 +419,149 @@ public sealed class EvidenceShadowTests
         Assert.All(call.ArgumentValueIds, id => Assert.True(id >= 0));
         // Distinct entry values per position, in the stated order.
         Assert.NotEqual(call.ArgumentValueIds[0], call.ArgumentValueIds[1]);
+    }
+
+    private static HelperFact Helper(int ordinal, int sites) =>
+        new(-1, new FactProvenance(ordinal, 0x1000 + (ulong)ordinal * 0x10), sites);
+
+    [Fact]
+    public void HelperCascadeIdentifiesAnchorAndSignatureRolesByShape()
+    {
+        var graph = new EvidenceGraph();
+        graph.AddHelper(Helper(0, 40) with { AnchorRole = "ObjectNew" });
+        graph.AddHelper(Helper(1, 12) with { SignatureRole = "Cast" });
+        graph.AddHelper(Helper(2, 12) with { SignatureAmbiguous = true });
+        var decisions = EvidenceResolver.Predict(graph)
+            .Where(d => d.Kind == EvidenceDecisionKind.HelperRole).ToList();
+        Assert.Equal("identified:ObjectNew:anchor", decisions[0].Outcome);
+        Assert.Equal("identified:Cast:signature", decisions[1].Outcome);
+        // Two signature roles matched: ambiguous decline, never a guess.
+        Assert.Equal("declined:ambiguous:signature", decisions[2].Outcome);
+        Assert.True(graph.Obligations[0].IsSatisfied);
+        Assert.Contains("signature-role", graph.Obligations[2].LegsMissing);
+        // Dense ids are assigned on append, whatever the producer stated.
+        Assert.Equal([0, 1, 2], graph.Helpers.Select(h => h.Id).ToList());
+    }
+
+    [Fact]
+    public void HelperCascadeSeedsSingletonKindsAndDeclinesWithoutMargin()
+    {
+        var graph = new EvidenceGraph();
+        // Allocator pattern at scale, veto-clean, several times the runner-up.
+        graph.AddHelper(Helper(0, 100) with
+        {
+            AllocatorPatternSites = 90, Arg0TypeInfoSites = 95, ResultUsedSites = 98,
+        });
+        graph.AddHelper(Helper(1, 20) with
+        {
+            AllocatorPatternSites = 10, Arg0TypeInfoSites = 18, ResultUsedSites = 19,
+        });
+        // Guard thrower: guard pattern is nearly every site, result ignored.
+        graph.AddHelper(Helper(2, 200) with
+        {
+            GuardNullPatternSites = 190, TrapFollowedSites = 195,
+        });
+        // Metadata initialisation multi-accepts by slot-address purity.
+        graph.AddHelper(Helper(3, 50) with { SlotAddressPatternSites = 48 });
+        graph.AddHelper(Helper(4, 30) with { SlotAddressPatternSites = 29 });
+        var decisions = EvidenceResolver.Predict(graph)
+            .Where(d => d.Kind == EvidenceDecisionKind.HelperRole).ToList();
+        Assert.Equal("identified:ObjectNew:use-pattern", decisions[0].Outcome);
+        // The runner-up carries the pattern but not the singleton margin.
+        Assert.Equal("declined:insufficient-evidence:use-pattern", decisions[1].Outcome);
+        Assert.Equal("identified:ThrowHelper:use-pattern", decisions[2].Outcome);
+        Assert.Equal("identified:MetadataInit:use-pattern", decisions[3].Outcome);
+        Assert.Equal("identified:MetadataInit:use-pattern", decisions[4].Outcome);
+        var seeding = graph.Obligations
+            .Where(o => o.Decision == "HelperRole:ObjectNew").ToList();
+        Assert.True(seeding[0].IsSatisfied);
+        Assert.Contains("singleton-margin", seeding[1].LegsMissing);
+    }
+
+    [Fact]
+    public void HelperCascadeVetoesContradictedSeedingCandidates()
+    {
+        var graph = new EvidenceGraph();
+        // Allocator pattern, but a type-info second argument is the cast/box
+        // shape: vetoed before margin is even considered.
+        graph.AddHelper(Helper(0, 100) with
+        {
+            AllocatorPatternSites = 90, Arg0TypeInfoSites = 95,
+            Arg1TypeInfoSites = 90, ResultUsedSites = 98,
+        });
+        // Guard pattern, but the result is used: not a thrower.
+        graph.AddHelper(Helper(1, 200) with
+        {
+            GuardBoundsPatternSites = 190, ResultUsedSites = 190,
+        });
+        var decisions = EvidenceResolver.Predict(graph)
+            .Where(d => d.Kind == EvidenceDecisionKind.HelperRole).ToList();
+        Assert.All(decisions, d => Assert.StartsWith("declined:", d.Outcome));
+        Assert.Contains("veto-clear", graph.Obligations[0].LegsMissing);
+    }
+
+    [Fact]
+    public void HelperCascadeDeclinesTraitAndChainProofWithoutRoleLegs()
+    {
+        var graph = new EvidenceGraph();
+        // Cast seeding traits at strength, but no discriminating body and
+        // no margin leg: decline with both legs named.
+        graph.AddHelper(Helper(0, 100) with
+        {
+            Arg1TypeInfoSites = 90, ResultUsedSites = 95,
+        });
+        // Exact chain proof whose role the fact does not state.
+        graph.AddHelper(Helper(1, 100) with { ChainProven = true, ResultUsedSites = 95 });
+        // Body-shape proof only.
+        graph.AddHelper(Helper(2, 100) with
+        {
+            IsInstBody = true, Arg1TypeInfoSites = 30, ResultUsedSites = 95,
+        });
+        // Too few sites to state any trait.
+        graph.AddHelper(Helper(3, 1));
+        var decisions = EvidenceResolver.Predict(graph)
+            .Where(d => d.Kind == EvidenceDecisionKind.HelperRole).ToList();
+        Assert.Equal("declined:insufficient-evidence:trait", decisions[0].Outcome);
+        Assert.Equal("declined:insufficient-evidence:chain-proof", decisions[1].Outcome);
+        Assert.Equal("declined:insufficient-evidence:body-shape", decisions[2].Outcome);
+        Assert.Equal("declined:insufficient-evidence:insufficient", decisions[3].Outcome);
+        var castSeeding = Assert.Single(graph.Obligations,
+            o => o.Decision == "HelperRole:Cast"
+                && o.Provenance.InstructionIndex == 0);
+        Assert.Contains("typeinfo-arg1", castSeeding.LegsPresent);
+        Assert.Contains("discriminating-body", castSeeding.LegsMissing);
+        Assert.Contains("cast-margin", castSeeding.LegsMissing);
+        Assert.Contains("chain-proof-role",
+            graph.Obligations.Single(o => o.Decision == "HelperRole"
+                && o.Provenance.InstructionIndex == 1).LegsMissing);
+    }
+
+    [Fact]
+    public void DifferCountsHelperAgreementsByRoleAndShape()
+    {
+        var shadow = new[]
+        {
+            new EvidenceDecision(EvidenceDecisionKind.HelperRole, 0,
+                "identified:ObjectNew:use-pattern"),
+            new EvidenceDecision(EvidenceDecisionKind.HelperRole, 1,
+                "declined:insufficient-evidence:trait"),
+            new EvidenceDecision(EvidenceDecisionKind.HelperRole, 2,
+                "declined:insufficient-evidence:chain-proof"),
+        };
+        var current = new[]
+        {
+            new EvidenceDecision(EvidenceDecisionKind.HelperRole, 0,
+                "identified:ObjectNew:use-pattern"),
+            new EvidenceDecision(EvidenceDecisionKind.HelperRole, 1,
+                "identified:Cast:trait"),
+            new EvidenceDecision(EvidenceDecisionKind.HelperRole, 2,
+                "declined:insufficient-evidence:chain-proof"),
+        };
+        var helpers = EvidenceDiffer.Compare(shadow, current)
+            .Single(c => c.Kind == EvidenceDecisionKind.HelperRole);
+        Assert.Equal(2, helpers.Agreed);
+        Assert.Equal(1, helpers.Agreements!["identified:ObjectNew:use-pattern"]);
+        Assert.Equal(1, helpers.Disagreements[
+            "declined:insufficient-evidence:trait vs identified:Cast:trait"]);
     }
 }

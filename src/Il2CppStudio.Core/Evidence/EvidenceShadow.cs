@@ -11,6 +11,7 @@ public sealed record EvidenceShadowSnapshot(
     long Values,
     long Places,
     long Calls,
+    long Helpers,
     long Guards,
     long Regions,
     long Obligations,
@@ -18,12 +19,14 @@ public sealed record EvidenceShadowSnapshot(
     long LedgerAccountedInstructions,
     long ShadowFailures,
     double ElapsedMilliseconds,
+    double HelperElapsedMilliseconds,
     IReadOnlyList<EvidenceDifferCounts> Differ);
 
 /// <summary>
-/// Shadow mode (batch 2: calls by shape): observes each lifted x64 method after the current path
-/// has decided, builds the fact graph, predicts from facts alone, and counts
-/// disagreements against the current decisions. It never feeds back into
+/// Shadow mode (batch 3: helpers by evidence shape): observes each lifted x64 method and the
+/// runtime-helper classification after the current path has decided, builds
+/// the fact graph, predicts from facts alone, and counts disagreements
+/// against the current decisions. It never feeds back into
 /// emission, so census output is identical with the shadow on or off; the
 /// kill-switch (<see cref="EnvSwitches.NoEvidenceShadow"/>) exists to prove
 /// that and to measure overhead. A shadow failure is counted, never hidden
@@ -39,6 +42,7 @@ public static class EvidenceShadow
     private static long _values;
     private static long _places;
     private static long _calls;
+    private static long _helpers;
     private static long _guards;
     private static long _regions;
     private static long _obligations;
@@ -46,6 +50,7 @@ public static class EvidenceShadow
     private static long _ledgerAccountedInstructions;
     private static long _shadowFailures;
     private static long _elapsedTicks;
+    private static long _helperElapsedTicks;
 
     private static readonly ConcurrentDictionary<(EvidenceDecisionKind Kind, string Pair), long>
         Disagreements = new();
@@ -70,15 +75,7 @@ public static class EvidenceShadow
         try
         {
             var graph = buildGraph();
-            var shadow = EvidenceResolver.Predict(graph);
-            foreach (var counts in EvidenceDiffer.Compare(shadow, currentDecisions))
-            {
-                if (counts.Agreements is not null)
-                    foreach (var (outcome, count) in counts.Agreements)
-                        Agreements.AddOrUpdate((counts.Kind, outcome), count, (_, n) => n + count);
-                foreach (var (pair, count) in counts.Disagreements)
-                    Disagreements.AddOrUpdate((counts.Kind, pair), count, (_, n) => n + count);
-            }
+            Aggregate(EvidenceResolver.Predict(graph), currentDecisions);
 
             Interlocked.Increment(ref _methods);
             Interlocked.Add(ref _instructions, instructionCount);
@@ -86,6 +83,7 @@ public static class EvidenceShadow
             Interlocked.Add(ref _values, graph.Values.Count);
             Interlocked.Add(ref _places, graph.Places.Count);
             Interlocked.Add(ref _calls, graph.Calls.Count);
+            Interlocked.Add(ref _helpers, graph.Helpers.Count);
             Interlocked.Add(ref _guards, graph.Guards.Count);
             Interlocked.Add(ref _regions, graph.Regions.Count);
             Interlocked.Add(ref _obligations, graph.Obligations.Count);
@@ -101,6 +99,56 @@ public static class EvidenceShadow
         finally
         {
             Interlocked.Add(ref _elapsedTicks, Stopwatch.GetTimestamp() - started);
+        }
+    }
+
+    /// <summary>
+    /// Observes one runtime-helper classification (batch 3): builds the
+    /// per-target helper fact graph, runs the shared kind-first cascade
+    /// over it, and counts disagreements against the roles and declines
+    /// the current classification already decided. Helper overhead is
+    /// measured separately from the per-method shadow, so the cascade's
+    /// cost is visible on its own. Observation only, like
+    /// <see cref="Observe"/>: a failure is counted, never thrown into the
+    /// classification it observes.
+    /// </summary>
+    public static void ObserveHelpers(
+        Func<EvidenceGraph> buildGraph,
+        IReadOnlyList<EvidenceDecision> currentDecisions)
+    {
+        if (!Enabled) return;
+        var started = Stopwatch.GetTimestamp();
+        try
+        {
+            var graph = buildGraph();
+            Aggregate(EvidenceResolver.Predict(graph), currentDecisions);
+            Interlocked.Add(ref _facts, graph.FactCount);
+            Interlocked.Add(ref _helpers, graph.Helpers.Count);
+            Interlocked.Add(ref _obligations, graph.Obligations.Count);
+        }
+        catch (Exception)
+        {
+            Interlocked.Increment(ref _shadowFailures);
+        }
+        finally
+        {
+            var elapsed = Stopwatch.GetTimestamp() - started;
+            Interlocked.Add(ref _elapsedTicks, elapsed);
+            Interlocked.Add(ref _helperElapsedTicks, elapsed);
+        }
+    }
+
+    private static void Aggregate(
+        IReadOnlyList<EvidenceDecision> shadow,
+        IReadOnlyList<EvidenceDecision> currentDecisions)
+    {
+        foreach (var counts in EvidenceDiffer.Compare(shadow, currentDecisions))
+        {
+            if (counts.Agreements is not null)
+                foreach (var (outcome, count) in counts.Agreements)
+                    Agreements.AddOrUpdate((counts.Kind, outcome), count, (_, n) => n + count);
+            foreach (var (pair, count) in counts.Disagreements)
+                Disagreements.AddOrUpdate((counts.Kind, pair), count, (_, n) => n + count);
         }
     }
 
@@ -124,6 +172,7 @@ public static class EvidenceShadow
             Interlocked.Read(ref _values),
             Interlocked.Read(ref _places),
             Interlocked.Read(ref _calls),
+            Interlocked.Read(ref _helpers),
             Interlocked.Read(ref _guards),
             Interlocked.Read(ref _regions),
             Interlocked.Read(ref _obligations),
@@ -131,6 +180,7 @@ public static class EvidenceShadow
             Interlocked.Read(ref _ledgerAccountedInstructions),
             Interlocked.Read(ref _shadowFailures),
             Interlocked.Read(ref _elapsedTicks) * 1000.0 / Stopwatch.Frequency,
+            Interlocked.Read(ref _helperElapsedTicks) * 1000.0 / Stopwatch.Frequency,
             differ);
     }
 
@@ -139,14 +189,14 @@ public static class EvidenceShadow
     {
         if (!Enabled) return;
         var s = Snapshot();
-        Console.Error.WriteLine("=== evidence shadow (batch 2 calls, no behaviour change) ===");
+        Console.Error.WriteLine("=== evidence shadow (batch 3 helpers, no behaviour change) ===");
         Console.Error.WriteLine(
             $"methods {s.Methods} instructions {s.Instructions} facts {s.Facts} " +
-            $"(values {s.Values} places {s.Places} calls {s.Calls} guards {s.Guards} regions {s.Regions}) " +
+            $"(values {s.Values} places {s.Places} calls {s.Calls} helpers {s.Helpers} guards {s.Guards} regions {s.Regions}) " +
             $"obligations {s.Obligations} failures {s.ShadowFailures}");
         Console.Error.WriteLine(
             $"fact-covered instructions {s.CoveredInstructions} ledger-accounted {s.LedgerAccountedInstructions} " +
-            $"shadow elapsed {s.ElapsedMilliseconds:F1} ms");
+            $"shadow elapsed {s.ElapsedMilliseconds:F1} ms (helpers {s.HelperElapsedMilliseconds:F1} ms)");
         foreach (var counts in s.Differ)
         {
             Console.Error.WriteLine(

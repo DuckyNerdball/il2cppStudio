@@ -7,6 +7,8 @@ public enum EvidenceDecisionKind
     PlaceBinding,
     /// <summary>Batch 2: resolve a call target to an identity or decline (shadow differ first).</summary>
     CallResolution,
+    /// <summary>Batch 3: name a runtime helper's role by kind-first cascade or decline (shadow differ first).</summary>
+    HelperRole,
     /// <summary>Batch 4: elide a guard as runtime plumbing or emit it as a check.</summary>
     GuardDisposition,
 }
@@ -66,6 +68,32 @@ public static class EvidenceOutcomes
 
     /// <summary>Current-path elision outcome in differ vocabulary, e.g. <c>elided:direct</c>.</summary>
     public static string CallElided(string shape) => $"{Elided}:{shape}";
+
+    // Helper evidence shapes (batch 3): the strongest evidence family a
+    // helper fact states. The differ ranks the helper gap by shape, so both
+    // the shadow prediction and the current decision carry it; the role (or
+    // decline status) is the middle component, e.g.
+    // <c>identified:ObjectNew:use-pattern</c> or
+    // <c>declined:insufficient-evidence:trait</c>. Role names are the generic
+    // runtime-helper vocabulary, never a site name or address.
+    public const string Identified = "identified";
+    public const string Ambiguous = "ambiguous";
+    public const string InsufficientEvidence = "insufficient-evidence";
+    public const string HelperAnchor = "anchor";
+    public const string HelperSignature = "signature";
+    public const string HelperUsePattern = "use-pattern";
+    public const string HelperChainProof = "chain-proof";
+    public const string HelperBodyShape = "body-shape";
+    public const string HelperTrait = "trait";
+    public const string HelperInsufficient = "insufficient";
+
+    /// <summary>Helper identification in differ vocabulary, e.g. <c>identified:Cast:trait</c>.</summary>
+    public static string HelperIdentified(string role, string shape) =>
+        $"{Identified}:{role}:{shape}";
+
+    /// <summary>Helper decline in differ vocabulary, e.g. <c>declined:ambiguous:signature</c>.</summary>
+    public static string HelperDeclined(string status, string shape) =>
+        $"{Declined}:{status}:{shape}";
 }
 
 /// <summary>
@@ -82,7 +110,7 @@ public static class EvidenceResolver
     public static IReadOnlyList<EvidenceDecision> Predict(EvidenceGraph graph)
     {
         var decisions = new List<EvidenceDecision>(
-            graph.Places.Count + graph.Calls.Count + graph.Guards.Count);
+            graph.Places.Count + graph.Calls.Count + graph.Helpers.Count + graph.Guards.Count);
 
         foreach (var place in graph.Places)
         {
@@ -256,6 +284,8 @@ public static class EvidenceResolver
                 EvidenceOutcomes.Call(shape, missing.Length == 0)));
         }
 
+        PredictHelpers(graph, decisions);
+
         foreach (var guard in graph.Guards)
         {
             var present = new List<string>();
@@ -278,6 +308,252 @@ public static class EvidenceResolver
         }
 
         return decisions;
+    }
+
+    // Batch 3 (helpers, shadow only): one shared kind-first cascade over
+    // helper facts. Anchor and exact-signature evidence name a role
+    // outright; the seeding kinds (allocation, guard throw, metadata
+    // initialisation, internal-call resolution) are then asked one kind at
+    // a time, each accepted only as a veto-clean singleton with a
+    // multiplicative margin over the runner-up (metadata initialisation
+    // multi-accepts by purity, as variants coexist). Everything else
+    // declines with its missing legs named — trait scores without a
+    // discriminating margin, body proofs whose role the fact does not
+    // state, and chain proofs likewise — so the differ counts, per role
+    // and evidence shape, exactly the identity work a real batch-3 cascade
+    // must reproduce before it may decide. Seeding candidates also record
+    // their own proof obligations (allocation / cast / throw), so the legs
+    // each seeding rule used or lacked are data, not control flow.
+    private static void PredictHelpers(EvidenceGraph graph, List<EvidenceDecision> decisions)
+    {
+        if (graph.Helpers.Count == 0) return;
+        var winners = HelperCascadeWinners(graph.Helpers);
+        foreach (var helper in graph.Helpers)
+        {
+            var shape = HelperShape(helper);
+            var present = HelperLegsPresent(helper);
+            string outcome;
+            List<string> missing;
+            if (helper.AnchorRole is { } anchorRole)
+            {
+                outcome = EvidenceOutcomes.HelperIdentified(anchorRole, shape);
+                missing = [];
+            }
+            else if (helper.SignatureRole is { } signatureRole)
+            {
+                outcome = EvidenceOutcomes.HelperIdentified(signatureRole, shape);
+                missing = [];
+            }
+            else if (winners.TryGetValue(helper.Id, out var winnerRole))
+            {
+                present.Add(winnerRole == MetadataInitRole
+                    ? "slot-address-purity" : "singleton-margin");
+                present.Add("veto-clear");
+                outcome = EvidenceOutcomes.HelperIdentified(winnerRole, shape);
+                missing = [];
+            }
+            else
+            {
+                var ambiguous = helper.SignatureAmbiguous
+                    || HelperPatternFamilies(helper) >= 2
+                    || Agrees(helper.Arg0TypeInfoSites, helper)
+                        && Agrees(helper.Arg1TypeInfoSites, helper);
+                missing = shape switch
+                {
+                    EvidenceOutcomes.HelperSignature => ["signature-role"],
+                    EvidenceOutcomes.HelperUsePattern => ["singleton-margin", "veto-clear"],
+                    EvidenceOutcomes.HelperChainProof => ["chain-proof-role"],
+                    EvidenceOutcomes.HelperBodyShape => ["body-shape-role", "trait-margin"],
+                    EvidenceOutcomes.HelperTrait => ["discriminating-trait", "trait-margin"],
+                    _ => ["call-sites", "discriminating-trait"],
+                };
+                outcome = EvidenceOutcomes.HelperDeclined(
+                    ambiguous ? EvidenceOutcomes.Ambiguous
+                        : EvidenceOutcomes.InsufficientEvidence, shape);
+            }
+            graph.AddObligation(new ProofObligation(
+                nameof(EvidenceDecisionKind.HelperRole), helper.Provenance, present, missing));
+            AddHelperSeedingObligations(graph, helper, winners);
+            decisions.Add(new EvidenceDecision(EvidenceDecisionKind.HelperRole,
+                helper.Provenance.InstructionIndex, outcome));
+        }
+    }
+
+    // Seeding role names in the generic runtime-helper vocabulary; the
+    // producer states current decisions in the same names.
+    private const string ObjectNewRole = "ObjectNew";
+    private const string CastRole = "Cast";
+    private const string ThrowHelperRole = "ThrowHelper";
+    private const string MetadataInitRole = "MetadataInit";
+    private const string ResolveInternalCallRole = "ResolveInternalCall";
+
+    /// <summary>
+    /// Kind-first singleton acceptance over all helper facts, mirroring the
+    /// current use-pattern rules: a seeding kind names a target only when
+    /// exactly one veto-clean candidate carries the pattern evidence at
+    /// scale and several times the runner-up. Metadata initialisation is
+    /// the one multi-accept family, gated by purity instead of margin.
+    /// </summary>
+    private static Dictionary<int, string> HelperCascadeWinners(
+        IReadOnlyList<HelperFact> helpers)
+    {
+        var winners = new Dictionary<int, string>();
+        void Singleton(string role, Func<HelperFact, int> evidenceOf,
+            Func<HelperFact, bool> vetoed, int minEvidence, double margin)
+        {
+            var ordered = helpers
+                .Where(h => !vetoed(h) && evidenceOf(h) > 0)
+                .OrderByDescending(evidenceOf).ThenBy(h => h.Id).ToList();
+            if (ordered.Count == 0 || evidenceOf(ordered[0]) < minEvidence) return;
+            if (ordered.Count > 1 && evidenceOf(ordered[0]) < margin * evidenceOf(ordered[1]))
+                return;
+            winners.TryAdd(ordered[0].Id, role);
+        }
+
+        Singleton(ObjectNewRole, h => h.AllocatorPatternSites,
+            h => h.Int3FollowedSites > 0 || Ratio(h.ResultUsedSites, h) < 0.8
+                || Ratio(h.Arg1TypeInfoSites, h) >= 0.1
+                || h.GuardNullPatternSites + h.GuardBoundsPatternSites > 0,
+            minEvidence: 10, margin: 3);
+        Singleton(ResolveInternalCallRole, h => h.ResolverPatternSites,
+            h => h.Int3FollowedSites > 0 || Ratio(h.ResultUsedSites, h) < 0.8
+                || h.ResolverPatternSites < 0.5 * h.Sites
+                || h.GuardNullPatternSites + h.GuardBoundsPatternSites > 0,
+            minEvidence: 10, margin: 3);
+        foreach (var guardEvidence in new Func<HelperFact, int>[]
+                 { h => h.GuardNullPatternSites, h => h.GuardBoundsPatternSites })
+            Singleton(ThrowHelperRole, guardEvidence,
+                h => guardEvidence(h) < 0.75 * h.Sites
+                    || Ratio(h.ResultUsedSites, h) >= 0.1
+                    || Ratio(h.Arg0SetSites, h) >= 0.5
+                    || h.AllocatorPatternSites > 0 || h.ResolverPatternSites > 0,
+                minEvidence: 50, margin: 4);
+        foreach (var helper in helpers)
+        {
+            if (helper.SlotAddressPatternSites < 10 || helper.Sites <= 0
+                || helper.SlotAddressPatternSites < 0.9 * helper.Sites
+                || helper.Int3FollowedSites > 0 || helper.AllocatorPatternSites > 0
+                || helper.ResolverPatternSites > 0
+                || helper.GuardNullPatternSites + helper.GuardBoundsPatternSites > 0)
+                continue;
+            winners.TryAdd(helper.Id, MetadataInitRole);
+        }
+        return winners;
+    }
+
+    /// <summary>
+    /// Allocation / cast / throw seeding obligations for one helper fact,
+    /// recorded only when the seeding trait legs are present at strength:
+    /// the legs the seeding rule used, and the legs still missing before
+    /// the cascade may name that role from facts alone.
+    /// </summary>
+    private static void AddHelperSeedingObligations(
+        EvidenceGraph graph, HelperFact helper, IReadOnlyDictionary<int, string> winners)
+    {
+        var identifiedAs = helper.AnchorRole ?? helper.SignatureRole
+            ?? winners.GetValueOrDefault(helper.Id);
+        if (Agrees(helper.Arg0TypeInfoSites, helper) && Ratio(helper.ResultUsedSites, helper) >= 0.8)
+        {
+            var present = new List<string> { "typeinfo-arg0", "result-used" };
+            var missing = new List<string>();
+            if (helper.AllocatorPatternSites > 0) present.Add("allocator-pattern");
+            else missing.Add("allocator-pattern");
+            if (identifiedAs == ObjectNewRole) missing.Clear();
+            else missing.Add("singleton-margin");
+            graph.AddObligation(new ProofObligation(
+                $"{nameof(EvidenceDecisionKind.HelperRole)}:{ObjectNewRole}",
+                helper.Provenance, present, missing));
+        }
+        if (Agrees(helper.Arg1TypeInfoSites, helper) && Ratio(helper.ResultUsedSites, helper) >= 0.8)
+        {
+            var present = new List<string> { "typeinfo-arg1", "result-used" };
+            var missing = new List<string>();
+            if (helper.IsInstBody) present.Add("isinst-body");
+            else missing.Add("discriminating-body");
+            if (identifiedAs == CastRole) missing.Clear();
+            else missing.Add("cast-margin");
+            graph.AddObligation(new ProofObligation(
+                $"{nameof(EvidenceDecisionKind.HelperRole)}:{CastRole}",
+                helper.Provenance, present, missing));
+        }
+        if (helper.GuardNullPatternSites + helper.GuardBoundsPatternSites > 0
+            || Ratio(helper.TrapFollowedSites, helper) >= 0.8 && helper.Sites >= 2
+            || helper.NeverReturnsBody)
+        {
+            var present = new List<string>();
+            var missing = new List<string>();
+            if (helper.GuardNullPatternSites + helper.GuardBoundsPatternSites > 0)
+                present.Add("guard-pattern");
+            else missing.Add("guard-pattern");
+            if (Ratio(helper.TrapFollowedSites, helper) >= 0.8 && helper.Sites >= 2)
+                present.Add("trap-followed");
+            if (helper.NeverReturnsBody) present.Add("never-returns-body");
+            if (identifiedAs == ThrowHelperRole) missing.Clear();
+            else missing.Add("singleton-margin");
+            graph.AddObligation(new ProofObligation(
+                $"{nameof(EvidenceDecisionKind.HelperRole)}:{ThrowHelperRole}",
+                helper.Provenance, present, missing));
+        }
+    }
+
+    private static List<string> HelperLegsPresent(HelperFact helper)
+    {
+        var present = new List<string>();
+        if (helper.Sites >= 2) present.Add("call-sites");
+        if (helper.AnchorRole is not null) present.Add("anchor-role");
+        if (helper.SignatureRole is not null) present.Add("signature-role");
+        if (helper.SignatureAmbiguous) present.Add("signature-candidates");
+        if (helper.AllocatorPatternSites > 0) present.Add("allocator-pattern");
+        if (helper.GuardNullPatternSites + helper.GuardBoundsPatternSites > 0)
+            present.Add("guard-pattern");
+        if (helper.ResolverPatternSites > 0) present.Add("resolver-pattern");
+        if (helper.SlotAddressPatternSites > 0) present.Add("slot-address-pattern");
+        if (helper.ChainProven) present.Add("chain-proof");
+        if (helper.IsInstBody) present.Add("isinst-body");
+        if (helper.ClassInitGateBody) present.Add("class-init-gate-body");
+        if (helper.NeverReturnsBody) present.Add("never-returns-body");
+        if (Agrees(helper.Arg0TypeInfoSites, helper)) present.Add("typeinfo-arg0");
+        if (Agrees(helper.Arg1TypeInfoSites, helper)) present.Add("typeinfo-arg1");
+        if (helper.Sites >= 2 && Ratio(helper.ResultUsedSites, helper) >= 0.8)
+            present.Add("result-used");
+        if (helper.Sites >= 2 && Ratio(helper.ResultUsedSites, helper) < 0.1)
+            present.Add("result-ignored");
+        if (helper.Sites >= 2 && Ratio(helper.TrapFollowedSites, helper) >= 0.8)
+            present.Add("trap-followed");
+        if (helper.NextCallRaiseRatio >= 0.8) present.Add("next-call-raise");
+        return present;
+    }
+
+    private static int HelperPatternFamilies(HelperFact helper) =>
+        (helper.AllocatorPatternSites > 0 ? 1 : 0)
+        + (helper.GuardNullPatternSites + helper.GuardBoundsPatternSites > 0 ? 1 : 0)
+        + (helper.ResolverPatternSites > 0 ? 1 : 0)
+        + (helper.SlotAddressPatternSites > 0 ? 1 : 0);
+
+    private static double Ratio(int sites, HelperFact helper) =>
+        helper.Sites == 0 ? 0 : (double)sites / helper.Sites;
+
+    // Statistical agreement at majority strength, mirroring the current
+    // trait thresholds: a minority trait never seeds a role.
+    private static bool Agrees(int sites, HelperFact helper) =>
+        helper.Sites >= 2 && Ratio(sites, helper) >= (helper.Sites >= 10 ? 0.5 : 0.8);
+
+    /// <summary>
+    /// The differ shape of a helper fact: the strongest evidence family it
+    /// states, anchor and signature first, then use-pattern, chain proof,
+    /// body shape, trait statistics, and finally insufficient sites.
+    /// </summary>
+    public static string HelperShape(HelperFact helper)
+    {
+        if (helper.AnchorRole is not null) return EvidenceOutcomes.HelperAnchor;
+        if (helper.SignatureRole is not null || helper.SignatureAmbiguous)
+            return EvidenceOutcomes.HelperSignature;
+        if (HelperPatternFamilies(helper) > 0) return EvidenceOutcomes.HelperUsePattern;
+        if (helper.ChainProven) return EvidenceOutcomes.HelperChainProof;
+        if (helper.IsInstBody || helper.ClassInitGateBody || helper.NeverReturnsBody)
+            return EvidenceOutcomes.HelperBodyShape;
+        return helper.Sites >= 2
+            ? EvidenceOutcomes.HelperTrait : EvidenceOutcomes.HelperInsufficient;
     }
 
     private static readonly string[] NoLegs = [];
