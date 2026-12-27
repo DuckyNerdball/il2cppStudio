@@ -256,11 +256,10 @@ jobs:
             -p:AndroidSdkDirectory="$ANDROID_HOME" \
             -p:AcceptAndroidSDKLicenses=true
 
-      - name: Publish and sign Release APK (android-arm64)
+      - name: Publish Release APK (android-arm64)
         shell: bash
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
-          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
@@ -275,59 +274,55 @@ jobs:
           }
           trap cleanup EXIT
 
+          mkdir -p out
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASS" ] && [ -n "$ANDROID_STORE_PASS" ]; then
             KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-            KEY_ALIAS="$ANDROID_KEY_ALIAS"
             echo "Signing Android APK with configured release keystore."
-          elif [ "$PRERELEASE" = "true" ]; then
-            echo "::warning::Android signing secrets are not configured; generating an ephemeral self-signed keystore for pre-release APK."
-            KEYSTORE_PATH="$RUNNER_TEMP/ephemeral.keystore"
-            KEY_ALIAS="il2cppstudio-dev"
-            EPHEMERAL_PASS="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)"
-            export ANDROID_STORE_PASS="$EPHEMERAL_PASS"
-            export ANDROID_KEY_PASS="$EPHEMERAL_PASS"
-            keytool -genkeypair -v \
-              -keystore "$KEYSTORE_PATH" \
-              -storetype PKCS12 \
-              -alias "$KEY_ALIAS" \
-              -storepass "$ANDROID_STORE_PASS" \
-              -keypass "$ANDROID_KEY_PASS" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 365 \
-              -dname "CN=Il2CppStudio Pre-Release, O=Il2CppStudio, C=US"
+            dotnet publish src/Il2CppStudio.Android/Il2CppStudio.Android.csproj \
+              -c Release \
+              -f net11.0-android \
+              -r android-arm64 \
+              -p:AndroidSdkDirectory="$ANDROID_HOME" \
+              -p:AndroidPackageFormat=apk \
+              -p:AndroidKeyStore=true \
+              -p:AndroidSigningKeyStore="$KEYSTORE_PATH" \
+              -p:AndroidSigningKeyAlias="$ANDROID_KEY_ALIAS" \
+              -p:AndroidSigningStorePass=env:ANDROID_STORE_PASS \
+              -p:AndroidSigningKeyPass=env:ANDROID_KEY_PASS \
+              -o out-android
+
+            APK_PATH="$(find out-android -maxdepth 1 -type f -name '*-Signed.apk' | head -n 1 || true)"
+            if [ -z "$APK_PATH" ]; then
+              APK_PATH="$(find out-android -maxdepth 1 -type f -name '*.apk' | head -n 1 || true)"
+            fi
+            FINAL_APK="out/il2cppstudio-gui-${TAG}-android-arm64.apk"
           else
-            echo "::error::Missing Android signing secrets for non-prerelease build. Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS, ANDROID_KEY_PASS, and ANDROID_STORE_PASS."
-            exit 1
+            echo "::warning::Android signing secrets are not configured; building default debug-signed APK (no release keystore)."
+            dotnet publish src/Il2CppStudio.Android/Il2CppStudio.Android.csproj \
+              -c Release \
+              -f net11.0-android \
+              -r android-arm64 \
+              -p:AndroidSdkDirectory="$ANDROID_HOME" \
+              -p:AndroidPackageFormat=apk \
+              -o out-android
+
+            APK_PATH="$(find out-android -maxdepth 1 -type f -name '*-Signed.apk' | head -n 1 || true)"
+            if [ -n "$APK_PATH" ]; then
+              FINAL_APK="out/il2cppstudio-gui-${TAG}-android-arm64-debug-signed.apk"
+            else
+              APK_PATH="$(find out-android -maxdepth 1 -type f -name '*.apk' | head -n 1 || true)"
+              FINAL_APK="out/il2cppstudio-gui-${TAG}-android-arm64-unsigned.apk"
+            fi
           fi
 
-          dotnet publish src/Il2CppStudio.Android/Il2CppStudio.Android.csproj \
-            -c Release \
-            -f net11.0-android \
-            -r android-arm64 \
-            -p:AndroidSdkDirectory="$ANDROID_HOME" \
-            -p:AndroidPackageFormat=apk \
-            -p:AndroidKeyStore=true \
-            -p:AndroidSigningKeyStore="$KEYSTORE_PATH" \
-            -p:AndroidSigningKeyAlias="$KEY_ALIAS" \
-            -p:AndroidSigningStorePass=env:ANDROID_STORE_PASS \
-            -p:AndroidSigningKeyPass=env:ANDROID_KEY_PASS \
-            -o out-android
-
-          SIGNED_APK="$(find out-android -maxdepth 1 -type f -name '*-Signed.apk' | head -n 1 || true)"
-          if [ -z "$SIGNED_APK" ]; then
-            SIGNED_APK="$(find out-android -maxdepth 1 -type f -name '*.apk' | head -n 1 || true)"
-          fi
-          if [ -z "$SIGNED_APK" ] || [ ! -s "$SIGNED_APK" ]; then
-            echo "::error::Expected signed APK was not found in out-android."
+          if [ -z "$APK_PATH" ] || [ ! -s "$APK_PATH" ]; then
+            echo "::error::Expected APK was not found in out-android."
             ls -la out-android || true
             exit 1
           fi
 
-          mkdir -p out
-          FINAL_APK="out/il2cppstudio-gui-${TAG}-android-arm64.apk"
-          cp "$SIGNED_APK" "$FINAL_APK"
+          cp "$APK_PATH" "$FINAL_APK"
           ls -lh "$FINAL_APK"
 
       - name: Upload Android APK artifact
