@@ -655,6 +655,67 @@ internal sealed partial class Arm64BlockTranslator
                 SetReg(Arm64Lifter.RegKey(dst), new NativeExpr($"unhandled:{m}", ValueKind.R4));
                 return;
             }
+            case Arm64Mnemonic.EXT:
+            {
+                var dst = (Arm64RegisterOperand)ins.GetOperand(0);
+                var imm = ins.OperandCount == 4 && ins.GetOperand(3).Kind == Arm64OperandKind.Immediate
+                    ? ((Arm64ImmediateOperand)ins.GetOperand(3)).Value : -1;
+                if (dst.Value.Kind is Arm64RegisterKind.VPacked or Arm64RegisterKind.V
+                    && dst.Value.VKind == Arm64RegisterVKind.B && dst.Value.ElementCount == 8
+                    && imm is 0 or 4)
+                {
+                    // Only lane-aligned extracts keep both proven
+                    // 32-bit lanes; other byte offsets straddle them.
+                    var (a0, a1) = ReadTwoFloatLanes((Arm64RegisterOperand)ins.GetOperand(1));
+                    var (b0, _) = ReadTwoFloatLanes((Arm64RegisterOperand)ins.GetOperand(2));
+                    SetReg(Arm64Lifter.RegKey(dst), imm == 0
+                        ? new PackedFloatsExpr(a0, a1, _f.Single)
+                        : new PackedFloatsExpr(a1, b0, _f.Single));
+                    return;
+                }
+                Unsupported++;
+                ShapeCounters.Hit($"arm64-unsupported:{m}");
+                ctx.IL.Add(CilOpCodes.Ldstr, ins.ToString());
+                ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+                SetReg(Arm64Lifter.RegKey(dst), new NativeExpr($"unhandled:{m}", ValueKind.R4));
+                return;
+            }
+            case Arm64Mnemonic.CMGT or Arm64Mnemonic.CMGE or Arm64Mnemonic.CMEQ
+                or Arm64Mnemonic.CMLT or Arm64Mnemonic.CMLE:
+            {
+                var dst = (Arm64RegisterOperand)ins.GetOperand(0);
+                if (dst.Value.Kind is Arm64RegisterKind.VPacked or Arm64RegisterKind.V
+                    && dst.Value.VKind == Arm64RegisterVKind.S && dst.Value.ElementCount == 2
+                    && ins.OperandCount == 3
+                    && ins.GetOperand(2).Kind == Arm64OperandKind.Register)
+                {
+                    // Signed lane compares producing all-ones or zero
+                    // mask lanes, over the lanes' raw 32-bit values.
+                    var cond = m switch
+                    {
+                        Arm64Mnemonic.CMGT => Condition.Gt,
+                        Arm64Mnemonic.CMGE => Condition.Ge,
+                        Arm64Mnemonic.CMLT => Condition.Lt,
+                        Arm64Mnemonic.CMLE => Condition.Le,
+                        _ => Condition.Eq,
+                    };
+                    var (l0, l1) = ReadTwoFloatLanes((Arm64RegisterOperand)ins.GetOperand(1));
+                    var (r0, r1) = ReadTwoFloatLanes((Arm64RegisterOperand)ins.GetOperand(2));
+                    Expr Bits(Expr e) => e.Kind == ValueKind.I4 ? e : new BitCastExpr(e, _f.Int32);
+                    Expr Mask(Expr l, Expr r) => new BitCastExpr(
+                        new BinaryExpr(CilOpCodes.Sub, new ConstExpr(0, ValueKind.I4),
+                            new CompareExpr(cond, Bits(l), Bits(r)), ValueKind.I4), _f.Single);
+                    SetReg(Arm64Lifter.RegKey(dst), new PackedFloatsExpr(
+                        Mask(l0, r0), Mask(l1, r1), _f.Single));
+                    return;
+                }
+                Unsupported++;
+                ShapeCounters.Hit($"arm64-unsupported:{m}");
+                ctx.IL.Add(CilOpCodes.Ldstr, ins.ToString());
+                ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+                SetReg(Arm64Lifter.RegKey(dst), new NativeExpr($"unhandled:{m}", ValueKind.R4));
+                return;
+            }
             case Arm64Mnemonic.FNEG:
             {
                 var dst = (Arm64RegisterOperand)ins.GetOperand(0);

@@ -57,6 +57,9 @@ public sealed class SyntheticArm64WasmLiftingTests
     [InlineData(0x2EA21C20u, Arm64Mnemonic.BIT, "32", "32,33,34")]  // bit v0.8b, v1.8b, v2.8b: destination is read
     [InlineData(0x2EE21C20u, Arm64Mnemonic.BIF, "32", "32,33,34")]  // bif v0.8b, v1.8b, v2.8b: destination is read
     [InlineData(0x2E621C20u, Arm64Mnemonic.BSL, "32", "32,33,34")]  // bsl v0.8b, v1.8b, v2.8b: destination is read
+    [InlineData(0x2E022020u, Arm64Mnemonic.EXT, "32", "33,34")]     // ext v0.8b, v1.8b, v2.8b, #4
+    [InlineData(0x0EA23420u, Arm64Mnemonic.CMGT, "32", "33,34")]    // cmgt v0.2s, v1.2s, v2.2s
+    [InlineData(0x0EA13440u, Arm64Mnemonic.CMGT, "32", "34,33")]    // cmlt v0.2s, v1.2s, v2.2s decodes as swapped cmgt
     [InlineData(0xBD400400u, Arm64Mnemonic.LDR, "32", "0")]         // ldr s0, [x0, #4]
     public void Arm64OperandClassificationIsExact(uint word, Arm64Mnemonic mnemonic, string defs, string reads)
     {
