@@ -2326,7 +2326,7 @@ public sealed class CompileFixupTests
         AstType Generic(string name, params AstType[] args) => CollectionType(name, args);
         var asTarget = new MemberReferenceExpression(new IdentifierExpression("Unsafe"), "As");
         asTarget.TypeArguments.Add(Generic("NativeMap", new PrimitiveType("int"), new PrimitiveType("long")));
-        asTarget.TypeArguments.Add(Generic("SharedMap", new PrimitiveType("int"), new PrimitiveType("int")));
+        asTarget.TypeArguments.Add(Generic("SharedMap", new PrimitiveType("object"), new PrimitiveType("object")));
         var asInvocation = new InvocationExpression(asTarget,
             new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("ptr")));
         var call = new InvocationExpression(new MemberReferenceExpression(asInvocation, "Add"),
@@ -2337,7 +2337,7 @@ public sealed class CompileFixupTests
 
         var output = Render(tree);
         Assert.Contains("Unsafe.As<NativeMap<int, long>, SharedMap<int, long>>", output);
-        Assert.DoesNotContain("SharedMap<int, int>", output);
+        Assert.DoesNotContain("SharedMap<object, object>", output);
         Assert.DoesNotContain("(object)key", output);
     }
 
@@ -2355,6 +2355,24 @@ public sealed class CompileFixupTests
         CompileFixups.RepairErasedArguments(tree);
 
         Assert.Contains("Unsafe.As<NativeMap<int, long>, SharedMap<int, int>>", Render(tree));
+
+        // A concrete shared argument that merely differs from the real half
+        // is a genuine instantiation, not an erased placeholder: even on a
+        // receiver it must not be rewritten to the real half's argument.
+        var receiverTarget = new MemberReferenceExpression(new IdentifierExpression("Unsafe"), "As");
+        receiverTarget.TypeArguments.Add(Generic("NativeMap", new PrimitiveType("int"), new PrimitiveType("long")));
+        receiverTarget.TypeArguments.Add(Generic("SharedMap", new PrimitiveType("int"), new PrimitiveType("int")));
+        var receiverCall = new InvocationExpression(
+            new MemberReferenceExpression(
+                new InvocationExpression(receiverTarget,
+                    new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("ptr"))),
+                "Add"),
+            new IdentifierExpression("key"));
+        var receiverTree = Tree(new ExpressionStatement(receiverCall));
+
+        CompileFixups.RepairErasedArguments(receiverTree);
+
+        Assert.Contains("Unsafe.As<NativeMap<int, long>, SharedMap<int, int>>", Render(receiverTree));
     }
 
     [Fact]
@@ -2471,6 +2489,47 @@ public sealed class CompileFixupTests
         CompileFixups.RepairErasedArguments(tree, compilation);
 
         Assert.Contains("Unsafe.As<object, object>", Render(tree));
+    }
+
+    [Fact]
+    public void RepairErasedArguments_RecoversUnsafeAsCollectionTypeFromRefLocalDeclaration()
+    {
+        // Erased recovery substituted the item type for the collection type:
+        // Unsafe.As<Scope<Item, Item>, Scope<List<Item>, Item>>(ref items)
+        // violates Scope's class constraint (CS0452). The ref local's
+        // declaration is the witness for the real first half.
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        AstType Item() => new SimpleType("Il2CppStudio.Tests.ItemFixture");
+        AstType ListOfItem() => CollectionType("System.Collections.Generic.List", Item());
+        AstType Scope(AstType collection) => CollectionType("Il2CppStudio.Tests.ScopeFixture", collection, Item());
+
+        SyntaxTree Build(AstType from, AstType to)
+        {
+            var asTarget = new MemberReferenceExpression(new IdentifierExpression("Unsafe"), "As");
+            asTarget.TypeArguments.Add(from);
+            asTarget.TypeArguments.Add(to);
+            var asInvocation = new InvocationExpression(asTarget,
+                new DirectionExpression(FieldDirection.Ref, new IdentifierExpression("items")));
+            return Tree(
+                new VariableDeclarationStatement(ListOfItem(), "items"),
+                new ExpressionStatement(new AssignmentExpression(
+                    new IdentifierExpression("scope"), asInvocation)));
+        }
+
+        var firstTree = Build(Scope(Item()), Scope(ListOfItem()));
+        CompileFixups.RepairErasedArguments(firstTree, compilation);
+        var firstOutput = Render(firstTree);
+        Assert.Contains("As<global::System.Collections.Generic.List<global::Il2CppStudio.Tests.ItemFixture>, Il2CppStudio.Tests.ScopeFixture<System.Collections.Generic.List<Il2CppStudio.Tests.ItemFixture>, Il2CppStudio.Tests.ItemFixture>>", firstOutput);
+
+        // The same substitution in the second half is repaired from the
+        // proven first half.
+        var secondTree = Build(ListOfItem(), Scope(Item()));
+        CompileFixups.RepairErasedArguments(secondTree, compilation);
+        var secondOutput = Render(secondTree);
+        Assert.Contains("Il2CppStudio.Tests.ScopeFixture<System.Collections.Generic.List<Il2CppStudio.Tests.ItemFixture>, Il2CppStudio.Tests.ItemFixture>", secondOutput);
+        Assert.DoesNotContain("ScopeFixture<Il2CppStudio.Tests.ItemFixture, Il2CppStudio.Tests.ItemFixture>", secondOutput);
     }
 
     [Fact]
@@ -4782,4 +4841,17 @@ internal struct StructCastWithExplicit
     public ushort Value;
     public StructCastWithExplicit() { Value = 0; }
     public static explicit operator ushort(StructCastWithExplicit s) => s.Value;
+}
+
+internal struct ItemFixture
+{
+    public int Value;
+    public ItemFixture() { Value = 0; }
+}
+
+internal struct ScopeFixture<TCollection, TItem> where TCollection : class
+{
+    public TCollection Collection;
+    public TItem Item;
+    public ScopeFixture() { Collection = null!; Item = default!; }
 }
