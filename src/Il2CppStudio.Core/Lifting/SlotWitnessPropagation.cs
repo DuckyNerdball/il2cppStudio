@@ -48,6 +48,14 @@ namespace Il2CppStudio.Core.Lifting;
 /// increase the intrinsic count, so witnessed loads must at least
 /// match relocated stores.
 ///
+/// A value producer whose type is already proven — the slot type
+/// itself, the argument of a nullable slot, an enum and its
+/// underlying integer, a signed/unsigned pair of one stack width —
+/// likewise carries no missing identity. Identity arithmetic and
+/// 64-bit conversions over a proven reference carry that reference
+/// into the slot as a castclass, and a join load consumed only by
+/// a null test retypes with the local.
+///
 /// A load of an integer local also inherits the identity of the
 /// stores that can reach it: when every control-flow path to the
 /// load last-writes the local with a proven zero or a proven
@@ -58,8 +66,9 @@ namespace Il2CppStudio.Core.Lifting;
 /// handler entry, or an address-taken local declines.
 ///
 /// Declines keep the visible residue: any other unclassified
-/// producer or store (delegate/abstract/interface/string/array or
-/// unresolved allocations included), a
+/// producer or store (dereferences and
+/// delegate/abstract/interface/string/array or unresolved
+/// allocations, and arms whose integer stack width is unproven), a
 /// proven reference arm of another role beside a relocated arm, a
 /// jump into the middle of a rewritten sequence, an address-taken
 /// local, mixed target types across a local's loads, a load consumed
@@ -85,17 +94,22 @@ public static class SlotWitnessPropagation
         // (forwarding stores), so iterate to a bounded fixpoint.
         for (var round = 0; round < 4; round++)
         {
+            // Each phase can insert instructions, which shifts the
+            // indices the control-flow graph is keyed by: rebuild
+            // the graph (and the jump-target / proven-zero sets
+            // derived from it) between phases so no proof ever
+            // reads a stale predecessor list.
             var jumpTargets = JumpTargets(body);
             var graph = BodyGraph.Build(body);
             var provenZero = ProvenZeroLocals(body, jumpTargets);
-            // Relocation and allocation rewrites insert instructions,
-            // which invalidates the index-based control-flow graph;
-            // rebuild it between phases whenever a phase rewrote.
             var rewritten = RetypeSpillLocals(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero, round);
-            if (rewritten > 0) graph = BodyGraph.Build(body);
-            var direct = RewriteDirectProducers(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero);
-            rewritten += direct;
-            if (direct > 0) graph = BodyGraph.Build(body);
+            jumpTargets = JumpTargets(body);
+            graph = BodyGraph.Build(body);
+            provenZero = ProvenZeroLocals(body, jumpTargets);
+            rewritten += RewriteDirectProducers(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero);
+            jumpTargets = JumpTargets(body);
+            graph = BodyGraph.Build(body);
+            provenZero = ProvenZeroLocals(body, jumpTargets);
             rewritten += RewriteProvenZeroConsumptions(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero);
             total += rewritten;
             if (rewritten == 0) break;
@@ -163,6 +177,22 @@ public static class SlotWitnessPropagation
                 && TryRewriteAsmProducer(body, intrinsics, module, i, box, call, target, jumpTargets))
             {
                 rewritten++;
+                // The allocation rewrite can insert a castclass,
+                // shifting later indices past the graph.
+                jumpTargets = JumpTargets(body);
+                graph = BodyGraph.Build(body);
+                provenZero = ProvenZeroLocals(body, jumpTargets);
+                continue;
+            }
+            // A proven-zero integer producer is still a value
+            // producer for a value slot (its stack type is proven);
+            // the reference/zero handling below only covers
+            // reference slots.
+            if ((kind == Producer.None || target.IsValueType)
+                && TryRewriteValueProducer(body, intrinsics, module, parameters, isStatic,
+                    i, box, call, target, jumpTargets, graph, provenZero))
+            {
+                rewritten++;
                 continue;
             }
             if (kind == Producer.None)
@@ -172,6 +202,9 @@ public static class SlotWitnessPropagation
                         + $":target={(target.IsValueType ? "value" : "ref")}:{target.ElementType}"
                         + $":box={(box is null ? "no" : "yes")}"
                         + AsmDeclineDetail(body, intrinsics, i, target,
+                            i + (box is null ? 2 : 3))
+                        + ProducerDeclineDetail(body, intrinsics, i, module, parameters,
+                            isStatic, jumpTargets, graph, provenZero, target,
                             i + (box is null ? 2 : 3)));
                 continue;
             }
@@ -217,6 +250,218 @@ public static class SlotWitnessPropagation
         }
         return rewritten;
     }
+
+    // A value producer whose type is already proven: the same type
+    // as the slot, the argument type of a nullable slot, an enum
+    // flowing to its underlying integer (or the reverse), and a
+    // signed/unsigned pair of one stack width carry no missing
+    // identity, so the reinterpretation drops (or becomes the
+    // nullable constructor). A conversion or identity arithmetic
+    // over a proven reference producer likewise carries that
+    // reference into the slot as a castclass. Anything else — a
+    // float/integer bit cast, a struct extraction, a boolean
+    // manufactured from an arbitrary integer — declines.
+    private static bool TryRewriteValueProducer(CilMethodBody body, NativeIntrinsics intrinsics,
+        ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
+        int producerIndex, CilInstruction? box, CilInstruction call,
+        TypeSignature target, HashSet<CilInstruction> jumpTargets,
+        BodyGraph graph, HashSet<CilLocalVariable> provenZero)
+    {
+        var instructions = body.Instructions;
+        var producer = instructions[producerIndex];
+
+        // Identity arithmetic / conversion over a proven reference:
+        // the bits are the reference, the slot witness is a cast.
+        if (!target.IsValueType && producerIndex >= 1)
+        {
+            var provenIndex = -1;
+            var constantIndex = -1;
+            if (producer.OpCode.Code is CilCode.Conv_I or CilCode.Conv_I8
+                or CilCode.Conv_U or CilCode.Conv_U8)
+                provenIndex = producerIndex - 1;
+            else if (producerIndex >= 2
+                && producer.OpCode.Code is CilCode.Add or CilCode.Or or CilCode.Xor
+                    or CilCode.And)
+            {
+                bool IsIdentityConstant(CilInstruction ins) =>
+                    producer.OpCode.Code == CilCode.And
+                        ? IsAllOnesConstant(ins) : IsZeroConstant(ins);
+                if (IsIdentityConstant(instructions[producerIndex - 1]))
+                {
+                    provenIndex = producerIndex - 2;
+                    constantIndex = producerIndex - 1;
+                }
+                else if (IsIdentityConstant(instructions[producerIndex - 2]))
+                {
+                    provenIndex = producerIndex - 1;
+                    constantIndex = producerIndex - 2;
+                }
+            }
+            if (provenIndex >= 0
+                && !jumpTargets.Contains(producer)
+                && (constantIndex < 0 || !jumpTargets.Contains(instructions[constantIndex])))
+            {
+                var kind = ProducerKind(body, instructions[provenIndex], module, parameters,
+                    isStatic, provenZero, out var source);
+                if (kind == Producer.None
+                    && LoadLocalOf(body, instructions[provenIndex]) is { } spill
+                    && IsIntegerLocal(spill))
+                    kind = DominatingStoreKind(body, intrinsics, provenIndex, spill, module,
+                        parameters, isStatic, jumpTargets, graph, provenZero, out source);
+                if (kind == Producer.Zero)
+                {
+                    instructions[provenIndex].OpCode = CilOpCodes.Ldnull;
+                    instructions[provenIndex].Operand = null;
+                    if (constantIndex >= 0) Nop(instructions[constantIndex]);
+                    Nop(producer);
+                    Nop(box);
+                    Nop(call);
+                    ShapeCounters.Hit("slot-witness-identity-arith:null");
+                    return true;
+                }
+                if (kind == Producer.Reference && source is not null)
+                {
+                    if (constantIndex >= 0) Nop(instructions[constantIndex]);
+                    Nop(producer);
+                    if (SignatureComparer.Default.Equals(source, target))
+                    {
+                        Nop(box);
+                        Nop(call);
+                    }
+                    else
+                    {
+                        ReplaceWith(box ?? call,
+                            target is GenericParameterSignature
+                                ? CilOpCodes.Unbox_Any : CilOpCodes.Castclass,
+                            Expr.TypeToken(target));
+                        if (box is not null) Nop(call);
+                    }
+                    ShapeCounters.Hit("slot-witness-identity-arith:castclass");
+                    return true;
+                }
+            }
+        }
+
+        if (!target.IsValueType) return false;
+        var sourceType = ProducerValueType(body, producer, module, parameters, isStatic);
+        if (sourceType is null) return false;
+
+        if (target is GenericInstanceTypeSignature
+                { GenericType.FullName: "System.Nullable`1" } nullable
+            && nullable.TypeArguments.Count == 1
+            && SignatureComparer.Default.Equals(nullable.TypeArguments[0], sourceType))
+        {
+            var ctor = new MemberReference(Expr.TypeToken(target), ".ctor",
+                MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [sourceType]));
+            ReplaceWith(box ?? call, CilOpCodes.Newobj, ctor);
+            if (box is not null) Nop(call);
+            ShapeCounters.Hit("slot-witness-value:nullable");
+            return true;
+        }
+        var sameType = SignatureComparer.Default.Equals(sourceType, target);
+        var enumToUnderlying = EnumRegistry.TryGetUnderlying(sourceType, out var sourceKind)
+            && StackKindOf(target) == sourceKind
+            && target.ElementType is ElementType.I4 or ElementType.U4
+                or ElementType.I8 or ElementType.U8;
+        var underlyingToEnum = EnumRegistry.TryGetUnderlying(target, out var targetKind)
+            && StackKindOf(sourceType) == targetKind
+            && sourceType.ElementType is ElementType.I4 or ElementType.U4
+                or ElementType.I8 or ElementType.U8
+                or ElementType.Boolean or ElementType.Char;
+        var signedPair = (sourceType.ElementType, target.ElementType) is
+            (ElementType.I4, ElementType.U4) or (ElementType.U4, ElementType.I4)
+            or (ElementType.I8, ElementType.U8) or (ElementType.U8, ElementType.I8)
+            or (ElementType.I, ElementType.U) or (ElementType.U, ElementType.I)
+            or (ElementType.Boolean, ElementType.I4) or (ElementType.Boolean, ElementType.U4)
+            or (ElementType.Char, ElementType.I4) or (ElementType.Char, ElementType.U4);
+        if (!sameType && !enumToUnderlying && !underlyingToEnum && !signedPair)
+            return false;
+        Nop(box);
+        Nop(call);
+        ShapeCounters.Hit("slot-witness-value:"
+            + (sameType ? "same-type"
+                : enumToUnderlying ? "enum-underlying"
+                : underlyingToEnum ? "underlying-enum" : "signed-pair"));
+        return true;
+    }
+
+    private static ValueKind StackKindOf(TypeSignature type) =>
+        EnumRegistry.TryGetUnderlying(type, out var kind) ? kind
+        : type.ElementType switch
+        {
+            ElementType.Boolean or ElementType.Char or ElementType.I1 or ElementType.U1
+                or ElementType.I2 or ElementType.U2 or ElementType.I4 or ElementType.U4
+                => ValueKind.I4,
+            ElementType.I8 or ElementType.U8 => ValueKind.I8,
+            ElementType.R4 => ValueKind.R4,
+            ElementType.R8 => ValueKind.R8,
+            ElementType.I or ElementType.U => ValueKind.Native,
+            _ => ValueKind.Struct,
+        };
+
+    // The proven value type a producer instruction leaves on the
+    // stack, or null when the instruction alone does not prove it.
+    private static TypeSignature? ProducerValueType(CilMethodBody body, CilInstruction ins,
+        ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic)
+    {
+        var corLib = module.CorLibTypeFactory;
+        switch (ins.OpCode.Code)
+        {
+            case CilCode.Ldloc or CilCode.Ldloc_S or CilCode.Ldloc_0 or CilCode.Ldloc_1
+                or CilCode.Ldloc_2 or CilCode.Ldloc_3:
+                return LoadLocalOf(body, ins)?.VariableType;
+            case CilCode.Ldarg or CilCode.Ldarg_S or CilCode.Ldarg_0 or CilCode.Ldarg_1
+                or CilCode.Ldarg_2 or CilCode.Ldarg_3:
+            {
+                if (ins.Operand is AsmResolver.DotNet.Collections.Parameter parameter)
+                    return parameter.ParameterType;
+                var index = ArgumentIndex(ins);
+                var parameterIndex = isStatic ? index : index - 1;
+                return parameterIndex >= 0 && parameterIndex < parameters.Count
+                    ? parameters[parameterIndex] : null;
+            }
+            case CilCode.Ldfld or CilCode.Ldsfld:
+                return (ins.Operand as IFieldDescriptor)?.Signature?.FieldType;
+            case CilCode.Call or CilCode.Callvirt:
+                return ins.Operand is IMethodDescriptor method
+                    && method.DeclaringType?.FullName
+                        != Accuracy.CilFeatures.IntrinsicTypeFullName
+                    ? method.Signature?.ReturnType : null;
+            case CilCode.Ldc_I4 or CilCode.Ldc_I4_S or CilCode.Ldc_I4_0 or CilCode.Ldc_I4_1
+                or CilCode.Ldc_I4_2 or CilCode.Ldc_I4_3 or CilCode.Ldc_I4_4 or CilCode.Ldc_I4_5
+                or CilCode.Ldc_I4_6 or CilCode.Ldc_I4_7 or CilCode.Ldc_I4_8 or CilCode.Ldc_I4_M1:
+                return corLib.Int32;
+            case CilCode.Ldc_I8: return corLib.Int64;
+            case CilCode.Ldc_R4: return corLib.Single;
+            case CilCode.Ldc_R8: return corLib.Double;
+            case CilCode.Conv_I1: return corLib.SByte;
+            case CilCode.Conv_U1: return corLib.Byte;
+            case CilCode.Conv_I2: return corLib.Int16;
+            case CilCode.Conv_U2: return corLib.UInt16;
+            case CilCode.Conv_I4: return corLib.Int32;
+            case CilCode.Conv_U4: return corLib.UInt32;
+            case CilCode.Conv_I8: return corLib.Int64;
+            case CilCode.Conv_U8: return corLib.UInt64;
+            case CilCode.Conv_R4: return corLib.Single;
+            case CilCode.Conv_R8 or CilCode.Conv_R_Un: return corLib.Double;
+            case CilCode.Conv_I: return corLib.IntPtr;
+            case CilCode.Conv_U: return corLib.UIntPtr;
+            case CilCode.Castclass or CilCode.Isinst or CilCode.Unbox_Any:
+                return TypeOperandSignature(ins.Operand);
+            case CilCode.Ldelem:
+                return TypeOperandSignature(ins.Operand);
+            default:
+                return null;
+        }
+    }
+
+    private static bool IsAllOnesConstant(CilInstruction ins) => ins.OpCode.Code switch
+    {
+        CilCode.Ldc_I4_M1 => true,
+        CilCode.Ldc_I4 => ins.Operand is int i32 && i32 == -1,
+        CilCode.Ldc_I8 => ins.Operand is long i64 && i64 == -1,
+        _ => false,
+    };
 
     // An asm producer whose payload itself proves the value: a zero
     // register read is exactly null, and an allocation marker naming
@@ -302,8 +547,15 @@ public static class SlotWitnessPropagation
         foreach (var local in body.LocalVariables.ToList())
         {
             if (!IsIntegerLocal(local)) continue;
-            if (TryRetypeLocal(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero, local, round))
-                rewritten++;
+            if (!TryRetypeLocal(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero, local, round))
+                continue;
+            rewritten++;
+            // Retyping inserts store conversions, shifting every
+            // later index: the next local must be judged against
+            // a graph of the body as it now stands.
+            jumpTargets = JumpTargets(body);
+            graph = BodyGraph.Build(body);
+            provenZero = ProvenZeroLocals(body, jumpTargets);
         }
         return rewritten;
     }
@@ -319,6 +571,7 @@ public static class SlotWitnessPropagation
         var instructions = body.Instructions;
         TypeSignature? target = null;
         var loads = new List<(CilInstruction? Box, CilInstruction Call)>();
+        var compareLoads = new List<(CilInstruction? Zero, CilInstruction? Conversion)>();
         var stores = new List<StoreInfo>();
         var forwardingLoads = 0;
         var addressTaken = false;
@@ -347,6 +600,33 @@ public static class SlotWitnessPropagation
                     // Forwarding into another spill local: the value
                     // keeps flowing toward its witnessed slot there.
                     forwardingLoads++;
+                }
+                else if (i + 1 < instructions.Count
+                    && instructions[i + 1].OpCode.Code is CilCode.Brtrue or CilCode.Brtrue_S
+                        or CilCode.Brfalse or CilCode.Brfalse_S)
+                {
+                    // Truthiness of the bits is exactly a null test
+                    // once the local is retyped to the witnessed slot.
+                    compareLoads.Add((null, null));
+                }
+                else if (i + 2 < instructions.Count
+                    && IsZeroConstant(instructions[i + 1])
+                    && instructions[i + 1].OpCode.Code != CilCode.Ldnull
+                    && !jumpTargets.Contains(instructions[i + 1])
+                    && instructions[i + 2].OpCode.Code is CilCode.Ceq or CilCode.Clt_Un
+                        or CilCode.Cgt_Un
+                    && !jumpTargets.Contains(instructions[i + 2]))
+                {
+                    compareLoads.Add((instructions[i + 1], null));
+                }
+                else if (i + 2 < instructions.Count
+                    && instructions[i + 1].OpCode.Code is CilCode.Conv_I8 or CilCode.Conv_U8
+                        or CilCode.Conv_I or CilCode.Conv_U
+                    && !jumpTargets.Contains(instructions[i + 1])
+                    && instructions[i + 2].OpCode.Code is CilCode.Brtrue or CilCode.Brtrue_S
+                        or CilCode.Brfalse or CilCode.Brfalse_S)
+                {
+                    compareLoads.Add((null, instructions[i + 1]));
                 }
                 else otherLoadUse ??= i + 1 < instructions.Count
                     ? instructions[i + 1].OpCode.Code.ToString().ToLowerInvariant() : "end";
@@ -431,6 +711,15 @@ public static class SlotWitnessPropagation
         {
             Nop(box);
             Nop(call);
+        }
+        foreach (var (zero, conversion) in compareLoads)
+        {
+            if (zero is not null)
+            {
+                zero.OpCode = CilOpCodes.Ldnull;
+                zero.Operand = null;
+            }
+            Nop(conversion);
         }
         local.VariableType = target;
         if (unresolved > 0)
@@ -620,7 +909,7 @@ public static class SlotWitnessPropagation
         }
     }
 
-    // Control-flow predecessors of a body, built once per round:
+    // Control-flow predecessors of a body, rebuilt whenever a phase inserts instructions:
     // branch and switch targets plus fallthrough, with exception
     // handler and filter entries marked as unknown-entry (control
     // can arrive there from anywhere in the protected region, so a
@@ -1069,6 +1358,171 @@ public static class SlotWitnessPropagation
             var code => code.ToString().ToLowerInvariant(),
         };
     }
+
+    // Sub-form of a declined direct producer, counters only: an
+    // unresolved call by the fixed runtime-API name class of its
+    // name argument (any other name stays anonymous), an integer
+    // spill load by the classified arms of every store to the
+    // local, an arithmetic producer by its operand forms, and a
+    // constant by value class. This ranks which producer identity
+    // a proof could ever cover; no identifier enters a counter key.
+    private static string ProducerDeclineDetail(CilMethodBody body, NativeIntrinsics intrinsics,
+        int producerIndex, ModuleDefinition module, IReadOnlyList<TypeSignature> parameters,
+        bool isStatic, HashSet<CilInstruction> jumpTargets, BodyGraph graph,
+        HashSet<CilLocalVariable> provenZero, TypeSignature target, int consumerIndex)
+    {
+        var instructions = body.Instructions;
+        var producer = instructions[producerIndex];
+        var consumer = consumerIndex < instructions.Count
+            ? instructions[consumerIndex].OpCode.Code.ToString().ToLowerInvariant() : "end";
+        if (IsCallNative(intrinsics, producer))
+        {
+            var nameClass = "noname";
+            for (var j = producerIndex - 1; j >= Math.Max(0, producerIndex - 16); j--)
+            {
+                if (instructions[j].OpCode.Code != CilCode.Ldstr) continue;
+                var name = instructions[j].Operand as string ?? "";
+                nameClass = CallNameClass(name);
+                break;
+            }
+            return $":callname={nameClass}:consumer={consumer}";
+        }
+        if (LoadLocalOf(body, producer) is { } local && IsIntegerLocal(local))
+        {
+            var arms = new List<string>();
+            for (var j = 0; j < instructions.Count; j++)
+            {
+                if (!IsStoreTo(instructions[j], body, local)) continue;
+                var store = ClassifyStore(body, intrinsics, j, module, parameters,
+                    isStatic, jumpTargets, graph, provenZero, local, depth: 1);
+                arms.Add(store.Kind switch
+                {
+                    Producer.Zero => "zero",
+                    Producer.Unresolved => "unresolved-"
+                        + CallNameClass(CallNativeName(body, intrinsics, store.ProducerIndex)),
+                    Producer.Reference => "ref",
+                    _ => "other-" + store.Form
+                        + OperandDetail(body, store.ProducerIndex),
+                });
+            }
+            var summary = arms.Count == 0 ? "none"
+                : string.Join("+", arms.GroupBy(a => a).OrderBy(g => g.Key, StringComparer.Ordinal)
+                    .Select(g => $"{g.Key}{Math.Min(g.Count(), 8)}"));
+            var following = string.Join("-", Enumerable.Range(consumerIndex, 4)
+                .Where(k => k < instructions.Count)
+                .Select(k => instructions[k].OpCode.Code.ToString().ToLowerInvariant()));
+            return $":stores={summary}:consumer={consumer}:following={following}";
+        }
+        if (producer.OpCode.Code is CilCode.Add or CilCode.Sub or CilCode.Or
+            or CilCode.And or CilCode.Xor or CilCode.Conv_I or CilCode.Conv_I8
+            or CilCode.Conv_U or CilCode.Conv_U8 or CilCode.Ldc_I8 or CilCode.Ldc_I4)
+            return OperandDetail(body, producerIndex) + $":consumer={consumer}";
+        if (target.IsValueType)
+        {
+            var source = producer.OpCode.Code switch
+            {
+                CilCode.Ldfld or CilCode.Ldsfld =>
+                    (producer.Operand as IFieldDescriptor)?.Signature?.FieldType,
+                _ => LoadLocalOf(body, producer)?.VariableType,
+            };
+            if (source is not null)
+            {
+                var definition = (source as GenericInstanceTypeSignature)?.GenericType
+                    as TypeDefinition ?? source.ToTypeDefOrRef() as TypeDefinition;
+                var fields = definition?.Fields.Where(f => !f.IsStatic).ToList();
+                var relation = target is GenericInstanceTypeSignature
+                        { GenericType.FullName: "System.Nullable`1" } nullable
+                        && nullable.TypeArguments.Count == 1
+                        && SignatureComparer.Default.Equals(nullable.TypeArguments[0], source)
+                    ? "nullable-of-source"
+                    : fields is { Count: 1 }
+                        && SignatureComparer.Default.Equals(fields[0].Signature?.FieldType, target)
+                    ? "single-field-target"
+                    : fields is { Count: 1 } ? "single-field-other"
+                    : "multi-field";
+                return $":value-relation={relation}"
+                    + $":srcfields={(fields is null ? "unresolved" : Math.Min(fields.Count, 8).ToString())}"
+                    + $":consumer={consumer}";
+            }
+        }
+        return "";
+    }
+
+    // Fixed-vocabulary call name classes for counters: runtime-API
+    // names are fixed vocabulary, other export names stay anonymous
+    // beyond a generic prefix class.
+    private static string CallNameClass(string name) =>
+        name.Length == 0 ? "noname"
+        : name.StartsWith("sub_", StringComparison.Ordinal) ? "sub"
+        : name.StartsWith("arm64_indirect", StringComparison.Ordinal) ? "indirect"
+        : name.StartsWith("arm64_tail", StringComparison.Ordinal) ? "tail"
+        : name.StartsWith("il2cpp_", StringComparison.Ordinal) ? name
+        : name.StartsWith("pthread_", StringComparison.Ordinal) ? "pthread"
+        : name.StartsWith("__cxa", StringComparison.Ordinal) ? "cxa"
+        : name.StartsWith("mono_", StringComparison.Ordinal) ? "mono"
+        : name.StartsWith("_Z", StringComparison.Ordinal) ? "mangled"
+        : name.StartsWith("Java_", StringComparison.Ordinal) ? "jni"
+        : name.StartsWith("gl", StringComparison.Ordinal)
+            || name.StartsWith("egl", StringComparison.Ordinal) ? "gl"
+        : name.StartsWith("__", StringComparison.Ordinal) ? "dunder"
+        : name.Contains("memcpy", StringComparison.Ordinal)
+            || name.Contains("memmove", StringComparison.Ordinal)
+            || name.Contains("memset", StringComparison.Ordinal) ? "copy"
+        : "other-export";
+
+    private static string CallNativeName(CilMethodBody body, NativeIntrinsics intrinsics,
+        int producerIndex)
+    {
+        var instructions = body.Instructions;
+        if (producerIndex < 0 || producerIndex >= instructions.Count
+            || !IsCallNative(intrinsics, instructions[producerIndex]))
+            return "";
+        for (var j = producerIndex - 1; j >= Math.Max(0, producerIndex - 16); j--)
+            if (instructions[j].OpCode.Code == CilCode.Ldstr)
+                return instructions[j].Operand as string ?? "";
+        return "";
+    }
+
+    // Operand forms behind an arithmetic or constant producer:
+    // constant value classes and producer forms only.
+    private static string OperandDetail(CilMethodBody body, int index)
+    {
+        if (index < 0 || index >= body.Instructions.Count) return "";
+        var ins = body.Instructions[index];
+        string Operand(int at)
+        {
+            if (at < 0) return "none";
+            var operand = body.Instructions[at];
+            if (ConstantValue(operand) is { } value)
+                return value == 0 ? "const0"
+                    : value is > 0 and <= 0x100 ? $"const{value:x}"
+                    : value is < 0 and >= -0x100 ? $"constneg{-value:x}"
+                    : value is > 0x100 and < 0x10000000 ? "constaddr"
+                    : value > 0 ? "constlarge" : "constneglarge";
+            return ProducerForm(body, operand);
+        }
+        return ins.OpCode.Code switch
+        {
+            CilCode.Add or CilCode.Sub or CilCode.Or or CilCode.And or CilCode.Xor
+                => $"[{Operand(index - 2)},{Operand(index - 1)}]",
+            CilCode.Conv_I or CilCode.Conv_I8 or CilCode.Conv_U or CilCode.Conv_U8
+                => $"[{Operand(index - 1)}]",
+            CilCode.Ldc_I8 or CilCode.Ldc_I4 => $"[{Operand(index)}]",
+            _ => "",
+        };
+    }
+
+    private static long? ConstantValue(CilInstruction ins) => ins.OpCode.Code switch
+    {
+        CilCode.Ldc_I4_0 => 0, CilCode.Ldc_I4_1 => 1, CilCode.Ldc_I4_2 => 2,
+        CilCode.Ldc_I4_3 => 3, CilCode.Ldc_I4_4 => 4, CilCode.Ldc_I4_5 => 5,
+        CilCode.Ldc_I4_6 => 6, CilCode.Ldc_I4_7 => 7, CilCode.Ldc_I4_8 => 8,
+        CilCode.Ldc_I4_M1 => -1,
+        CilCode.Ldc_I4 => ins.Operand is int i32 ? i32 : null,
+        CilCode.Ldc_I4_S => ins.Operand is sbyte sb ? sb : null,
+        CilCode.Ldc_I8 => ins.Operand is long i64 ? i64 : null,
+        _ => null,
+    };
 
     // Generic payload class of a declined asm producer, for the
     // opt-in shape counters only: the payload text itself (which can
