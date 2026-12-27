@@ -86,6 +86,7 @@ internal sealed partial class Arm64BlockTranslator
             if (NullCheckShape(guardBody)) return Arm64HelperKind.NullCheck;
             if (ArrayStoreCheckShape(guardBody)) return Arm64HelperKind.ArrayCheck;
             if (ArrayElementStoreShape(guardBody)) return Arm64HelperKind.ArrayElementStore;
+            if (AtomicExchangeRefShape(guardBody)) return Arm64HelperKind.AtomicExchangeRef;
         }
         var head = reader.Slice(scanVa, 160);
         if (head.Length >= 8)
@@ -546,6 +547,41 @@ internal sealed partial class Arm64BlockTranslator
         if (insns[k].Ins.Mnemonic == Arm64Mnemonic.BL) return true;
         return IsLinkSave(insns[k].Ins) && k + 1 < insns.Count
             && insns[k + 1].Ins.Mnemonic == Arm64Mnemonic.BL;
+    }
+
+    // stp x30, x19, [sp, #-16]!; loop: ldaxr x19, [x0];
+    // stlxr w8, x1, [x0]; cbnz w8, loop; dmb ish; bl barrier;
+    // mov x0, x19; ldp x30, x19, [sp], #16; ret
+    // Load-acquire/store-release exchange of the pointer at x0 with
+    // x1, returning the old pointer, then the write barrier on the
+    // place. Exactly a reference Interlocked.Exchange.
+    internal static bool AtomicExchangeRefShape(IReadOnlyList<Arm64Insn> insns)
+    {
+        if (insns.Count < 9) return false;
+        var prologue = insns[0].Ins;
+        if (prologue.Mnemonic != Arm64Mnemonic.STP || GuardReg(prologue, 0) != 30
+            || GuardReg(prologue, 1) != 19 || prologue.OperandCount < 3
+            || prologue.GetOperand(2).Kind != Arm64OperandKind.Memory
+            || ((Arm64MemoryOperand)prologue.GetOperand(2)).Accessor is not
+                { BaseRegister.Kind: Arm64RegisterKind.SP, IsPreIncrement: true, Immediate: -16 })
+            return false;
+        var load = insns[1].Ins;
+        if (load.Mnemonic != Arm64Mnemonic.LDAXR || GuardReg(load, 0) != 19
+            || !GuardMem(load, 1, 0, 0)) return false;
+        var store = insns[2].Ins;
+        if (store.Mnemonic != Arm64Mnemonic.STLXR || GuardReg(store, 0) != 8
+            || GuardReg(store, 1) != 1 || !GuardMem(store, 2, 0, 0)) return false;
+        var retry = insns[3];
+        if (retry.Ins.Mnemonic != Arm64Mnemonic.CBNZ || GuardReg(retry.Ins, 0) != 8
+            || Arm64Lifter.BranchTarget(retry.Address, retry.Ins, 1) != insns[1].Address)
+            return false;
+        if (insns[4].Ins.Mnemonic != Arm64Mnemonic.DMB) return false;
+        if (insns[5].Ins.Mnemonic != Arm64Mnemonic.BL) return false;
+        if (!IsMovReg(insns[6].Ins, 0, 19)) return false;
+        var epilogue = insns[7].Ins;
+        if (epilogue.Mnemonic != Arm64Mnemonic.LDP || GuardReg(epilogue, 0) != 30
+            || GuardReg(epilogue, 1) != 19) return false;
+        return insns[8].Ins.Mnemonic == Arm64Mnemonic.RET;
     }
 
     internal static string HeadShape(Binary.VirtualReader reader, ulong va)

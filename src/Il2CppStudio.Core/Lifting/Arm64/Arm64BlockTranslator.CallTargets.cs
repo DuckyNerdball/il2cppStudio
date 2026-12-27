@@ -250,6 +250,40 @@ internal sealed partial class Arm64BlockTranslator
             }
             Counter("arm64-call:direct:array-store-decline:untyped");
         }
+        // Body-proven reference exchange: the place must be a proven
+        // reference place and the value assignable to its type, so
+        // the generic Interlocked.Exchange names exactly the native
+        // load-acquire/store-release loop and its barrier.
+        if (detectedKind == Arm64HelperKind.AtomicExchangeRef)
+        {
+            var place = GetRegRaw(0);
+            var value = GetRegRaw(1);
+            if (place is AddressExpr { Target: { Type: { IsValueType: false } placeType } }
+                && value.Kind == ValueKind.Ref && value.Type is { IsValueType: false }
+                && value is not MarkerExpr and not NativeExpr
+                && IsAssignableToElement(value.Type, placeType))
+            {
+                Elided++;
+                var threading = new TypeReference(_module, _f.CorLibScope,
+                    "System.Threading", "Interlocked");
+                var parameter = new GenericParameterSignature(GenericParameterType.Method, 0);
+                var signature = MethodSignature.CreateStatic(parameter, 1,
+                    [new ByReferenceTypeSignature(parameter), parameter]);
+                var method = new MethodSpecification(
+                    new MemberReference(threading, "Exchange", signature),
+                    new GenericInstanceMethodSignature([placeType]));
+                place.Emit(ctx);
+                Expr.EmitAs(ctx, value, placeType);
+                ctx.IL.Add(CilOpCodes.Call, method);
+                var oldLocal = NewLocal(placeType);
+                ctx.IL.Add(CilOpCodes.Stloc, oldLocal);
+                ClobberVolatiles();
+                _regs[0] = new LocalExpr(oldLocal);
+                Counter("arm64-call:direct:body-proven-atomic-exchange");
+                return;
+            }
+            Counter("arm64-call:direct:atomic-exchange-decline:untyped");
+        }
         if (detectedKind is Arm64HelperKind.WriteBarrier or Arm64HelperKind.ClassInit or Arm64HelperKind.ArrayCheck)
         {
             Elided++;

@@ -116,3 +116,31 @@ public sealed class Arm64GuardHelperTests
             0xF81F0FFEu, 0x94000004u)));
     }
 }
+
+public sealed class Arm64AtomicExchangeTests
+{
+    private static List<Arm64Insn> Insns(params uint[] words) =>
+        words.Select((w, i) => new Arm64Insn(0x1000 + (ulong)(4 * i), Arm64Instruction.Decode(w))).ToList();
+
+    [Fact]
+    public void AtomicExchangeRefShapeIsExactLoop()
+    {
+        // stp x30, x19, [sp, #-16]!; ldaxr x19, [x0];
+        // stlxr w8, x1, [x0]; cbnz w8, loop; dmb ish; bl +16;
+        // mov x0, x19; ldp x30, x19, [sp], #16; ret
+        Assert.True(Arm64BlockTranslator.AtomicExchangeRefShape(Insns(
+            0xA9BF4FFEu, 0xC85FFC13u, 0xC808FC01u, 0x35FFFFC8u,
+            0xD5033BBFu, 0x94000004u, 0xAA1303E0u, 0xA8C14FFEu,
+            0xD65F03C0u)));
+    }
+
+    [Fact]
+    public void AtomicExchangeRefDeclinesNonAcquireLoad()
+    {
+        // ldxr instead of ldaxr drops the acquire leg and declines.
+        Assert.False(Arm64BlockTranslator.AtomicExchangeRefShape(Insns(
+            0xA9BF4FFEu, 0xC85F7C13u, 0xC808FC01u, 0x35FFFFC8u,
+            0xD5033BBFu, 0x94000004u, 0xAA1303E0u, 0xA8C14FFEu,
+            0xD65F03C0u)));
+    }
+}
