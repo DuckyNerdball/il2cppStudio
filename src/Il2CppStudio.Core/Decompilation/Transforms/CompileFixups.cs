@@ -282,6 +282,11 @@ public static partial class CompileFixups
         Pass("ReinterpretFixups.FixByRefLikeTypeArguments", () => ReinterpretFixups.FixByRefLikeTypeArguments(tree));
         Pass("FixLeakedTypeParameters", () => FixLeakedTypeParameters(tree));
         Pass("PurgeDiscardsAndDeadStatements", () => PurgeDiscardsAndDeadStatements(tree));
+        Pass("RepairBoolLiteralNullableMembers", () => RepairBoolLiteralNullableMembers(tree));
+        Pass("RepairOutVarUseBeforeDeclaration", () => RepairOutVarUseBeforeDeclaration(tree));
+        Pass("RepairCallNativeArguments", () => RepairCallNativeArguments(tree));
+        Pass("RepairUndeclaredSiblingLocals", () => RepairUndeclaredSiblingLocals(tree));
+        Pass("RemoveUnbindableStructLayoutAttributes", () => RemoveUnbindableStructLayoutAttributes(tree, compilation));
         Pass("EmptyIfRemover.Apply", () => EmptyIfRemover.Apply(tree));
         Pass("CompileHygiene.RefreshUnsafe", () => CompileHygiene.RefreshUnsafe(tree));
     }

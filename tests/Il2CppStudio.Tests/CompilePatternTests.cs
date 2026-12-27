@@ -788,6 +788,72 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void SanitizerCastsNativeInterchangeReinterpretInsteadOfDroppingConversion()
+    {
+        // Reinterpret<long>(handle) over an IntPtr local: same bits, but a
+        // consumer taking long cannot accept the bare IntPtr (CS1503), so the
+        // wrapper becomes the explicit cast. Mirror form likewise.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("IntPtr"), "handle"),
+            new VariableDeclarationStatement(new PrimitiveType("long"), "slot", new PrimitiveExpression(0L)),
+            new VariableDeclarationStatement(new PrimitiveType("long"), "value", new PrimitiveExpression(0L)),
+            new VariableDeclarationStatement(new SimpleType("IntPtr"), "result"),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("value"), AssignmentOperatorType.Assign,
+                Invoke("Reinterpret", new IdentifierExpression("handle"), typeArgument: new PrimitiveType("long")))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("result"), AssignmentOperatorType.Assign,
+                Invoke("Reinterpret", new IdentifierExpression("slot"), typeArgument: new PrimitiveType("nint")))));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("value = (long)handle", output);
+        Assert.Contains("result = (nint)slot", output);
+        Assert.DoesNotContain("Reinterpret", output);
+    }
+
+    [Fact]
+    public void BoolLiteralNullableMemberRestoresRawBitsReinterpret()
+    {
+        // false.HasValue / true.value are raw nullable storage bits folded to a
+        // bool literal; the reinterpretation, not a bool conversion, is exact.
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("bool"), "a",
+                new MemberReferenceExpression(new PrimitiveExpression(false), "HasValue")),
+            new VariableDeclarationStatement(new PrimitiveType("bool"), "b",
+                new MemberReferenceExpression(new PrimitiveExpression(true), "value")));
+
+        CompileFixups.RepairBoolLiteralNullableMembers(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Reinterpret<bool?>(false).HasValue", output);
+        Assert.Contains("Reinterpret<bool?>(true).value", output);
+    }
+
+    [Fact]
+    public void OutVarReadBeforeDeclarationSwapsCommutativeOperands()
+    {
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(
+                new IdentifierExpression("value"),
+                BinaryOperatorType.BitwiseAnd,
+                new InvocationExpression(new IdentifierExpression("TryGet"),
+                    new IdentifierExpression("key"),
+                    new DirectionExpression(FieldDirection.Out,
+                        new DeclarationExpression
+                        {
+                            Type = new PrimitiveType("bool"),
+                            Designation = new SingleVariableDesignation { Identifier = "value" },
+                        }))),
+            new BlockStatement()));
+
+        CompileFixups.RepairOutVarUseBeforeDeclaration(tree);
+
+        var output = Render(tree);
+        Assert.True(output.IndexOf("out bool value", StringComparison.Ordinal)
+            < output.LastIndexOf("& value", StringComparison.Ordinal), output);
+    }
+
+    [Fact]
     public void SanitizerKeepsGlobalAsmOperandsVisibleInPredicates()
     {
         // An unresolved global read stays visible in its predicate; only the bit-test

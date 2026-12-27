@@ -34,6 +34,212 @@ public static partial class CompileFixups
         CastFixups.RetargetDelegateCastLambdaParameters(tree);
         BindingRepair.Apply(tree, compilation);
         RewriteMissingCorlibApis(tree, compilation);
+        RepairBoolLiteralNullableMembers(tree);
+        RepairOutVarUseBeforeDeclaration(tree);
+        RepairCallNativeArguments(tree);
+        RepairUndeclaredSiblingLocals(tree);
+        RemoveUnbindableStructLayoutAttributes(tree, compilation);
+    }
+
+    /// <summary>
+    /// The decompiler synthesizes <c>[StructLayout]</c> from metadata layout flags even when
+    /// the reference corlib was stripped of <c>StructLayoutAttribute</c> itself (CS0246) —
+    /// exactly the compiler-generated static-array-init structs. When the compilation cannot
+    /// bind the attribute type, drop the synthesized attribute; the layout it described is
+    /// already unrecoverable data-blob residue, not semantics the output can keep.
+    /// </summary>
+    internal static void RemoveUnbindableStructLayoutAttributes(SyntaxTree tree, ICompilation? compilation)
+    {
+        if (compilation is not null
+            && compilation.FindType(new FullTypeName("System.Runtime.InteropServices.StructLayoutAttribute")).Kind != TypeKind.Unknown)
+            return;
+        foreach (var section in AstWalk.Collect<AttributeSection>(tree))
+        {
+            foreach (var attr in section.Attributes.ToList())
+            {
+                var name = attr.Type?.ToString() ?? "";
+                if (name is "StructLayout" or "StructLayoutAttribute"
+                    || name.EndsWith(".StructLayout", StringComparison.Ordinal)
+                    || name.EndsWith(".StructLayoutAttribute", StringComparison.Ordinal))
+                    attr.Remove();
+            }
+            if (section.Attributes.Count == 0 && section.Parent is not null)
+                section.Remove();
+        }
+    }
+
+    /// <summary>
+    /// <c>CallNative(name, a0..a3)</c> takes <c>long</c> slots. A by-ref
+    /// wrapper around a native handle (<c>ref handle</c>, CS1503) or a bare
+    /// <c>IntPtr</c>/interface value in a slot does not bind; the bits are
+    /// what the native call received, so spell the conversion the lift had:
+    /// explicit cast for <c>IntPtr</c>, reinterpretation for a reference.
+    /// </summary>
+    internal static void RepairCallNativeArguments(SyntaxTree tree)
+    {
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (inv.Parent is null) continue;
+            if (inv.Target is not MemberReferenceExpression { MemberName: "CallNative" }) continue;
+            var args = inv.Arguments.ToList();
+            for (var i = 1; i < args.Count; i++)
+            {
+                var arg = args[i];
+                if (arg is DirectionExpression dir)
+                {
+                    var inner = dir.Expression.Detach();
+                    arg.ReplaceWith(IsNativeHandleExpr(inner)
+                        ? new CastExpression(new PrimitiveType("long"), inner)
+                        : NativeIntrinsicsAst.Reinterpret(new PrimitiveType("long"), inner));
+                }
+                else if (IsNativeHandleExpr(UnwrapParens(arg)))
+                {
+                    arg.ReplaceWith(new CastExpression(new PrimitiveType("long"), arg.Detach()));
+                }
+                else if (UnwrapParens(arg).Annotation<ResolveResult>()?.Type is { IsReferenceType: true } refType
+                    && !refType.IsKnownType(KnownTypeCode.String))
+                {
+                    arg.ReplaceWith(NativeIntrinsicsAst.Reinterpret(new PrimitiveType("long"), arg.Detach()));
+                }
+            }
+        }
+
+        static bool IsNativeHandleExpr(Expression expr)
+        {
+            var type = expr.Annotation<ResolveResult>()?.Type ?? expr.Annotation<LocalResolveResult>()?.Type;
+            if (type is not null)
+                return type.IsKnownType(KnownTypeCode.IntPtr) || type.IsKnownType(KnownTypeCode.UIntPtr);
+            if (expr is not IdentifierExpression id) return false;
+            for (AstNode? n = expr.Parent; n is not null; n = n.Parent)
+            {
+                if (n is BlockStatement b)
+                    foreach (var vds in b.Statements.OfType<VariableDeclarationStatement>())
+                        if (vds.Variables.Any(v => v.Name == id.Identifier))
+                            return vds.Type is SimpleType { Identifier: "IntPtr" or "UIntPtr" }
+                                or PrimitiveType { Keyword: "nint" or "nuint" };
+                if (n is MethodDeclaration m)
+                    return m.Parameters.FirstOrDefault(p => p.Name == id.Identifier)?.Type
+                        is SimpleType { Identifier: "IntPtr" or "UIntPtr" }
+                        or PrimitiveType { Keyword: "nint" or "nuint" };
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// A read of a numbered local that was never declared (<c>euler5</c> beside
+    /// a declared <c>euler2</c>, CS0103): the declaration was lost, not the
+    /// value. Declare it at the top of the enclosing block with the sibling's
+    /// type and a visible native placeholder initializer — inventing a
+    /// default or renaming the read to the sibling would fabricate semantics.
+    /// </summary>
+    internal static void RepairUndeclaredSiblingLocals(SyntaxTree tree)
+    {
+        foreach (var method in AstWalk.Collect<MethodDeclaration>(tree))
+        {
+            if (method.Body is null) continue;
+            var declared = new Dictionary<string, AstType>(StringComparer.Ordinal);
+            foreach (var p in method.Parameters) if (p.Name is { } pn && p.Type is { } pt) declared[pn] = pt;
+            foreach (var vds in method.Descendants.OfType<VariableDeclarationStatement>())
+                foreach (var v in vds.Variables) declared.TryAdd(v.Name, vds.Type);
+            foreach (var d in method.Descendants.OfType<DeclarationExpression>())
+                if (d.Designation is SingleVariableDesignation svd) declared.TryAdd(svd.Identifier, d.Type);
+            var fieldNames = method.GetParent<TypeDeclaration>()?.Members
+                .SelectMany(m => m switch
+                {
+                    FieldDeclaration f => f.Variables.Select(v => v.Name),
+                    PropertyDeclaration p => [p.Name],
+                    MethodDeclaration mm => [mm.Name],
+                    EventDeclaration e => [e.Name],
+                    _ => Enumerable.Empty<string>(),
+                }).ToHashSet(StringComparer.Ordinal) ?? [];
+
+            var missing = new Dictionary<string, (AstType Type, IdentifierExpression FirstUse)>(StringComparer.Ordinal);
+            foreach (var id in method.Descendants.OfType<IdentifierExpression>())
+            {
+                var name = id.Identifier;
+                if (declared.ContainsKey(name) || fieldNames.Contains(name) || missing.ContainsKey(name)) continue;
+                if (id.Annotation<MemberResolveResult>() is not null || id.Annotation<LocalResolveResult>() is not null) continue;
+                if (id.Parent is MemberReferenceExpression mr && mr.Target == id) continue;
+                if (id.Parent is InvocationExpression inv && inv.Target == id) continue;
+                if (id.Parent is AssignmentExpression assign && assign.Left == id) continue;
+                var stem = name.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
+                if (stem.Length == name.Length || stem.Length == 0) continue;
+                var sibling = declared.FirstOrDefault(kv =>
+                    kv.Key.Length > stem.Length && kv.Key.StartsWith(stem, StringComparison.Ordinal)
+                    && kv.Key[stem.Length..].All(char.IsDigit));
+                if (sibling.Key is null) continue;
+                missing[name] = (sibling.Value, id);
+            }
+
+            foreach (var (name, (type, firstUse)) in missing)
+            {
+                var block = firstUse.Ancestors.OfType<BlockStatement>().FirstOrDefault();
+                if (block is null) continue;
+                var stmt = block.Statements.FirstOrDefault(s => s.DescendantsAndSelf.Contains(firstUse));
+                if (stmt is null) continue;
+                var declaration = new VariableDeclarationStatement(type.Clone(), name,
+                    NativeIntrinsicsAst.Reinterpret(type.Clone(),
+                        new InvocationExpression(NativeIntrinsicsAst.Member("Asm"), new PrimitiveExpression(name))));
+                block.Statements.InsertBefore(stmt, declaration);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A raw-bits nullable read whose source folded to a bool literal prints as
+    /// <c>false.HasValue</c> / <c>true.value</c> (CS1061): the literal is the
+    /// nullable's storage bits, not a bool value. Restore the reinterpretation
+    /// the bits came from — <c>Reinterpret&lt;bool?&gt;(false).HasValue</c> is
+    /// false and <c>Reinterpret&lt;bool?&gt;(true).HasValue</c> is true with a
+    /// false value, exactly the packed bytes. A bool-to-nullable conversion
+    /// would invent a value the native code never had.
+    /// </summary>
+    internal static void RepairBoolLiteralNullableMembers(SyntaxTree tree)
+    {
+        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
+        {
+            if (mr.Parent is null || mr.MemberName is not ("HasValue" or "Value" or "value")) continue;
+            if (UnwrapParens(mr.Target) is not PrimitiveExpression { Value: bool }) continue;
+            var nullableBool = new ComposedType { BaseType = new PrimitiveType("bool"), HasNullableSpecifier = true };
+            if (mr.Target is { } target) mr.Target = NativeIntrinsicsAst.Reinterpret(nullableBool, target.Detach());
+        }
+    }
+
+    /// <summary>
+    /// <c>value &amp; TryGet(key, out var value)</c> uses the out variable before
+    /// its declaration point (CS0841). For a commutative operator whose left
+    /// operand is a pure read of exactly that variable, swapping the operands
+    /// declares it first and preserves the value; the native evaluation order
+    /// must have produced the variable before reading it.
+    /// </summary>
+    internal static void RepairOutVarUseBeforeDeclaration(SyntaxTree tree)
+    {
+        foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree))
+        {
+            if (bin.Parent is null) continue;
+            if (bin.Operator is not (BinaryOperatorType.BitwiseAnd or BinaryOperatorType.BitwiseOr
+                or BinaryOperatorType.ExclusiveOr or BinaryOperatorType.Equality
+                or BinaryOperatorType.InEquality)) continue;
+            if (bin.Right is null) continue;
+            var declared = bin.Right.DescendantsAndSelf.OfType<DeclarationExpression>()
+                .Select(d => d.Designation).OfType<SingleVariableDesignation>()
+                .Select(d => d.Identifier).ToHashSet(StringComparer.Ordinal);
+            if (declared.Count == 0) continue;
+            var left = UnwrapParens(bin.Left);
+            var readName = left switch
+            {
+                IdentifierExpression id => id.Identifier,
+                CastExpression { Expression: var inner } when UnwrapParens(inner) is IdentifierExpression cid => cid.Identifier,
+                _ => null,
+            };
+            if (readName is null || !declared.Contains(readName)) continue;
+            if (bin.Left is null || bin.Right is null) continue;
+            var newLeft = bin.Right.Detach();
+            var newRight = bin.Left.Detach();
+            bin.Left = newLeft;
+            bin.Right = newRight;
+        }
     }
 
     internal static void RewriteMissingCorlibApis(SyntaxTree tree, ICompilation? compilation)

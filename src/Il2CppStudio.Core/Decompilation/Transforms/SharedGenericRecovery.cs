@@ -1298,11 +1298,19 @@ public static class SharedGenericRecovery
             && target.GetSymbol() is not IMethod { DeclaringType: { Name: "Unsafe", Namespace: "System.Runtime.CompilerServices" } })
             return null;
         // B12: TFrom := type of the ref argument, when the argument expression resolves
-        // to a concrete type and the printed half is erased object. Independent of the
-        // receiver use below — a non-receiver As still needs a well-typed first half.
+        // to a concrete type and the printed half is erased object — or a value type,
+        // which cannot satisfy the reference-type constraint (CS0452): erased-generic
+        // recovery can substitute the collection's item type for the collection type
+        // itself, and the ref argument's real type is the witness that fixes it.
+        // Independent of the receiver use below — a non-receiver As still needs a
+        // well-typed first half.
+        var printedFrom = target.TypeArguments.ElementAt(0);
+        var printedFromType = printedFrom?.Annotation<TypeResolveResult>()?.Type
+            ?? (compilation is null || printedFrom is null ? null : CompileFixups.TypeFromPrinted(printedFrom, compilation, enclosingNs));
         if (inv.Arguments.Count == 1
             && inv.Arguments[0] is DirectionExpression { Expression: var refArg }
-            && IsObject(target.TypeArguments.ElementAt(0)))
+            && (IsObject(printedFrom)
+                || printedFromType is { IsReferenceType: false, Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) }))
         {
             // First concrete (non-object, non-type-parameter) witness wins; an
             // erased object or open type-parameter annotation on one source must
@@ -1335,6 +1343,22 @@ public static class SharedGenericRecovery
                         IProperty p => p.ReturnType,
                         _ => null,
                     });
+                }
+            }
+            if (argType is null && refArg is IdentifierExpression refId && compilation is not null)
+            {
+                // The ref argument is a plain local whose annotation was lost; its
+                // declaration in the enclosing method still names the real type.
+                for (AstNode? n = refArg.Parent; n is not null && argType is null; n = n.Parent)
+                {
+                    if (n is BlockStatement b)
+                        foreach (var vds in b.Statements.OfType<VariableDeclarationStatement>())
+                            if (vds.Variables.Any(v => v.Name == refId.Identifier))
+                                argType = Concrete(CompileFixups.TypeFromPrinted(vds.Type, compilation, enclosingNs));
+                    else if (n is MethodDeclaration md)
+                        argType = Concrete(md.Parameters.FirstOrDefault(p => p.Name == refId.Identifier) is { Type: { } paramType }
+                            ? CompileFixups.TypeFromPrinted(paramType, compilation, enclosingNs)
+                            : null);
                 }
             }
             if (argType is not null)

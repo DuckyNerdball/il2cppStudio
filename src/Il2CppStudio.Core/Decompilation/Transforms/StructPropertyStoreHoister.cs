@@ -201,7 +201,7 @@ internal static class StructPropertyStoreHoister
             default:
                 return null;
         }
-        if (getter is null || getter.AccessorOwner is not null || getter.IsStatic) return null;
+        if (getter is null) return null;
         if (getter.ReturnType.IsReferenceType == true || getter.ReturnType.Kind != TypeKind.Struct) return null;
         switch (fieldAccess.Annotation<MemberResolveResult>()?.Member)
         {
@@ -231,7 +231,7 @@ internal static class StructPropertyStoreHoister
         var declaring = getter.DeclaringTypeDefinition;
         if (declaring is null) return null;
         var candidates = declaring.Methods.Where(m =>
-            m.AccessorOwner is null
+            m != getter
             && m.IsStatic == getter.IsStatic
             && m.ReturnType.IsKnownType(KnownTypeCode.Void)
             && m.Parameters.Count == getter.Parameters.Count + 1
