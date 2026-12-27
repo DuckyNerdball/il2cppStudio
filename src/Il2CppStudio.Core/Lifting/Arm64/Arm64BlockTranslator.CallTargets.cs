@@ -556,6 +556,30 @@ internal sealed partial class Arm64BlockTranslator
         // by proven name, not by shape alone.
         Counter($"arm64-call:direct:unresolved-name:{(pltName is not null && pltName.StartsWith("il2cpp_", StringComparison.Ordinal) ? pltName : pltName is null ? "none" : "other-export")}:kind={_helpers?.KindOf(targetVa) ?? Runtime.RuntimeHelperKind.Unknown}:x0{GetRegRaw(0).GetType().Name}");
         Counter($"arm64-call:direct:unresolved-head-name:{HeadShape(_sym.Registration.Reader, targetVa)}:name={(pltName is not null && pltName.StartsWith("il2cpp_", StringComparison.Ordinal) ? pltName : pltName is null ? "none" : "other-export")}:x0{GetRegRaw(0).GetType().Name}/{GetRegRaw(0).Kind}:x1{GetRegRaw(1).GetType().Name}/{GetRegRaw(1).Kind}");
+        // A constant x0 at an unresolved sub target: classify what
+        // the constant addresses (a metadata-usage cell, a cell
+        // adjacent to the usage pool, other mapped data, or a small
+        // integer) so a metadata-initialisation shape is ranked by
+        // evidence, not guessed from the head alone. Generic buckets
+        // only; the address itself never leaves this counter.
+        if (GetRegRaw(0) is ConstExpr constX0)
+        {
+            var va = unchecked((ulong)constX0.Value);
+            var cell = _sym.TryGetUsage(va, out var usage)
+                ? $"usage-{usage.Kind}"
+                : va < 0x10000 ? "small"
+                : _sym.NearestUsageDistance(va) switch
+                {
+                    null => "no-usage-pool",
+                    0 => "usage",
+                    <= 8 => "usage-adjacent8",
+                    <= 0x1000 => "usage-near",
+                    _ => _sym.Registration.Reader.IsMapped(va) ? "mapped" : "unmapped",
+                };
+            Counter($"arm64-call:direct:unresolved-const-x0:{cell}"
+                + $":head{HeadShape(_sym.Registration.Reader, targetVa)}"
+                + $":x1{GetRegRaw(1).GetType().Name}:result{(ReturnRegisterUsed() switch { true => "used", false => "discarded", null => "unknown" })}");
+        }
         Unresolved++;
         var name = _helpers?.ExportNames.GetValueOrDefault(targetVa)
             ?? _symbolNames?.GetValueOrDefault(targetVa)
