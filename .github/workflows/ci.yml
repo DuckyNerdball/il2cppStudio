@@ -19,11 +19,13 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
   DOTNET_NOLOGO: "1"
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+  DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER: "1"
 
 jobs:
   build-and-test:
     name: Build & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -49,10 +51,22 @@ jobs:
         run: dotnet --info
 
       - name: Build CLI (Release)
-        run: dotnet build src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj -c Release
+        shell: pwsh
+        run: |
+          $macArgs = if ($IsMacOS) { @('-m:1') } else { @() }
+          dotnet build src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj -c Release `
+            -p:PublishAot=false `
+            -p:UseSharedCompilation=false `
+            --disable-build-servers @macArgs
 
       - name: Build GUI (Release)
-        run: dotnet build src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release
+        shell: pwsh
+        run: |
+          $macArgs = if ($IsMacOS) { @('-m:1') } else { @() }
+          dotnet build src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release `
+            -p:PublishAot=false `
+            -p:UseSharedCompilation=false `
+            --disable-build-servers @macArgs
 
       # Warning ratchet: remaining warnings are nullable-annotation debt in
       # Core transforms; the count may only shrink. Lower the ceiling as
@@ -62,7 +76,11 @@ jobs:
         shell: pwsh
         run: |
           $ceiling = 7
-          $output = dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release 2>&1
+          $macArgs = if ($IsMacOS) { @('-m:1') } else { @() }
+          $output = dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release `
+            -p:PublishAot=false `
+            -p:UseSharedCompilation=false `
+            --disable-build-servers @macArgs 2>&1
           $exit = $LASTEXITCODE
           $output | ForEach-Object { Write-Host $_ }
           if ($exit -ne 0) {
@@ -78,10 +96,13 @@ jobs:
       - name: Check CLI AOT / Trim / Single-File analyzers
         shell: pwsh
         run: |
-          $output = dotnet build src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj -c Release --no-restore `
+          $macArgs = if ($IsMacOS) { @('-m:1') } else { @() }
+          $output = dotnet build src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj -c Release `
             -p:EnableAotAnalyzer=true `
             -p:EnableTrimAnalyzer=true `
-            -p:EnableSingleFileAnalyzer=true 2>&1
+            -p:EnableSingleFileAnalyzer=true `
+            -p:UseSharedCompilation=false `
+            --disable-build-servers @macArgs 2>&1
           $exit = $LASTEXITCODE
           $output | ForEach-Object { Write-Host $_ }
           if ($exit -ne 0) {
@@ -97,10 +118,13 @@ jobs:
       - name: Check GUI AOT / Trim / Single-File analyzers
         shell: pwsh
         run: |
-          $output = dotnet build src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release --no-restore `
+          $macArgs = if ($IsMacOS) { @('-m:1') } else { @() }
+          $output = dotnet build src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release `
             -p:EnableAotAnalyzer=true `
             -p:EnableTrimAnalyzer=true `
-            -p:EnableSingleFileAnalyzer=true 2>&1
+            -p:EnableSingleFileAnalyzer=true `
+            -p:UseSharedCompilation=false `
+            --disable-build-servers @macArgs 2>&1
           $exit = $LASTEXITCODE
           $output | ForEach-Object { Write-Host $_ }
           if ($exit -ne 0) {
