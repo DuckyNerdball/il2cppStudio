@@ -854,6 +854,95 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void OutVarReadBeforeDeclarationSwapsConditionalAndUnaryOperands()
+    {
+        // !value && TryGet(key, out var value): the call ran before the read,
+        // so it was not short-circuited by it; swapping declares value first.
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(
+                new UnaryOperatorExpression(UnaryOperatorType.Not, new IdentifierExpression("value")),
+                BinaryOperatorType.ConditionalAnd,
+                new InvocationExpression(new IdentifierExpression("TryGet"),
+                    new IdentifierExpression("key"),
+                    new DirectionExpression(FieldDirection.Out,
+                        new DeclarationExpression
+                        {
+                            Type = new PrimitiveType("bool"),
+                            Designation = new SingleVariableDesignation { Identifier = "value" },
+                        }))),
+            new BlockStatement()));
+
+        CompileFixups.RepairOutVarUseBeforeDeclaration(tree);
+
+        var output = Render(tree);
+        Assert.True(output.IndexOf("out bool value", StringComparison.Ordinal)
+            < output.IndexOf("!value", StringComparison.Ordinal), output);
+    }
+
+    [Fact]
+    public void UndeclaredSiblingLocalDeclaredWithVisiblePlaceholder()
+    {
+        // value5 read as a member receiver beside a declared value2: the
+        // declaration was lost. It is declared with the sibling's type and a
+        // visible native placeholder, never renamed to the sibling.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "valueAngles2"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"),
+                new MemberReferenceExpression(new IdentifierExpression("value5"), "x"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Vec value5 = ", output);
+        Assert.Contains("Reinterpret<Vec>(", output);
+        Assert.Contains("Asm(\"value5\")", output);
+        Assert.Contains("Use(value5.x);", output);
+    }
+
+    [Fact]
+    public void UndeclaredSiblingLocalDeclinesWhenSiblingsDisagree()
+    {
+        // Numbered siblings of different types do not prove the lost type.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value2"),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "value3"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("value5"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        Assert.DoesNotContain("value5 =", Render(tree));
+    }
+
+    [Fact]
+    public void UndeclaredSiblingLocalOutOfScopeReadGetsFreshPlaceholderName()
+    {
+        // value5 is declared only inside a branch; the read after the branch
+        // names no visible variable, and redeclaring value5 at body top
+        // would be shadow-illegal against the branch declaration. Only the
+        // out-of-scope read moves to a fresh placeholder.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value2"),
+            new IfElseStatement(new PrimitiveExpression(true), new BlockStatement
+            {
+                new VariableDeclarationStatement(new SimpleType("Vec"), "value5"),
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("Use"), new IdentifierExpression("value5"))),
+            }),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("value5"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Vec value5_lost = ", output);
+        Assert.Contains("Asm(\"value5\")", output);
+        Assert.Contains("Use(value5_lost);", output);
+        Assert.Contains("Use(value5);", output);
+    }
+
+    [Fact]
     public void SanitizerKeepsGlobalAsmOperandsVisibleInPredicates()
     {
         // An unresolved global read stays visible in its predicate; only the bit-test
@@ -1381,6 +1470,32 @@ public sealed class CompilePatternTests
         var call = new InvocationExpression(target);
         call.Arguments.Add(argument);
         return call;
+    }
+
+    [Fact]
+    public void FieldOffsetMembersRestoreExplicitStructLayout()
+    {
+        // [FieldOffset] is only legal on an explicit-layout type; when the
+        // layout attribute was lost the union offsets prove it, so it is
+        // restored instead of emitting CS0636.
+        var field = new FieldDeclaration { ReturnType = new PrimitiveType("int") };
+        field.Variables.Add(new VariableInitializer("key"));
+        var offset = new ICSharpCode.Decompiler.CSharp.Syntax.Attribute
+        {
+            Type = new SimpleType("FieldOffset"),
+        };
+        offset.Arguments.Add(new PrimitiveExpression(0));
+        field.Attributes.Add(new AttributeSection(offset));
+        var type = new TypeDeclaration { Name = "Union", ClassType = ClassType.Struct };
+        type.Members.Add(field);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompileFixups.RemoveUnbindableStructLayoutAttributes(tree, null);
+
+        var output = Render(tree);
+        Assert.Contains("StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit)", output);
+        Assert.Contains("[FieldOffset(0)]", output);
     }
 
     private static SyntaxTree Tree(params Statement[] statements)
