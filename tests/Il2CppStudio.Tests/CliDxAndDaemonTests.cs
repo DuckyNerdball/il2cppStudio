@@ -220,6 +220,17 @@ public sealed class CliDxAndDaemonTests
     }
 
     [Fact]
+    public void DaemonEndpoint_UnixSocketPathStaysWithinLengthLimit()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var longRoot = Path.Combine(Path.GetTempPath(), new string('x', 120), "cache");
+        var endpoint = DaemonProtocol.EndpointName(longRoot);
+        Assert.True(Encoding.UTF8.GetByteCount(endpoint) < 104, endpoint);
+        Assert.Equal(endpoint, DaemonProtocol.EndpointName(longRoot));
+        Assert.NotEqual(endpoint, DaemonProtocol.EndpointName(longRoot + "-other"));
+    }
+
+    [Fact]
     public async Task DaemonServer_IpcRoundTrip_ReusesWarmWorkspaceAndInvalidatesOnContentChange()
     {
         var cacheRoot = TempDir("il2cpp-daemon-");

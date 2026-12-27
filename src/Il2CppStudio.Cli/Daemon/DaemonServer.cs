@@ -82,6 +82,10 @@ internal sealed class DaemonServer : IDisposable
                     SecureCache.CreatePrivateDirectory(socketDir);
                     if (SecureCache.IsSymlink(socketDir))
                         throw new IOException($"Refusing to use symlinked socket directory '{socketDir}'.");
+                    if ((File.GetUnixFileMode(socketDir)
+                            & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
+                               | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) != 0)
+                        throw new IOException($"Socket directory '{socketDir}' is not owner-only.");
                 }
                 if (File.Exists(_endpoint))
                 {
