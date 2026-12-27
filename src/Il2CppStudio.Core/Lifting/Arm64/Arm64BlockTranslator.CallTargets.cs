@@ -596,7 +596,7 @@ internal sealed partial class Arm64BlockTranslator
                         : constX0.Value is >= 16 and <= 255 ? "16-255"
                         : constX0.Value < 0 ? "negative" : "256+")}"
                     + $":x1={ExprForm(GetRegRaw(1))}:x2={ExprForm(GetRegRaw(2))}"
-                    + $":x3={ExprForm(GetRegRaw(3))}"
+                    + $":x3={ExprForm(GetRegRaw(3))}:v0={ExprForm(GetRegRaw(32))}"
                     + $":targetbucket{(targetVa >> 4) % 16}"
                     + $":body={bodyShape}");
             }
@@ -687,18 +687,65 @@ internal sealed partial class Arm64BlockTranslator
             if (ins.Id == Arm64InstructionId.Invalid) break;
             if (ins.Mnemonic is Arm64Mnemonic.BTI or Arm64Mnemonic.PACIASP
                 or Arm64Mnemonic.HINT or Arm64Mnemonic.NOP) continue;
-            mnemonics.Add(ins.Mnemonic.ToString().ToLowerInvariant());
+            // Operand forms for the arithmetic/compare core only:
+            // register and small-immediate operands are generic
+            // shape, and they decide whether a wrapper body is one
+            // proven operation or many unrelated ones. Branch
+            // targets and addresses never enter the counter.
+            var mnemonic = ins.Mnemonic.ToString().ToLowerInvariant();
+            if (ins.Mnemonic is Arm64Mnemonic.FCMP or Arm64Mnemonic.FCMPE
+                or Arm64Mnemonic.FCSEL or Arm64Mnemonic.FCVT or Arm64Mnemonic.FMUL
+                or Arm64Mnemonic.FMOV or Arm64Mnemonic.FADD or Arm64Mnemonic.FSUB
+                or Arm64Mnemonic.CMP or Arm64Mnemonic.CSEL or Arm64Mnemonic.MOV
+                or Arm64Mnemonic.ADD or Arm64Mnemonic.SUB or Arm64Mnemonic.MOVI)
+            {
+                var ops = new List<string>();
+                for (var oi = 0; oi < ins.OperandCount; oi++)
+                {
+                    var op = ins.GetOperand(oi);
+                    ops.Add(op.Kind switch
+                    {
+                        Arm64OperandKind.Register =>
+                            ((Arm64RegisterOperand)op).Value.ToString().ToLowerInvariant(),
+                        Arm64OperandKind.Immediate =>
+                            ((Arm64ImmediateOperand)op) is var imm
+                                ? imm.IsFloat
+                                    ? "#" + imm.ValueAsFloat.ToString("R",
+                                        System.Globalization.CultureInfo.InvariantCulture)
+                                    : imm.Value is >= -4096 and <= 4096
+                                        ? "#" + imm.Value : "#big"
+                                : "#?",
+                        Arm64OperandKind.Memory =>
+                            ((Arm64MemoryOperand)op).Accessor is var acc
+                                ? $"[{acc.BaseRegister.ToString().ToLowerInvariant()}"
+                                  + (acc.Immediate != 0 ? $"+{acc.Immediate}" : "") + "]"
+                                : "[?]",
+                        Arm64OperandKind.Enum =>
+                            ((Arm64EnumOperand)op).AsConditional.ToString().ToLowerInvariant(),
+                        _ => op.Kind.ToString().ToLowerInvariant(),
+                    });
+                }
+                mnemonic += "(" + string.Join(",", ops) + ")";
+            }
+            mnemonics.Add(mnemonic);
             if (ins.Mnemonic == Arm64Mnemonic.BL && innerCall == "none")
             {
                 var innerVa = Arm64Lifter.BranchTarget(targetVa + (ulong)off, ins, 0);
                 var innerName = _helpers?.ExportNames.GetValueOrDefault(innerVa)
                     ?? _symbolNames?.GetValueOrDefault(innerVa);
+                // Fixed CRT vocabulary names itself; any other export
+                // stays anonymous (length class only) so an identity
+                // slice is ranked by proven name, not by shape.
                 innerCall = innerName is null ? "sub"
                     : innerName.StartsWith("il2cpp_", StringComparison.Ordinal) ? innerName
-                    : innerName.Length <= 24
-                        && innerName.All(c => char.IsAsciiLetterOrDigit(c) || c == '_')
+                    : innerName is "modf" or "modff" or "sincos" or "sincosf"
+                        or "round" or "roundf" or "trunc" or "truncf"
+                        or "floor" or "floorf" or "ceil" or "ceilf"
+                        or "rint" or "rintf" or "nearbyint" or "nearbyintf"
+                        or "fmod" or "fmodf" or "remainder" or "remainderf"
+                        or "ldexp" or "ldexpf" or "frexp" or "frexpf"
                         ? "export:" + innerName
-                    : "export";
+                    : $"export:len{Math.Min(innerName.Length, 40)}";
             }
             if (ins.Mnemonic is Arm64Mnemonic.LDR or Arm64Mnemonic.LDRB
                     or Arm64Mnemonic.LDRH or Arm64Mnemonic.LDRSW
