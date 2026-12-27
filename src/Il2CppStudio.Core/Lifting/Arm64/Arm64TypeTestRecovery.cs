@@ -60,7 +60,12 @@ internal static class Arm64TypeTestRecovery
                         || !(secondBlock.Predecessors[0].Start <= branchIdx
                              && branchIdx < secondBlock.Predecessors[0].End))))
             {
-                ShapeCounters.Hit("arm64-type-test-decline:mid-shape-entry");
+                var midStarts = Enumerable.Range(shapeStart + 1, branchIdx + 5 - shapeStart)
+                    .Where(i => i != branchIdx + 1 && blockStarts.Contains(i))
+                    .Select(i => (i - branchIdx).ToString());
+                ShapeCounters.Hit("arm64-type-test-decline:mid-shape-entry"
+                    + $":starts{(midStarts.Any() ? string.Join(",", midStarts) : "none")}"
+                    + $":secondpreds{(secondBlock is null ? "noblock" : secondBlock.Predecessors.Count.ToString())}");
                 continue;
             }
             if (!TryMatchSecond(insns, branchIdx + 1, klassReg, targetReg, depthTargetReg,
@@ -379,8 +384,12 @@ internal static class Arm64TypeTestRecovery
         var branch = insns[s + 4].Ins;
         var cond = branch.Mnemonic == Arm64Mnemonic.B && branch.OperandCount == 2
             ? ((Arm64EnumOperand)branch.GetOperand(0)).AsConditional.ToString() : "?";
+        var csel = branch.Mnemonic == Arm64Mnemonic.CSEL && branch.OperandCount >= 4
+            ? $":csel{Reg(4, 0)},{Reg(4, 1)},{Reg(4, 2)},"
+              + ((Arm64EnumOperand)branch.GetOperand(3)).AsConditional
+            : "";
         return $":hier{Mem(0)}:add{Reg(1, 0)},{Reg(1, 1)},{Reg(1, 2)}/{shift}"
-            + $":entry{Mem(2)}:cmp{Reg(3, 0)},{Reg(3, 1)}:cond{cond}"
+            + $":entry{Mem(2)}:cmp{Reg(3, 0)},{Reg(3, 1)}:cond{cond}{csel}"
             + $":klass{klassReg}:target{targetReg}:depth{depthTargetReg}";
     }
 

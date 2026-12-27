@@ -106,13 +106,32 @@ public sealed partial class MemoryResolver
     private TypeSignature? TypeTestTargetSignature(
         MarkerExpr marker, Metadata.Il2CppTypeDefinition def)
     {
-        var sig = marker.ResolvedType
-            ?? (def.GenericContainerIndex < 0
-                ? marker.Usage is { Kind: MetadataUsageKind.TypeInfo } usage
-                    ? _stubs.ToSig(_module, usage.Index)
-                    : _stubs.TypeRefFor(_module, marker.Index)?.ToTypeSignature(false)
-                : null);
-        return sig is null or GenericParameterSignature ? null : sig;
+        if (marker.ResolvedType is { } resolved)
+            return resolved is GenericParameterSignature ? null : resolved;
+        if (def.GenericContainerIndex < 0)
+        {
+            var sig = marker.Usage is { Kind: MetadataUsageKind.TypeInfo } usage
+                ? _stubs.ToSig(_module, usage.Index)
+                : _stubs.TypeRefFor(_module, marker.Index)?.ToTypeSignature(false);
+            return sig is null or GenericParameterSignature ? null : sig;
+        }
+        // An open generic definition's descriptor is one specific
+        // instantiation, and a type-info usage names exactly that
+        // instantiation. A closed usage signature whose definition
+        // is the marker's own therefore proves the target; an open
+        // usage (a template naming another context's parameters)
+        // or a definition mismatch declines rather than
+        // fabricating type arguments.
+        if (marker.Usage is { Kind: MetadataUsageKind.TypeInfo } exactUsage
+            && _stubs.ToSig(_module, exactUsage.Index) is { } closed
+            && closed is not GenericParameterSignature
+            && !CallEmitter.HasOpenGenericParam(closed)
+            && TypeDefOf(closed) == marker.Index)
+        {
+            ShapeCounters.Hit("hierarchy-type-test:closed-usage-target");
+            return closed;
+        }
+        return null;
     }
 
     /// <summary>

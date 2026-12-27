@@ -53,6 +53,16 @@ internal sealed partial class Arm64BlockTranslator
         if (!_mem.TryResolveHierarchyTypeTestTarget(targetExpr, ProvenanceMarkerOf, out var target))
         {
             ShapeCounters.Hit("arm64-type-test-decline:target");
+            ShapeCounters.Hit(
+                $"arm64-type-test-decline:target-form:{targetExpr.GetType().Name}/{targetExpr.Kind}"
+                + $":type={_mem.SpecialTypeCategory(targetExpr.Type)}"
+                + (targetExpr is MarkerExpr tm
+                    ? $":marker={tm.Marker}:resolved={(tm.ResolvedType is null ? "no" : _mem.SpecialTypeCategory(tm.ResolvedType))}"
+                      + $":usage={(tm.Usage is null ? "none" : tm.Usage.Value.Kind.ToString())}"
+                    : targetExpr is LocalExpr tl
+                        && _gotLocalValues.TryGetValue(tl.Local, out var gotMarker)
+                        ? $":gotmarker={gotMarker.Marker}"
+                        : ""));
             return false;
         }
         if (test.SuccessBlock is { } successBlock && !emitted.Contains(successBlock))
