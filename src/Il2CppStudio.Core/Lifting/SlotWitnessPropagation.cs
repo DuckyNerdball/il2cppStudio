@@ -41,6 +41,15 @@ namespace Il2CppStudio.Core.Lifting;
 /// load. Relocation must not increase the intrinsic count, so
 /// witnessed loads must at least match unresolved stores.
 ///
+/// A load of an integer local also inherits the identity of the
+/// stores that can reach it: when every control-flow path to the
+/// load last-writes the local with a proven zero or a proven
+/// reference (or never writes it, reading the zero-initialised
+/// local) and the local's address is never taken, those writes
+/// prove the load — later unproven stores write a value this
+/// load never sees. Any other reaching store, an exception-
+/// handler entry, or an address-taken local declines.
+///
 /// Declines keep the visible residue: any other unclassified
 /// producer or store (asm register reads, dereferences and
 /// delegate/abstract/interface/string/array or unresolved
@@ -71,10 +80,11 @@ public static class SlotWitnessPropagation
         for (var round = 0; round < 4; round++)
         {
             var jumpTargets = JumpTargets(body);
+            var graph = BodyGraph.Build(body);
             var provenZero = ProvenZeroLocals(body, jumpTargets);
-            var rewritten = RetypeSpillLocals(body, intrinsics, module, parameters, isStatic, jumpTargets, provenZero, round)
-                + RewriteDirectProducers(body, intrinsics, module, parameters, isStatic, jumpTargets, provenZero)
-                + RewriteProvenZeroConsumptions(body, jumpTargets, provenZero);
+            var rewritten = RetypeSpillLocals(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero, round)
+                + RewriteDirectProducers(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero)
+                + RewriteProvenZeroConsumptions(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero);
             total += rewritten;
             if (rewritten == 0) break;
         }
@@ -85,7 +95,7 @@ public static class SlotWitnessPropagation
 
     private static int RewriteDirectProducers(CilMethodBody body, NativeIntrinsics intrinsics,
         ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
-        HashSet<CilInstruction> jumpTargets, HashSet<CilLocalVariable> provenZero)
+        HashSet<CilInstruction> jumpTargets, BodyGraph graph, HashSet<CilLocalVariable> provenZero)
     {
         var instructions = body.Instructions;
         var rewritten = 0;
@@ -115,6 +125,17 @@ public static class SlotWitnessPropagation
                 continue;
             }
             var kind = ProducerKind(body, producer, module, parameters, isStatic, provenZero, out var source);
+            if (kind == Producer.None && !target.IsValueType
+                && LoadLocalOf(body, producer) is { } spill
+                && IsIntegerLocal(spill))
+            {
+                kind = DominatingStoreKind(body, intrinsics, i, spill, module,
+                    parameters, isStatic, jumpTargets, graph, provenZero, out source);
+                if (kind != Producer.None)
+                    ShapeCounters.Hit(
+                        $"slot-witness-dominating-store:kind={(kind == Producer.Zero ? "zero" : "ref")}"
+                        + $":target={target.ElementType}");
+            }
             if (kind == Producer.Reference && target.IsValueType
                 && target.ElementType is ElementType.I8 or ElementType.U8
                     or ElementType.I or ElementType.U or ElementType.I4 or ElementType.U4
@@ -262,14 +283,14 @@ public static class SlotWitnessPropagation
 
     private static int RetypeSpillLocals(CilMethodBody body, NativeIntrinsics intrinsics,
         ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
-        HashSet<CilInstruction> jumpTargets, HashSet<CilLocalVariable> provenZero, int round)
+        HashSet<CilInstruction> jumpTargets, BodyGraph graph, HashSet<CilLocalVariable> provenZero, int round)
     {
         if (!body.InitializeLocals) return 0;
         var rewritten = 0;
         foreach (var local in body.LocalVariables.ToList())
         {
             if (!IsIntegerLocal(local)) continue;
-            if (TryRetypeLocal(body, intrinsics, module, parameters, isStatic, jumpTargets, provenZero, local, round))
+            if (TryRetypeLocal(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero, local, round))
                 rewritten++;
         }
         return rewritten;
@@ -280,7 +301,7 @@ public static class SlotWitnessPropagation
 
     private static bool TryRetypeLocal(CilMethodBody body, NativeIntrinsics intrinsics,
         ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
-        HashSet<CilInstruction> jumpTargets, HashSet<CilLocalVariable> provenZero,
+        HashSet<CilInstruction> jumpTargets, BodyGraph graph, HashSet<CilLocalVariable> provenZero,
         CilLocalVariable local, int round)
     {
         var instructions = body.Instructions;
@@ -320,7 +341,7 @@ public static class SlotWitnessPropagation
             }
             if (IsStoreTo(ins, body, local))
                 stores.Add(ClassifyStore(body, intrinsics, i, module, parameters, isStatic,
-                    jumpTargets, provenZero, local));
+                    jumpTargets, graph, provenZero, local));
         }
 
         // The witness is the agreed slot type across real loads; a
@@ -434,8 +455,8 @@ public static class SlotWitnessPropagation
 
     private static StoreInfo ClassifyStore(CilMethodBody body, NativeIntrinsics intrinsics, int storeIndex,
         ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
-        HashSet<CilInstruction> jumpTargets, HashSet<CilLocalVariable> provenZero,
-        CilLocalVariable local)
+        HashSet<CilInstruction> jumpTargets, BodyGraph graph, HashSet<CilLocalVariable> provenZero,
+        CilLocalVariable local, int depth = 0)
     {
         var instructions = body.Instructions;
         StoreInfo Other(int producerIndex, string form) =>
@@ -454,12 +475,153 @@ public static class SlotWitnessPropagation
         if (i < 0) return Other(-1, "none");
         var producer = instructions[i];
         var kind = ProducerKind(body, producer, module, parameters, isStatic, provenZero, out var source);
+        if (kind == Producer.None && LoadLocalOf(body, producer) is { } spill
+            && IsIntegerLocal(spill) && !ReferenceEquals(spill, local))
+            kind = DominatingStoreKind(body, intrinsics, i, spill, module,
+                parameters, isStatic, jumpTargets, graph, provenZero, out source, depth);
         if (kind != Producer.None)
             return new StoreInfo(i, storeIndex, kind, source, "", null);
         if (IsUnresolvedCallProducer(body, intrinsics, producer, local, out var boxType)
             && TryBoxTypeAfterConversions(body, i, storeIndex, module, boxType, out var storeBoxType))
             return new StoreInfo(i, storeIndex, Producer.Unresolved, null, "", storeBoxType);
         return Other(i, ProducerForm(body, producer));
+    }
+
+    // Control-flow predecessors of a body, built once per round:
+    // branch and switch targets plus fallthrough, with exception
+    // handler and filter entries marked as unknown-entry (control
+    // can arrive there from anywhere in the protected region, so a
+    // reaching-store proof that crosses one proves nothing) and
+    // the address-taken locals whose value a by-reference alias
+    // could rewrite between any store and load.
+    private sealed class BodyGraph
+    {
+        public required List<int>[] Predecessors { get; init; }
+        public required HashSet<int> UnknownEntry { get; init; }
+        public required HashSet<CilLocalVariable> AddressTaken { get; init; }
+
+        public static BodyGraph Build(CilMethodBody body)
+        {
+            var instructions = body.Instructions;
+            var index = new Dictionary<CilInstruction, int>(
+                ReferenceEqualityComparer.Instance);
+            for (var i = 0; i < instructions.Count; i++) index[instructions[i]] = i;
+            var predecessors = new List<int>[instructions.Count];
+            for (var i = 0; i < instructions.Count; i++) predecessors[i] = [];
+            void Edge(int from, ICilLabel? label)
+            {
+                if (label is CilInstructionLabel { Instruction: { } target }
+                    && index.TryGetValue(target, out var to))
+                    predecessors[to].Add(from);
+            }
+            for (var i = 0; i < instructions.Count; i++)
+            {
+                var ins = instructions[i];
+                if (ins.Operand is CilInstructionLabel label) Edge(i, label);
+                else if (ins.Operand is CilInstructionLabel[] labels)
+                    foreach (var entry in labels) Edge(i, entry);
+                var fallsThrough = ins.OpCode.Code is not (
+                    CilCode.Br or CilCode.Br_S or CilCode.Leave or CilCode.Leave_S
+                    or CilCode.Ret or CilCode.Throw or CilCode.Rethrow
+                    or CilCode.Endfinally or CilCode.Endfilter
+                    or CilCode.Jmp);
+                if (fallsThrough && i + 1 < instructions.Count)
+                    predecessors[i + 1].Add(i);
+            }
+            var unknown = new HashSet<int>();
+            foreach (var handler in body.ExceptionHandlers)
+            {
+                if (handler.HandlerStart is CilInstructionLabel { Instruction: { } hs }
+                    && index.TryGetValue(hs, out var h)) unknown.Add(h);
+                if (handler.FilterStart is CilInstructionLabel { Instruction: { } fs }
+                    && index.TryGetValue(fs, out var f)) unknown.Add(f);
+            }
+            var addressTaken = new HashSet<CilLocalVariable>();
+            foreach (var ins in instructions)
+                if (ins.OpCode.Code is CilCode.Ldloca or CilCode.Ldloca_S
+                    && ins.Operand is CilLocalVariable taken)
+                    addressTaken.Add(taken);
+            return new BodyGraph
+            {
+                Predecessors = predecessors,
+                UnknownEntry = unknown,
+                AddressTaken = addressTaken,
+            };
+        }
+    }
+
+    // Identity of the stores that can reach a load, by backward
+    // control-flow search: every path to the load must last-write
+    // the local with a proven zero or a proven reference (a path
+    // with no write at all reads the zero-initialised local), the
+    // local's address must never be taken, and no path may enter
+    // through an exception handler. Zero arms beside reference
+    // arms are null beside a reference, which a castclass already
+    // expresses; mixed reference arms widen to object for the
+    // same reason. Any other reaching store — unresolved call,
+    // arithmetic, constant, asm — declines, whatever later stores
+    // write. Bounded forwarding chains decline past the limit.
+    private static Producer DominatingStoreKind(CilMethodBody body, NativeIntrinsics intrinsics,
+        int loadIndex, CilLocalVariable local, ModuleDefinition module,
+        IReadOnlyList<TypeSignature> parameters, bool isStatic,
+        HashSet<CilInstruction> jumpTargets, BodyGraph graph, HashSet<CilLocalVariable> provenZero,
+        out TypeSignature? source, int depth = 0)
+    {
+        source = null;
+        Producer Decline(string reason)
+        {
+            if (depth == 0)
+                ShapeCounters.Hit($"slot-witness-dominating-decline:{reason}");
+            return Producer.None;
+        }
+        if (depth > 4) return Decline("depth");
+        if (graph.AddressTaken.Contains(local)) return Decline("address-taken");
+        var visited = new HashSet<int>();
+        var stack = new Stack<int>(graph.Predecessors[loadIndex]);
+        TypeSignature? reference = null;
+        var sawReference = false;
+        var sawZero = false;
+        while (stack.Count > 0)
+        {
+            var i = stack.Pop();
+            if (!visited.Add(i)) continue;
+            var ins = body.Instructions[i];
+            if (IsStoreTo(ins, body, local))
+            {
+                var store = ClassifyStore(body, intrinsics, i, module, parameters,
+                    isStatic, jumpTargets, graph, provenZero, local, depth + 1);
+                if (store.Kind == Producer.Zero) { sawZero = true; continue; }
+                if (store.Kind == Producer.Reference && store.Source is not null)
+                {
+                    if (!sawReference) reference = store.Source;
+                    else if (reference is not null
+                        && !SignatureComparer.Default.Equals(reference, store.Source))
+                        reference = module.CorLibTypeFactory.Object;
+                    sawReference = true;
+                    continue;
+                }
+                return Decline("store-"
+                    + (store.Form.Length > 0 ? store.Form
+                        : store.Kind.ToString().ToLowerInvariant()));
+            }
+            if (graph.UnknownEntry.Contains(i)) return Decline("handler-entry");
+            if (graph.Predecessors[i].Count == 0)
+            {
+                // A path with no write reads the initial local:
+                // zero only when locals are zero-initialised.
+                if (!body.InitializeLocals) return Decline("no-store");
+                sawZero = true;
+                continue;
+            }
+            foreach (var predecessor in graph.Predecessors[i])
+                stack.Push(predecessor);
+        }
+        if (sawReference)
+        {
+            source = reference;
+            return Producer.Reference;
+        }
+        return sawZero ? Producer.Zero : Decline("no-store");
     }
 
     // An unresolved-call result: the call itself, or a load of an
@@ -687,7 +849,9 @@ public static class SlotWitnessPropagation
     // than a reinterpretation: castclass/isinst of null is null, and
     // storing/throwing the proven zero is storing/throwing null.
     private static int RewriteProvenZeroConsumptions(CilMethodBody body,
-        HashSet<CilInstruction> jumpTargets, HashSet<CilLocalVariable> provenZero)
+        NativeIntrinsics intrinsics, ModuleDefinition module,
+        IReadOnlyList<TypeSignature> parameters, bool isStatic,
+        HashSet<CilInstruction> jumpTargets, BodyGraph graph, HashSet<CilLocalVariable> provenZero)
     {
         var instructions = body.Instructions;
         var rewritten = 0;
@@ -695,7 +859,12 @@ public static class SlotWitnessPropagation
         {
             var load = instructions[i];
             var local = LoadLocalOf(body, load);
-            if (local is null || !provenZero.Contains(local)) continue;
+            if (local is null || !provenZero.Contains(local)
+                && !(IsIntegerLocal(local)
+                    && DominatingStoreKind(body, intrinsics, i, local, module,
+                        parameters, isStatic, jumpTargets, graph, provenZero, out _)
+                        == Producer.Zero))
+                continue;
             var consumer = instructions[i + 1];
             if (jumpTargets.Contains(consumer)) continue;
             var witnessed = consumer.OpCode.Code switch

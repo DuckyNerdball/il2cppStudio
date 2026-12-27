@@ -268,8 +268,11 @@ public sealed class SlotWitnessPropagationTests
         f.EmitReinterpret(f.Holder.ToTypeSignature(false));
         f.Body.Instructions.Add(CilOpCodes.Ret);
 
-        Assert.Equal(0, f.Apply());
+        // The retype declines on mixed targets, but each load is
+        // still proven by its reaching reference store.
+        Assert.Equal(2, f.Apply());
         Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+        Assert.False(f.Has(CilCode.Call));
     }
 
     [Fact]
@@ -334,8 +337,11 @@ public sealed class SlotWitnessPropagationTests
         f.Body.Instructions.Add(CilOpCodes.Pop);
         f.Body.Instructions.Add(CilOpCodes.Ret);
 
-        Assert.Equal(0, f.Apply());
+        // The retype declines on the arithmetic load use, but the
+        // witnessed load is proven by its reaching reference store.
+        Assert.Equal(1, f.Apply());
         Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+        Assert.False(f.Has(CilCode.Call));
     }
 
     [Fact]
@@ -794,6 +800,171 @@ public sealed class SlotWitnessPropagationTests
 
         Assert.Equal(0, f.Apply());
         Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+    }
+
+    [Fact]
+    public void DominatingZeroStore_BecomesLdnullDespiteLaterStore()
+    {
+        // The zero store is the only write reaching the load; the
+        // later constant store writes a value this load never sees,
+        // so the global proven-zero proof declines but the
+        // dominating-store proof does not.
+        var f = NewFixture();
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 7L);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, f.Apply());
+        Assert.True(f.Has(CilCode.Ldnull));
+        Assert.False(f.Has(CilCode.Call));
+        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+    }
+
+    [Fact]
+    public void DominatingReferenceStore_BecomesCastclass()
+    {
+        // A proven string store dominates the load into a class
+        // slot; a later unresolved store blocks the join retype
+        // (wrong-role arm) but not the dominating-store identity.
+        var f = NewFixture();
+        var field = f.AddField(f.CorLib.String, isStatic: true);
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.Holder.ToTypeSignature(false));
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, f.Apply());
+        Assert.True(f.Has(CilCode.Castclass));
+        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+    }
+
+    [Fact]
+    public void DominatingExactReferenceStore_DropsReinterpret()
+    {
+        var f = NewFixture();
+        var field = f.AddField(f.CorLib.String, isStatic: true);
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        // An arithmetic load use blocks the join retype.
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 1L);
+        f.Body.Instructions.Add(CilOpCodes.Add);
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, f.Apply());
+        Assert.False(f.Has(CilCode.Castclass));
+        Assert.False(f.Has(CilCode.Call));
+        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+    }
+
+    [Fact]
+    public void BackEdgeUnprovenStore_DeclinesDominating()
+    {
+        // The back edge reaches the load carrying the later
+        // constant store, so not every path is proven zero.
+        var f = NewFixture();
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        var entry = new CilInstruction(CilOpCodes.Nop);
+        f.Body.Instructions.Add(entry);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 7L);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Br,
+            new CilInstructionLabel { Instruction = entry });
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.True(f.Has(CilCode.Call));
+    }
+
+    [Fact]
+    public void JoinArmsZeroAndReference_ProveLoad()
+    {
+        // One arm stores zero, the other a proven string; the load
+        // after the join is null-or-string, which a castclass to
+        // the slot type already expresses. A later unresolved
+        // store blocks the join retype, not this proof.
+        var f = NewFixture();
+        var field = f.AddField(f.CorLib.String, isStatic: true);
+        var local = f.AddLocal(f.CorLib.Int64);
+        var join = new CilInstruction(CilOpCodes.Ldloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I4_0);
+        var zeroArm = new CilInstruction(CilOpCodes.Ldc_I8, 0L);
+        f.Body.Instructions.Add(CilOpCodes.Brfalse,
+            new CilInstructionLabel { Instruction = zeroArm });
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Br,
+            new CilInstructionLabel { Instruction = join });
+        f.Body.Instructions.Add(zeroArm);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(join);
+        f.EmitReinterpret(f.Holder.ToTypeSignature(false));
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        f.EmitCallNative();
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, f.Apply());
+        Assert.True(f.Has(CilCode.Castclass));
+        Assert.Equal(ElementType.I8, local.VariableType.ElementType);
+    }
+
+    [Fact]
+    public void AddressTakenDominatingLocal_Declines()
+    {
+        var f = NewFixture();
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloca, local);
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Pop);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 7L);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.True(f.Has(CilCode.Call));
+    }
+
+    [Fact]
+    public void InterveningUnprovenStore_DeclinesDominating()
+    {
+        var f = NewFixture();
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldc_I8, 7L);
+        f.Body.Instructions.Add(CilOpCodes.Stloc, local);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.True(f.Has(CilCode.Call));
     }
 
     [Fact]
