@@ -203,10 +203,11 @@ public sealed partial class MemoryResolver
         // on a real instance is an ordinary field.
         if (!EnvSwitches.IsOn(EnvSwitches.NoStaticClassKlassPlace)
             && baseExpr.Kind == ValueKind.Ref && baseExpr.Type is { } staticType
-            && index is null && disp == StaticFieldsOffset && size == _ptr
+            && index is null && size == _ptr
             && TypeDefOf(staticType) is >= 0 and var staticTd
-            && staticTd < _md.TypeDefinitions.Length
-            && IsStaticClassFlags(_md.TypeDefinitions[staticTd].Flags))
+            && _md is not null && staticTd < _md.TypeDefinitions.Length
+            && IsStaticClassFlags(_md.TypeDefinitions[staticTd].Flags)
+            && disp == StaticFieldsOffset)
         {
             Diagnostics.ShapeCounters.Hit("static-class-klass:static-fields");
             return new MarkerExpr(MarkerKind.StaticFields, staticTd,

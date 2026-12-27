@@ -68,7 +68,6 @@ public static class EnvSwitches
     public const string McpMaxResponseChars = "IL2CPPSTUDIO_MCP_MAX_RESPONSE_CHARS";
     public const string McpTimeoutSeconds = "IL2CPPSTUDIO_MCP_TIMEOUT_SECONDS";
     public const string NoArm64GuardHelpers = "IL2CPPSTUDIO_NO_ARM64_GUARD_HELPERS";
-    public const string NoStaticClassKlassPlace = "IL2CPPSTUDIO_NO_STATIC_CLASS_KLASS_PLACE";
     public const string NoArm64RgctxGuard = "IL2CPPSTUDIO_NO_ARM64_RGCTX_GUARD";
     public const string NoArm64StructCopy = "IL2CPPSTUDIO_NO_ARM64_STRUCT_COPY";
     public const string NoArm64TypeTest = "IL2CPPSTUDIO_NO_ARM64_TYPE_TEST";
@@ -106,6 +105,7 @@ public static class EnvSwitches
     public const string NoRefNullCompare = "IL2CPPSTUDIO_NO_REF_NULL_COMPARE";
     public const string NoRgctxStackMarker = "IL2CPPSTUDIO_NO_RGCTX_STACK_MARKER";
     public const string NoSlotWitness = "IL2CPPSTUDIO_NO_SLOT_WITNESS";
+    public const string NoStaticClassKlassPlace = "IL2CPPSTUDIO_NO_STATIC_CLASS_KLASS_PLACE";
     public const string NoStructCopy = "IL2CPPSTUDIO_NO_STRUCT_COPY";
     public const string NoStructFullCoverage = "IL2CPPSTUDIO_NO_STRUCT_FULL_COVERAGE";
     public const string NoStructPackedChunk = "IL2CPPSTUDIO_NO_STRUCT_PACKED_CHUNK";
@@ -142,7 +142,6 @@ public static class EnvSwitches
         new(McpMaxResponseChars, EnvSwitchKind.Operational, "Override the MCP per-tool response character cap.", "65536", "MCP server", "pre-registry", null, true),
         new(McpTimeoutSeconds, EnvSwitchKind.Operational, "Override the MCP per-tool timeout in seconds.", "300", "MCP server", "pre-registry", null, true),
         new(NoArm64GuardHelpers, EnvSwitchKind.KillSwitch, "Disable ARM64 guard-helper body-shape recovery (null check, array store check and store).", "mechanism enabled", "ARM64 lifting", "guard helper body shapes", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
-        new(NoStaticClassKlassPlace, EnvSwitchKind.KillSwitch, "Disable static-class descriptor static-fields place recovery.", "mechanism enabled", "lifting", "static-class klass place", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoArm64RgctxGuard, EnvSwitchKind.KillSwitch, "Disable ARM64 generic-context initialisation guard elision.", "mechanism enabled", "ARM64 lifting", "rgctx guard", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoArm64StructCopy, EnvSwitchKind.KillSwitch, "Disable ARM64 bounded struct copy/zero recovery.", "mechanism enabled", "ARM64 lifting", "bounded struct copy", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoArm64TypeTest, EnvSwitchKind.KillSwitch, "Disable ARM64 inlined type-test recovery.", "mechanism enabled", "ARM64 lifting", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
@@ -180,6 +179,7 @@ public static class EnvSwitches
         new(NoRefNullCompare, EnvSwitchKind.KillSwitch, "Disable reference null-compare recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoRgctxStackMarker, EnvSwitchKind.KillSwitch, "Disable rgctx stack-marker recovery.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoSlotWitness, EnvSwitchKind.KillSwitch, "Disable slot-witness propagation over proven producers on ARM64.", "mechanism enabled", "ARM64 lifting", "slot witness propagation", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoStaticClassKlassPlace, EnvSwitchKind.KillSwitch, "Disable static-class descriptor static-fields place recovery.", "mechanism enabled", "lifting", "static-class klass place", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoStructCopy, EnvSwitchKind.KillSwitch, "Disable struct-copy recovery in runtime-helper mapping.", "mechanism enabled", "Runtime helper mapping", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoStructFullCoverage, EnvSwitchKind.KillSwitch, "Disable full-coverage struct reconstruction.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoStructPackedChunk, EnvSwitchKind.KillSwitch, "Disable packed-chunk struct reconstruction.", "mechanism enabled", "Memory resolution", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
