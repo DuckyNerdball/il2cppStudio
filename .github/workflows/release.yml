@@ -386,4 +386,5 @@ jobs:
           files: |
             release-assets/*.zip
             release-assets/*.tar.gz
+            release-assets/*.apk
             release-assets/SHA256SUMS.txt
