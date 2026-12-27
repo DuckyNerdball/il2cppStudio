@@ -11,6 +11,11 @@ namespace Il2CppStudio.Core.Lifting;
 
 public sealed partial class MemoryResolver
 {
+    // TypeAttributes.Abstract | TypeAttributes.Sealed: a static class,
+    // which by definition has no instance a reference could hold.
+    internal static bool IsStaticClassFlags(uint flags) =>
+        (flags & 0x180) == 0x180;
+
     // ------------------------------------------------------------------ loads
 
     internal bool RecoverStructMemory { get; init; }
@@ -188,6 +193,26 @@ public sealed partial class MemoryResolver
         if (baseExpr is ArrayBoundsExpr bounds && index is null && size == _ptr
             && disp >= 0 && disp % (2 * _ptr) == 0 && disp / (2 * _ptr) < 32)
             return new ArrayDimensionLengthExpr(bounds.Array, (int)(disp / (2 * _ptr)));
+
+        // A static class has no instance, so a reference local typed
+        // as one can only be holding its class descriptor (spilled
+        // from a generic-context or type-info load). A pointer load
+        // at the static-fields offset is therefore the static-fields
+        // place of exactly that type, and the following load resolves
+        // the static field. Any other type declines: the same offset
+        // on a real instance is an ordinary field.
+        if (!EnvSwitches.IsOn(EnvSwitches.NoStaticClassKlassPlace)
+            && baseExpr.Kind == ValueKind.Ref && baseExpr.Type is { } staticType
+            && index is null && disp == StaticFieldsOffset && size == _ptr
+            && TypeDefOf(staticType) is >= 0 and var staticTd
+            && staticTd < _md.TypeDefinitions.Length
+            && IsStaticClassFlags(_md.TypeDefinitions[staticTd].Flags))
+        {
+            Diagnostics.ShapeCounters.Hit("static-class-klass:static-fields");
+            return new MarkerExpr(MarkerKind.StaticFields, staticTd,
+                $"{staticType.FullName}.static_fields", baseExpr)
+                { ResolvedType = staticType };
+        }
 
         NormalizeArrayPointerExpr(ref baseExpr, ref index, ref scale, ref disp);
         var kind = baseExpr.Kind;
