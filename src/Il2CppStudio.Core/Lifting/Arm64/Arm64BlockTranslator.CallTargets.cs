@@ -23,11 +23,21 @@ internal sealed partial class Arm64BlockTranslator
         // whose managed form is proven by name plus argument shape
         // dispatch here; a decline falls through to every existing
         // path and keeps the visible residue.
-        var identityName = _helpers?.ExportNames.GetValueOrDefault(targetVa)
-            ?? _symbolNames?.GetValueOrDefault(targetVa)
-            ?? WrapperAnchoredName(targetVa);
+        var directName = _helpers?.ExportNames.GetValueOrDefault(targetVa)
+            ?? _symbolNames?.GetValueOrDefault(targetVa);
+        var identityName = directName
+            ?? WrapperAnchoredName(targetVa)
+            ?? StringWrapperBodyName(targetVa);
         var identityKind = NamedIdentityKind(identityName,
             _helpers?.KindOf(targetVa) ?? Runtime.RuntimeHelperKind.Unknown);
+        // Allocation identity only from a direct anchored name: a
+        // register-move wrapper tail-calling the allocation
+        // implementation may be a class-initialisation or
+        // constructor helper whose own role is not allocation, and
+        // naming it allocation clobbers the constructor arguments
+        // set up around it. Such wrappers keep the existing paths.
+        if (identityKind == Runtime.RuntimeHelperKind.ObjectNew && directName is null)
+            identityKind = Runtime.RuntimeHelperKind.Unknown;
         if (identityKind != Runtime.RuntimeHelperKind.Unknown
             && TryEmitIdentityHelper(ctx, identityKind))
             return;
@@ -761,6 +771,7 @@ internal sealed partial class Arm64BlockTranslator
             "il2cpp_monitor_enter" => Runtime.RuntimeHelperKind.MonitorEnter,
             "il2cpp_monitor_exit" => Runtime.RuntimeHelperKind.MonitorExit,
             "il2cpp_value_box" => Runtime.RuntimeHelperKind.Box,
+            "il2cpp_object_new" => Runtime.RuntimeHelperKind.ObjectNew,
             _ => Runtime.RuntimeHelperKind.Unknown,
         };
         var byKind = kind is Runtime.RuntimeHelperKind.StringNew
@@ -771,6 +782,7 @@ internal sealed partial class Arm64BlockTranslator
             or Runtime.RuntimeHelperKind.MonitorEnter
             or Runtime.RuntimeHelperKind.MonitorExit
             or Runtime.RuntimeHelperKind.Box
+            or Runtime.RuntimeHelperKind.ObjectNew
             ? kind : Runtime.RuntimeHelperKind.Unknown;
         if (byName != Runtime.RuntimeHelperKind.Unknown
             && byKind != Runtime.RuntimeHelperKind.Unknown && byName != byKind)
@@ -917,7 +929,29 @@ internal sealed partial class Arm64BlockTranslator
                 // reference or constant that would make this some
                 // other call wearing the anchored name.
                 var value = GetRegRaw(1);
-                var valueType = value switch
+                // An unbound stack slot whose stored value is itself
+                // a typed value-type expression proves the boxed
+                // type just as a bound struct slot does: the store
+                // that filled the slot is the value being boxed.
+                // A descriptor marker naming a different type
+                // declines here and keeps the existing descriptor
+                // path, so the two proofs never disagree silently.
+                Expr? slotValue = null;
+                if (value is StackAddrPlaceholder unbound
+                    && !TryFindStackStruct(unbound.Key, out _, out _)
+                    && _slots.TryGetValue(unbound.Key, out var stored)
+                    && stored is not (MarkerExpr or NativeExpr)
+                    && stored.Type is { IsValueType: true } storedType
+                    && storedType is not GenericParameterSignature
+                    && storedType is not ByReferenceTypeSignature)
+                {
+                    var markerSig = x0 is MarkerExpr { Usage: { } usage }
+                        ? _stubs.ToSig(_module, usage.Index) : null;
+                    if (markerSig is null
+                        || SignatureComparer.Default.Equals(markerSig, storedType))
+                        slotValue = stored;
+                }
+                var valueType = slotValue?.Type ?? value switch
                 {
                     AddressExpr { Target: { Type: { IsValueType: true } place } }
                         when place is not GenericParameterSignature => place,
@@ -929,7 +963,9 @@ internal sealed partial class Arm64BlockTranslator
                 };
                 if (valueType is null || x0 is not (MarkerExpr or NativeExpr))
                     return Decline();
-                if (value is AddressExpr address)
+                if (slotValue is not null)
+                    Expr.EmitAs(ctx, slotValue, valueType);
+                else if (value is AddressExpr address)
                     Expr.EmitAs(ctx, address.Target, valueType);
                 else
                     Expr.EmitAs(ctx, LoadStackSlot(((StackAddrPlaceholder)value).Key,
@@ -937,6 +973,35 @@ internal sealed partial class Arm64BlockTranslator
                 ctx.IL.Add(CilOpCodes.Box, Expr.TypeToken(valueType));
                 Result(_f.Object);
                 return true;
+            }
+            case Runtime.RuntimeHelperKind.ObjectNew:
+            {
+                // Allocation identity is proven by the anchored name,
+                // but only the pending shape is emitted here: a
+                // descriptor marker keeps the existing allocation
+                // paths, which carry constructor-argument evidence
+                // this early dispatch would clobber. A
+                // pending unmaterialised allocation in the first
+                // argument register is that same allocation already
+                // recognised from its descriptor (the descriptor was
+                // transformed into the pending allocation by an
+                // earlier descriptor call and preserved across it),
+                // so this call is elided and the pending allocation
+                // stands. A materialised object, a typed second
+                // argument (a constructor argument wearing the
+                // allocation name) or any other shape declines.
+                if (GetRegRaw(1) is not NativeExpr) return Decline();
+                if (x0 is NewObjExpr { IsMaterialized: false } pending
+                    && !pending.Type.IsValueType
+                    && pending.Type is not SzArrayTypeSignature and not ArrayTypeSignature)
+                {
+                    Elided++;
+                    ClobberVolatiles();
+                    _regs[0] = pending;
+                    Counter("arm64-call:identity:ObjectNew:pending");
+                    return true;
+                }
+                return Decline();
             }
             default:
                 return false;
@@ -1010,6 +1075,54 @@ internal sealed partial class Arm64BlockTranslator
             }
         }
         return null;
+    }
+
+    /// <summary>
+    /// The string-allocation wrapper body shape: exactly
+    /// <c>mov w1, #1; b impl</c>, where the implementation's bounded
+    /// body calls the anchored string-with-length allocation. The
+    /// wrapper alone proves nothing (many helpers set a boolean
+    /// second argument), and a body that merely calls the anchored
+    /// allocation proves nothing either; together with a proven
+    /// literal first argument at the call site (checked by the
+    /// identity emission, which declines otherwise) they name the
+    /// literal-string allocation. Any other wrapper instruction, a
+    /// second anchored-allocation call in the bounded body, or no
+    /// anchored allocation to compare against declines.
+    /// </summary>
+    internal static ulong? StringWrapperImpl(ReadOnlySpan<byte> code, ulong va)
+    {
+        if (code.Length < 8) return null;
+        // mov w1, #1
+        if (BinaryPrimitives.ReadUInt32LittleEndian(code[..4]) != 0x52800021) return null;
+        var branch = BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(4, 4));
+        if ((branch & 0xFC000000) != 0x14000000) return null;
+        var imm = (long)(branch & 0x03FFFFFF);
+        if ((imm & 0x02000000) != 0) imm -= 0x04000000;
+        var impl = (ulong)((long)(va + 4) + imm * 4);
+        return impl == va ? null : impl;
+    }
+
+    private string? StringWrapperBodyName(ulong targetVa)
+    {
+        if (_symbolNames is null) return null;
+        if (StringWrapperImpl(_sym.Registration.Reader.Slice(targetVa, 8), targetVa) is not { } impl)
+            return null;
+        var body = _sym.Registration.Reader.Slice(impl, 0x400);
+        var anchoredCalls = 0;
+        for (var off = 0; off + 4 <= body.Length; off += 4)
+        {
+            var ins = Arm64Instruction.Decode(
+                BinaryPrimitives.ReadUInt32LittleEndian(body.Slice(off, 4)));
+            if (ins.Mnemonic != Arm64Mnemonic.BL || ins.OperandCount != 1) continue;
+            var callee = Arm64Lifter.BranchTarget(impl + (ulong)off, ins, 0);
+            if (callee != 0
+                && _symbolNames.GetValueOrDefault(callee) == "il2cpp_string_new_len")
+                anchoredCalls++;
+        }
+        if (anchoredCalls != 1) return null;
+        Counter("arm64-call:identity-string-wrapper-body");
+        return "il2cpp_string_new_wrapper";
     }
 
     // The type a descriptor argument proves: a runtime-type marker

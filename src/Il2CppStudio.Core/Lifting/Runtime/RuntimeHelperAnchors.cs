@@ -95,6 +95,40 @@ public static class RuntimeHelperAnchors
         return null;
     }
 
+    /// <summary>
+    /// ARM64 call-wrapper target: the exact export stub
+    /// <c>str x30, [sp, #-16]!; bl impl; ldr x30, [sp], #16; ret</c>
+    /// (optional landing pad first). The stub preserves every argument
+    /// register and returns the callee result untouched, so the callee
+    /// carries the export identity; any extra instruction (an argument
+    /// move, a second call, a result fixup) declines.
+    /// </summary>
+    internal static ulong? Arm64CallWrapperTarget(ReadOnlySpan<byte> code, ulong va)
+    {
+        var off = 0;
+        while (off + 4 <= code.Length && off < 12)
+        {
+            var word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(off, 4));
+            if (word is not (0xD503201F or 0xD503233F or 0xD50323BF or 0xD503241F or 0xD503245F
+                or 0xD503247F or 0xD50324BF or 0xD50324DF or 0xD50324FF))
+                break;
+            off += 4;
+        }
+        if (off + 16 > code.Length) return null;
+        var w0 = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(off, 4));
+        var w1 = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(off + 4, 4));
+        var w2 = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(off + 8, 4));
+        var w3 = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(off + 12, 4));
+        // str x30, [sp, #-16]! / bl impl / ldr x30, [sp], #16 / ret
+        if (w0 != 0xF81F0FFE || (w1 & 0xFC000000) != 0x94000000
+            || w2 != 0xF84107FE || w3 != 0xD65F03C0)
+            return null;
+        var imm = (long)(w1 & 0x03FFFFFF);
+        if ((imm & 0x02000000) != 0) imm -= 0x04000000;
+        var target = (ulong)((long)(va + (ulong)off + 4) + imm * 4);
+        return target == va ? null : target;
+    }
+
     private static ulong? ThunkTarget(VirtualReader reader, ulong va)
     {
         if (reader.Architecture == CpuArchitecture.Arm64)

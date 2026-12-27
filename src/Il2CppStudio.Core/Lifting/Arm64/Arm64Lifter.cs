@@ -63,8 +63,27 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         foreach (var (va, name) in symbolNames)
         {
             if (!name.StartsWith("il2cpp_", StringComparison.Ordinal)) continue;
+            // A branch thunk anchors its target directly; a call
+            // wrapper (save link register, call, restore, return)
+            // anchors its callee, and a branch thunk behind that
+            // callee anchors the implementation behind both.
             var impl = Runtime.RuntimeHelperAnchors.Arm64BranchThunkTarget(
                 sym.Registration.Reader.Slice(va, 12), va);
+            if (impl is null
+                && Runtime.RuntimeHelperAnchors.Arm64CallWrapperTarget(
+                    sym.Registration.Reader.Slice(va, 28), va) is { } callee)
+            {
+                impl = callee;
+                if (Runtime.RuntimeHelperAnchors.Arm64BranchThunkTarget(
+                        sym.Registration.Reader.Slice(callee, 12), callee) is { } behind
+                    && behind != callee)
+                {
+                    if (implNames.TryGetValue(behind, out var behindExisting) && behindExisting != name)
+                        conflicted.Add(behind);
+                    else
+                        implNames[behind] = name;
+                }
+            }
             if (impl is null || impl == va) continue;
             if (implNames.TryGetValue(impl.Value, out var existing) && existing != name)
                 conflicted.Add(impl.Value);

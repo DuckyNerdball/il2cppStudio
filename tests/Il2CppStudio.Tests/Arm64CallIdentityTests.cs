@@ -23,12 +23,12 @@ public sealed class Arm64CallIdentityTests
     [InlineData("il2cpp_monitor_enter", RuntimeHelperKind.MonitorEnter)]
     [InlineData("il2cpp_monitor_exit", RuntimeHelperKind.MonitorExit)]
     [InlineData("il2cpp_value_box", RuntimeHelperKind.Box)]
+    [InlineData("il2cpp_object_new", RuntimeHelperKind.ObjectNew)]
     public void ExportNameProvesIdentityKind(string name, RuntimeHelperKind expected) =>
         Assert.Equal(expected,
             Arm64BlockTranslator.NamedIdentityKind(name, RuntimeHelperKind.Unknown));
 
     [Theory]
-    [InlineData("il2cpp_object_new")]
     [InlineData("il2cpp_array_new")]
     [InlineData("il2cpp_resolve_icall")]
     [InlineData("il2cpp_string_new_utf16")]
@@ -59,7 +59,7 @@ public sealed class Arm64CallIdentityTests
     [Fact]
     public void KindWithoutProvenEmissionDeclines() =>
         Assert.Equal(RuntimeHelperKind.Unknown,
-            Arm64BlockTranslator.NamedIdentityKind(null, RuntimeHelperKind.ObjectNew));
+            Arm64BlockTranslator.NamedIdentityKind(null, RuntimeHelperKind.ArrayNew));
 
     private static byte[] Words(params uint[] words)
     {
@@ -98,5 +98,40 @@ public sealed class Arm64CallIdentityTests
         // b to self proves nothing.
         Assert.Null(RuntimeHelperAnchors.Arm64BranchThunkTarget(Words(0x14000000), 0x1000));
         Assert.Null(RuntimeHelperAnchors.Arm64BranchThunkTarget([], 0x1000));
+    }
+
+    [Fact]
+    public void CallWrapperStubResolvesCallee()
+    {
+        // str x30, [sp, #-16]!; bl +0x40; ldr x30, [sp], #16; ret
+        Assert.Equal(0x1044UL,
+            RuntimeHelperAnchors.Arm64CallWrapperTarget(
+                Words(0xF81F0FFE, 0x94000010, 0xF84107FE, 0xD65F03C0), 0x1000));
+        // An argument move before the call is not the exact stub.
+        Assert.Null(RuntimeHelperAnchors.Arm64CallWrapperTarget(
+            Words(0xAA1F03E1, 0x94000010, 0xF84107FE, 0xD65F03C0), 0x1000));
+        // A result fixup instead of the restore declines.
+        Assert.Null(RuntimeHelperAnchors.Arm64CallWrapperTarget(
+            Words(0xF81F0FFE, 0x94000010, 0x91000400, 0xD65F03C0), 0x1000));
+        // A tail branch is the branch thunk's shape, not this one.
+        Assert.Null(RuntimeHelperAnchors.Arm64CallWrapperTarget(
+            Words(0xF81F0FFE, 0x14000010, 0xF84107FE, 0xD65F03C0), 0x1000));
+    }
+
+    [Fact]
+    public void StringWrapperBodyShapeResolvesImplementation()
+    {
+        // mov w1, #1; b +0x40
+        Assert.Equal(0x1044UL,
+            Arm64BlockTranslator.StringWrapperImpl(Words(0x52800021, 0x14000010), 0x1000));
+        // mov w1, #0 is a different boolean argument.
+        Assert.Null(Arm64BlockTranslator.StringWrapperImpl(
+            Words(0x52800001, 0x14000010), 0x1000));
+        // mov w2, #1 sets a different argument register.
+        Assert.Null(Arm64BlockTranslator.StringWrapperImpl(
+            Words(0x52800022, 0x14000010), 0x1000));
+        // A call keeps a return address: not a tail wrapper.
+        Assert.Null(Arm64BlockTranslator.StringWrapperImpl(
+            Words(0x52800021, 0x94000010), 0x1000));
     }
 }
