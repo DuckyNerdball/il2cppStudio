@@ -105,17 +105,17 @@ jobs:
             archive: tar.gz
             run_tests: true
           - rid: linux-arm64
-            os: ubuntu-24.04-arm
+            os: ubuntu-26.04-arm
             archive: tar.gz
             run_tests: true
           - rid: osx-arm64
-            os: macos-15
+            os: macos-26
             archive: tar.gz
             run_tests: true
           - rid: osx-x64
-            os: macos-15
+            os: macos-26-intel
             archive: tar.gz
-            run_tests: false
+            run_tests: true
 
     steps:
       - name: Checkout
@@ -134,8 +134,7 @@ jobs:
           restore-keys: nuget-${{ runner.os }}-${{ matrix.rid }}-
 
       # Release gate: full tests + census/compile/determinism must pass on
-      # every host platform before anything is published. osx-x64 skips the
-      # redundant host-only ARM64 test run (already executed by osx-arm64).
+      # every native platform before anything is published.
       - name: Build and run tests
         if: matrix.run_tests
         shell: bash
