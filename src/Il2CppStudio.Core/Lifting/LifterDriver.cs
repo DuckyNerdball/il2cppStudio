@@ -546,8 +546,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 preElided: preElided,
                 preElidedGuards: (icallScan?.ElidedGuards ?? 0) + probeSitesElided,
                 tryGetUsage: va => sym.TryGetUsage(va, out var usage) ? usage : null,
-                typeHierarchyOffset: mem.TypeHierarchyOffset64,
-                typeHierarchyDepthOffset: mem.TypeHierarchyDepthOffset64,
+                typeHierarchyOffset: mem.TypeHierarchyOffset,
+                typeHierarchyDepthOffset: mem.TypeHierarchyDepthOffset,
                 extraLeaderVas: leaderVas,
                 isInterfaceLookup: helpers is null ? null : helpers.IsInterfaceInvokeDataLookup);
             BlockGraph graph;

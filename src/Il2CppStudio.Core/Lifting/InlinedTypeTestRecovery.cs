@@ -10,10 +10,12 @@ public sealed record TypeTestBranch(Register Object, int CaptureIndex, MetadataU
 /// <summary>Recovered inlined class-hierarchy <c>isinst</c> cmov diamond producing a typed reference directly.</summary>
 public sealed record TypeTestResult(Register Destination, Register Object, int CaptureIndex, MetadataUsage Target);
 
+/// <summary>Recovered inlined class-hierarchy <c>castclass</c> guard whose failure path is a proven trap.</summary>
+public sealed record TypeTestCast(Register Object, int CaptureIndex, MetadataUsage Target);
+
 /// <summary>
-/// Recovers Win64 inlined class-hierarchy <c>isinst</c> sequences (target depth byte at <c>+0x130</c>,
-/// type hierarchy array at <c>+0xC8</c>, indexed by <c>depth - 1</c>) before runtime-check elision can
-/// fold the hierarchy branches to a constant or null.
+/// Recovers inlined class-hierarchy <c>isinst</c> and <c>castclass</c> sequences (Win64/SysV and Win32 x86)
+/// before runtime-check elision can fold the hierarchy branches to a constant or null.
 /// </summary>
 internal static class InlinedTypeTestRecovery
 {
@@ -23,9 +25,11 @@ internal static class InlinedTypeTestRecovery
 
     internal static int Recover(BlockGraph graph, Func<ulong, MetadataUsage?> tryGetUsage,
         ulong typeHierarchyOffset = DefaultTypeHierarchyOffset,
-        ulong typeHierarchyDepthOffset = DefaultTypeHierarchyDepthOffset)
+        ulong typeHierarchyDepthOffset = DefaultTypeHierarchyDepthOffset,
+        Func<ulong, bool>? isTrapVa = null)
     {
-        if (ArgumentLocations.Abi is not (NativeAbi.Win64 or NativeAbi.SysV)) return 0;
+        if (ArgumentLocations.Abi is not (NativeAbi.Win64 or NativeAbi.SysV or NativeAbi.Win32)) return 0;
+        var isWin32 = ArgumentLocations.Abi == NativeAbi.Win32;
         var instructions = graph.Instructions;
         if (instructions.Count < 7) return 0;
 
@@ -40,13 +44,18 @@ internal static class InlinedTypeTestRecovery
         for (var i0 = 0; i0 + 6 < instructions.Count; i0++)
         {
             if (graph.Elided.Contains(i0)) continue;
-            if (!TryMatchCore(instructions, graph.Elided, incomingBranches, i0,
+            var matched = isWin32
+                ? TryMatchWin32Core(instructions, graph.Elided, incomingBranches, i0,
                     typeHierarchyOffset, typeHierarchyDepthOffset,
-                    out var targetReg, out var klassReg, out var depthReg, out var idxReg, out var hierReg, out var failTarget))
+                    out var targetReg, out var klassReg, out var depthReg, out var idxReg, out var hierReg, out var failTarget)
+                : TryMatchCore(instructions, graph.Elided, incomingBranches, i0,
+                    typeHierarchyOffset, typeHierarchyDepthOffset,
+                    out targetReg, out klassReg, out depthReg, out idxReg, out hierReg, out failTarget);
+            if (!matched)
             {
                 // Ceiling detail: a depth-byte compare is a type-test candidate
                 // even when the surrounding core shape differs.
-                if (instructions[i0] is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, MemorySize: MemorySize.UInt8,
+                if (!isWin32 && instructions[i0] is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, MemorySize: MemorySize.UInt8,
                         MemoryDisplacement64: var depthDisp } && depthDisp == typeHierarchyDepthOffset)
                 {
                     ShapeCounters.Hit("type-test-decline:core-shape");
@@ -58,9 +67,12 @@ internal static class InlinedTypeTestRecovery
             ShapeCounters.Hit("type-test-core-matched");
 
             var i2 = i0 + 2;
-            var i5 = i0 + 5;
-            if (!TryResolveSources(instructions, graph.Elided, incomingBranches, factory, tryGetUsage, i0,
-                    targetReg, klassReg, out var klassLoadIdx, out var objReg, out var usage))
+            var resolved = isWin32
+                ? TryResolveWin32Sources(instructions, graph.Elided, incomingBranches, factory, tryGetUsage, i0,
+                    targetReg, klassReg, out var klassLoadIdx, out var objReg, out var usage)
+                : TryResolveSources(instructions, graph.Elided, incomingBranches, factory, tryGetUsage, i0,
+                    targetReg, klassReg, out klassLoadIdx, out objReg, out usage);
+            if (!resolved)
             {
                 ShapeCounters.Hit("type-test-decline:sources");
                 continue;
@@ -85,6 +97,37 @@ internal static class InlinedTypeTestRecovery
             if (next6.Mnemonic == Mnemonic.Jne && next6.NearBranchTarget == failTarget)
             {
                 if (!indexOfVa.ContainsKey(failTarget)) continue;
+
+                // Shape A0: failTarget is a proven non-returning trap -> inlined castclass.
+                if (isTrapVa?.Invoke(failTarget) == true)
+                {
+                    var castCaptureIdx = WritesBetween(instructions, graph.Elided, factory, i0, i6, objReg) ? klassLoadIdx : -1;
+                    if (castCaptureIdx >= 0) graph.TypeTestCaptures[castCaptureIdx] = objReg;
+                    for (var k = i0; k < i6; k++) graph.Elided.Add(k);
+                    if (castCaptureIdx < 0 && klassLoadIdx >= 0 && klassLoadIdx < i0
+                        && IsDeadAfter(instructions, graph.Elided, indexOfVa, factory, i6 + 1, klassReg,
+                            callKillsVolatile: true, maxSteps: 256))
+                        graph.Elided.Add(klassLoadIdx);
+                    graph.TypeTestCasts[i6] = new TypeTestCast(objReg.GetFullRegister(), castCaptureIdx, usage);
+                    ShapeCounters.Hit("type-test-castclass");
+                    recovered++;
+                    i0 = i6;
+                    continue;
+                }
+
+                if (isWin32)
+                {
+                    // Win32 inlined isinst branch (non-trap failure target)
+                    var w32CaptureIdx = WritesBetween(instructions, graph.Elided, factory, i0, i6, objReg) ? klassLoadIdx : -1;
+                    if (w32CaptureIdx >= 0) graph.TypeTestCaptures[w32CaptureIdx] = objReg;
+                    graph.Elided.Add(i2);
+                    ElideCoreIfScratchDead(graph, instructions, indexOfVa, factory, i0,
+                        [depthReg, idxReg, hierReg], [i6 + 1, indexOfVa[failTarget]]);
+                    graph.TypeTestBranches[i6] = new TypeTestBranch(objReg.GetFullRegister(), w32CaptureIdx, usage, BranchOnSuccess: false);
+                    recovered++;
+                    i0 = i6;
+                    continue;
+                }
 
                 // Shape A2: both successors carry the same flag/cmov tail
                 // (success sets the flag, fail clears it), so the whole
@@ -299,6 +342,185 @@ internal static class InlinedTypeTestRecovery
 
         if (swapped) ShapeCounters.Hit("type-test-core-swapped");
         return true;
+    }
+
+    private static bool TryMatchWin32Core(
+        IReadOnlyList<Instruction> instructions, HashSet<int> elided, Dictionary<int, List<int>> incoming, int i0,
+        ulong typeHierarchyOffset, ulong typeHierarchyDepthOffset,
+        out Register targetReg, out Register klassReg, out Register depthReg, out Register idxReg, out Register hierReg,
+        out ulong failTarget)
+    {
+        targetReg = klassReg = depthReg = idxReg = hierReg = Register.None;
+        failTarget = 0;
+
+        for (var k = i0 + 1; k <= i0 + 5; k++)
+            if (elided.Contains(k) || HasIncomingBranch(incoming, k))
+                return false;
+
+        var dLoad = instructions[i0];
+        var dCmp = instructions[i0 + 1];
+        Register depth8;
+        if (dLoad is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+            && dLoad.Op0Register.IsGPR8()
+            && dLoad.MemorySize == MemorySize.UInt8
+            && dLoad.MemoryIndex == Register.None
+            && dLoad.MemoryDisplacement32 == typeHierarchyDepthOffset
+            && IsNonFrameGpr32(dLoad.MemoryBase))
+        {
+            // MSVC Win32: mov cl, [klass+depth]; cmp cl, [target+depth]
+            klassReg = dLoad.MemoryBase.GetFullRegister();
+            depth8 = dLoad.Op0Register;
+            depthReg = depth8.GetFullRegister();
+            if (dCmp is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                || dCmp.Op0Register != depth8
+                || dCmp.MemorySize != MemorySize.UInt8
+                || dCmp.MemoryIndex != Register.None
+                || dCmp.MemoryDisplacement32 != typeHierarchyDepthOffset
+                || !IsNonFrameGpr32(dCmp.MemoryBase))
+                return false;
+            targetReg = dCmp.MemoryBase.GetFullRegister();
+        }
+        else if (dLoad is { Mnemonic: Mnemonic.Movzx, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+            && dLoad.MemorySize == MemorySize.UInt8
+            && dLoad.MemoryIndex == Register.None
+            && dLoad.MemoryDisplacement32 == typeHierarchyDepthOffset
+            && IsNonFrameGpr32(dLoad.MemoryBase))
+        {
+            // Variant: movzx depthReg, [target+depth]; cmp [klass+depth], depth8
+            targetReg = dLoad.MemoryBase.GetFullRegister();
+            depthReg = dLoad.Op0Register.GetFullRegister();
+            if (dCmp is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, Op1Kind: OpKind.Register }
+                || dCmp.MemorySize != MemorySize.UInt8
+                || dCmp.MemoryIndex != Register.None
+                || dCmp.MemoryDisplacement32 != typeHierarchyDepthOffset
+                || !IsNonFrameGpr32(dCmp.MemoryBase)
+                || !dCmp.Op1Register.IsGPR8()
+                || dCmp.Op1Register.GetFullRegister() != depthReg)
+                return false;
+            klassReg = dCmp.MemoryBase.GetFullRegister();
+            depth8 = dCmp.Op1Register;
+        }
+        else return false;
+
+        if (targetReg == klassReg) return false;
+
+        var jb = instructions[i0 + 2];
+        if (jb.Mnemonic != Mnemonic.Jb) return false;
+        failTarget = jb.NearBranchTarget;
+
+        var first = instructions[i0 + 3];
+        var second = instructions[i0 + 4];
+        var swapped = first.Mnemonic == Mnemonic.Mov && second.Mnemonic == Mnemonic.Movzx;
+        var idxExt = swapped ? second : first;
+        var hLoad = swapped ? first : second;
+
+        var idxFromMem = idxExt is { Mnemonic: Mnemonic.Movzx, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+            && idxExt.Op0Register.IsGPR32()
+            && idxExt.MemorySize == MemorySize.UInt8
+            && idxExt.MemoryIndex == Register.None
+            && idxExt.MemoryDisplacement32 == typeHierarchyDepthOffset
+            && idxExt.MemoryBase.GetFullRegister() == targetReg;
+        var idxFromReg = idxExt is { Mnemonic: Mnemonic.Movzx, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+            && idxExt.Op0Register.IsGPR32()
+            && idxExt.Op1Register == depth8;
+        if (!idxFromMem && !idxFromReg) return false;
+        idxReg = idxExt.Op0Register.GetFullRegister();
+
+        if (hLoad is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+            || !hLoad.Op0Register.IsGPR32()
+            || hLoad.MemorySize != MemorySize.UInt32
+            || hLoad.MemoryBase.GetFullRegister() != klassReg
+            || hLoad.MemoryIndex != Register.None
+            || hLoad.MemoryDisplacement32 != typeHierarchyOffset)
+            return false;
+        hierReg = hLoad.Op0Register.GetFullRegister();
+        if (hierReg == targetReg || hierReg == idxReg) return false;
+        if (swapped && idxFromReg && hierReg == depthReg) return false;
+
+        var hCmp = instructions[i0 + 5];
+        if (hCmp is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, Op1Kind: OpKind.Register }
+            || hCmp.MemorySize != MemorySize.UInt32
+            || hCmp.MemoryBase.GetFullRegister() != hierReg
+            || hCmp.MemoryIndex.GetFullRegister() != idxReg
+            || hCmp.MemoryIndexScale != 4
+            || unchecked((int)hCmp.MemoryDisplacement32) != -4
+            || hCmp.Op1Register.GetFullRegister() != targetReg)
+            return false;
+
+        return true;
+    }
+
+    private static bool TryResolveWin32Sources(
+        IReadOnlyList<Instruction> instructions, HashSet<int> elided, Dictionary<int, List<int>> incoming,
+        InstructionInfoFactory factory, Func<ulong, MetadataUsage?> tryGetUsage, int i0,
+        Register targetReg, Register klassReg,
+        out int klassLoadIdx, out Register objReg, out MetadataUsage usage)
+    {
+        klassLoadIdx = -1;
+        objReg = Register.None;
+        usage = default;
+        var foundTarget = false;
+        var foundKlass = false;
+
+        var pos = i0 - 1;
+        for (var steps = 0; steps < MaxBackwardSteps && pos >= 0; steps++)
+        {
+            if (!elided.Contains(pos))
+            {
+                var ins = instructions[pos];
+                var info = factory.GetInfo(ins);
+
+                if (!foundTarget && ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                    && ins.Op0Register.GetFullRegister() == targetReg
+                    && ins.MemoryBase == Register.None
+                    && ins.MemoryIndex == Register.None
+                    && ins.MemoryDisplacement32 != 0
+                    && tryGetUsage(ins.MemoryDisplacement32) is { Kind: MetadataUsageKind.TypeInfo } u)
+                {
+                    usage = u;
+                    foundTarget = true;
+                }
+                else if (!foundTarget && WritesRegister(info, targetReg))
+                    return false;
+
+                if (!foundKlass && ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                    && ins.Op0Register.GetFullRegister() == klassReg
+                    && ins.MemorySize == MemorySize.UInt32
+                    && ins.MemoryIndex == Register.None
+                    && ins.MemoryDisplacement32 == 0
+                    && IsNonFrameGpr32(ins.MemoryBase))
+                {
+                    klassLoadIdx = pos;
+                    objReg = ins.MemoryBase.GetFullRegister();
+                    foundKlass = true;
+                }
+                else if (!foundKlass && WritesRegister(info, klassReg))
+                    return false;
+
+                if (foundTarget && foundKlass) return true;
+
+                if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall or FlowControl.Return)
+                    return false;
+            }
+
+            if (incoming.TryGetValue(pos, out var preds) && preds.Count > 0)
+            {
+                if (preds.Count == 1 && (pos == 0 || instructions[pos - 1].FlowControl is FlowControl.UnconditionalBranch or FlowControl.Return or FlowControl.Interrupt))
+                {
+                    pos = preds[0] - 1;
+                    continue;
+                }
+                return false;
+            }
+
+            if (pos == 0) break;
+            var prev = instructions[pos - 1];
+            if (prev.FlowControl is FlowControl.UnconditionalBranch or FlowControl.Return or FlowControl.Interrupt)
+                return false;
+            pos--;
+        }
+
+        return false;
     }
 
     private static bool TryResolveSources(
@@ -789,7 +1011,7 @@ internal static class InlinedTypeTestRecovery
 
     private static bool IsVolatileScratch(Register reg) =>
         reg is Register.RAX or Register.RCX or Register.RDX
-            or >= Register.R8 and <= Register.R11;
+            || (ArgumentLocations.Abi != NativeAbi.Win32 && reg is >= Register.R8 and <= Register.R11);
 
     private static bool IsXorSelf(Instruction ins, Register fullReg) =>
         ins is { Mnemonic: Mnemonic.Xor, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
@@ -798,6 +1020,9 @@ internal static class InlinedTypeTestRecovery
 
     private static bool IsNonFrameGpr64(Register reg) =>
         reg.IsGPR64() && reg != Register.RSP && reg != Register.RBP;
+
+    private static bool IsNonFrameGpr32(Register reg) =>
+        reg.IsGPR32() && reg != Register.ESP && reg != Register.EBP;
 
     private static bool WritesBetween(
         IReadOnlyList<Instruction> instructions, HashSet<int> elided, InstructionInfoFactory factory,

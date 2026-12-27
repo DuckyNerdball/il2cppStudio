@@ -391,6 +391,20 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
             if (branch.Observe(ins)) continue;
             if (loads is not null && LoadMaterializer.WritesMemory(ins) && !IsPureHelperCall(ins)) loads.BeforeMemoryWrite(ctx, block, i);
 
+            if (graph.TypeTestCasts.TryGetValue(i, out var ttc)
+                && resolveTypeSig?.Invoke(ttc.Target) is { } castSig)
+            {
+                var objExpr = ttc.CaptureIndex >= 0 && _capturedTypeTestObjects.TryGetValue(ttc.CaptureIndex, out var captured)
+                    ? captured : regs.Get(ttc.Object);
+                objExpr.Emit(ctx);
+                ctx.IL.Add(CilOpCodes.Castclass, Expr.TypeToken(castSig));
+                var castLocal = regs.NewLocal(castSig);
+                ctx.IL.Add(CilOpCodes.Stloc, castLocal);
+                regs.Set(ttc.Object, new LocalExpr(castLocal));
+                regs.RecordNarrowedType(block, objExpr, castSig);
+                continue;
+            }
+
             switch (ins.FlowControl)
             {
                 case FlowControl.Call or FlowControl.IndirectCall:

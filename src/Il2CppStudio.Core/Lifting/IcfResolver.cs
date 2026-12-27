@@ -928,7 +928,7 @@ public static class IcfResolver
             return 0;
         }
         if (arg.Type is not null && MatchesParameterSignature(reg, names, md, paramRec, arg.Type))
-            return -350;
+            return -550;
         if (arg.Kind is not { } kind) return 0;
         var argIsFloat = kind is ValueKind.R4 or ValueKind.R8;
         if (paramIsFloat) return argIsFloat ? -150 : 350;
@@ -939,7 +939,7 @@ public static class IcfResolver
             if (paramRec.Type == Il2CppTypeEnum.Object) return -150;
             var paramDef = names.ResolveTypeDefIndex(paramRec);
             if (arg.TypeDef < 0 || (uint)paramDef >= (uint)md.TypeDefinitions.Length) return -100;
-            if (IsAssignableTo(md, reg, names, arg.TypeDef, paramDef)) return -250;
+            if (IsAssignableTo(md, reg, names, arg.TypeDef, paramDef)) return -150;
             // A base-typed value reaching a derived parameter needs a cast the lifter
             // materialises as the derived type, so it is evidence against, not proof
             // against: an elided cast would look exactly like this.

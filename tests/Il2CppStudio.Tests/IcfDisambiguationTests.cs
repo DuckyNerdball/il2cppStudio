@@ -647,6 +647,89 @@ public sealed class IcfDisambiguationTests(TemplateBuildFixture fx)
         Assert.False(IcfResolver.IsBaseOverrideCaller(0x0006));
     }
 
+    [Fact]
+    public void Choose_NativeArgumentExactTypeBeatsBaseAssignable()
+    {
+        var ws = fx.Workspace;
+        var md = ws.Metadata;
+        var reg = ws.Registration!;
+        var names = ws.Names;
+
+        List<int> ChainOf(int typeDef)
+        {
+            var result = new List<int>();
+            for (var cur = typeDef; (uint)cur < (uint)md.TypeDefinitions.Length && result.Count < 32 && !result.Contains(cur);)
+            {
+                result.Add(cur);
+                var parentIndex = md.TypeDefinitions[cur].ParentIndex;
+                cur = parentIndex >= 0 && reg.TryGetType(parentIndex, out var parentRec) ? names.ResolveTypeDefIndex(parentRec) : -1;
+            }
+            return result;
+        }
+
+        // Find a derived reference type and two single-param instance methods on the same declaring type
+        // where one takes Derived and the other takes Base.
+        var found = false;
+        var declTd = -1;
+        var exactIdx = -1;
+        var baseIdx = -1;
+        var derivedTd = -1;
+        for (var t = 0; t < md.TypeDefinitions.Length && !found; t++)
+        {
+            var td = md.TypeDefinitions[t];
+            var singles = new List<(int MethodIdx, int ParamTd)>();
+            for (var m = td.MethodStart; m < td.MethodStart + td.MethodCount; m++)
+            {
+                var def = md.Methods[m];
+                if (def.ParameterCount != 1 || (def.Flags & 0x10) != 0) continue;
+                var pi = def.ParameterStart;
+                if ((uint)pi >= (uint)md.Parameters.Length) continue;
+                if (!reg.TryGetType(md.Parameters[pi].TypeIndex, out var pr) || pr.ByRef || pr.Type != Il2CppTypeEnum.Class) continue;
+                var ptd = names.ResolveTypeDefIndex(pr);
+                if ((uint)ptd < (uint)md.TypeDefinitions.Length)
+                    singles.Add((m, ptd));
+            }
+            for (var i = 0; i < singles.Count && !found; i++)
+            {
+                for (var j = 0; j < singles.Count && !found; j++)
+                {
+                    if (i == j || singles[i].ParamTd == singles[j].ParamTd) continue;
+                    if (ChainOf(singles[i].ParamTd).Contains(singles[j].ParamTd) && singles[j].ParamTd != 0)
+                    {
+                        declTd = t;
+                        exactIdx = singles[i].MethodIdx;
+                        baseIdx = singles[j].MethodIdx;
+                        derivedTd = singles[i].ParamTd;
+                        found = true;
+                    }
+                }
+            }
+        }
+        Assert.True(found, "fixture has no same-type Derived/Base single-parameter method pair");
+
+        var module = new AsmResolver.DotNet.ModuleDefinition("synthetic");
+        var tdRec = md.TypeDefinitions[derivedTd];
+        var derivedRef = new AsmResolver.DotNet.TypeReference(
+            module,
+            md.GetString(tdRec.NamespaceIndex),
+            md.GetString(tdRec.NameIndex));
+        var derivedSig = derivedRef.ToTypeSignature(isValueType: false);
+        var fakeVa = 0x10002000UL;
+        var cExact = new NativeSymbol(fakeVa, exactIdx, -1, "exact", null);
+        var cBase = new NativeSymbol(fakeVa, baseIdx, -1, "base", null);
+
+        var chosen = IcfResolver.Choose(
+            [cBase, cExact],
+            receiverTypeDef: declTd,
+            md, reg, names,
+            context: new IcfCallContext(NativeArguments:
+            [
+                new IcfNativeArgument(Kind: ValueKind.Ref, TypeDef: declTd),
+                new IcfNativeArgument(derivedSig, ValueKind.Ref, derivedTd),
+            ]));
+        Assert.Equal(exactIdx, chosen!.MethodIndex);
+    }
+
     private static (TypeModel Type, MethodModel Method)? FindMethodWithReturn(Il2CppStudio.Core.Workspace.Il2CppWorkspace ws, Il2CppTypeEnum retEnum)
     {
         foreach (var t in ws.Model.Types)

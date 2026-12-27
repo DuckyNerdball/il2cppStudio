@@ -53,6 +53,7 @@ public sealed class BlockGraph
     public Dictionary<int, X64JumpTable> JumpTables { get; } = [];
     public Dictionary<int, TypeTestBranch> TypeTestBranches { get; } = [];
     public Dictionary<int, TypeTestResult> TypeTestResults { get; } = [];
+    public Dictionary<int, TypeTestCast> TypeTestCasts { get; } = [];
     public Dictionary<int, Register> TypeTestCaptures { get; } = [];
     /// <summary>Proven interface dispatch entries keyed by the join instruction index.</summary>
     public Dictionary<int, InterfaceEntryJoin> InterfaceEntryJoins { get; } = [];
@@ -100,7 +101,7 @@ public sealed class BlockGraph
         ElideInlineClassInitGuards();
         FindInterfaceOffsetLoops(reg, tryGetUsage);
         FindJumpTables(reg);
-        if (tryGetUsage is not null && InlinedTypeTestRecovery.Recover(this, tryGetUsage, typeHierarchyOffset, typeHierarchyDepthOffset) is > 0 and var typeTests)
+        if (tryGetUsage is not null && InlinedTypeTestRecovery.Recover(this, tryGetUsage, typeHierarchyOffset, typeHierarchyDepthOffset, IsTrapTargetVa) is > 0 and var typeTests)
             ElidedGuards += typeTests;
         BuildFlowAndLiveness();
         if (ArgumentLocations.Abi == NativeAbi.Win64)
@@ -234,7 +235,7 @@ public sealed class BlockGraph
     private static bool CanSkipBetweenCmpAndBranch(in Instruction ins, ulong flag) =>
         (ins.RflagsModified & ArithmeticFlags) == 0
         && ins.FlowControl == FlowControl.Next
-        && DirectGlobalAddr(ins) != flag
+        && (flag == 0 || DirectGlobalAddr(ins) != flag)
         && ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd
             or Mnemonic.Lea or Mnemonic.Nop or Mnemonic.Push
             or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movss or Mnemonic.Movsd
@@ -775,34 +776,46 @@ public sealed class BlockGraph
                 && c.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32 && c.GetImmediate(1) == 0;
             if (!isRgctxTest && !isCctorCmp) continue;
 
-            var br = Instructions[i + 1];
-            if (_elideColdGuards && br.Mnemonic == Mnemonic.Je && _indexOfVa.TryGetValue(br.NearBranchTarget, out var cold) && cold > i + 1)
+            var brIndex = FindBranchAfterCmp(i, 0);
+            if (brIndex < 0) continue;
+            var baseReg = Normalize(c.MemoryBase);
+            var baseOverwritten = false;
+            for (var k = i + 1; k < brIndex; k++)
             {
-                if (TryElideColdClassInitGuard(i, cold, isCctorCmp, Normalize(c.MemoryBase)))
+                var mid = Instructions[k];
+                if (mid.Op0Kind == OpKind.Register && Normalize(mid.Op0Register) == baseReg
+                    && mid.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test))
+                { baseOverwritten = true; break; }
+            }
+            if (baseOverwritten) continue;
+
+            var br = Instructions[brIndex];
+            if (_elideColdGuards && br.Mnemonic == Mnemonic.Je && _indexOfVa.TryGetValue(br.NearBranchTarget, out var cold) && cold > brIndex)
+            {
+                if (TryElideColdClassInitGuard(i, brIndex, cold, isCctorCmp, baseReg))
                     ElidedGuards++;
                 continue;
             }
             if (br.Mnemonic != Mnemonic.Jne || !_indexOfVa.TryGetValue(br.NearBranchTarget, out var target)) continue;
-            var gap = target - (i + 2);
+            var gap = target - (brIndex + 1);
             if (gap is < 1 or > 3) continue;
 
             var callIdx = -1;
-            var baseReg = Normalize(c.MemoryBase);
             if (gap == 1)
             {
-                callIdx = i + 2;
+                callIdx = brIndex + 1;
             }
-            else if (Instructions[i + 2].Mnemonic == Mnemonic.Mov && Instructions[i + 2].Op0Kind == OpKind.Register && Instructions[i + 2].Op1Kind == OpKind.Register
-                && (Normalize(Instructions[i + 2].Op0Register) == Register.RCX || Normalize(Instructions[i + 2].Op0Register) == Normalize(ArgumentLocations.FirstIntRegister))
-                && Normalize(Instructions[i + 2].Op1Register) == baseReg && gap == 2)
+            else if (Instructions[brIndex + 1].Mnemonic == Mnemonic.Mov && Instructions[brIndex + 1].Op0Kind == OpKind.Register && Instructions[brIndex + 1].Op1Kind == OpKind.Register
+                && (Normalize(Instructions[brIndex + 1].Op0Register) == Register.RCX || Normalize(Instructions[brIndex + 1].Op0Register) == Normalize(ArgumentLocations.FirstIntRegister))
+                && Normalize(Instructions[brIndex + 1].Op1Register) == baseReg && gap == 2)
             {
-                callIdx = i + 3;
+                callIdx = brIndex + 2;
             }
-            else if (Instructions[i + 2].Mnemonic == Mnemonic.Push && Instructions[i + 2].Op0Kind == OpKind.Register
-                && Normalize(Instructions[i + 2].Op0Register) == baseReg
-                && (gap == 2 || (gap == 3 && Instructions[i + 4].Mnemonic == Mnemonic.Add && Instructions[i + 4].Op0Register == Register.ESP)))
+            else if (Instructions[brIndex + 1].Mnemonic == Mnemonic.Push && Instructions[brIndex + 1].Op0Kind == OpKind.Register
+                && Normalize(Instructions[brIndex + 1].Op0Register) == baseReg
+                && (gap == 2 || (gap == 3 && Instructions[brIndex + 3].Mnemonic == Mnemonic.Add && Instructions[brIndex + 3].Op0Register == Register.ESP)))
             {
-                callIdx = i + 3;
+                callIdx = brIndex + 2;
             }
             if (callIdx < 0) continue;
             var callIns = Instructions[callIdx];
@@ -817,12 +830,75 @@ public sealed class BlockGraph
             {
                 continue;
             }
-            for (var k = i; k < target; k++) Elided.Add(k);
+            Elided.Add(i);
+            for (var k = brIndex; k < target; k++) Elided.Add(k);
+            if (isCctorCmp) TryElideDeadClassInitGlobalLoad(i, target, baseReg);
             ElidedGuards++;
         }
     }
 
-    private bool TryElideColdClassInitGuard(int cmpIdx, int cold, bool isCctorCmp, Register baseReg)
+    private void TryElideDeadClassInitGlobalLoad(int cmpIdx, int afterGuardIdx, Register baseReg)
+    {
+        var loadIdx = -1;
+        for (var k = cmpIdx - 1; k >= Math.Max(0, cmpIdx - 8); k--)
+        {
+            if (Elided.Contains(k)) continue;
+            var x = Instructions[k];
+            if (x.FlowControl != FlowControl.Next) break;
+            if (x.Mnemonic == Mnemonic.Mov && x.Op0Kind == OpKind.Register && Normalize(x.Op0Register) == baseReg
+                && x.Op1Kind == OpKind.Memory && x.MemorySize is MemorySize.UInt32 or MemorySize.UInt64
+                && DirectGlobalAddr(x) != 0)
+            {
+                loadIdx = k;
+                break;
+            }
+            if (x.Op0Kind == OpKind.Register && Normalize(x.Op0Register) == baseReg
+                && x.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test))
+                break;
+        }
+        if (loadIdx < 0) return;
+
+        var factory = new InstructionInfoFactory();
+        for (var k = loadIdx + 1; k < afterGuardIdx; k++)
+        {
+            if (Elided.Contains(k)) continue;
+            var info = factory.GetInfo(Instructions[k]);
+            if (info.GetUsedRegisters().Any(u => Normalize(u.Register) == baseReg
+                    && u.Access != OpAccess.Write && u.Access != OpAccess.CondWrite && u.Access != OpAccess.NoMemAccess))
+                return;
+        }
+
+        var isVolatile = baseReg is Register.RAX or Register.RCX or Register.RDX
+            || (ArgumentLocations.PointerSize == 8 && baseReg is >= Register.R8 and <= Register.R11);
+        for (var k = afterGuardIdx; k < Math.Min(Instructions.Count, afterGuardIdx + 32); k++)
+        {
+            if (Elided.Contains(k)) continue;
+            var x = Instructions[k];
+            var info = factory.GetInfo(x);
+            if (info.GetUsedRegisters().Any(u => Normalize(u.Register) == baseReg
+                    && u.Access != OpAccess.Write && u.Access != OpAccess.CondWrite && u.Access != OpAccess.NoMemAccess))
+                return;
+            if (info.GetUsedRegisters().Any(u => Normalize(u.Register) == baseReg
+                    && u.Access is OpAccess.Write or OpAccess.ReadWrite))
+            {
+                Elided.Add(loadIdx);
+                return;
+            }
+            if (x.FlowControl == FlowControl.Return)
+            {
+                if (baseReg != Register.RAX) Elided.Add(loadIdx);
+                return;
+            }
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                if (isVolatile) Elided.Add(loadIdx);
+                return;
+            }
+            if (x.FlowControl != FlowControl.Next) return;
+        }
+    }
+
+    private bool TryElideColdClassInitGuard(int cmpIdx, int brIndex, int cold, bool isCctorCmp, Register baseReg)
     {
         var pos = cold;
         if (pos + 1 >= Instructions.Count) return false;
@@ -851,11 +927,11 @@ public sealed class BlockGraph
         var jmpIns = Instructions[pos + 1];
         if (jmpIns.FlowControl != FlowControl.UnconditionalBranch
             || !_indexOfVa.TryGetValue(jmpIns.NearBranchTarget, out var back)
-            || back != cmpIdx + 2)
+            || back != brIndex + 1)
             return false;
 
         Elided.Add(cmpIdx);
-        Elided.Add(cmpIdx + 1);
+        Elided.Add(brIndex);
         _elidedColdStarts.Add(cold);
         for (var k = cold; k <= pos + 1; k++) Elided.Add(k);
         return true;
@@ -1465,22 +1541,24 @@ public sealed class BlockGraph
         if (movzxIdx >= 0) Elided.Add(movzxIdx);
     }
 
+    private bool IsTrapTargetVa(ulong va)
+    {
+        if (!_indexOfVa.TryGetValue(va, out var t)) return false;
+        for (var skip = 0; skip <= 2 && t + 1 < Instructions.Count; skip++, t++)
+        {
+            if (Instructions[t].FlowControl == FlowControl.Call
+                && (Instructions[t + 1].Mnemonic == Mnemonic.Int3 || IsRuntimeExceptionCall(Instructions[t])))
+                return true;
+            if (Instructions[t].Mnemonic is not (Mnemonic.Push or Mnemonic.Mov or Mnemonic.Xor)) break;
+        }
+        return false;
+    }
+
     private bool BuildBlocks()
     {
         // Branches to trap blocks (call ThrowHelper; int3, optionally with Win32 `push`) are NullCheck / bounds
         // checks: they do not split blocks, so symbolic state flows straight through the guarded code.
-        bool IsTrapTarget(ulong va)
-        {
-            if (!_indexOfVa.TryGetValue(va, out var t)) return false;
-            for (var skip = 0; skip <= 2 && t + 1 < Instructions.Count; skip++, t++)
-            {
-                if (Instructions[t].FlowControl == FlowControl.Call
-                    && (Instructions[t + 1].Mnemonic == Mnemonic.Int3 || IsRuntimeExceptionCall(Instructions[t])))
-                    return true;
-                if (Instructions[t].Mnemonic is not (Mnemonic.Push or Mnemonic.Mov or Mnemonic.Xor)) break;
-            }
-            return false;
-        }
+        bool IsTrapTarget(ulong va) => IsTrapTargetVa(va);
 
         var leaders = new SortedSet<int> { 0 };
         // Protected-range boundaries of a proven catch region split blocks
@@ -1492,7 +1570,7 @@ public sealed class BlockGraph
                     leaders.Add(leaderIndex);
         for (var i = 0; i < Instructions.Count; i++)
         {
-            if (Elided.Contains(i)) continue;
+            if (Elided.Contains(i) || TypeTestCasts.ContainsKey(i)) continue;
             var ins = Instructions[i];
             if (ins.FlowControl == FlowControl.ConditionalBranch && IsTrapTarget(ins.NearBranchTarget)) continue;
             if (IsNoReturnCall(ins) && i + 1 < Instructions.Count) { leaders.Add(i + 1); continue; }

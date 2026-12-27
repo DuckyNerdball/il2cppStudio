@@ -260,6 +260,75 @@ public sealed partial class RuntimeHelperMap
         return readsArg0 && readsArg1 && testsArg0 && readsDepth && checksHierarchy && returns && callsOrTraps;
     }
 
+    internal static bool IsWin32IsInstHelper(X64Disassembler disasm, ulong va)
+    {
+        for (var hop = 0; hop < 3; hop++)
+        {
+            var fn = disasm.Disassemble(va, 0x180).Instructions;
+            if (fn.Count == 0) return false;
+            if (fn.Count <= 4
+                && fn[^1] is { Mnemonic: Mnemonic.Jmp, Op0Kind: OpKind.NearBranch32 or OpKind.NearBranch64 } jmp
+                && fn.Take(fn.Count - 1).All(i => i.Mnemonic is Mnemonic.Push or Mnemonic.Pop
+                    || (i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register)))
+            {
+                va = jmp.NearBranchTarget;
+                continue;
+            }
+            return IsWin32IsInstInstructions(fn);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Win32 <c>IsInst(object obj, Il2CppClass* klass)</c> helper shape: reads <c>[ebp+8]</c> and
+    /// <c>[ebp+0xC]</c>, null-tests <c>obj</c>, reads <c>obj-&gt;klass</c> at offset 0, calls the
+    /// assignability helper, tests <c>al</c>, returns, has no <c>int3</c> trap tail, and writes only
+    /// to frame slots.
+    /// </summary>
+    internal static bool IsWin32IsInstInstructions(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count is < 14 or > 90) return false;
+        var readsArg0 = false;
+        var readsArg1 = false;
+        var testsObj = false;
+        var readsObjKlass = false;
+        var callsAssignability = false;
+        var testsByteResult = false;
+        var returns = false;
+        var hasTrap = false;
+        var objRegs = new HashSet<Register>();
+        foreach (var ins in fn)
+        {
+            if (ins.Op1Kind == OpKind.Memory && ins.MemoryBase == Register.EBP && ins.MemoryIndex == Register.None)
+            {
+                if ((long)ins.MemoryDisplacement32 == 8)
+                {
+                    readsArg0 = true;
+                    if (ins.Op0Kind == OpKind.Register) objRegs.Add(ins.Op0Register.GetFullRegister());
+                }
+                else if ((long)ins.MemoryDisplacement32 == 0xC)
+                {
+                    readsArg1 = true;
+                }
+            }
+            if (ins.Mnemonic == Mnemonic.Test && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register == ins.Op1Register)
+            {
+                if (objRegs.Contains(ins.Op0Register.GetFullRegister())) testsObj = true;
+                if (ins.Op0Register == Register.AL) testsByteResult = true;
+            }
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryIndex == Register.None && ins.MemoryDisplacement32 == 0
+                && objRegs.Contains(ins.MemoryBase.GetFullRegister()))
+                readsObjKlass = true;
+            if (ins.Mnemonic == Mnemonic.Call) callsAssignability = true;
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf) returns = true;
+            if (ins.Mnemonic == Mnemonic.Int3) hasTrap = true;
+        }
+        return readsArg0 && readsArg1 && testsObj && readsObjKlass && callsAssignability
+            && testsByteResult && returns && !hasTrap && StoresOnlyToFrame(fn);
+    }
+
 /// <summary>Whether every memory store in the body targets the frame (stack slots), so the
     /// helper cannot mutate managed state. Pushes are frame stores by construction.</summary>
     private static bool StoresOnlyToFrame(IReadOnlyList<Instruction> fn)

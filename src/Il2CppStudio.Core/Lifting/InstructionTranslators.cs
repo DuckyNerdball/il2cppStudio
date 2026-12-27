@@ -24,6 +24,14 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
     public bool Translate(EmitContext ctx, in Instruction ins)
     {
         var m = ins.Mnemonic;
+        if (ArgumentLocations.Abi == NativeAbi.Win32
+            && m == Mnemonic.Mov
+            && ins.Op0Kind == OpKind.Memory
+            && ins.SegmentPrefix == Register.FS
+            && ins.MemoryBase == Register.None
+            && ins.MemoryIndex == Register.None
+            && ins.MemoryDisplacement64 == 0)
+            return true;   // Win32 SEH TIB ExceptionList chain maintenance (fs:[0])
         if (TranslateFrame(ins)) return true;
         if (idioms?.TryTranslate(ctx, ins) == true) return true;
         switch (m)
@@ -207,6 +215,21 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
         {
             case Mnemonic.Push:
             {
+                // MSVC Win32 x86 emits `push ecx` (or eax/edx) immediately after `push ebp; mov ebp, esp`
+                // as a shorter 1-byte encoding of `sub esp, 4` to reserve a single stack slot.
+                if (ArgumentLocations.Abi == NativeAbi.Win32
+                    && ins.Op0Kind == OpKind.Register
+                    && ins.Op0Register is Register.ECX or Register.EAX or Register.EDX
+                    && regs.FrameCopy == Register.EBP
+                    && regs.RspDelta <= regs.FrameCopyDelta + 8
+                    && (!regs.TryGet(ins.Op0Register, out var rawPush) || rawPush is NativeExpr))
+                {
+                    regs.RspDelta += ArgumentLocations.PointerSize;
+                    var allocKey = regs.SlotKey(0);
+                    writer.ForgetSlot(allocKey);
+                    regs.ClearSlot(allocKey, "prologue-push-alloc");
+                    return true;
+                }
                 // A push is a stack store like any other: tracking its value
                 // in the canonical slot lets a later stack-argument read or
                 // pop recover it instead of declining as never written.

@@ -66,13 +66,24 @@ public sealed partial class CallDispatcher
     /// </summary>
     private IReadOnlyList<IcfNativeArgument?>? NativeArgumentEvidence()
     {
-        if (ArgumentLocations.Abi != NativeAbi.Win64
+        if (ArgumentLocations.Abi is not (NativeAbi.Win64 or NativeAbi.Win32)
             || EnvSwitches.IsOn(EnvSwitches.NoIcfArgEvidence)) return null;
         var args = new IcfNativeArgument?[6];
+        var isWin32 = ArgumentLocations.Abi == NativeAbi.Win32;
+        var win32BaseOff = 0L;
+        if (isWin32)
+        {
+            var s0 = regs.GetSlot(regs.SlotKey(0));
+            win32BaseOff = s0 is StackAddrPlaceholder or AddressExpr && regs.GetSlot(regs.SlotKey(4)) is not null ? 4L : 0L;
+        }
         for (var pos = 0; pos < 6; pos++)
         {
             Expr? expr = null;
-            if (pos < 4)
+            if (isWin32)
+            {
+                expr = regs.GetSlot(regs.SlotKey(win32BaseOff + 4L * pos));
+            }
+            else if (pos < 4)
             {
                 if (ArgumentLocations.TryReadHelperArg(regs, pos, out var intExpr)
                     && intExpr is not (MarkerExpr or NativeExpr or StackAddrPlaceholder))

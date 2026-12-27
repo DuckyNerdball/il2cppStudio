@@ -379,6 +379,10 @@ public sealed partial class RuntimeHelperMap
             else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && IsWin32CastClass(disasm, va))
                 map.Add(va, RuntimeHelperKind.Cast,
                     $"Win32 castclass helper (null-checked typeHierarchyDepth/typeHierarchy walk; {s.RdxFromTypeInfo}/{s.Sites} TypeInfo)", s.Sites);
+            else if (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0
+                     && Ratio(s.RaxUsedAfter, s) >= 0.6 && IsWin32IsInstHelper(disasm, va))
+                map.Add(va, RuntimeHelperKind.IsInst,
+                    $"Win32 isinst helper (null-checked obj->klass assignability test; {s.RdxFromTypeInfo}/{s.Sites} TypeInfo)", s.Sites);
             // Win32/64 interface tail dispatch. The ABI-specific Win32 slot/cast helpers above
             // run first so a returning invoker is classified by its own shape; a true tail helper
             // (no return, indirect branch through the invoke data) lands here.

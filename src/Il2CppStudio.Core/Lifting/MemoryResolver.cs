@@ -136,8 +136,18 @@ public sealed partial class MemoryResolver
         metadataMajor >= 108 ? 0xA8UL : metadataMajor == 107 ? 0xB0UL : 0xC8UL;
     internal static ulong TypeHierarchyDepthOffset64For(int metadataMajor, bool hasTypeObjectField) =>
         metadataMajor >= 108 && !hasTypeObjectField ? 0x128UL : 0x130UL;
+    internal static ulong TypeHierarchyOffsetFor(int pointerSize, int metadataMajor) =>
+        pointerSize == 8
+            ? TypeHierarchyOffset64For(metadataMajor)
+            : (ulong)StaticFieldsOffsetFor(4, metadataMajor) + 8UL;
+    internal static ulong TypeHierarchyDepthOffsetFor(int pointerSize, int metadataMajor, bool hasTypeObjectField) =>
+        pointerSize == 8
+            ? TypeHierarchyDepthOffset64For(metadataMajor, hasTypeObjectField)
+            : (ulong)(metadataMajor >= 29 ? 0xC0 : 0xB8) - 8UL;
     public ulong TypeHierarchyOffset64 => TypeHierarchyOffset64For(_md.Version.Major);
     public ulong TypeHierarchyDepthOffset64 => TypeHierarchyDepthOffset64For(_md.Version.Major, _hasTypeObjectField);
+    public ulong TypeHierarchyOffset => TypeHierarchyOffsetFor(_ptr, _md.Version.Major);
+    public ulong TypeHierarchyDepthOffset => TypeHierarchyDepthOffsetFor(_ptr, _md.Version.Major, _hasTypeObjectField);
     public int VTableEntrySize => _ptr * 2;
     public int ElementClassOffset => _ptr == 8 ? ElementClassOffset64 : (_md.Version.Major < 21 ? 0x18 : 0x20);
     public int ArrayLengthOffset => _ptr == 8 ? ArrayLengthOffset64 : 0x0C;
