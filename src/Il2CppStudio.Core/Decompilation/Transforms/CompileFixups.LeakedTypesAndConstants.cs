@@ -181,7 +181,7 @@ public static partial class CompileFixups
             return true;
         }
 
-        static bool TryZeroConst(Expression e, out bool isDefault, out long val)
+        static bool TryZeroConst(Expression? e, out bool isDefault, out long val)
         {
             e = UnwrapParens(e);
             if (e is DefaultValueExpression dve && dve.Type is PrimitiveType

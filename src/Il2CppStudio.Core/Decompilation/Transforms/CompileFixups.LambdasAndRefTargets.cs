@@ -38,21 +38,22 @@ public static partial class CompileFixups
                 continue;
             var isShift = b.Operator is BinaryOperatorType.ShiftLeft or BinaryOperatorType.ShiftRight or BinaryOperatorType.UnsignedShiftRight;
             var leftKw = FloatBitsKeyword(b.Left);
-            if (leftKw is not null)
-                b.Left = NativeIntrinsicsAst.Reinterpret(new PrimitiveType(leftKw), UnwrapParens(b.Left).Detach());
+            if (leftKw is not null && UnwrapParens(b.Left) is { } leftExpr)
+                b.Left = NativeIntrinsicsAst.Reinterpret(new PrimitiveType(leftKw), leftExpr.Detach());
             var rightKw = FloatBitsKeyword(b.Right);
-            if (rightKw is not null)
+            if (rightKw is not null && UnwrapParens(b.Right) is { } rightExpr)
             {
-                Expression repl = NativeIntrinsicsAst.Reinterpret(new PrimitiveType(rightKw), UnwrapParens(b.Right).Detach());
+                Expression repl = NativeIntrinsicsAst.Reinterpret(new PrimitiveType(rightKw), rightExpr.Detach());
                 if (isShift && rightKw == "long")
                     repl = new CastExpression(new PrimitiveType("int"), repl);
                 b.Right = repl;
             }
         }
 
-        static string? FloatBitsKeyword(Expression expr)
+        static string? FloatBitsKeyword(Expression? expr)
         {
             var e = UnwrapParens(expr);
+            if (e is null) return null;
             if (e is PrimitiveExpression { Value: float }) return "int";
             if (e is PrimitiveExpression { Value: double }) return "long";
             var t = e.Annotation<ResolveResult>()?.Type ?? e.Annotation<LocalResolveResult>()?.Type;

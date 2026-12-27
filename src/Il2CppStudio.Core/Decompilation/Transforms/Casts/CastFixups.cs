@@ -883,23 +883,17 @@ internal static class CastFixups
         {
             if (bin.Operator is not (BinaryOperatorType.Equality or BinaryOperatorType.InEquality)) continue;
             if (bin.Parent is null) continue;
-            if (TryMatchNullCastToTypeParam(bin.Right) is { } rightTp && IsUnconstrainedTypeParameter(bin, rightTp))
+            if (bin.Right is { } rightSide && TryMatchNullCastToTypeParam(rightSide) is { } rightTp && IsUnconstrainedTypeParameter(bin, rightTp))
             {
-                bin.Right.ReplaceWith(new NullReferenceExpression());
-                if (UnwrapParens(bin.Left) is not CastExpression { Type: PrimitiveType { Keyword: "object" } })
-                {
-                    var left = bin.Left;
-                    bin.Left = new CastExpression(new PrimitiveType("object"), left.Detach());
-                }
+                rightSide.ReplaceWith(new NullReferenceExpression());
+                if (bin.Left is { } leftSide && UnwrapParens(leftSide) is not CastExpression { Type: PrimitiveType { Keyword: "object" } })
+                    bin.Left = new CastExpression(new PrimitiveType("object"), leftSide.Detach());
             }
-            else if (TryMatchNullCastToTypeParam(bin.Left) is { } leftTp && IsUnconstrainedTypeParameter(bin, leftTp))
+            else if (bin.Left is { } leftSide2 && TryMatchNullCastToTypeParam(leftSide2) is { } leftTp && IsUnconstrainedTypeParameter(bin, leftTp))
             {
-                bin.Left.ReplaceWith(new NullReferenceExpression());
-                if (UnwrapParens(bin.Right) is not CastExpression { Type: PrimitiveType { Keyword: "object" } })
-                {
-                    var right = bin.Right;
-                    bin.Right = new CastExpression(new PrimitiveType("object"), right.Detach());
-                }
+                leftSide2.ReplaceWith(new NullReferenceExpression());
+                if (bin.Right is { } rightSide2 && UnwrapParens(rightSide2) is not CastExpression { Type: PrimitiveType { Keyword: "object" } })
+                    bin.Right = new CastExpression(new PrimitiveType("object"), rightSide2.Detach());
             }
         }
 
@@ -960,12 +954,13 @@ internal static class CastFixups
         }
     }
 
-    private static bool IsStringAddition(Expression e) => UnwrapParens(e) is BinaryOperatorExpression { Operator: BinaryOperatorType.Add } b
+    private static bool IsStringAddition(Expression? e) => UnwrapParens(e) is BinaryOperatorExpression { Operator: BinaryOperatorType.Add } b
         && (IsKnownStringExpr(b.Left) || IsKnownStringExpr(b.Right));
 
-    private static bool IsKnownStringExpr(Expression e) => UnwrapParens(e) switch
+    private static bool IsKnownStringExpr(Expression? e) => UnwrapParens(e) switch
     {
         PrimitiveExpression { Value: string } => true,
+        null => false,
         var other => (other.Annotation<ResolveResult>()?.Type ?? other.Annotation<LocalResolveResult>()?.Type)?.IsKnownType(KnownTypeCode.String) == true,
     };
 
@@ -999,7 +994,7 @@ internal static class CastFixups
     private static bool IsNumericOrBoolPrimitive(IType? t) =>
         t is not null && t.GetDefinition()?.KnownTypeCode is >= KnownTypeCode.Boolean and <= KnownTypeCode.Double;
 
-    private static bool IsZeroLiteral(Expression e) => e switch
+    private static bool IsZeroLiteral(Expression? e) => e switch
     {
         DefaultValueExpression => true,
         PrimitiveExpression { Value: 0 or 0L or 0u or 0UL or 0f or 0d or false or (byte)0 or (sbyte)0 or (short)0 or (ushort)0 } => true,
@@ -1102,7 +1097,7 @@ internal static class CastFixups
         return ret;
     }
 
-    private static string? TryMatchNullCastToTypeParam(Expression expr) => UnwrapParens(expr) switch
+    private static string? TryMatchNullCastToTypeParam(Expression? expr) => UnwrapParens(expr) switch
     {
         CastExpression
         {

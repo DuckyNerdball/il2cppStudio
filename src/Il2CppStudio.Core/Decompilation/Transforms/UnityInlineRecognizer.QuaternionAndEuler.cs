@@ -76,9 +76,10 @@ public static partial class UnityInlineRecognizer
         }
     }
 
-    private static bool IsRad2Deg(Expression e)
+    private static bool IsRad2Deg(Expression? e)
     {
         var u = Unparen(e);
+        if (u is null) return false;
         if (u is PrimitiveExpression { Value: float f } && MathF.Abs(f - 57.29578f) < 1e-4f)
             return true;
         var s = u.ToString().Replace(" ", "");
@@ -177,9 +178,11 @@ public static partial class UnityInlineRecognizer
         return null;
     }
 
-    private static bool IsDeg2Rad(Expression e)
+    private static bool IsDeg2Rad(Expression? e)
     {
-        e = Unparen(e);
+        var u = Unparen(e);
+        if (u is null) return false;
+        e = u;
         if (e is PrimitiveExpression { Value: float f } && MathF.Abs(f - 0.0174532924f) < 1e-6f)
             return true;
         if (e is BinaryOperatorExpression { Operator: BinaryOperatorType.Divide, Left: var l, Right: var r })

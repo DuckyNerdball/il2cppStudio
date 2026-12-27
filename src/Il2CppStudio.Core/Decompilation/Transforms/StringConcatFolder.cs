@@ -223,9 +223,10 @@ public static class StringConcatFolder
         return e;
     }
 
-    private static bool IsKnownString(Expression e)
+    private static bool IsKnownString(Expression? e)
     {
         while (e is ParenthesizedExpression p) e = p.Expression;
+        if (e is null) return false;
         if (e is PrimitiveExpression { Value: string }) return true;
         if (e.Annotation<ResolveResult>()?.Type.IsKnownType(KnownTypeCode.String) == true) return true;
         if (e is MemberReferenceExpression { MemberName: "Empty", Target: TypeReferenceExpression or IdentifierExpression { Identifier: "string" or "String" } })

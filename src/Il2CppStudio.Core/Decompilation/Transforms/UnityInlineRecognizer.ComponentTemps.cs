@@ -172,7 +172,7 @@ public static partial class UnityInlineRecognizer
         return false;
     }
 
-    private static bool IsPureScalarComponentExpr(Expression e) => Unparen(e) switch
+    private static bool IsPureScalarComponentExpr(Expression? e) => Unparen(e) switch
     {
         PrimitiveExpression => true,
         IdentifierExpression or ThisReferenceExpression or TypeReferenceExpression => true,

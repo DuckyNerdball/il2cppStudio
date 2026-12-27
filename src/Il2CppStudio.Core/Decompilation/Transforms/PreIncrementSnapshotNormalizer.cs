@@ -481,7 +481,7 @@ public static class PreIncrementSnapshotNormalizer
         return set;
     }
 
-    private static bool TryGetIntLiteral(Expression e, out int value)
+    private static bool TryGetIntLiteral(Expression? e, out int value)
     {
         e = Unparen(e);
         if (e is PrimitiveExpression { Value: int i }) { value = i; return true; }

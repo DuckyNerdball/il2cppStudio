@@ -158,7 +158,7 @@ public static partial class CompileFixups
     {
         foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree))
         {
-            if (bin.Parent is null || bin.Operator is not (BinaryOperatorType.Add or BinaryOperatorType.Subtract)) continue;
+            if (bin.Parent is null || bin.Left is null || bin.Right is null || bin.Operator is not (BinaryOperatorType.Add or BinaryOperatorType.Subtract)) continue;
             var lt = VectorKindOf(bin.Left);
             var rt = VectorKindOf(bin.Right);
             if (lt is null || rt is null || lt == rt) continue;
@@ -180,9 +180,10 @@ public static partial class CompileFixups
             }
         }
 
-        static string? VectorKindOf(Expression expr)
+        static string? VectorKindOf(Expression? expr)
         {
             var e = UnwrapParens(expr);
+            if (e is null) return null;
             var t = e.Annotation<ResolveResult>()?.Type ?? e.Annotation<LocalResolveResult>()?.Type;
             if (t is not null)
             {

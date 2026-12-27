@@ -275,7 +275,7 @@ internal static class StructPropertyStoreHoister
         block.Statements.InsertAfter(statements[last], new ExpressionStatement(writeBack));
     }
 
-    private static bool IsPure(Expression expression) => expression switch
+    private static bool IsPure(Expression? expression) => expression switch
     {
         IdentifierExpression or ThisReferenceExpression or BaseReferenceExpression or PrimitiveExpression => true,
         TypeReferenceExpression => true,

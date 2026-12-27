@@ -424,12 +424,12 @@ public static partial class UnityInlineRecognizer
         outer.ReplaceWith(Unparen(replacement).Detach());
     }
 
-    private static bool IsResNotPosInf(Expression cond, string resVar) =>
+    private static bool IsResNotPosInf(Expression? cond, string resVar) =>
         Unparen(cond) is BinaryOperatorExpression { Operator: BinaryOperatorType.InEquality } ne
         && ((Unparen(ne.Left) is IdentifierExpression l && l.Identifier == resVar && IsPosInfinityExpr(ne.Right))
             || (Unparen(ne.Right) is IdentifierExpression r && r.Identifier == resVar && IsPosInfinityExpr(ne.Left)));
 
-    private static bool IsResEqPosInf(Expression cond, string resVar) =>
+    private static bool IsResEqPosInf(Expression? cond, string resVar) =>
         Unparen(cond) is BinaryOperatorExpression { Operator: BinaryOperatorType.Equality } eq
         && ((Unparen(eq.Left) is IdentifierExpression l && l.Identifier == resVar && IsPosInfinityExpr(eq.Right))
             || (Unparen(eq.Right) is IdentifierExpression r && r.Identifier == resVar && IsPosInfinityExpr(eq.Left)));

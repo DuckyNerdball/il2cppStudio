@@ -112,18 +112,19 @@ public static class VectorOperatorRecognizer
         return expr;
     }
 
-    private static bool NeedsParen(Expression e) => e is BinaryOperatorExpression or UnaryOperatorExpression or ConditionalExpression or AssignmentExpression;
+    private static bool NeedsParen(Expression? e) => e is BinaryOperatorExpression or UnaryOperatorExpression or ConditionalExpression or AssignmentExpression;
 
-    private static bool IsZeroLiteral(Expression e)
+    private static bool IsZeroLiteral(Expression? e)
     {
         while (e is ParenthesizedExpression p) e = p.Expression;
         return e is PrimitiveExpression { Value: 0f or 0d or 0 or 0L };
     }
 
-    private static bool MatchesSwapped(Expression template, Expression actual, string targetLane, string vectorType)
+    private static bool MatchesSwapped(Expression? template, Expression? actual, string targetLane, string vectorType)
     {
         while (template is ParenthesizedExpression tp) template = tp.Expression;
         while (actual is ParenthesizedExpression ap) actual = ap.Expression;
+        if (template is null || actual is null) return false;
 
         if (template is BinaryOperatorExpression tb && actual is BinaryOperatorExpression ab && tb.Operator == ab.Operator)
         {
@@ -186,8 +187,8 @@ public static class VectorOperatorRecognizer
         _ => IsVector(e, vectorType) ? OperandKind.Vector : OperandKind.Scalar,
     };
 
-    private static bool IsVector(Expression e, string vectorType) =>
-        e.Annotation<ResolveResult>()?.Type is { } t && t.FullName == "UnityEngine." + vectorType;
+    private static bool IsVector(Expression? e, string vectorType) =>
+        e is not null && e.Annotation<ResolveResult>()?.Type is { } t && t.FullName == "UnityEngine." + vectorType;
 
     // Older Unity versions (e.g. 2018) only define operator *(Vector2, float) and not *(float, Vector2).
     // Swap pure `scalar * vector` multiplies to `vector * scalar` so the emitted expression compiles everywhere.

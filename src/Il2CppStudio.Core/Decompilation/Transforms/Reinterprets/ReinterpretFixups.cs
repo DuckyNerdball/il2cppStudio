@@ -273,7 +273,7 @@ internal static class ReinterpretFixups
     /// pointer-lane advance (<c>(nint)span._pointer._value + 4L</c>). Anything else (a call, a
     /// fabricated zero, an opaque asm payload) is not decomposed.
     /// </summary>
-    private static bool IsNumericCarrierExpression(Expression e) => e switch
+    private static bool IsNumericCarrierExpression(Expression? e) => e switch
     {
         MemberReferenceExpression or IdentifierExpression or PrimitiveExpression or ThisReferenceExpression => true,
         ParenthesizedExpression p => IsNumericCarrierExpression(p.Expression),

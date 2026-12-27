@@ -416,7 +416,7 @@ public static partial class CompileFixups
             return false;
         }
 
-        static bool TryEvalCheckedConst(Expression expr, out object? value, out bool overflowed)
+        static bool TryEvalCheckedConst(Expression? expr, out object? value, out bool overflowed)
         {
             value = null;
             overflowed = false;
