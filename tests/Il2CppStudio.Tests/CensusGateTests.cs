@@ -1,3 +1,4 @@
+using Il2CppStudio.Core;
 using Il2CppStudio.Core.Provenance;
 
 namespace Il2CppStudio.Tests;
@@ -67,6 +68,20 @@ public sealed class CensusGateTests
         var second = CensusGate.BundleJson(SyntheticCorpus.BuildReport());
         Assert.Equal(first, second);
         Assert.Contains("\"EmptySilent\": 1", first);
+    }
+
+    [Fact]
+    public void BundleJsonExcludesNonDefaultSwitchProvenance()
+    {
+        // The switches describe the process, not the corpus: a switch toggled
+        // between the two generations of the determinism double-run (for
+        // example by a parallel test) must not drift the bundle bytes. The
+        // provenance itself is not hidden: the report summary still names it.
+        var report = SyntheticCorpus.BuildReport();
+        var bisected = report with { NonDefaultSwitches = [EnvSwitches.NoCache] };
+        Assert.Equal(CensusGate.BundleJson(report), CensusGate.BundleJson(bisected));
+        Assert.DoesNotContain(EnvSwitches.NoCache, CensusGate.BundleJson(bisected));
+        Assert.Contains(EnvSwitches.NoCache, bisected.SummaryText());
     }
 
     [Fact]

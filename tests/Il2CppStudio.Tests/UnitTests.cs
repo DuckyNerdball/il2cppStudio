@@ -22,6 +22,8 @@ using Il2CppStudio.Core;
 namespace Il2CppStudio.Tests;
 
 /// <summary>Unit tests that need no game data.</summary>
+// Some tests here toggle environment switches; see EnvironmentSwitchCollection.
+[Collection(EnvironmentSwitchCollection.Name)]
 public sealed class UnitTests
 {
     [Fact]

@@ -5,11 +5,27 @@ using Il2CppStudio.Core;
 namespace Il2CppStudio.Tests;
 
 /// <summary>
+/// Shared non-parallel collection for every test class that mutates process
+/// environment variables. Environment state is process-global, so a switch
+/// toggled by one class is visible to every class running beside it: it can
+/// drift a census report's non-default-switch provenance between the two
+/// generations of a determinism double-run, or change the behaviour another
+/// test is measuring. Classes in this collection never run beside any other
+/// test, so their mutations cannot leak into a parallel neighbour.
+/// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class EnvironmentSwitchCollection
+{
+    public const string Name = "environment switches";
+}
+
+/// <summary>
 /// The environment-switch registry is the single source for every
 /// <c>IL2CPPSTUDIO_*</c> variable: direct reads outside the registry, a switch
 /// used but not registered, and a registered switch with no call site all
 /// fail here, so the switch surface cannot drift or rot silently.
 /// </summary>
+[Collection(EnvironmentSwitchCollection.Name)]
 public sealed class EnvSwitchesTests
 {
     // Built by concatenation so this file does not trip its own literal scan.
@@ -92,6 +108,29 @@ public sealed class EnvSwitchesTests
                 offenders.Add($"{relative}: enumerates the environment outside the registry");
         }
         Assert.True(offenders.Count == 0, string.Join("\n", offenders));
+    }
+
+    [Fact]
+    public void EnvironmentMutatingTestsShareTheNonParallelCollection()
+    {
+        // A test class that sets an environment variable must run in the shared
+        // non-parallel collection; otherwise its mutation is visible to whatever
+        // runs beside it (census provenance, cache and pass behaviour included).
+        var root = RepoRoot();
+        var offenders = Directory
+            .EnumerateFiles(Path.Combine(root, "tests"), "*.cs", SearchOption.AllDirectories)
+            .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}")
+                        && !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"))
+            .Where(f =>
+            {
+                var text = File.ReadAllText(f);
+                return text.Contains("SetEnvironmentVariable")
+                       && !text.Contains("[Collection(EnvironmentSwitchCollection.Name)]");
+            })
+            .Select(f => Path.GetRelativePath(root, f))
+            .ToList();
+        Assert.True(offenders.Count == 0,
+            $"Test classes mutating the environment outside the shared non-parallel collection: {string.Join(", ", offenders)}");
     }
 
     [Fact]

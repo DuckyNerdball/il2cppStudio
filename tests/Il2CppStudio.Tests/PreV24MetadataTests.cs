@@ -24,6 +24,9 @@ using Decoder = Iced.Intel.Decoder;
 
 namespace Il2CppStudio.Tests;
 
+// One test here redirects the registration cache through an environment
+// switch; see EnvironmentSwitchCollection.
+[Collection(EnvironmentSwitchCollection.Name)]
 public sealed class PreV24MetadataTests
 {
     [Theory]

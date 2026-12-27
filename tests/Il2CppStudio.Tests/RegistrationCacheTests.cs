@@ -7,10 +7,9 @@ using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Tests;
 
-[CollectionDefinition(nameof(RegistrationCacheTests), DisableParallelization = true)]
-public sealed class RegistrationCacheTestCollection { }
-
-[Collection(nameof(RegistrationCacheTests))]
+// Redirects the registration cache through an environment switch; see
+// EnvironmentSwitchCollection.
+[Collection(EnvironmentSwitchCollection.Name)]
 public sealed class RegistrationCacheTests
 {
     [Theory]
