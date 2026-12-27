@@ -21,7 +21,7 @@ public sealed record EvidenceShadowSnapshot(
     IReadOnlyList<EvidenceDifferCounts> Differ);
 
 /// <summary>
-/// Shadow mode (batch 1: places by shape): observes each lifted x64 method after the current path
+/// Shadow mode (batch 2: calls by shape): observes each lifted x64 method after the current path
 /// has decided, builds the fact graph, predicts from facts alone, and counts
 /// disagreements against the current decisions. It never feeds back into
 /// emission, so census output is identical with the shadow on or off; the
@@ -139,7 +139,7 @@ public static class EvidenceShadow
     {
         if (!Enabled) return;
         var s = Snapshot();
-        Console.Error.WriteLine("=== evidence shadow (batch 1 places, no behaviour change) ===");
+        Console.Error.WriteLine("=== evidence shadow (batch 2 calls, no behaviour change) ===");
         Console.Error.WriteLine(
             $"methods {s.Methods} instructions {s.Instructions} facts {s.Facts} " +
             $"(values {s.Values} places {s.Places} calls {s.Calls} guards {s.Guards} regions {s.Regions}) " +

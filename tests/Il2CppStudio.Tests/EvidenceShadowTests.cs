@@ -6,8 +6,8 @@ using Il2CppStudio.Core.Provenance;
 namespace Il2CppStudio.Tests;
 
 /// <summary>
-/// Shared-evidence batches 0-1: fact schema, shape-aware place shadow
-/// predictions (batch 1) and facts-alone predictions with
+/// Shared-evidence batches 0-2: fact schema, shape-aware place (batch 1)
+/// and call/dispatch (batch 2) shadow predictions and facts-alone predictions with
 /// proof obligations, the decision differ, and x64 fact production over
 /// synthetic instruction bytes. Shadow mode must never change behaviour, so
 /// these tests pin the vocabulary and the decline discipline, not emission.
@@ -53,17 +53,24 @@ public sealed class EvidenceShadowTests
     }
 
     [Fact]
-    public void ResolverPredictsDirectCallResolvedAndIndirectUnresolved()
+    public void ResolverDeclinesCallsByShapeWithoutIdentityLegs()
     {
         var graph = new EvidenceGraph();
         graph.AddCall(new FactProvenance(0, 0x1000), CallTargetEvidenceKind.DirectAddress, 0x2000);
         graph.AddCall(new FactProvenance(1, 0x1005), CallTargetEvidenceKind.VTableSlot);
         var decisions = EvidenceResolver.Predict(graph);
-        Assert.Equal(EvidenceOutcomes.Resolved, decisions[0].Outcome);
-        Assert.Equal(EvidenceOutcomes.Unresolved, decisions[1].Outcome);
-        // Slot dispatch declines without receiver and slot identity legs.
+        // No call identity is provable from facts alone: a direct address
+        // still needs the metadata map, a slot still needs receiver type
+        // and slot identity. Both decline, by shape, legs named.
+        Assert.Equal("unresolved:direct", decisions[0].Outcome);
+        Assert.Equal("unresolved:vtable-slot", decisions[1].Outcome);
+        Assert.Contains("direct-target", graph.Obligations[0].LegsPresent);
+        Assert.Contains("target-identity", graph.Obligations[0].LegsMissing);
         Assert.Contains("receiver-type", graph.Obligations[1].LegsMissing);
         Assert.Contains("slot-identity", graph.Obligations[1].LegsMissing);
+        // An unstated slot offset and base are missing legs too, not assumed.
+        Assert.Contains("slot-offset", graph.Obligations[1].LegsMissing);
+        Assert.Contains("base-value", graph.Obligations[1].LegsMissing);
     }
 
     [Fact]
@@ -82,20 +89,20 @@ public sealed class EvidenceShadowTests
     {
         var shadow = new[]
         {
-            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 0, EvidenceOutcomes.Resolved),
-            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 1, EvidenceOutcomes.Resolved),
+            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 0, "unresolved:direct"),
+            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 1, "unresolved:vtable-slot"),
             new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 2, "declined:value"),
         };
         var current = new[]
         {
-            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 0, EvidenceOutcomes.Resolved),
-            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 1, EvidenceOutcomes.Unresolved),
+            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 0, "unresolved:direct"),
+            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 1, "resolved:vtable-slot"),
             new EvidenceDecision(EvidenceDecisionKind.GuardDisposition, 3, EvidenceOutcomes.Elided),
         };
         var counts = EvidenceDiffer.Compare(shadow, current);
         var calls = counts.Single(c => c.Kind == EvidenceDecisionKind.CallResolution);
         Assert.Equal(1, calls.Agreed);
-        Assert.Equal(1, calls.Disagreements["resolved vs unresolved"]);
+        Assert.Equal(1, calls.Disagreements["unresolved:vtable-slot vs resolved:vtable-slot"]);
         var places = counts.Single(c => c.Kind == EvidenceDecisionKind.PlaceBinding);
         Assert.Equal(1, places.Disagreements["declined:value vs no-current-decision"]);
         var guards = counts.Single(c => c.Kind == EvidenceDecisionKind.GuardDisposition);
@@ -292,4 +299,62 @@ public sealed class EvidenceShadowTests
         Assert.Equal("declined:instruction-pointer", decisions[2].Outcome);
         Assert.Equal("bound:frame", decisions[3].Outcome);
     }
+
+    [Fact]
+    public void ResolverDeclinesGlobalFrameIndexedAndRegisterCallsWithNamedLegs()
+    {
+        var graph = new EvidenceGraph();
+        var baseValue = graph.AddValue(new FactProvenance(0, 0x1000), 8,
+            ValueDefinitionKind.Parameter);
+        var index = graph.AddValue(new FactProvenance(0, 0x1000), 8,
+            ValueDefinitionKind.Parameter);
+        graph.AddCall(new FactProvenance(0, 0x1000), CallTargetEvidenceKind.GlobalSlot, 0x3000);
+        graph.AddCall(new FactProvenance(1, 0x1006), CallTargetEvidenceKind.FrameSlot,
+            slotOffset: 0x20);
+        graph.AddCall(new FactProvenance(2, 0x100c), CallTargetEvidenceKind.IndexedSlot,
+            slotOffset: 0x10, baseValueId: baseValue.Id, indexValueId: index.Id);
+        graph.AddCall(new FactProvenance(3, 0x1012), CallTargetEvidenceKind.Indirect,
+            targetValueId: baseValue.Id);
+        graph.AddCall(new FactProvenance(4, 0x1014), CallTargetEvidenceKind.Unknown);
+
+        var decisions = EvidenceResolver.Predict(graph);
+        Assert.Equal("unresolved:global-slot", decisions[0].Outcome);
+        Assert.Equal("unresolved:frame-slot", decisions[1].Outcome);
+        Assert.Equal("unresolved:indexed-slot", decisions[2].Outcome);
+        Assert.Equal("unresolved:register", decisions[3].Outcome);
+        Assert.Equal("unresolved:unknown", decisions[4].Outcome);
+        Assert.Contains("global-address", graph.Obligations[0].LegsPresent);
+        Assert.Contains("target-identity", graph.Obligations[0].LegsMissing);
+        Assert.Contains("spilled-target-identity", graph.Obligations[1].LegsMissing);
+        Assert.Contains("index-value", graph.Obligations[2].LegsPresent);
+        Assert.Contains("target-identity", graph.Obligations[2].LegsMissing);
+        Assert.Contains("target-value", graph.Obligations[3].LegsPresent);
+        Assert.Contains("target-shape", graph.Obligations[4].LegsMissing);
+        Assert.All(graph.Obligations, o => Assert.False(o.IsSatisfied));
+    }
+
+    [Fact]
+    public void DifferCountsCallAgreementsByShapeOutcome()
+    {
+        var shadow = new[]
+        {
+            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 0, "unresolved:direct"),
+            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 1, "unresolved:vtable-slot"),
+            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 2, "unresolved:global-slot"),
+        };
+        var current = new[]
+        {
+            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 0, "resolved:direct"),
+            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 1, "unresolved:vtable-slot"),
+            new EvidenceDecision(EvidenceDecisionKind.CallResolution, 2, "elided:global-slot"),
+        };
+        var calls = EvidenceDiffer.Compare(shadow, current)
+            .Single(c => c.Kind == EvidenceDecisionKind.CallResolution);
+        Assert.Equal(1, calls.Agreed);
+        Assert.Equal(1, calls.Agreements!["unresolved:vtable-slot"]);
+        Assert.Equal(1, calls.Disagreements["unresolved:direct vs resolved:direct"]);
+        Assert.Equal(1, calls.Disagreements["unresolved:global-slot vs elided:global-slot"]);
+    }
+
+
 }

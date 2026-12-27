@@ -5,7 +5,7 @@ public enum EvidenceDecisionKind
 {
     /// <summary>Batch 1: bind a place to a field, element, slot or decline (shadow differ first).</summary>
     PlaceBinding,
-    /// <summary>Batch 2: resolve a call target to an identity or decline.</summary>
+    /// <summary>Batch 2: resolve a call target to an identity or decline (shadow differ first).</summary>
     CallResolution,
     /// <summary>Batch 4: elide a guard as runtime plumbing or emit it as a check.</summary>
     GuardDisposition,
@@ -48,6 +48,24 @@ public static class EvidenceOutcomes
     /// <summary>Place outcome in differ vocabulary, e.g. <c>bound:frame</c>.</summary>
     public static string Place(string shape, bool bound) =>
         $"{(bound ? Bound : Declined)}:{shape}";
+
+    // Call shapes (batch 2): the differ ranks the dispatch gap by shape, so
+    // both the shadow prediction and the current decision carry the shape.
+    public const string CallDirect = "direct";
+    public const string CallVTableSlot = "vtable-slot";
+    public const string CallInterfaceSlot = "interface-slot";
+    public const string CallGlobalSlot = "global-slot";
+    public const string CallFrameSlot = "frame-slot";
+    public const string CallIndexedSlot = "indexed-slot";
+    public const string CallRegister = "register";
+    public const string CallUnknown = "unknown";
+
+    /// <summary>Call outcome in differ vocabulary, e.g. <c>resolved:direct</c>.</summary>
+    public static string Call(string shape, bool resolved) =>
+        $"{(resolved ? Resolved : Unresolved)}:{shape}";
+
+    /// <summary>Current-path elision outcome in differ vocabulary, e.g. <c>elided:direct</c>.</summary>
+    public static string CallElided(string shape) => $"{Elided}:{shape}";
 }
 
 /// <summary>
@@ -155,37 +173,87 @@ public static class EvidenceResolver
 
         foreach (var call in graph.Calls)
         {
-            var present = new List<string>();
-            var missing = new List<string>();
-            switch (call.TargetKind)
+            // Batch 2 (calls + dispatch, shadow only): shape-aware
+            // prediction. No call identity is provable from facts alone —
+            // a direct address still needs the metadata map, a slot still
+            // needs receiver type and slot identity, a spilled or register
+            // target still needs its producer identity — so every shape
+            // declines with its missing legs named. The differ therefore
+            // counts, per shape, exactly the identity work a real batch-2
+            // dispatcher must reproduce (resolved and elided alike) before
+            // it may decide; agreements are the sites the current path
+            // also leaves unresolved. Argument values are stated as facts
+            // but are not an identity leg yet.
+            var shape = CallShape(call);
+            string[] present;
+            string[] missing;
+            switch (shape)
             {
-                case CallTargetEvidenceKind.DirectAddress:
-                    present.Add("direct-target");
+                case EvidenceOutcomes.CallDirect:
+                    present = call.TargetAddress is not null ? DirectTargetLeg : NoLegs;
+                    missing = call.TargetAddress is not null
+                        ? TargetIdentityLeg : DirectTargetAndIdentityLegs;
                     break;
-                case CallTargetEvidenceKind.VTableSlot:
-                    present.Add("vtable-slot-shape");
-                    missing.Add("receiver-type");
-                    missing.Add("slot-identity");
+                case EvidenceOutcomes.CallVTableSlot:
+                case EvidenceOutcomes.CallInterfaceSlot:
+                    present = (call.SlotOffset is not null, call.BaseValueId is not null) switch
+                    {
+                        (true, true) => SlotLegs,
+                        (true, false) => SlotLegsNoBase,
+                        (false, true) => SlotLegsNoOffset,
+                        _ => SlotShapeLeg,
+                    };
+                    missing = (call.SlotOffset is not null, call.BaseValueId is not null) switch
+                    {
+                        (true, true) => ReceiverSlotLegs,
+                        (true, false) => BaseReceiverSlotLegs,
+                        (false, true) => OffsetReceiverSlotLegs,
+                        _ => OffsetBaseReceiverSlotLegs,
+                    };
                     break;
-                case CallTargetEvidenceKind.InterfaceSlot:
-                    present.Add("interface-slot-shape");
-                    missing.Add("receiver-type");
-                    missing.Add("slot-identity");
+                case EvidenceOutcomes.CallGlobalSlot:
+                    present = call.TargetAddress is not null ? GlobalSlotLegs : GlobalSlotShapeLeg;
+                    missing = call.TargetAddress is not null
+                        ? TargetIdentityLeg : GlobalAddressAndIdentityLegs;
+                    break;
+                case EvidenceOutcomes.CallFrameSlot:
+                    present = call.SlotOffset is not null ? FrameSlotLegs : FrameSlotShapeLeg;
+                    missing = call.SlotOffset is not null
+                        ? SpilledTargetLeg : OffsetAndSpilledTargetLegs;
+                    break;
+                case EvidenceOutcomes.CallIndexedSlot:
+                    present = (call.BaseValueId is not null, call.IndexValueId is not null,
+                        call.SlotOffset is not null) switch
+                    {
+                        (true, true, true) => IndexedSlotLegs,
+                        (true, false, true) => IndexedSlotLegsNoIndex,
+                        _ => CallLegs(call.BaseValueId is not null,
+                            call.IndexValueId is not null, call.SlotOffset is not null),
+                    };
+                    missing = (call.BaseValueId is not null, call.IndexValueId is not null,
+                        call.SlotOffset is not null) switch
+                    {
+                        (true, true, true) => TargetIdentityLeg,
+                        (true, false, true) => IndexAndIdentityLegs,
+                        _ => MissingCallLegs(call.BaseValueId is not null,
+                            call.IndexValueId is not null, call.SlotOffset is not null),
+                    };
+                    break;
+                case EvidenceOutcomes.CallRegister:
+                    present = call.TargetValueId is not null ? TargetValueLeg : NoLegs;
+                    missing = call.TargetValueId is not null
+                        ? TargetIdentityLeg : TargetValueAndIdentityLegs;
                     break;
                 default:
-                    missing.Add("target-identity");
+                    present = NoLegs;
+                    missing = TargetShapeAndIdentityLegs;
                     break;
             }
-            // Target-to-identity binding needs metadata; that leg arrives with batch 2.
-            if (call.TargetKind == CallTargetEvidenceKind.DirectAddress)
-                missing.Add("target-identity");
             graph.AddObligation(new ProofObligation(
                 nameof(EvidenceDecisionKind.CallResolution), call.Provenance, present, missing));
             decisions.Add(new EvidenceDecision(EvidenceDecisionKind.CallResolution,
                 call.Provenance.InstructionIndex,
-                call.TargetKind == CallTargetEvidenceKind.DirectAddress
-                    ? EvidenceOutcomes.Resolved
-                    : EvidenceOutcomes.Unresolved));
+                EvidenceOutcomes.Call(shape, missing.Length == 0)));
         }
 
         foreach (var guard in graph.Guards)
@@ -234,6 +302,59 @@ public static class EvidenceResolver
         ["width-exact", "base-proven", "global-binding"];
     private static readonly string[] ElementBindingLeg = ["element-binding"];
     private static readonly string[] IndexAndElementLegs = ["index-proven", "element-binding"];
+    private static readonly string[] DirectTargetLeg = ["direct-target"];
+    private static readonly string[] TargetIdentityLeg = ["target-identity"];
+    private static readonly string[] DirectTargetAndIdentityLegs =
+        ["direct-target", "target-identity"];
+    private static readonly string[] SlotShapeLeg = ["slot-shape"];
+    private static readonly string[] SlotLegs = ["slot-shape", "slot-offset", "base-value"];
+    private static readonly string[] SlotLegsNoBase = ["slot-shape", "slot-offset"];
+    private static readonly string[] SlotLegsNoOffset = ["slot-shape", "base-value"];
+    private static readonly string[] ReceiverSlotLegs = ["receiver-type", "slot-identity"];
+    private static readonly string[] BaseReceiverSlotLegs =
+        ["base-value", "receiver-type", "slot-identity"];
+    private static readonly string[] OffsetReceiverSlotLegs =
+        ["slot-offset", "receiver-type", "slot-identity"];
+    private static readonly string[] OffsetBaseReceiverSlotLegs =
+        ["slot-offset", "base-value", "receiver-type", "slot-identity"];
+    private static readonly string[] GlobalSlotShapeLeg = ["global-slot-shape"];
+    private static readonly string[] GlobalSlotLegs = ["global-slot-shape", "global-address"];
+    private static readonly string[] GlobalAddressAndIdentityLegs =
+        ["global-address", "target-identity"];
+    private static readonly string[] FrameSlotShapeLeg = ["frame-slot-shape"];
+    private static readonly string[] FrameSlotLegs = ["frame-slot-shape", "slot-offset"];
+    private static readonly string[] SpilledTargetLeg = ["spilled-target-identity"];
+    private static readonly string[] OffsetAndSpilledTargetLegs =
+        ["slot-offset", "spilled-target-identity"];
+    private static readonly string[] IndexedSlotLegs =
+        ["indexed-slot-shape", "base-value", "index-value", "slot-offset"];
+    private static readonly string[] IndexedSlotLegsNoIndex =
+        ["indexed-slot-shape", "base-value", "slot-offset"];
+    private static readonly string[] IndexAndIdentityLegs = ["index-value", "target-identity"];
+    private static readonly string[] TargetValueLeg = ["target-value"];
+    private static readonly string[] TargetValueAndIdentityLegs =
+        ["target-value", "target-identity"];
+    private static readonly string[] TargetShapeAndIdentityLegs =
+        ["target-shape", "target-identity"];
+
+    private static string[] CallLegs(bool baseValue, bool index, bool offset)
+    {
+        var legs = new List<string>(4) { "indexed-slot-shape" };
+        if (baseValue) legs.Add("base-value");
+        if (index) legs.Add("index-value");
+        if (offset) legs.Add("slot-offset");
+        return [.. legs];
+    }
+
+    private static string[] MissingCallLegs(bool baseValue, bool index, bool offset)
+    {
+        var legs = new List<string>(4);
+        if (!baseValue) legs.Add("base-value");
+        if (!index) legs.Add("index-value");
+        if (!offset) legs.Add("slot-offset");
+        legs.Add("target-identity");
+        return [.. legs];
+    }
 
     private static string[] Legs(bool width, bool baseProven, bool index, bool scale)
     {
@@ -261,6 +382,19 @@ public static class EvidenceResolver
     /// whatever its base, because element binding is the missing leg; a
     /// producer that stated no base kind falls back to what the ids prove.
     /// </summary>
+    /// <summary>The differ shape of a call fact, from its target evidence kind.</summary>
+    public static string CallShape(CallFact call) => call.TargetKind switch
+    {
+        CallTargetEvidenceKind.DirectAddress => EvidenceOutcomes.CallDirect,
+        CallTargetEvidenceKind.VTableSlot => EvidenceOutcomes.CallVTableSlot,
+        CallTargetEvidenceKind.InterfaceSlot => EvidenceOutcomes.CallInterfaceSlot,
+        CallTargetEvidenceKind.GlobalSlot => EvidenceOutcomes.CallGlobalSlot,
+        CallTargetEvidenceKind.FrameSlot => EvidenceOutcomes.CallFrameSlot,
+        CallTargetEvidenceKind.IndexedSlot => EvidenceOutcomes.CallIndexedSlot,
+        CallTargetEvidenceKind.Indirect => EvidenceOutcomes.CallRegister,
+        _ => EvidenceOutcomes.CallUnknown,
+    };
+
     public static string PlaceShape(PlaceFact place)
     {
         if (place.HasIndex || place.IndexValueId is not null)

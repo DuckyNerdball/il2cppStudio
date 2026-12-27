@@ -1,16 +1,16 @@
 namespace Il2CppStudio.Core.Evidence;
 
 /// <summary>
-/// Shared evidence layer, batches 0-1 (schema + shadow mode; batch 1 is places). Architecture decoders
+/// Shared evidence layer, batches 0-2 (schema + shadow mode; batch 1 places, batch 2 calls). Architecture decoders
 /// state facts; they never decide managed meaning. Managed meaning is decided
 /// once, in shared code, from facts plus metadata — so a mechanism proven on
 /// one architecture exists on the others for the cost of a decoder and an ABI
 /// table, not a second copy of every identity mechanism.
 ///
-/// Batches 0-1 change no behaviour: the x64 lifter emits facts alongside the
+/// Batches 0-2 change no behaviour: the x64 lifter emits facts alongside the
 /// current path, shared shadow resolution predicts the decisions later batches
-/// will own (places first, then calls and guards), and a differ counts where
-/// the prediction and the current path disagree, by place shape for places.
+/// will own (places, then calls and dispatch, then guards), and a differ counts
+/// where the prediction and the current path disagree, by shape per family.
 /// Emission, census and the provenance ledger are untouched. The kill-switch is
 /// <see cref="EnvSwitches.NoEvidenceShadow"/>.
 ///
@@ -109,7 +109,13 @@ public enum CallTargetEvidenceKind
     VTableSlot,
     /// <summary>Target loaded through an interface-dispatch-shaped slot.</summary>
     InterfaceSlot,
-    /// <summary>Indirect through a register or memory operand with no slot shape proven.</summary>
+    /// <summary>Target loaded through a global slot (instruction-pointer-relative or absolute).</summary>
+    GlobalSlot,
+    /// <summary>Target loaded through a frame slot: a spilled function pointer.</summary>
+    FrameSlot,
+    /// <summary>Target loaded through an indexed slot (base plus scaled index).</summary>
+    IndexedSlot,
+    /// <summary>Indirect through a register, or a memory operand with no slot shape proven.</summary>
     Indirect,
     /// <summary>Target shape not classified by the decoder.</summary>
     Unknown,
@@ -117,8 +123,12 @@ public enum CallTargetEvidenceKind
 
 /// <summary>
 /// One call site: target evidence, argument values by ABI role (position, in
-/// the decoder's ABI order), the result value when one is produced, and
-/// noreturn evidence when proven.
+/// the decoder's ABI order; -1 where that position's value is not proven),
+/// the result value when one is produced, and noreturn evidence when proven.
+/// A slot-shaped target states its slot offset and the proven base (receiver
+/// or table) and index values; a register target states its proven value.
+/// Shape only: which managed identity a slot or address names is decided by
+/// the shared identity layer from metadata, never by the decoder.
 /// </summary>
 public sealed record CallFact(
     int Id,
@@ -127,7 +137,11 @@ public sealed record CallFact(
     ulong? TargetAddress = null,
     IReadOnlyList<int>? ArgumentValueIds = null,
     int? ResultValueId = null,
-    bool NoreturnProven = false);
+    bool NoreturnProven = false,
+    long? SlotOffset = null,
+    int? BaseValueId = null,
+    int? IndexValueId = null,
+    int? TargetValueId = null);
 
 /// <summary>The compare shape behind a guard, as a fact rather than an emitted branch.</summary>
 public enum GuardCompareKind
@@ -233,10 +247,13 @@ public sealed class EvidenceGraph
 
     public CallFact AddCall(FactProvenance provenance, CallTargetEvidenceKind targetKind,
         ulong? targetAddress = null, IReadOnlyList<int>? argumentValueIds = null,
-        int? resultValueId = null, bool noreturnProven = false)
+        int? resultValueId = null, bool noreturnProven = false,
+        long? slotOffset = null, int? baseValueId = null,
+        int? indexValueId = null, int? targetValueId = null)
     {
         var fact = new CallFact(_calls.Count, provenance, targetKind, targetAddress,
-            argumentValueIds, resultValueId, noreturnProven);
+            argumentValueIds, resultValueId, noreturnProven,
+            slotOffset, baseValueId, indexValueId, targetValueId);
         _calls.Add(fact);
         return fact;
     }
