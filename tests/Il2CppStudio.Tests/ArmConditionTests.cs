@@ -1,4 +1,5 @@
 using AsmArm64;
+using AsmResolver.PE.DotNet.Cil;
 using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Lifting.Arm32;
 using Il2CppStudio.Core.Lifting.Arm64;
@@ -9,6 +10,11 @@ public class ArmConditionTests
 {
     private static readonly Expr Left = new ConstExpr(3, ValueKind.I4);
     private static readonly Expr Right = new ConstExpr(5, ValueKind.I4);
+    // A non-constant operand: constant compares fold exactly, so
+    // residue and sign-compare shapes need a value the flags alone
+    // do not determine.
+    private static readonly Expr Value = new BinaryExpr(
+        CilOpCodes.Add, Left, new ConstExpr(0, ValueKind.I4), ValueKind.I4);
 
     [Theory]
     [InlineData(Arm64ConditionalKind.VS)]
@@ -18,9 +24,51 @@ public class ArmConditionTests
     public void Arm64CompareOverflowAndSignConditionsAreResidue(Arm64ConditionalKind cond)
     {
         var expr = Arm64BlockTranslator.Arm64Condition(
-            Arm64BlockTranslator.FlagKind.Compare, Left, Right, cond);
+            Arm64BlockTranslator.FlagKind.Compare, Value, Right, cond);
 
         Assert.IsType<NativeExpr>(expr);
+    }
+
+    [Theory]
+    [InlineData(Arm64ConditionalKind.MI, Condition.Lt)]
+    [InlineData(Arm64ConditionalKind.PL, Condition.Ge)]
+    public void Arm64CompareAgainstZeroSignIsExact(Arm64ConditionalKind cond, Condition expected)
+    {
+        var expr = Assert.IsType<CompareExpr>(Arm64BlockTranslator.Arm64Condition(
+            Arm64BlockTranslator.FlagKind.Compare, Value,
+            new ConstExpr(0, ValueKind.I4), cond));
+
+        Assert.Equal(expected, expr.Condition);
+    }
+
+    [Theory]
+    [InlineData(Arm64ConditionalKind.VS, 0)]
+    [InlineData(Arm64ConditionalKind.VC, 1)]
+    public void Arm64CompareAgainstZeroCannotOverflow(Arm64ConditionalKind cond, long expected)
+    {
+        var expr = Assert.IsType<ConstExpr>(Arm64BlockTranslator.Arm64Condition(
+            Arm64BlockTranslator.FlagKind.Compare, Left,
+            new ConstExpr(0, ValueKind.I4), cond));
+
+        Assert.Equal(expected, expr.Value);
+    }
+
+    [Theory]
+    [InlineData(Arm64ConditionalKind.MI, 0)]
+    [InlineData(Arm64ConditionalKind.PL, 1)]
+    [InlineData(Arm64ConditionalKind.VS, 1)]
+    [InlineData(Arm64ConditionalKind.VC, 0)]
+    public void Arm64ConstantCompareFlagsAreExactAtOperandWidth(
+        Arm64ConditionalKind cond, long expected)
+    {
+        // int.MinValue - 1 wraps positive: the signed order is less,
+        // but the sign flag is clear and overflow is set.
+        var expr = Assert.IsType<ConstExpr>(Arm64BlockTranslator.Arm64Condition(
+            Arm64BlockTranslator.FlagKind.Compare,
+            new ConstExpr(int.MinValue, ValueKind.I4),
+            new ConstExpr(1, ValueKind.I4), cond));
+
+        Assert.Equal(expected, expr.Value);
     }
 
     [Fact]

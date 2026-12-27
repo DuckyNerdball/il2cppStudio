@@ -18,6 +18,68 @@ internal sealed partial class Arm64BlockTranslator
         Arm64Condition(_flagKind, _flagLeft, _flagRight, c);
 
     /// <summary>
+    /// Carry the flag producer across a block edge. A conditional
+    /// branch does not change NZCV, so a successor may reuse the
+    /// compare/test/result its predecessors computed — but only when
+    /// every predecessor was already emitted, all of them agree on
+    /// the producer kind and operands, and the operands are stable
+    /// reads (locals, arguments, constants, fields, and pure
+    /// combinations of them) whose re-emission at the use site reads
+    /// the same value. A disagreeing join, an unemitted predecessor,
+    /// or a native/marker/call operand declines to unknown flags,
+    /// which stay visible residue rather than a guessed condition.
+    /// </summary>
+    private void RestoreEntryFlags(Arm64Block block)
+    {
+        var preds = block.Predecessors;
+        if (preds.Count == 0 || !preds.All(_exitFlags.ContainsKey)) return;
+        var first = _exitFlags[preds[0]];
+        if (first.Kind == FlagKind.Unknown || first.Left is null) return;
+        if (!IsStableFlagOperand(first.Left)
+            || first.Right is not null && !IsStableFlagOperand(first.Right))
+            return;
+        foreach (var pred in preds.Skip(1))
+        {
+            var other = _exitFlags[pred];
+            if (other.Kind != first.Kind
+                || !SameFlagOperand(first.Left, other.Left)
+                || !SameFlagOperand(first.Right, other.Right))
+                return;
+        }
+        _flagKind = first.Kind;
+        _flagLeft = first.Left;
+        _flagRight = first.Right;
+        Counter($"arm64-flag-carry:{first.Kind}:preds{Math.Min(preds.Count, 8)}");
+    }
+
+    private static bool IsStableFlagOperand(Expr expr) => expr switch
+    {
+        ConstExpr or FloatExpr or StringExpr or LocalExpr or ArgExpr
+            or StaticFieldExpr => true,
+        FieldExpr field => IsStableFlagOperand(field.Instance),
+        BinaryExpr binary => IsStableFlagOperand(binary.Left) && IsStableFlagOperand(binary.Right),
+        CompareExpr compare => IsStableFlagOperand(compare.Left) && IsStableFlagOperand(compare.Right),
+        UnaryExpr unary => IsStableFlagOperand(unary.Operand),
+        ConvExpr conv => IsStableFlagOperand(conv.Operand),
+        _ => false,
+    };
+
+    private static bool SameFlagOperand(Expr? a, Expr? b) =>
+        a is null || b is null ? a is null && b is null
+        : ReferenceEquals(a, b) || SameValue(a, b) || (a, b) switch
+        {
+            (BinaryExpr x, BinaryExpr y) => x.Op.Code == y.Op.Code && x.Kind == y.Kind
+                && SameFlagOperand(x.Left, y.Left) && SameFlagOperand(x.Right, y.Right),
+            (CompareExpr x, CompareExpr y) => x.Condition == y.Condition
+                && SameFlagOperand(x.Left, y.Left) && SameFlagOperand(x.Right, y.Right),
+            (UnaryExpr x, UnaryExpr y) => x.Op.Code == y.Op.Code
+                && SameFlagOperand(x.Operand, y.Operand),
+            (ConvExpr x, ConvExpr y) => SignatureComparer.Default.Equals(x.Type, y.Type)
+                && SameFlagOperand(x.Operand, y.Operand),
+            _ => false,
+        };
+
+    /// <summary>
     /// The exact condition a flag source determines, or visible residue for a condition it does not
     /// determine (overflow/carry after an arithmetic result, sign/overflow after a compare, any
     /// condition on unknown flags). Never an unconditional branch, a constant, or a substituted
@@ -87,6 +149,50 @@ internal sealed partial class Arm64BlockTranslator
                     _ => Residue(),
                 };
             default: // Compare: signed/unsigned order is exact; N (mi/pl) and V (vs/vc) are not the order.
+                // A value compared with itself subtracts to zero with
+                // no overflow, and two constants determine every flag
+                // exactly at their operand width.
+                if (c is Arm64ConditionalKind.MI or Arm64ConditionalKind.PL
+                        or Arm64ConditionalKind.VS or Arm64ConditionalKind.VC)
+                {
+                    if (SameValue(left, r))
+                        return new ConstExpr(c is Arm64ConditionalKind.PL or Arm64ConditionalKind.VC ? 1 : 0,
+                            ValueKind.I4);
+                    if (left is ConstExpr lc && r is ConstExpr rc)
+                    {
+                        var width = lc.Kind == ValueKind.I8 || rc.Kind == ValueKind.I8 ? 64 : 32;
+                        var diff = width == 64
+                            ? unchecked(lc.Value - rc.Value)
+                            : unchecked((int)lc.Value - (int)rc.Value);
+                        var overflow = width == 64
+                            ? (lc.Value ^ rc.Value) < 0 && (lc.Value ^ diff) < 0
+                            : ((int)lc.Value ^ (int)rc.Value) < 0 && ((int)lc.Value ^ (int)diff) < 0;
+                        var set = c switch
+                        {
+                            Arm64ConditionalKind.MI => diff < 0,
+                            Arm64ConditionalKind.PL => diff >= 0,
+                            Arm64ConditionalKind.VS => overflow,
+                            _ => !overflow,
+                        };
+                        return new ConstExpr(set ? 1 : 0, ValueKind.I4);
+                    }
+                }
+                // Subtracting zero cannot overflow, so against a zero
+                // right operand N is exactly the left sign and V is
+                // exactly clear; against anything else they stay residue.
+                if (r is ConstExpr { Value: 0 }
+                    && c is Arm64ConditionalKind.MI or Arm64ConditionalKind.PL
+                        or Arm64ConditionalKind.VS or Arm64ConditionalKind.VC)
+                {
+                    var zero = ZeroLike(left);
+                    return c switch
+                    {
+                        Arm64ConditionalKind.MI => new CompareExpr(Condition.Lt, left, zero),
+                        Arm64ConditionalKind.PL => new CompareExpr(Condition.Ge, left, zero),
+                        Arm64ConditionalKind.VS => new ConstExpr(0, ValueKind.I4),
+                        _ => new ConstExpr(1, ValueKind.I4),
+                    };
+                }
                 return c switch
                 {
                     Arm64ConditionalKind.EQ => SimplifyCompare(Condition.Eq, left, r),

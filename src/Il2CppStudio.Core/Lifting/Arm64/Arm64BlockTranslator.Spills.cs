@@ -283,6 +283,11 @@ internal sealed partial class Arm64BlockTranslator
                 if (_flagRight is not null) _flagRight = RewriteExact(_flagRight, e, spilled);
             }
         }
+        // NZCV is machine state a branch does not change: record the
+        // flag producer at block exit, after spill rewrites have
+        // replaced its operands with the locals that hold them, so a
+        // successor whose predecessors all agree can keep using it.
+        _exitFlags[block] = (_flagKind, _flagLeft, _flagRight);
     }
 
     private ulong[] ComputeLiveAfterMap(List<Arm64Insn> insns, Arm64Block b)

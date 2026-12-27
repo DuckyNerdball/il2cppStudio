@@ -38,6 +38,7 @@ internal sealed partial class Arm64BlockTranslator
     private readonly Dictionary<int, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillFloatPairs = [];
     private readonly Dictionary<int, (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)> _spillFloat4s = [];
     private readonly Dictionary<Arm64Block, Dictionary<int, Expr>> _exit = [];
+    private readonly Dictionary<Arm64Block, (FlagKind Kind, Expr? Left, Expr? Right)> _exitFlags = [];
     private readonly Dictionary<Arm64Block, long> _exitSpDelta = [];
     private readonly Dictionary<Arm64Block, Dictionary<int, CilLocalVariable>> _entryLocals = [];
     private readonly Dictionary<Arm64Block, Dictionary<int, (CilLocalVariable Lo, CilLocalVariable Hi)>> _entryFloatPairs = [];
@@ -188,6 +189,7 @@ internal sealed partial class Arm64BlockTranslator
             return;
         }
         var preds = block.Predecessors;
+        RestoreEntryFlags(block);
         if (preds.FirstOrDefault(_exitSpDelta.ContainsKey) is { } predSp)
             _spDelta = _exitSpDelta[predSp];
         var allDone = preds.All(_exit.ContainsKey);
