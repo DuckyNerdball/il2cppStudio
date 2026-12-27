@@ -1406,6 +1406,38 @@ public sealed class SlotWitnessPropagationTests
     }
 
     [Fact]
+    public void StructLocalReferenceFirstField_BecomesFieldLoad()
+    {
+        // A boxed struct flowing into a class slot whose type is
+        // exactly its offset-zero reference field is that field
+        // load: the low bytes of the struct are the reference.
+        var f = NewFixture();
+        var holder = new TypeDefinition("Holder", "Synthetic",
+            TypeAttributes.Public | TypeAttributes.Sealed,
+            f.CorLib.CorLibScope.CreateTypeReference("System", "ValueType"));
+        var first = new FieldDefinition("first", FieldAttributes.Public,
+            new FieldSignature(f.CorLib.String));
+        holder.Fields.Add(first);
+        holder.Fields.Add(new FieldDefinition("second", FieldAttributes.Public,
+            new FieldSignature(f.CorLib.Int32)));
+        f.Module.TopLevelTypes.Add(holder);
+        var local = f.AddLocal(holder.ToTypeSignature(true));
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.String);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        var applied = f.Apply((source, target) =>
+            source.FullName == holder.FullName
+            && target.ElementType == ElementType.String ? first : null);
+
+        Assert.Equal(1, applied);
+        Assert.True(f.Has(CilCode.Ldloca));
+        Assert.True(f.Has(CilCode.Ldfld));
+        Assert.False(f.Has(CilCode.Call));
+        Assert.False(f.Has(CilCode.Box));
+    }
+
+    [Fact]
     public void StructFirstField_WithoutResolverDeclines()
     {
         var f = NewFixture();

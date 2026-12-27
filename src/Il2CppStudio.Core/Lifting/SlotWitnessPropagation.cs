@@ -136,10 +136,46 @@ public static class SlotWitnessPropagation
                 || target is null || target is ByReferenceTypeSignature)
                 continue;
             if ((box is not null && jumpTargets.Contains(box)) || jumpTargets.Contains(call))
+            {
+                // A jump into the middle of the sequence declines
+                // every rewrite; rank how often that, rather than a
+                // missing producer proof, keeps the residue.
+                if (ShapeCounters.Enabled)
+                    ShapeCounters.Hit(
+                        $"slot-witness-skip:jump:producer={ProducerForm(body, instructions[i])}"
+                        + $":box={(box is null ? "no" : "yes")}:target={target.ElementType}"
+                        + $":consumer={(i + (box is null ? 2 : 3) < instructions.Count ? instructions[i + (box is null ? 2 : 3)].OpCode.Code.ToString().ToLowerInvariant() : "end")}");
                 continue;
+            }
             var producer = instructions[i];
             if (producer.OpCode.Code == CilCode.Box)
             {
+                // A box producer with a second box before the
+                // reinterpretation: the inner box operand category
+                // and the consumer rank whether the outer box is a
+                // manufactured placeholder over proven bits or a
+                // real value whose slot identity is missing.
+                if (box is not null && ShapeCounters.Enabled)
+                {
+                    static string BoxCat(object? operand)
+                    {
+                        var sig = TypeOperandSignature(operand);
+                        return sig switch
+                        {
+                            null => "untyped",
+                            GenericParameterSignature => "typeparam",
+                            _ when sig.FullName.StartsWith("System.", StringComparison.Ordinal)
+                                => sig.ElementType.ToString(),
+                            _ when sig.IsValueType => "struct",
+                            _ => "class",
+                        };
+                    }
+                    ShapeCounters.Hit(
+                        $"slot-witness-box-producer:inner={BoxCat(producer.Operand)}"
+                        + $":outer={BoxCat(box.Operand)}:target={target.ElementType}"
+                        + $":before={(i > 0 ? ProducerForm(body, instructions[i - 1]) : "start")}"
+                        + $":consumer={(i + 3 < instructions.Count ? instructions[i + 3].OpCode.Code.ToString().ToLowerInvariant() : "end")}");
+                }
                 // A box whose operand type is proven flows exactly
                 // into an object/ValueType slot: the box itself is
                 // the witnessed conversion, no reinterpretation.
@@ -194,7 +230,14 @@ public static class SlotWitnessPropagation
             // the reference/zero handling below only covers
             // reference slots.
             var countBefore = instructions.Count;
-            if ((kind == Producer.None || target.IsValueType)
+            // A proven struct value flowing into a reference slot is
+            // also a value-producer question (first-field extraction
+            // when the slot type is exactly the offset-zero field);
+            // the reference castclass below must not pre-empt it,
+            // and a decline there still falls through to it.
+            if ((kind == Producer.None || target.IsValueType
+                    || ProducerValueType(body, producer, module, parameters, isStatic)
+                        is { IsValueType: true })
                 && TryRewriteValueProducer(body, intrinsics, module, parameters, isStatic,
                     i, box, call, target, jumpTargets, graph, provenZero, firstField))
             {
@@ -220,7 +263,10 @@ public static class SlotWitnessPropagation
                             i + (box is null ? 2 : 3))
                         + ProducerDeclineDetail(body, intrinsics, i, module, parameters,
                             isStatic, jumpTargets, graph, provenZero, target,
-                            i + (box is null ? 2 : 3)));
+                            i + (box is null ? 2 : 3))
+                        + $":consumer2={(i + (box is null ? 2 : 3) < instructions.Count ? instructions[i + (box is null ? 2 : 3)].OpCode.Code.ToString().ToLowerInvariant() : "end")}"
+                        + $":srctype={(ProducerValueType(body, producer, module, parameters, isStatic) is { } srcType ? srcType.ElementType.ToString() : "none")}"
+                        + $":boxoperand={(box is not null && TypeOperandSignature(box.Operand) is { } boxType ? boxType.ElementType.ToString() : "none")}");
                 continue;
             }
 
@@ -358,15 +404,18 @@ public static class SlotWitnessPropagation
             }
         }
 
-        if (!target.IsValueType) return false;
         var sourceType = ProducerValueType(body, producer, module, parameters, isStatic);
         if (sourceType is null) return false;
 
         // First-field extraction: a struct value reinterpreted to
         // exactly the type of its single offset-zero field is that
-        // field load. The field identity comes from the layout
-        // resolver, never from the slot alone: a union, an enum, or
-        // a first field of another type declines and stays residue.
+        // field load, whether the field is a value or a reference:
+        // the low bytes of the struct are that field either way, so
+        // a boxed struct flowing into a class slot whose type is
+        // exactly its first field is the field load, not a box. The
+        // field identity comes from the layout resolver, never from
+        // the slot alone: a union, an enum, or a first field of
+        // another type declines and stays residue.
         if (firstField is not null && sourceType.IsValueType
             && !SignatureComparer.Default.Equals(sourceType, target)
             && firstField(sourceType, target) is { } first)
