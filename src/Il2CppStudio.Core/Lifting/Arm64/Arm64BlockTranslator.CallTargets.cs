@@ -1262,25 +1262,43 @@ internal sealed partial class Arm64BlockTranslator
         return true;
     }
 
+    // The size form class of a klass-size value. A descriptor
+    // marker carries which type it sizes (its type usage and any
+    // resolved generic parameter), and that identity is part of
+    // the class: two parameters' sizes at the same stack slot are
+    // different buffers, not one buffer of either type.
+    internal static string? SizeClassOf(Expr expr) => expr switch
+    {
+        MarkerExpr marker => $"marker-{marker.Marker}"
+            + (marker.Usage is { } usage ? $"-u{usage.Kind}-{usage.Index}" : "")
+            + (marker.ResolvedType is GenericParameterSignature gp
+                ? $"-p{gp.ParameterType}-{gp.Index}" : ""),
+        NativeExpr => "native",
+        LocalExpr => "local",
+        _ => null,
+    };
+
+    // The size value a dynamic stack buffer expression aligns, or
+    // null when the expression is not that buffer form.
+    internal static Expr? DynamicBufferSizeLike(Expr expr) =>
+        expr is BinaryExpr { Op.Code: CilCode.Sub, Left: StackAddrPlaceholder,
+                Right: BinaryExpr { Op.Code: CilCode.And, Left: BinaryExpr { Op.Code: CilCode.Add,
+                    Left: var sizeLike, Right: ConstExpr { Value: 15 } },
+                    Right: ConstExpr } }
+            ? sizeLike
+            : null;
+
     // The identity of a dynamic stack buffer expression:
     // stack placeholder minus the aligned klass-size form. The size
     // form class is part of the identity; a different size form is
     // a different buffer.
     internal static string? DynamicBufferKey(Expr expr)
     {
-        if (expr is not BinaryExpr { Op.Code: CilCode.Sub, Left: StackAddrPlaceholder stack,
-                Right: BinaryExpr { Op.Code: CilCode.And, Left: BinaryExpr { Op.Code: CilCode.Add,
-                    Left: var sizeLike, Right: ConstExpr { Value: 15 } },
-                    Right: ConstExpr } })
+        if (expr is not BinaryExpr { Op.Code: CilCode.Sub, Left: StackAddrPlaceholder stack }
+            || DynamicBufferSizeLike(expr) is not { } sizeLike
+            || SizeClassOf(sizeLike) is not { } sizeClass)
             return null;
-        var sizeClass = sizeLike switch
-        {
-            MarkerExpr marker => $"marker-{marker.Marker}",
-            NativeExpr => "native",
-            LocalExpr => "local",
-            _ => null,
-        };
-        return sizeClass is null ? null : $"{stack.Key}:{sizeClass}";
+        return $"{stack.Key}:{sizeClass}";
     }
 
     private bool TryDynamicBufferLocal(Expr expr, out CilLocalVariable local, out TypeSignature? type)
@@ -1297,29 +1315,100 @@ internal sealed partial class Arm64BlockTranslator
         return false;
     }
 
+    // Diagnostic form of a type for shape counters: generic
+    // parameter positions and composition only, never a name.
+    private static string TypeFormForCounter(TypeSignature? type) => type switch
+    {
+        null => "none",
+        GenericParameterSignature gp => $"param-{gp.ParameterType}-{gp.Index}",
+        GenericInstanceTypeSignature gi =>
+            $"genericinst[{string.Join(",", gi.TypeArguments.Select(TypeFormForCounter))}]",
+        ByReferenceTypeSignature br => $"byref({TypeFormForCounter(br.BaseType)})",
+        SzArrayTypeSignature arr => $"array({TypeFormForCounter(arr.BaseType)})",
+        { IsValueType: true } => "value",
+        _ => "class",
+    };
+
+    // The generic parameter a stack-slot-size marker sizes, when
+    // the descriptor it was loaded through names that parameter
+    // in this method's own generic context. The marker chain must
+    // reach the entry method info: a size loaded through another
+    // generic context (a callee's, say) numbers its parameters in
+    // that context, and a position that happens to exist here is
+    // not identity. A resolved type or the type usage's template
+    // naming a parameter outside the scope in force declines.
+    private GenericParameterSignature? GenericParamFromSizeMarker(Expr? expr)
+    {
+        if (expr is not MarkerExpr { Marker: MarkerKind.StackSlotSize } sizeMarker)
+            return null;
+        var reachesEntry = false;
+        for (Expr? cursor = sizeMarker; cursor is MarkerExpr marker;
+             cursor = marker.Origin ?? marker.Base)
+        {
+            // The entry method-info marker names this method; a
+            // generic-context slot loaded through it numbers its
+            // parameters in this method's context.
+            if (marker is { Marker: MarkerKind.MethodInfo, Usage: null }
+                && marker.Index == _shape.MethodIndex)
+            { reachesEntry = true; break; }
+            if (marker.Origin is { Marker: MarkerKind.MethodInfo, Usage: null } origin
+                && origin.Index == _shape.MethodIndex)
+            { reachesEntry = true; break; }
+        }
+        if (!reachesEntry)
+        {
+            Counter("arm64-copy-decline:generic-size-marker:no-entry-origin");
+            return null;
+        }
+        var template = sizeMarker.ResolvedType
+            ?? (sizeMarker.Base as MarkerExpr)?.ResolvedType
+            ?? (sizeMarker.Usage is { Kind: MetadataUsageKind.TypeInfo or MetadataUsageKind.Il2CppType } usage
+                ? _stubs.ToSig(_module, usage.Index)
+                : null);
+        if (template is not GenericParameterSignature param)
+        {
+            Counter($"arm64-copy-decline:generic-size-marker:template-{TypeFormForCounter(template)}");
+            return null;
+        }
+        var inScope = param.ParameterType == GenericParameterType.Type
+            ? param.Index < (_method.DeclaringType?.GenericParameters.Count ?? 0)
+            : param.Index < _method.GenericParameters.Count;
+        if (!inScope)
+        {
+            Counter("arm64-copy-decline:generic-size-marker:out-of-scope");
+            return null;
+        }
+        Counter("arm64-copy:generic-size-marker-param");
+        return param;
+    }
+
     // A klass-size copy into a dynamic stack buffer: the buffer is
-    // a local of the generic parameter type the source proves (or,
-    // for a zeroing with no source type, the single generic
-    // parameter in scope). The size expression itself is never
-    // trusted as a number; it only has to be the same size form the
-    // buffer allocation aligns.
+    // a local of the generic parameter type the source proves, the
+    // size marker names, or (for a zeroing with no other identity)
+    // the single generic parameter in scope. The size expression
+    // itself is never trusted as a number; it only has to be the
+    // same size form the buffer allocation aligns, and every
+    // identity leg that names a parameter must agree.
     private bool TryEmitGenericDynamicCopy(EmitContext ctx, string name, Expr dst, Expr src, Expr sizeExpr)
     {
         var dstKey = DynamicBufferKey(dst);
         var srcKey = DynamicBufferKey(src);
-        if (dstKey is null && srcKey is null)
+        // A buffer address carried through a join local arrives as
+        // a by-reference parameter local (or an untyped pointer
+        // local the size marker identifies), with no buffer
+        // expression left on either side.
+        var placeParamKnown = GenericParamOf(dst.Type) is not null
+            || GenericParamOf(src.Type) is not null
+            || (dst is AddressExpr { Target: LocalExpr addrDst }
+                && GenericParamOf(addrDst.Type) is not null)
+            || GenericParamFromSizeMarker(sizeExpr) is not null;
+        if (dstKey is null && srcKey is null && !placeParamKnown)
         {
             Counter($"arm64-copy-decline:{name}:generic-no-buffer:dst-{ExprForm(dst)}:src-{ExprForm(src)}");
             return false;
         }
         // The copy size must be the buffer's size form.
-        var sizeClass = sizeExpr switch
-        {
-            MarkerExpr marker => $"marker-{marker.Marker}",
-            NativeExpr => "native",
-            LocalExpr => "local",
-            _ => null,
-        };
+        var sizeClass = SizeClassOf(sizeExpr);
         if (sizeClass is null
             || (dstKey is not null && !dstKey.EndsWith(sizeClass, StringComparison.Ordinal))
             || (srcKey is not null && !srcKey.EndsWith(sizeClass, StringComparison.Ordinal)))
@@ -1330,22 +1419,41 @@ internal sealed partial class Arm64BlockTranslator
         TypeSignature? param = null;
         if (src is ArgExpr srcArg) param = GenericParamOf(srcArg.Type);
         else if (src is LocalExpr srcLocal) param = GenericParamOf(srcLocal.Type);
+        else if (src is AddressExpr { Target: LocalExpr srcAddrLocal })
+            param = srcAddrLocal.Type as GenericParameterSignature;
         else if (srcKey is not null && _dynamicBuffers.TryGetValue(srcKey, out var srcBound))
             param = srcBound.Type;
+        // The size marker itself names the parameter it sizes,
+        // which is what separates the parameters of a multi-
+        // parameter context. The buffer allocation's size form
+        // carries the same marker when the copy size was spilled
+        // to a local or lost its identity on the way.
+        var sizeParam = GenericParamFromSizeMarker(sizeExpr)
+            ?? GenericParamFromSizeMarker(DynamicBufferSizeLike(dst))
+            ?? GenericParamFromSizeMarker(DynamicBufferSizeLike(src));
+        if (param is not null && sizeParam is not null
+            && !SignatureComparer.Default.Equals(param, sizeParam))
+        {
+            Counter("arm64-copy-decline:generic-size-marker:disagrees-with-source");
+            return false;
+        }
+        param ??= sizeParam;
         // With exactly one generic parameter in scope, the
         // klass-size copy is that parameter's copy: a pointer-sized
         // source local is a ref T place, and a memset zeroes T.
-        // More than one parameter leaves the identity ambiguous.
+        // More than one parameter with no size-marker identity
+        // leaves the identity ambiguous.
         var srcPointer = false;
         if (name == "memset")
         {
             if (src is not ConstExpr { Value: 0 }) return false;
             param ??= SingleGenericParameter();
         }
-        else if (param is null && src is LocalExpr { Type: null or CorLibTypeSignature } srcPtr
-            && Expr.KindOf(srcPtr.Type) is ValueKind.I8 or ValueKind.Native)
+        else if (src is LocalExpr { Type: null or CorLibTypeSignature } srcPtr
+            && Expr.KindOf(srcPtr.Type) is ValueKind.I8 or ValueKind.Native
+            && GenericParamOf(srcPtr.Type) is null)
         {
-            param = SingleGenericParameter();
+            param ??= SingleGenericParameter();
             srcPointer = param is not null;
         }
         if (param is null)
@@ -1358,15 +1466,61 @@ internal sealed partial class Arm64BlockTranslator
             return false;
         // Validate the destination place before emitting.
         var dstIsBuffer = dstKey is not null;
-        var dstArgParam = dst is ArgExpr dstArg ? GenericParamOf(dstArg.Type) : null;
-        if (!dstIsBuffer && (dstArgParam is null
-                || !SignatureComparer.Default.Equals(dstArgParam, param)))
+        var dstPlaceParam = dst switch
+        {
+            ArgExpr dstArg => GenericParamOf(dstArg.Type),
+            LocalExpr dstLocal => GenericParamOf(dstLocal.Type),
+            // Address of a parameter local is that parameter's
+            // place; address of a by-reference local is the slot
+            // holding the pointer, not the parameter value.
+            AddressExpr { Target: LocalExpr addrLocal } =>
+                addrLocal.Type as GenericParameterSignature,
+            _ => null,
+        };
+        // An untyped pointer local is a ref T place under the same
+        // standard as an untyped pointer source: the klass-size
+        // form and the parameter identity together name the place.
+        var dstPointer = !dstIsBuffer && dstPlaceParam is null
+            && dst is LocalExpr { Type: null or CorLibTypeSignature } dstPtr
+            && Expr.KindOf(dstPtr.Type) is ValueKind.I8 or ValueKind.Native;
+        if (!dstIsBuffer && !dstPointer && (dstPlaceParam is null
+                || !SignatureComparer.Default.Equals(dstPlaceParam, param)))
         {
             Counter($"arm64-copy-decline:{name}:generic-dst-place:dst-{ExprForm(dst)}");
             return false;
         }
-        if (name != "memset" && srcKey is null && src is not ArgExpr and not LocalExpr)
+        if (name == "memset" && !dstIsBuffer && dst is not LocalExpr
+                and not AddressExpr { Target: LocalExpr })
             return false;
+        if (name != "memset" && srcKey is null && src is not ArgExpr and not LocalExpr
+                and not AddressExpr { Target: LocalExpr })
+            return false;
+        // The source place must name the same parameter (or be an
+        // untyped pointer local under the standard above); a typed
+        // place of another type is not this parameter's value,
+        // however the size marker names the copy.
+        var srcPlaceParam = src switch
+        {
+            AddressExpr { Target: LocalExpr srcAddr } =>
+                srcAddr.Type as GenericParameterSignature,
+            _ => GenericParamOf(src.Type),
+        };
+        if (name != "memset" && srcKey is null && !srcPointer
+            && (srcPlaceParam is null
+                || !SignatureComparer.Default.Equals(srcPlaceParam, param)))
+        {
+            Counter($"arm64-copy-decline:{name}:generic-src-place:src-{ExprForm(src)}");
+            return false;
+        }
+        // An unbound source buffer was populated by stores this
+        // proof does not see; reading a fresh local would hide
+        // them. Only a buffer an earlier proven copy bound is a
+        // source place.
+        if (name != "memset" && srcKey is not null && !_dynamicBuffers.ContainsKey(srcKey))
+        {
+            Counter($"arm64-copy-decline:{name}:generic-src-buffer-unbound");
+            return false;
+        }
 
         CilLocalVariable? bufferLocal = null;
         if (dstIsBuffer)
@@ -1396,6 +1550,9 @@ internal sealed partial class Arm64BlockTranslator
                     if (srcPointer)
                         ctx.IL.Add(CilOpCodes.Ldobj, Expr.TypeToken(param));
                     break;
+                case AddressExpr { Target: LocalExpr addrLocal }:
+                    ctx.IL.Add(CilOpCodes.Ldloc, addrLocal.Local);
+                    break;
                 default:
                     ctx.IL.Add(CilOpCodes.Ldloc, _dynamicBuffers[srcKey!].Local);
                     break;
@@ -1403,7 +1560,24 @@ internal sealed partial class Arm64BlockTranslator
         }
         if (name == "memset")
         {
-            ctx.IL.Add(CilOpCodes.Ldloca, bufferLocal!);
+            switch (dst)
+            {
+                case LocalExpr { Type: ByReferenceTypeSignature } local:
+                    ctx.IL.Add(CilOpCodes.Ldloc, local.Local);
+                    break;
+                case LocalExpr local when dstPointer:
+                    ctx.IL.Add(CilOpCodes.Ldloc, local.Local);
+                    break;
+                case LocalExpr local:
+                    ctx.IL.Add(CilOpCodes.Ldloca, local.Local);
+                    break;
+                case AddressExpr { Target: LocalExpr addrLocal }:
+                    ctx.IL.Add(CilOpCodes.Ldloca, addrLocal.Local);
+                    break;
+                default:
+                    ctx.IL.Add(CilOpCodes.Ldloca, bufferLocal!);
+                    break;
+            }
             ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(param));
         }
         else if (dstIsBuffer)
@@ -1411,9 +1585,8 @@ internal sealed partial class Arm64BlockTranslator
             EmitSrc();
             ctx.IL.Add(CilOpCodes.Stloc, bufferLocal!);
         }
-        else
+        else if (dst is ArgExpr arg)
         {
-            var arg = (ArgExpr)dst;
             if (arg.Type is ByReferenceTypeSignature)
             {
                 ctx.IL.Add(CilOpCodes.Ldarg, arg.Parameter);
@@ -1425,6 +1598,28 @@ internal sealed partial class Arm64BlockTranslator
                 EmitSrc();
                 ctx.IL.Add(CilOpCodes.Starg, arg.Parameter);
             }
+        }
+        else if (dst is LocalExpr { Type: ByReferenceTypeSignature } byRefLocal)
+        {
+            ctx.IL.Add(CilOpCodes.Ldloc, byRefLocal.Local);
+            EmitSrc();
+            ctx.IL.Add(CilOpCodes.Stobj, Expr.TypeToken(param));
+        }
+        else if (dst is LocalExpr ptrLocal && dstPointer)
+        {
+            ctx.IL.Add(CilOpCodes.Ldloc, ptrLocal.Local);
+            EmitSrc();
+            ctx.IL.Add(CilOpCodes.Stobj, Expr.TypeToken(param));
+        }
+        else if (dst is LocalExpr valueLocal)
+        {
+            EmitSrc();
+            ctx.IL.Add(CilOpCodes.Stloc, valueLocal.Local);
+        }
+        else if (dst is AddressExpr { Target: LocalExpr addrLocal })
+        {
+            EmitSrc();
+            ctx.IL.Add(CilOpCodes.Stloc, addrLocal.Local);
         }
         Elided++;
         ClobberVolatiles();

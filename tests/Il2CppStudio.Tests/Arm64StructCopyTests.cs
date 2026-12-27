@@ -84,6 +84,32 @@ public sealed class Arm64StructCopyTests
     }
 
     [Fact]
+    public void DynamicBufferKeySeparatesSizeMarkerIdentity()
+    {
+        BinaryExpr Buffer(Expr size) => new(CilOpCodes.Sub,
+            new StackAddrPlaceholder(64),
+            new BinaryExpr(CilOpCodes.And,
+                new BinaryExpr(CilOpCodes.Add, size,
+                    new ConstExpr(15, ValueKind.I8), ValueKind.I8),
+                new ConstExpr(-16, ValueKind.I8), ValueKind.I8),
+            ValueKind.I8);
+        var first = new MarkerExpr(MarkerKind.StackSlotSize, -1, "size",
+            usage: new Il2CppStudio.Core.Registration.MetadataUsage(
+                0, Il2CppStudio.Core.Registration.MetadataUsageKind.TypeInfo, 11));
+        var second = new MarkerExpr(MarkerKind.StackSlotSize, -1, "size",
+            usage: new Il2CppStudio.Core.Registration.MetadataUsage(
+                0, Il2CppStudio.Core.Registration.MetadataUsageKind.TypeInfo, 12));
+        // Same stack slot, different sized type: different buffers.
+        Assert.NotEqual(
+            Arm64BlockTranslator.DynamicBufferKey(Buffer(first)),
+            Arm64BlockTranslator.DynamicBufferKey(Buffer(second)));
+        Assert.Equal(
+            Arm64BlockTranslator.DynamicBufferKey(Buffer(first)),
+            Arm64BlockTranslator.DynamicBufferKey(Buffer(first)));
+        Assert.Same(first, Arm64BlockTranslator.DynamicBufferSizeLike(Buffer(first)));
+    }
+
+    [Fact]
     public void GenericParameterIdentityUnwrapsByReference()
     {
         var param = new GenericParameterSignature(GenericParameterType.Type, 0);

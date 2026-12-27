@@ -624,6 +624,64 @@ internal sealed partial class Arm64BlockTranslator
             .ToList();
     }
 
+    // Every join successor of the current block is reached only
+    // through the register's single reaching definition, and that
+    // definition dominates the successor: on every path into the
+    // join the register holds the value that definition computed,
+    // so a typed join local for it is sound. A definition on only
+    // one incoming path, a second reaching definition, or a
+    // successor the entry cannot reach declines.
+    private bool SingleDefDominatesJoinSuccessors(int reg, Arm64Block block)
+    {
+        if (_entryBlock is null) return false;
+        var defs = NativeRegDefs(reg);
+        foreach (var succ in block.Successors.Where(s => s.Predecessors.Count > 1))
+        {
+            var ancestors = new HashSet<Arm64Block>();
+            var stack = new Stack<Arm64Block>();
+            stack.Push(succ);
+            while (stack.Count > 0)
+            {
+                var b = stack.Pop();
+                if (!ancestors.Add(b)) continue;
+                foreach (var pred in b.Predecessors) stack.Push(pred);
+            }
+            if (!ancestors.Contains(_entryBlock)) return false;
+            Arm64Block? BlockOf(int index) =>
+                ancestors.FirstOrDefault(b => index >= b.Start && index < b.End);
+            var reaching = defs.Where(d => BlockOf(d.Index) is not null).ToList();
+            if (reaching.Count != 1) return false;
+            var defBlock = BlockOf(reaching[0].Index);
+            if (defBlock is null || defBlock == succ) return false;
+            // Dominators of the successor over its ancestor graph.
+            var dom = ancestors.ToDictionary(b => b,
+                b => b == _entryBlock
+                    ? new HashSet<Arm64Block> { b }
+                    : new HashSet<Arm64Block>(ancestors));
+            var changed = true;
+            while (changed)
+            {
+                changed = false;
+                foreach (var b in ancestors)
+                {
+                    if (b == _entryBlock) continue;
+                    var preds = b.Predecessors.Where(ancestors.Contains).ToList();
+                    if (preds.Count == 0) continue;
+                    var next = new HashSet<Arm64Block>(dom[preds[0]]);
+                    foreach (var pred in preds.Skip(1)) next.IntersectWith(dom[pred]);
+                    next.Add(b);
+                    if (!next.SetEquals(dom[b]))
+                    {
+                        dom[b] = next;
+                        changed = true;
+                    }
+                }
+            }
+            if (!dom[succ].Contains(defBlock)) return false;
+        }
+        return true;
+    }
+
     // A constant definition that dominates the current use: every
     // path to the use passes it, so the register holds that
     // constant (or a congruence-preserving move from it) at the

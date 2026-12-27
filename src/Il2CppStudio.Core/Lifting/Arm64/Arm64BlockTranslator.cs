@@ -63,6 +63,10 @@ internal sealed partial class Arm64BlockTranslator
     private Arm64Block? _entryBlock;
     private Arm64Block? _currentBlock;
     private readonly Dictionary<string, (CilLocalVariable Local, TypeSignature Type)> _dynamicBuffers = [];
+    // By-reference join/spill locals carrying a dynamic buffer
+    // address, keyed by register and buffer identity so two
+    // parameters' buffers in one register never share a local.
+    private readonly Dictionary<(int Reg, string BufferKey), CilLocalVariable> _bufferAddressLocals = [];
     private readonly Dictionary<int, List<(int Index, string Form, long Value, int Base)>> _nativeRegDefs = [];
     private readonly Dictionary<Arm64Block, (Expr Index, int MaxInc)> _fallthroughBounds = [];
     private (Expr Index, int MaxInc)? _activeBound;

@@ -59,6 +59,51 @@ internal sealed partial class Arm64BlockTranslator
                 exit[r] = _regs[r] = new LocalExpr(existingBiasLocal);
                 continue;
             }
+            // A dynamic stack buffer address live across a join is
+            // the address of its bound generic local, not stack
+            // arithmetic: spill it as a by-reference local of the
+            // parameter the size marker names, so the successor's
+            // copy and place accesses keep the identity. Only when
+            // the register's single reaching definition (the buffer
+            // allocation) dominates every join successor can every
+            // predecessor agree; a definition on one incoming path
+            // or a second definition could carry a different value
+            // into the same join local, so that shape keeps the
+            // plain integer spill and its visible residue.
+            if (hasJoinSucc && DynamicBufferKey(e) is { } bufferKey
+                && (GenericParamFromSizeMarker(DynamicBufferSizeLike(e))
+                    ?? (_dynamicBuffers.TryGetValue(bufferKey, out var boundBuffer)
+                        ? boundBuffer.Type as GenericParameterSignature
+                        : null)) is { } bufferParam
+                && SingleDefDominatesJoinSuccessors(r, block)
+                && block.Successors.Where(s => s.Predecessors.Count > 1)
+                    .Select(s => _joinLocals.GetValueOrDefault((s, r)))
+                    .All(l => l is null
+                        || SignatureComparer.Default.Equals(
+                            l.VariableType, bufferParam.MakeByReferenceType())))
+            {
+                var bufferLocal = _dynamicBuffers.TryGetValue(bufferKey, out var existingBuffer)
+                    ? existingBuffer.Local
+                    : NewLocal(bufferParam);
+                _dynamicBuffers[bufferKey] = (bufferLocal, bufferParam);
+                if (!_bufferAddressLocals.TryGetValue((r, bufferKey), out var bufferAddressLocal))
+                {
+                    bufferAddressLocal = block.Successors
+                        .Where(s => s.Predecessors.Count > 1)
+                        .Select(s => _joinLocals.GetValueOrDefault((s, r)))
+                        .FirstOrDefault(l => l is not null)
+                        ?? NewLocal(bufferParam.MakeByReferenceType());
+                    _bufferAddressLocals[(r, bufferKey)] = bufferAddressLocal;
+                }
+                foreach (var s in block.Successors)
+                    if (s.Predecessors.Count > 1 && s.LiveIn.Contains(r))
+                        _joinLocals.TryAdd((s, r), bufferAddressLocal);
+                ctx.IL.Add(CilOpCodes.Ldloca, bufferLocal);
+                ctx.IL.Add(CilOpCodes.Stloc, bufferAddressLocal);
+                exit[r] = _regs[r] = new LocalExpr(bufferAddressLocal);
+                Counter("arm64-copy:buffer-address-join-local");
+                continue;
+            }
             if (e is PackedFloatsExpr pf)
             {
                 var single = pf.Type ?? _f.Single;
