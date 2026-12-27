@@ -80,12 +80,6 @@ internal static class ErasedCollectionRepairs
 
     private static void FixDictionaryMembers(List<MemberReferenceExpression> members)
     {
-        static bool IsDictionaryType(AstType type) => type switch
-        {
-            SimpleType simple => simple.Identifier == "Dictionary" && simple.TypeArguments.Count == 2,
-            MemberType member => member.MemberName == "Dictionary" && member.TypeArguments.Count == 2,
-            _ => false,
-        };
         foreach (var member in members)
         {
             if (member.Parent is null || member.Target is null) continue;
@@ -172,104 +166,6 @@ internal static class ErasedCollectionRepairs
             ret.Expression = ObjectMediatedCast(owner, ret.Expression);
         }
 
-        static Expression ObjectMediatedCast(AstType target, Expression source)
-        {
-            var value = source.Detach();
-            return new CastExpression(target.Clone(),
-                new ParenthesizedExpression(new CastExpression(new PrimitiveType("object"), value)));
-        }
-
-        static AstType? DeclaredTypeAst(AstNode site, string name)
-        {
-            for (var anc = site.Parent; anc is not null; anc = anc.Parent)
-            {
-                switch (anc)
-                {
-                    case BlockStatement block:
-                        foreach (var statement in block.Statements)
-                        {
-                            if (statement is not VariableDeclarationStatement declaration) continue;
-                            if (declaration.Variables.Any(v => v.Name == name)) return declaration.Type;
-                        }
-                        break;
-                    case MethodDeclaration method:
-                        return method.Parameters.FirstOrDefault(p => p.Name == name)?.Type;
-                    case ConstructorDeclaration ctor:
-                        return ctor.Parameters.FirstOrDefault(p => p.Name == name)?.Type;
-                    case LambdaExpression lambda:
-                        if (lambda.Parameters.FirstOrDefault(p => p.Name == name) is { } lp) return lp.Type;
-                        break;
-                    case AnonymousMethodExpression anon:
-                        if (anon.Parameters.FirstOrDefault(p => p.Name == name) is { } amp) return amp.Type;
-                        break;
-                    case TypeDeclaration:
-                        return null;
-                }
-            }
-            return null;
-        }
-
-        static AstType? EnclosingReturnType(ReturnStatement ret)
-        {
-            for (var anc = ret.Parent; anc is not null; anc = anc.Parent)
-            {
-                switch (anc)
-                {
-                    case MethodDeclaration method: return method.ReturnType;
-                    case PropertyDeclaration property: return property.ReturnType;
-                    case Accessor { Parent: PropertyDeclaration parent }: return parent.ReturnType;
-                    // A lambda/anonymous/local-function return belongs to its own target, not the
-                    // enclosing member's return type.
-                    case LambdaExpression or AnonymousMethodExpression or LocalFunctionDeclarationStatement:
-                    case TypeDeclaration:
-                        return null;
-                }
-            }
-            return null;
-        }
-
-        static CollectionShape ExpressionShape(Expression expr, AstNode site)
-        {
-            var annotationType = expr.Annotation<ResolveResult>()?.Type ?? expr.Annotation<LocalResolveResult>()?.Type;
-            if (annotationType is not null)
-            {
-                var kind = ShapeOf(annotationType);
-                if (kind != CollectionShape.None) return kind;
-            }
-            expr = UnwrapParens(expr);
-            if (expr is IdentifierExpression id)
-                return ShapeOfAst(DeclaredTypeAst(site, id.Identifier));
-            if (expr is CastExpression cast)
-                return ShapeOfAst(cast.Type);
-            if (expr is ObjectCreateExpression create)
-                return ShapeOfAst(create.Type);
-            return CollectionShape.None;
-        }
-
-        static CollectionShape ShapeOf(IType type)
-        {
-            if (type.Namespace == "System.Collections.Generic")
-            {
-                var def = type.Name;
-                if (def == "List" || def.StartsWith("List`", StringComparison.Ordinal)) return CollectionShape.List;
-                if (def == "Dictionary" || def.StartsWith("Dictionary`", StringComparison.Ordinal)) return CollectionShape.Dictionary;
-            }
-            return CollectionShape.None;
-        }
-
-        static CollectionShape ShapeOfAst(AstType? type)
-        {
-            var (name, genericArgs) = type switch
-            {
-                SimpleType simple => (simple.Identifier, simple.TypeArguments.Count),
-                MemberType member => (member.MemberName, member.TypeArguments.Count),
-                _ => (null, 0),
-            };
-            if (genericArgs == 0) return CollectionShape.None;
-            if (name == "List") return CollectionShape.List;
-            if (name == "Dictionary") return CollectionShape.Dictionary;
-            return CollectionShape.None;
-        }
     }
 
     private enum CollectionShape { None, List, Dictionary }
@@ -304,140 +200,6 @@ internal static class ErasedCollectionRepairs
             }
         }
 
-        static Expression NarrowCast(string narrow, string wide, Expression right)
-        {
-            var operand = right.Clone();
-            Expression cast = new CastExpression(new PrimitiveType(narrow), operand);
-            if (operand is PrimitiveExpression { Value: long lv } && !FitsNarrow(narrow, lv)
-                || operand is PrimitiveExpression { Value: ulong uv } && !FitsNarrowUnsigned(narrow, uv))
-                cast = new UncheckedExpression(cast);
-            return cast;
-        }
-
-        static bool FitsNarrow(string keyword, long value) => keyword switch
-        {
-            "int" => value is >= int.MinValue and <= int.MaxValue,
-            "uint" => value is >= 0 and <= uint.MaxValue,
-            "short" => value is >= short.MinValue and <= short.MaxValue,
-            "ushort" => value is >= 0 and <= ushort.MaxValue,
-            "sbyte" => value is >= sbyte.MinValue and <= sbyte.MaxValue,
-            "byte" => value is >= 0 and <= byte.MaxValue,
-            "char" => value is >= char.MinValue and <= char.MaxValue,
-            _ => true,
-        };
-
-        static bool FitsNarrowUnsigned(string keyword, ulong value) => keyword switch
-        {
-            "int" => value <= (ulong)int.MaxValue,
-            "uint" => value <= uint.MaxValue,
-            "short" => value <= (ulong)short.MaxValue,
-            "ushort" => value <= ushort.MaxValue,
-            "sbyte" => value <= (ulong)sbyte.MaxValue,
-            "byte" => value <= byte.MaxValue,
-            "char" => value <= char.MaxValue,
-            _ => true,
-        };
-
-        static string? NarrowLeftKeyword(Expression left, string name)
-        {
-            var type = left.Annotation<ResolveResult>()?.Type ?? left.Annotation<LocalResolveResult>()?.Type;
-            if (type is not null && NarrowIntegral(type) is { } fromType) return fromType;
-            // A stale annotation (for example a wide native type on a node whose emitted declaration
-            // is int) must not mask the declared narrow local the C# compiler will bind.
-            return DeclaredKeyword(left, name) is { } declared && IsNarrowIntegral(declared) ? declared : null;
-        }
-
-        static string? WideRightKeyword(Expression right, AstNode site)
-        {
-            right = UnwrapParens(right);
-            if (right is UncheckedExpression ue) right = UnwrapParens(ue.Expression);
-            if (right is CastExpression ce)
-            {
-                if (PrimitiveKeyword(ce.Type) is { } castKw && castKw is "long" or "ulong") return castKw;
-                return null;
-            }
-            var type = right.Annotation<ResolveResult>()?.Type ?? right.Annotation<LocalResolveResult>()?.Type;
-            if (type is not null)
-            {
-                if (type.IsKnownType(KnownTypeCode.Int64)) return "long";
-                if (type.IsKnownType(KnownTypeCode.UInt64)) return "ulong";
-            }
-            switch (right)
-            {
-                case PrimitiveExpression { Value: long }: return "long";
-                case PrimitiveExpression { Value: ulong }: return "ulong";
-                case IdentifierExpression id:
-                {
-                    var declared = DeclaredKeyword(right, id.Identifier);
-                    return declared is "long" or "ulong" ? declared : null;
-                }
-                case InvocationExpression { Target: MemberReferenceExpression mr }:
-                    if (mr.MemberName is "CallNative" or "Asm") return "long";
-                    if (mr.MemberName is "Reinterpret" && mr.TypeArguments.Count == 1
-                        && PrimitiveKeyword(mr.TypeArguments.First()) is { } kw && kw is "long" or "ulong")
-                        return kw;
-                    break;
-            }
-            return null;
-        }
-
-        static string? DeclaredKeyword(AstNode site, string name)
-        {
-            for (var anc = site.Parent; anc is not null; anc = anc.Parent)
-            {
-                switch (anc)
-                {
-                    case BlockStatement block:
-                        foreach (var statement in block.Statements)
-                        {
-                            if (statement is not VariableDeclarationStatement declaration) continue;
-                            if (declaration.Variables.Any(v => v.Name == name))
-                                return PrimitiveKeyword(declaration.Type);
-                        }
-                        break;
-                    case MethodDeclaration method:
-                        return method.Parameters.FirstOrDefault(p => p.Name == name) is { } mp
-                            ? PrimitiveKeyword(mp.Type) : null;
-                    case ConstructorDeclaration ctor:
-                        return ctor.Parameters.FirstOrDefault(p => p.Name == name) is { } cp
-                            ? PrimitiveKeyword(cp.Type) : null;
-                    case LambdaExpression lambda:
-                        if (lambda.Parameters.FirstOrDefault(p => p.Name == name) is { } lp)
-                            return PrimitiveKeyword(lp.Type);
-                        break;
-                    case AnonymousMethodExpression anon:
-                        if (anon.Parameters.FirstOrDefault(p => p.Name == name) is { } amp)
-                            return PrimitiveKeyword(amp.Type);
-                        break;
-                    case TypeDeclaration:
-                        return null;
-                }
-            }
-            return null;
-        }
-
-        static string? PrimitiveKeyword(AstType type) => type switch
-        {
-            PrimitiveType p => p.Keyword,
-            SimpleType { Identifier: var id } when IsNarrowOrWide(id) => id,
-            _ => null,
-        };
-
-        static bool IsNarrowOrWide(string keyword) => keyword is
-            "int" or "uint" or "short" or "ushort" or "sbyte" or "byte" or "char" or "long" or "ulong";
-
-        static bool IsNarrowIntegral(string keyword) => keyword is
-            "int" or "uint" or "short" or "ushort" or "sbyte" or "byte" or "char";
-
-        static string? NarrowIntegral(IType type) =>
-            type.IsKnownType(KnownTypeCode.Int32) ? "int"
-            : type.IsKnownType(KnownTypeCode.UInt32) ? "uint"
-            : type.IsKnownType(KnownTypeCode.Int16) ? "short"
-            : type.IsKnownType(KnownTypeCode.UInt16) ? "ushort"
-            : type.IsKnownType(KnownTypeCode.SByte) ? "sbyte"
-            : type.IsKnownType(KnownTypeCode.Byte) ? "byte"
-            : type.IsKnownType(KnownTypeCode.Char) ? "char"
-            : null;
     }
 
     internal static void RepairErasedGenericInference(IEnumerable<InvocationExpression> invocations)
@@ -483,6 +245,247 @@ internal static class ErasedCollectionRepairs
             erasedArg.ReplaceWith(NativeIntrinsicsAst.Reinterpret(candidate.Clone(), inner.Detach()));
         }
     }
+
+    private static bool IsDictionaryType(AstType type) => type switch
+    {
+        SimpleType simple => simple.Identifier == "Dictionary" && simple.TypeArguments.Count == 2,
+        MemberType member => member.MemberName == "Dictionary" && member.TypeArguments.Count == 2,
+        _ => false,
+    };
+
+    private static Expression ObjectMediatedCast(AstType target, Expression source)
+    {
+        var value = source.Detach();
+        return new CastExpression(target.Clone(),
+            new ParenthesizedExpression(new CastExpression(new PrimitiveType("object"), value)));
+    }
+
+    private static AstType? DeclaredTypeAst(AstNode site, string name)
+    {
+        for (var anc = site.Parent; anc is not null; anc = anc.Parent)
+        {
+            switch (anc)
+            {
+                case BlockStatement block:
+                    foreach (var statement in block.Statements)
+                    {
+                        if (statement is not VariableDeclarationStatement declaration) continue;
+                        if (declaration.Variables.Any(v => v.Name == name)) return declaration.Type;
+                    }
+                    break;
+                case MethodDeclaration method:
+                    return method.Parameters.FirstOrDefault(p => p.Name == name)?.Type;
+                case ConstructorDeclaration ctor:
+                    return ctor.Parameters.FirstOrDefault(p => p.Name == name)?.Type;
+                case LambdaExpression lambda:
+                    if (lambda.Parameters.FirstOrDefault(p => p.Name == name) is { } lp) return lp.Type;
+                    break;
+                case AnonymousMethodExpression anon:
+                    if (anon.Parameters.FirstOrDefault(p => p.Name == name) is { } amp) return amp.Type;
+                    break;
+                case TypeDeclaration:
+                    return null;
+            }
+        }
+        return null;
+    }
+
+    private static AstType? EnclosingReturnType(ReturnStatement ret)
+    {
+        for (var anc = ret.Parent; anc is not null; anc = anc.Parent)
+        {
+            switch (anc)
+            {
+                case MethodDeclaration method: return method.ReturnType;
+                case PropertyDeclaration property: return property.ReturnType;
+                case Accessor { Parent: PropertyDeclaration parent }: return parent.ReturnType;
+                // A lambda/anonymous/local-function return belongs to its own target, not the
+                // enclosing member's return type.
+                case LambdaExpression or AnonymousMethodExpression or LocalFunctionDeclarationStatement:
+                case TypeDeclaration:
+                    return null;
+            }
+        }
+        return null;
+    }
+
+    private static CollectionShape ExpressionShape(Expression expr, AstNode site)
+    {
+        var annotationType = expr.Annotation<ResolveResult>()?.Type ?? expr.Annotation<LocalResolveResult>()?.Type;
+        if (annotationType is not null)
+        {
+            var kind = ShapeOf(annotationType);
+            if (kind != CollectionShape.None) return kind;
+        }
+        expr = UnwrapParens(expr);
+        if (expr is IdentifierExpression id)
+            return ShapeOfAst(DeclaredTypeAst(site, id.Identifier));
+        if (expr is CastExpression cast)
+            return ShapeOfAst(cast.Type);
+        if (expr is ObjectCreateExpression create)
+            return ShapeOfAst(create.Type);
+        return CollectionShape.None;
+    }
+
+    private static CollectionShape ShapeOf(IType type)
+    {
+        if (type.Namespace == "System.Collections.Generic")
+        {
+            var def = type.Name;
+            if (def == "List" || def.StartsWith("List`", StringComparison.Ordinal)) return CollectionShape.List;
+            if (def == "Dictionary" || def.StartsWith("Dictionary`", StringComparison.Ordinal)) return CollectionShape.Dictionary;
+        }
+        return CollectionShape.None;
+    }
+
+    private static CollectionShape ShapeOfAst(AstType? type)
+    {
+        var (name, genericArgs) = type switch
+        {
+            SimpleType simple => (simple.Identifier, simple.TypeArguments.Count),
+            MemberType member => (member.MemberName, member.TypeArguments.Count),
+            _ => (null, 0),
+        };
+        if (genericArgs == 0) return CollectionShape.None;
+        if (name == "List") return CollectionShape.List;
+        if (name == "Dictionary") return CollectionShape.Dictionary;
+        return CollectionShape.None;
+    }
+
+    private static Expression NarrowCast(string narrow, string wide, Expression right)
+    {
+        var operand = right.Clone();
+        Expression cast = new CastExpression(new PrimitiveType(narrow), operand);
+        if (operand is PrimitiveExpression { Value: long lv } && !FitsNarrow(narrow, lv)
+            || operand is PrimitiveExpression { Value: ulong uv } && !FitsNarrowUnsigned(narrow, uv))
+            cast = new UncheckedExpression(cast);
+        return cast;
+    }
+
+    private static bool FitsNarrow(string keyword, long value) => keyword switch
+    {
+        "int" => value is >= int.MinValue and <= int.MaxValue,
+        "uint" => value is >= 0 and <= uint.MaxValue,
+        "short" => value is >= short.MinValue and <= short.MaxValue,
+        "ushort" => value is >= 0 and <= ushort.MaxValue,
+        "sbyte" => value is >= sbyte.MinValue and <= sbyte.MaxValue,
+        "byte" => value is >= 0 and <= byte.MaxValue,
+        "char" => value is >= char.MinValue and <= char.MaxValue,
+        _ => true,
+    };
+
+    private static bool FitsNarrowUnsigned(string keyword, ulong value) => keyword switch
+    {
+        "int" => value <= (ulong)int.MaxValue,
+        "uint" => value <= uint.MaxValue,
+        "short" => value <= (ulong)short.MaxValue,
+        "ushort" => value <= ushort.MaxValue,
+        "sbyte" => value <= (ulong)sbyte.MaxValue,
+        "byte" => value <= byte.MaxValue,
+        "char" => value <= char.MaxValue,
+        _ => true,
+    };
+
+    private static string? NarrowLeftKeyword(Expression left, string name)
+    {
+        var type = left.Annotation<ResolveResult>()?.Type ?? left.Annotation<LocalResolveResult>()?.Type;
+        if (type is not null && NarrowIntegral(type) is { } fromType) return fromType;
+        // A stale annotation (for example a wide native type on a node whose emitted declaration
+        // is int) must not mask the declared narrow local the C# compiler will bind.
+        return DeclaredKeyword(left, name) is { } declared && IsNarrowIntegral(declared) ? declared : null;
+    }
+
+    private static string? WideRightKeyword(Expression right, AstNode site)
+    {
+        right = UnwrapParens(right);
+        if (right is UncheckedExpression ue) right = UnwrapParens(ue.Expression);
+        if (right is CastExpression ce)
+        {
+            if (PrimitiveKeyword(ce.Type) is { } castKw && castKw is "long" or "ulong") return castKw;
+            return null;
+        }
+        var type = right.Annotation<ResolveResult>()?.Type ?? right.Annotation<LocalResolveResult>()?.Type;
+        if (type is not null)
+        {
+            if (type.IsKnownType(KnownTypeCode.Int64)) return "long";
+            if (type.IsKnownType(KnownTypeCode.UInt64)) return "ulong";
+        }
+        switch (right)
+        {
+            case PrimitiveExpression { Value: long }: return "long";
+            case PrimitiveExpression { Value: ulong }: return "ulong";
+            case IdentifierExpression id:
+            {
+                var declared = DeclaredKeyword(right, id.Identifier);
+                return declared is "long" or "ulong" ? declared : null;
+            }
+            case InvocationExpression { Target: MemberReferenceExpression mr }:
+                if (mr.MemberName is "CallNative" or "Asm") return "long";
+                if (mr.MemberName is "Reinterpret" && mr.TypeArguments.Count == 1
+                    && PrimitiveKeyword(mr.TypeArguments.First()) is { } kw && kw is "long" or "ulong")
+                    return kw;
+                break;
+        }
+        return null;
+    }
+
+    private static string? DeclaredKeyword(AstNode site, string name)
+    {
+        for (var anc = site.Parent; anc is not null; anc = anc.Parent)
+        {
+            switch (anc)
+            {
+                case BlockStatement block:
+                    foreach (var statement in block.Statements)
+                    {
+                        if (statement is not VariableDeclarationStatement declaration) continue;
+                        if (declaration.Variables.Any(v => v.Name == name))
+                            return PrimitiveKeyword(declaration.Type);
+                    }
+                    break;
+                case MethodDeclaration method:
+                    return method.Parameters.FirstOrDefault(p => p.Name == name) is { } mp
+                        ? PrimitiveKeyword(mp.Type) : null;
+                case ConstructorDeclaration ctor:
+                    return ctor.Parameters.FirstOrDefault(p => p.Name == name) is { } cp
+                        ? PrimitiveKeyword(cp.Type) : null;
+                case LambdaExpression lambda:
+                    if (lambda.Parameters.FirstOrDefault(p => p.Name == name) is { } lp)
+                        return PrimitiveKeyword(lp.Type);
+                    break;
+                case AnonymousMethodExpression anon:
+                    if (anon.Parameters.FirstOrDefault(p => p.Name == name) is { } amp)
+                        return PrimitiveKeyword(amp.Type);
+                    break;
+                case TypeDeclaration:
+                    return null;
+            }
+        }
+        return null;
+    }
+
+    private static string? PrimitiveKeyword(AstType type) => type switch
+    {
+        PrimitiveType p => p.Keyword,
+        SimpleType { Identifier: var id } when IsNarrowOrWide(id) => id,
+        _ => null,
+    };
+
+    private static bool IsNarrowOrWide(string keyword) => keyword is
+        "int" or "uint" or "short" or "ushort" or "sbyte" or "byte" or "char" or "long" or "ulong";
+
+    private static bool IsNarrowIntegral(string keyword) => keyword is
+        "int" or "uint" or "short" or "ushort" or "sbyte" or "byte" or "char";
+
+    private static string? NarrowIntegral(IType type) =>
+        type.IsKnownType(KnownTypeCode.Int32) ? "int"
+        : type.IsKnownType(KnownTypeCode.UInt32) ? "uint"
+        : type.IsKnownType(KnownTypeCode.Int16) ? "short"
+        : type.IsKnownType(KnownTypeCode.UInt16) ? "ushort"
+        : type.IsKnownType(KnownTypeCode.SByte) ? "sbyte"
+        : type.IsKnownType(KnownTypeCode.Byte) ? "byte"
+        : type.IsKnownType(KnownTypeCode.Char) ? "char"
+        : null;
 
     [return: NotNullIfNotNull(nameof(e))]
     private static Expression? UnwrapParens(Expression? e) =>
