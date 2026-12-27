@@ -48,6 +48,23 @@ public sealed class CrtMathMappingTests
     public void Round_IsTiesAwayFromZero(string name, double a, double expected) =>
         Assert.Equal(expected, EvaluateDouble(Build(name, a)));
 
+    [Theory]
+    [InlineData("exp2", 10.0, 1024.0)]
+    [InlineData("exp2", -1.0, 0.5)]
+    [InlineData("exp2f", 3.0, 8.0)]
+    [InlineData("log2", 1024.0, 10.0)]
+    [InlineData("log2f", 0.5, -1.0)]
+    public void Exp2AndLog2_MapToTheirDefinitions(string name, double a, double expected) =>
+        Assert.Equal(expected, EvaluateDouble(Build(name, a)));
+
+    [Fact]
+    public void Exp2_WrongArity_Declines()
+    {
+        var (module, _, _) = SyntheticIl.NewContext();
+        var args = new Expr[] { new FloatExpr(1.0, false), new FloatExpr(2.0, false) };
+        Assert.Null(CrtMath.BuildFromDoubleArgs("exp2", args, module.CorLibTypeFactory));
+    }
+
     [Fact]
     public void PlainMathRound_StaysBankersForNearestEvenInstructions()
     {

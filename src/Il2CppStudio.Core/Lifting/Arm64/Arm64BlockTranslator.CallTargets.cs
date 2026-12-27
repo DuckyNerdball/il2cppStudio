@@ -418,6 +418,40 @@ internal sealed partial class Arm64BlockTranslator
                     return;
                 }
             }
+            // sincos(x, sin*, cos*) / sincosf: the angle is in the
+            // first float register and both results are written
+            // through the first two integer registers. Only stack
+            // slots are proven store targets here; any other
+            // pointer shape declines so the call stays residue
+            // instead of dropping a result. The two slots must be
+            // distinct, since the write order is not part of the
+            // contract.
+            if (symName is "sincos" or "sincosf"
+                && GetRegRaw(0) is StackAddrPlaceholder sinSlot
+                && GetRegRaw(1) is StackAddrPlaceholder cosSlot
+                && sinSlot.Key != cosSlot.Key)
+            {
+                var isSingle = symName == "sincosf";
+                var floatSig = isSingle ? _f.Single : _f.Double;
+                var angleLocal = NewLocal(floatSig);
+                Expr.EmitAs(ctx, GetRegRaw(32), floatSig);
+                ctx.IL.Add(CilOpCodes.Stloc, angleLocal);
+                Expr angle = new LocalExpr(angleLocal);
+                if (isSingle) angle = new ConvExpr(angle, _f.Double);
+                foreach (var (mathName, slot) in new[] { ("Sin", sinSlot), ("Cos", cosSlot) })
+                {
+                    Expr result = new MathCallExpr(mathName, _f.Double, angle);
+                    if (isSingle) result = new ConvExpr(result, _f.Single);
+                    var resultLocal = NewLocal(floatSig);
+                    Expr.EmitAs(ctx, result, floatSig);
+                    ctx.IL.Add(CilOpCodes.Stloc, resultLocal);
+                    StoreStackSlot(ctx, slot.Key, isSingle ? 4 : 8, new LocalExpr(resultLocal));
+                }
+                Elided++;
+                ClobberVolatiles();
+                Counter($"arm64-call:sincos:{(isSingle ? "single" : "double")}");
+                return;
+            }
             if (BuildArm64Math(symName) is { } symMath)
             {
                 Elided++;
