@@ -136,7 +136,7 @@ internal sealed partial class Arm64BlockTranslator
             + (baseExpr is LocalExpr provLocal
                 ? $":prov={(_gotLocalValues.ContainsKey(provLocal.Local) ? "got-marker" : _gotLocals.Contains(provLocal.Local) ? "got" : _derefedRefLocals.Contains(provLocal.Local) ? "derefed-ref" : _byRefOffsetBias.ContainsKey(provLocal.Local) ? "byref-bias" : "none")}"
                 : ""));
-        return new NativeExpr($"*({baseExpr.Describe()}+0x{disp:X})",
+        var residue = new NativeExpr($"*({baseExpr.Describe()}+0x{disp:X})",
             isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4)
             : dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4)
         {
@@ -145,6 +145,17 @@ internal sealed partial class Arm64BlockTranslator
                 ? $"klasswalk-disp{disp:X}"
                 : null,
         };
+        // A 32-bit load at a class-initialisation flag offset through
+        // an unproven base is only a candidate guard test: the offset
+        // alone does not prove the base is a class descriptor (a real
+        // field can sit there), so the value stays residue unless the
+        // branch that tests it also proves the guard shape — the
+        // zero edge calling the class-initialisation helper with
+        // this same base. Record the provenance for that proof.
+        if (!isFloat && indexExpr is null && IsInitFlagLoad(disp, size)
+            && baseExpr is NativeExpr or LocalExpr)
+            _initFlagCandidates[residue] = (baseExpr, bk);
+        return residue;
     }
 
     /// <summary>

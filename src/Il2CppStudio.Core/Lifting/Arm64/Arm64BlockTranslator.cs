@@ -81,6 +81,12 @@ internal sealed partial class Arm64BlockTranslator
     // block's entry, before GOT loads or argument moves in the block
     // reuse the compare register.
     private readonly Dictionary<Arm64Block, Expr> _interfaceMarkers = [];
+    // Candidate class-initialisation flag loads through an unproven
+    // base, keyed by the residue value itself: the base expression
+    // and the register it was loaded through. Only the guard-shape
+    // proof at the testing branch may promote one to boilerplate.
+    private readonly Dictionary<Expr, (Expr Base, int BaseReg)> _initFlagCandidates =
+        new(ReferenceEqualityComparer.Instance);
 
     internal static void Counter(string key)
     {
@@ -585,6 +591,43 @@ internal sealed partial class Arm64BlockTranslator
             return true;
         }
 
+        // A candidate initialisation-flag load through an unproven
+        // base (a descriptor pointer loaded from a runtime table
+        // whose owner identity is not recovered) is boilerplate only
+        // when the whole guard shape proves it: the zero edge is a
+        // block whose only substantive act is calling the
+        // class-initialisation helper with that same base in x0, and
+        // the nonzero edge is the managed path. The helper's
+        // argument role plus the flag offset together prove the base
+        // is a class descriptor; either alone would not, so a real
+        // field test at the same offset with any other zero-edge
+        // body stays visible residue. On proof the base and test
+        // registers are retyped to descriptor/flag markers so their
+        // spills carry the proven identity instead of residue.
+        if (TryClassInitGuardCandidate(ins, out var guardBase, out var guardBaseReg, out var guardTestReg, out var zeroIsTarget))
+        {
+            var decline = TryProveClassInitGuard(b, pc, targetVa, zeroIsTarget,
+                guardBaseReg, out var why) ? null : why;
+            if (decline is not null)
+            {
+                Counter($"arm64-classinit-guard:decline:{decline}");
+            }
+            else
+            {
+                Counter("arm64-classinit-guard:elided");
+                Elided++;
+                if (guardBaseReg >= 0)
+                    _regs[guardBaseReg] = new MarkerExpr(MarkerKind.Klass, -1, "descriptor", guardBase);
+                if (guardTestReg >= 0)
+                    _regs[guardTestReg] = new MarkerExpr(MarkerKind.InitFlag, -1, "cctor_init");
+                SpillLiveOut(ctx, b);
+                var dest = zeroIsTarget ? fallthrough : target;
+                if (dest is not null && dest != nextInEmit)
+                    ctx.IL.Add(CilOpCodes.Br, dest.Label);
+                return true;
+            }
+        }
+
         // Guard branches testing s_Il2CppMethodInitialized jump forward over init helpers when already initialized.
         if (m is Arm64Mnemonic.TBNZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.CBZ)
         {
@@ -665,6 +708,189 @@ internal sealed partial class Arm64BlockTranslator
         ctx.IL.Add(CilOpCodes.Brtrue, target.Label);
         if (fallthrough is not null && fallthrough != nextInEmit)
             ctx.IL.Add(CilOpCodes.Br, fallthrough.Label);
+        return true;
+    }
+
+    /// <summary>
+    /// Whether this branch tests a candidate initialisation-flag load
+    /// against zero, and which edge is the not-initialised (zero)
+    /// edge. Both the register test form and the compare-against-zero
+    /// form occur; ordering/sign tests on the flag value are real
+    /// values and never candidates.
+    /// </summary>
+    private bool TryClassInitGuardCandidate(in Arm64Instruction ins,
+        out Expr baseExpr, out int baseReg, out int testReg, out bool zeroIsTarget)
+    {
+        baseExpr = null!;
+        baseReg = testReg = -1;
+        zeroIsTarget = false;
+        Expr? tested = null;
+        if (ins.Mnemonic is Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ)
+        {
+            if (ins.OperandCount < 1 || ins.GetOperand(0).Kind != Arm64OperandKind.Register)
+                return false;
+            testReg = Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0));
+            tested = GetRegRaw(testReg);
+            zeroIsTarget = ins.Mnemonic == Arm64Mnemonic.CBZ;
+        }
+        else if (ins.Mnemonic == Arm64Mnemonic.B && ins.OperandCount == 2
+            && _flagKind == FlagKind.Compare && _flagRight is ConstExpr { Value: 0 })
+        {
+            var cond = ((Arm64EnumOperand)ins.GetOperand(0)).AsConditional;
+            if (cond is not (Arm64ConditionalKind.EQ or Arm64ConditionalKind.NE))
+                return false;
+            tested = _flagLeft;
+            zeroIsTarget = cond == Arm64ConditionalKind.EQ;
+        }
+        else return false;
+        while (tested is ConvExpr conv) tested = conv.Operand;
+        if (tested is null || !_initFlagCandidates.TryGetValue(tested, out var candidate))
+            return false;
+        baseExpr = candidate.Base;
+        baseReg = candidate.BaseReg;
+        return true;
+    }
+
+    /// <summary>
+    /// The zero edge of a candidate guard is proven initialisation
+    /// boilerplate only when its sole substantive act is one call to
+    /// the class-initialisation helper with the flag's base register
+    /// moved into x0 (or already there), surrounded by nothing but
+    /// independent materialisation that writes neither x0 nor the
+    /// base. A store, another call, a branch, a reload of x0 from
+    /// anywhere else, or a helper of any other kind declines: the
+    /// test then stays a real, visible condition.
+    /// </summary>
+    private Arm64HelperKind ClassifyGuardHelper(ulong va)
+    {
+        var kind = ClassifyNativeHelper(va);
+        if (kind != Arm64HelperKind.Unknown) return kind;
+        // The runtime helper map and the anchored export name are the
+        // same identity evidence the call emitter elides on; a guard
+        // call it would elide as initialisation proves the guard.
+        if (_helpers?.KindOf(va) == Runtime.RuntimeHelperKind.ClassInit)
+            return Arm64HelperKind.ClassInit;
+        var impl = FollowBThunks(_sym.Registration.Reader, va);
+        var name = _symbolNames?.GetValueOrDefault(impl)
+            ?? _helpers?.ExportNames.GetValueOrDefault(impl)
+            ?? _helpers?.ExportNames.GetValueOrDefault(va)
+            ?? _symbolNames?.GetValueOrDefault(va);
+        if (name is not null
+            && name.Contains("runtime_class_init", StringComparison.OrdinalIgnoreCase))
+            return Arm64HelperKind.ClassInit;
+        return IsClassInitImplShape(_sym.Registration.Reader, impl)
+            ? Arm64HelperKind.ClassInit : kind;
+    }
+
+    /// <summary>
+    /// Resolve the zero edge to an instruction range and prove its
+    /// shape. The range is taken from the instruction stream rather
+    /// than the CFG successors: a cold initialisation fallthrough
+    /// is pruned from the successors precisely because it is
+    /// boilerplate, and a forward skip over the init call is the
+    /// commonest guard form. A range another branch can enter in
+    /// the middle, a backward zero edge whose block has other
+    /// predecessors, or a missing nonzero edge declines.
+    /// </summary>
+    private bool TryProveClassInitGuard(Arm64Block b, ulong pc, ulong targetVa,
+        bool zeroIsTarget, int baseReg, out string decline)
+    {
+        decline = "shape";
+        if (_curInsns is not { } insns) { decline = "no-insns"; return false; }
+        var targetBlock = b.Successors.FirstOrDefault(s => s.Va == targetVa);
+        var fallBlock = b.Successors.FirstOrDefault(s => s.Va == pc + 4);
+        int start, end;
+        if (!zeroIsTarget && targetVa > pc + 4)
+        {
+            // Forward skip: zero edge is the fallthrough range up to
+            // the join, whether or not the CFG kept it as a successor.
+            if (targetBlock is null) { decline = "no-join"; return false; }
+            start = _curInsnIdx + 1;
+            end = targetBlock.Start;
+            if (start >= end || end - start > 10) { decline = "range"; return false; }
+            for (var i = 0; i < insns.Count; i++)
+            {
+                var other = insns[i].Ins;
+                var operand = other.Mnemonic switch
+                {
+                    Arm64Mnemonic.B when other.OperandCount == 2 => 1,
+                    Arm64Mnemonic.B => 0,
+                    Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ => 1,
+                    Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ => 2,
+                    _ => -1,
+                };
+                if (operand < 0) continue;
+                var dest = Arm64Lifter.BranchTarget(insns[i].Address, other, operand);
+                if (dest > pc + 4 && dest < targetVa)
+                { decline = "mid-entry"; return false; }
+            }
+        }
+        else
+        {
+            var zeroBlock = zeroIsTarget ? targetBlock : fallBlock;
+            var nonzeroBlock = zeroIsTarget ? fallBlock : targetBlock;
+            if (zeroBlock is null || nonzeroBlock is null || zeroBlock == nonzeroBlock)
+            { decline = "no-edge"; return false; }
+            if (zeroBlock.Predecessors.Count != 1)
+            { decline = "multi-pred"; return false; }
+            if (zeroBlock.IsTrap || zeroBlock.Successors.Count > 1
+                || zeroBlock.Successors.Any(s => s.IsTrap))
+            { decline = "successor"; return false; }
+            start = zeroBlock.Start;
+            end = zeroBlock.End;
+        }
+        return IsClassInitGuardShape(insns, start, end, baseReg,
+            ClassifyGuardHelper, out decline);
+    }
+
+    /// <summary>
+    /// The 64-bit descriptor layout's class-initialisation flag
+    /// offsets (finished flag, with layout variants inserting a
+    /// field before it), read as one 32-bit value. Any other width
+    /// or offset is a different place and never a guard candidate.
+    /// </summary>
+    internal static bool IsInitFlagLoad(long disp, int size) =>
+        size == 4 && disp is 0xE0 or 0xE4 or 0xE8 or 0xEC;
+
+    internal static bool IsClassInitGuardShape(IReadOnlyList<Arm64Insn> insns,
+        int start, int end, int baseReg, Func<ulong, Arm64HelperKind> classify,
+        out string decline)
+    {
+        decline = "shape";
+        var x0IsBase = baseReg == 0;
+        var calls = 0;
+        for (var i = start; i < end && i < insns.Count; i++)
+        {
+            var ins = insns[i].Ins;
+            if (ins.Mnemonic == Arm64Mnemonic.BL)
+            {
+                calls++;
+                if (!x0IsBase) { decline = "x0-unproven"; return false; }
+                var helperKind = classify(Arm64Lifter.BranchTarget(insns[i].Address, ins, 0));
+                if (helperKind != Arm64HelperKind.ClassInit)
+                { decline = $"helper-kind:{helperKind}"; return false; }
+                continue;
+            }
+            if (ins.Mnemonic == Arm64Mnemonic.B && ins.OperandCount == 1
+                && i == end - 1 && calls == 1)
+                continue;
+            var isBaseMove = ins.Mnemonic == Arm64Mnemonic.MOV && ins.OperandCount >= 2
+                && ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0)) == 0
+                && ins.GetOperand(1).Kind == Arm64OperandKind.Register
+                && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(1)) == baseReg;
+            if (isBaseMove && calls == 0) { x0IsBase = true; continue; }
+            if (ins.Mnemonic is not (Arm64Mnemonic.MOV or Arm64Mnemonic.MOVZ or Arm64Mnemonic.MOVK
+                or Arm64Mnemonic.ADRP or Arm64Mnemonic.ADR or Arm64Mnemonic.LDR
+                or Arm64Mnemonic.LDP or Arm64Mnemonic.LDUR or Arm64Mnemonic.ADD))
+            { decline = $"insn-{ins.Mnemonic}"; return false; }
+            var defs = new List<int>(2);
+            var reads = new List<int>(4);
+            Arm64Lifter.ClassifyOperands(ins, defs, reads);
+            if (defs.Contains(baseReg)) { decline = "base-clobbered"; return false; }
+            if (defs.Contains(0)) x0IsBase = false;
+        }
+        if (calls != 1) { decline = $"calls{calls}"; return false; }
         return true;
     }
 
