@@ -45,6 +45,13 @@ public sealed class SyntheticArm64WasmLiftingTests
     [InlineData(0x34000040u, Arm64Mnemonic.CBZ, "", "0")]           // cbz w0, +8
     [InlineData(0x7100141Fu, Arm64Mnemonic.CMP, "", "0")]           // cmp w0, #5: zero register is not a def
     [InlineData(0x1E222820u, Arm64Mnemonic.FADD, "32", "33,34")]    // fadd s0, s1, s2
+    [InlineData(0x1E228820u, Arm64Mnemonic.FNMUL, "32", "33,34")]   // fnmul s0, s1, s2
+    [InlineData(0x1F220C20u, Arm64Mnemonic.FNMADD, "32", "33,34,35")] // fnmadd s0, s1, s2, s3
+    [InlineData(0x1F228C20u, Arm64Mnemonic.FNMSUB, "32", "33,34,35")] // fnmsub s0, s1, s2, s3
+    [InlineData(0x7E30D820u, Arm64Mnemonic.FADDP, "32", "33")]      // faddp s0, v1.2s
+    [InlineData(0x2E22D420u, Arm64Mnemonic.FADDP, "32", "33,34")]   // faddp v0.2s, v1.2s, v2.2s
+    [InlineData(0x0E22CC20u, Arm64Mnemonic.FMLA, "32", "32,33,34")] // fmla v0.2s, v1.2s, v2.2s: accumulator is read
+    [InlineData(0x0EA2CC20u, Arm64Mnemonic.FMLS, "32", "32,33,34")] // fmls v0.2s, v1.2s, v2.2s: accumulator is read
     [InlineData(0xBD400400u, Arm64Mnemonic.LDR, "32", "0")]         // ldr s0, [x0, #4]
     public void Arm64OperandClassificationIsExact(uint word, Arm64Mnemonic mnemonic, string defs, string reads)
     {

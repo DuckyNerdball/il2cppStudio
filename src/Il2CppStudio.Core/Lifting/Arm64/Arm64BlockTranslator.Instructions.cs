@@ -435,42 +435,124 @@ internal sealed partial class Arm64BlockTranslator
                         : new BinaryExpr(CilOpCodes.Sub, ra, prod, k));
                 return;
             }
-            case Arm64Mnemonic.FADD or Arm64Mnemonic.FSUB or Arm64Mnemonic.FMUL or Arm64Mnemonic.FDIV:
+            case Arm64Mnemonic.FADD or Arm64Mnemonic.FSUB or Arm64Mnemonic.FMUL or Arm64Mnemonic.FDIV
+                or Arm64Mnemonic.FNMUL:
             {
                 var dst = (Arm64RegisterOperand)ins.GetOperand(0);
                 var cil = m switch
                 {
                     Arm64Mnemonic.FADD => CilOpCodes.Add,
                     Arm64Mnemonic.FSUB => CilOpCodes.Sub,
-                    Arm64Mnemonic.FMUL => CilOpCodes.Mul,
-                    _ => CilOpCodes.Div,
+                    Arm64Mnemonic.FDIV => CilOpCodes.Div,
+                    _ => CilOpCodes.Mul,
                 };
+                // FNMUL is the negated product; every other form here is
+                // the plain binary operation, lane-wise for a packed pair.
+                Expr Wrap(Expr e) => m == Arm64Mnemonic.FNMUL ? new UnaryExpr(CilOpCodes.Neg, e) : e;
                 if (dst.Value.Kind is Arm64RegisterKind.VPacked or Arm64RegisterKind.V
                     && dst.Value.VKind == Arm64RegisterVKind.S && dst.Value.ElementCount == 2)
                 {
                     var (l0, l1) = ReadTwoFloatLanes((Arm64RegisterOperand)ins.GetOperand(1));
                     var (r0, r1) = ReadTwoFloatLanes((Arm64RegisterOperand)ins.GetOperand(2));
                     SetReg(Arm64Lifter.RegKey(dst), new PackedFloatsExpr(
-                        new BinaryExpr(cil, l0, r0, ValueKind.R4),
-                        new BinaryExpr(cil, l1, r1, ValueKind.R4),
+                        Wrap(new BinaryExpr(cil, l0, r0, ValueKind.R4)),
+                        Wrap(new BinaryExpr(cil, l1, r1, ValueKind.R4)),
                         _f.Single));
                     return;
                 }
                 var kind = dst.Value.VKind == Arm64RegisterVKind.D ? ValueKind.R8 : ValueKind.R4;
                 var l = GetReg((Arm64RegisterOperand)ins.GetOperand(1));
                 var r = GetReg((Arm64RegisterOperand)ins.GetOperand(2));
-                SetReg(Arm64Lifter.RegKey(dst), new BinaryExpr(cil, l, r, kind));
+                SetReg(Arm64Lifter.RegKey(dst), Wrap(new BinaryExpr(cil, l, r, kind)));
                 return;
             }
-            case Arm64Mnemonic.FMADD or Arm64Mnemonic.FMSUB:
+            case Arm64Mnemonic.FMADD or Arm64Mnemonic.FMSUB
+                or Arm64Mnemonic.FNMADD or Arm64Mnemonic.FNMSUB:
             {
                 var dst = (Arm64RegisterOperand)ins.GetOperand(0);
                 var kind = dst.Value.VKind == Arm64RegisterVKind.D ? ValueKind.R8 : ValueKind.R4;
                 var prod = new BinaryExpr(CilOpCodes.Mul, GetReg((Arm64RegisterOperand)ins.GetOperand(1)), GetReg((Arm64RegisterOperand)ins.GetOperand(2)), kind);
                 var ra = GetReg((Arm64RegisterOperand)ins.GetOperand(3));
-                SetReg(Arm64Lifter.RegKey(dst), m == Arm64Mnemonic.FMADD
-                    ? new BinaryExpr(CilOpCodes.Add, prod, ra, kind)
-                    : new BinaryExpr(CilOpCodes.Sub, ra, prod, kind));
+                // FMADD acc+a*b, FMSUB acc-a*b, FNMADD -(acc+a*b),
+                // FNMSUB a*b-acc. The fused single rounding is not
+                // representable in CIL; the algebraic form is exact.
+                SetReg(Arm64Lifter.RegKey(dst), m switch
+                {
+                    Arm64Mnemonic.FMADD => new BinaryExpr(CilOpCodes.Add, prod, ra, kind),
+                    Arm64Mnemonic.FMSUB => new BinaryExpr(CilOpCodes.Sub, ra, prod, kind),
+                    Arm64Mnemonic.FNMADD => new UnaryExpr(CilOpCodes.Neg,
+                        new BinaryExpr(CilOpCodes.Add, prod, ra, kind)),
+                    _ => new BinaryExpr(CilOpCodes.Sub, prod, ra, kind),
+                });
+                return;
+            }
+            case Arm64Mnemonic.FADDP:
+            {
+                var dst = (Arm64RegisterOperand)ins.GetOperand(0);
+                if (ins.OperandCount == 2 && dst.Value.Kind == Arm64RegisterKind.VScalar
+                    && dst.Value.VKind == Arm64RegisterVKind.S)
+                {
+                    // Scalar pairwise add: sD = vN.s[0] + vN.s[1].
+                    var (l0, l1) = ReadTwoFloatLanes((Arm64RegisterOperand)ins.GetOperand(1));
+                    SetReg(Arm64Lifter.RegKey(dst),
+                        new BinaryExpr(CilOpCodes.Add, l0, l1, ValueKind.R4));
+                    return;
+                }
+                if (ins.OperandCount == 3
+                    && dst.Value.Kind is Arm64RegisterKind.VPacked or Arm64RegisterKind.V
+                    && dst.Value.VKind == Arm64RegisterVKind.S && dst.Value.ElementCount == 2)
+                {
+                    // Vector pairwise add: lane0 = n0+n1, lane1 = m0+m1.
+                    var (n0, n1) = ReadTwoFloatLanes((Arm64RegisterOperand)ins.GetOperand(1));
+                    var (m0, m1) = ReadTwoFloatLanes((Arm64RegisterOperand)ins.GetOperand(2));
+                    SetReg(Arm64Lifter.RegKey(dst), new PackedFloatsExpr(
+                        new BinaryExpr(CilOpCodes.Add, n0, n1, ValueKind.R4),
+                        new BinaryExpr(CilOpCodes.Add, m0, m1, ValueKind.R4),
+                        _f.Single));
+                    return;
+                }
+                // Wider arrangements have no lane model here; keep the
+                // residue visible and clobber the destination.
+                Unsupported++;
+                ShapeCounters.Hit($"arm64-unsupported:{m}");
+                ctx.IL.Add(CilOpCodes.Ldstr, ins.ToString());
+                ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+                SetReg(Arm64Lifter.RegKey(dst), new NativeExpr($"unhandled:{m}",
+                    dst.Value.VKind == Arm64RegisterVKind.D ? ValueKind.R8 : ValueKind.R4));
+                return;
+            }
+            case Arm64Mnemonic.FMLA or Arm64Mnemonic.FMLS:
+            {
+                var dst = (Arm64RegisterOperand)ins.GetOperand(0);
+                var srcA = (Arm64RegisterOperand)ins.GetOperand(1);
+                var srcB = (Arm64RegisterOperand)ins.GetOperand(2);
+                if (ins.OperandCount == 3
+                    && dst.Value.Kind is Arm64RegisterKind.VPacked or Arm64RegisterKind.V
+                    && dst.Value.VKind == Arm64RegisterVKind.S && dst.Value.ElementCount == 2
+                    && srcA.Value.Kind is not (Arm64RegisterKind.VIndexed
+                        or Arm64RegisterKind.VPackedIndexed or Arm64RegisterKind.VTypedIndexed)
+                    && srcB.Value.Kind is not (Arm64RegisterKind.VIndexed
+                        or Arm64RegisterKind.VPackedIndexed or Arm64RegisterKind.VTypedIndexed))
+                {
+                    // Accumulator form, lane-wise: dst += a*b (FMLA) or
+                    // dst -= a*b (FMLS). By-element forms decline below.
+                    var (d0, d1) = ReadTwoFloatLanes(dst);
+                    var (a0, a1) = ReadTwoFloatLanes(srcA);
+                    var (b0, b1) = ReadTwoFloatLanes(srcB);
+                    var cil = m == Arm64Mnemonic.FMLA ? CilOpCodes.Add : CilOpCodes.Sub;
+                    SetReg(Arm64Lifter.RegKey(dst), new PackedFloatsExpr(
+                        new BinaryExpr(cil, d0,
+                            new BinaryExpr(CilOpCodes.Mul, a0, b0, ValueKind.R4), ValueKind.R4),
+                        new BinaryExpr(cil, d1,
+                            new BinaryExpr(CilOpCodes.Mul, a1, b1, ValueKind.R4), ValueKind.R4),
+                        _f.Single));
+                    return;
+                }
+                Unsupported++;
+                ShapeCounters.Hit($"arm64-unsupported:{m}");
+                ctx.IL.Add(CilOpCodes.Ldstr, ins.ToString());
+                ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
+                SetReg(Arm64Lifter.RegKey(dst), new NativeExpr($"unhandled:{m}", ValueKind.R4));
                 return;
             }
             case Arm64Mnemonic.FNEG:

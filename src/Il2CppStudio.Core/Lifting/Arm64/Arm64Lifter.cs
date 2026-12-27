@@ -1234,6 +1234,8 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         var isCompare = m is Arm64Mnemonic.CMP or Arm64Mnemonic.CMN or Arm64Mnemonic.TST or Arm64Mnemonic.FCMP or Arm64Mnemonic.FCMPE or Arm64Mnemonic.CCMP or Arm64Mnemonic.FCCMP;
         var isBranch = m is Arm64Mnemonic.B or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ or Arm64Mnemonic.BR or Arm64Mnemonic.BLR;
         var firstIsRead = isStore || isCompare || isBranch;
+        // Accumulator forms read the destination lanes they overwrite.
+        var firstIsAccumulator = m is Arm64Mnemonic.FMLA or Arm64Mnemonic.FMLS;
 
         for (var oi = 0; oi < ins.OperandCount; oi++)
         {
@@ -1242,7 +1244,11 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             {
                 var k = RegKey((Arm64RegisterOperand)op);
                 if (k < 0 || k == 99) continue;
-                if (oi == 0 && !firstIsRead) defs.Add(k);
+                if (oi == 0 && !firstIsRead)
+                {
+                    defs.Add(k);
+                    if (firstIsAccumulator) reads.Add(k);
+                }
                 else if (m == Arm64Mnemonic.LDP && oi == 1) defs.Add(k);
                 else reads.Add(k);
             }
