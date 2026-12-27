@@ -78,7 +78,7 @@ public static class DefaultValueLiterals
         _ => null,
     };
 
-    private static Expression? Literal(string identifier) => identifier switch
+    private static Expression? Literal(string? identifier) => identifier switch
     {
         "bool" => new PrimitiveExpression(false),
         "char" => new PrimitiveExpression('\0'),

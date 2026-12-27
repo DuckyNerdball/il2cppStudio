@@ -409,7 +409,7 @@ public static class LocalDeclarationCleaner
         return true;
     }
 
-    private static bool IsSafeDeadInitializer(Expression init)
+    private static bool IsSafeDeadInitializer(Expression? init)
     {
         if (init is null) return true;
         if (init is DefaultValueExpression or NullReferenceExpression or PrimitiveExpression or ThisReferenceExpression or IdentifierExpression)

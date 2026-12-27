@@ -267,7 +267,7 @@ public static partial class InlinedCallReconstructor
         _ => null,
     };
 
-    private static bool IsNegatableConstant(Expression e, out Expression negated)
+    private static bool IsNegatableConstant(Expression? e, out Expression negated)
     {
         e = Unparen(e);
         negated = null!;
@@ -297,7 +297,7 @@ public static partial class InlinedCallReconstructor
         return false;
     }
 
-    private static bool TryGetIntConstant(Expression e, out long value)
+    private static bool TryGetIntConstant(Expression? e, out long value)
     {
         e = Unparen(e);
         if (e is PrimitiveExpression { Value: int i }) { value = i; return true; }
@@ -502,7 +502,7 @@ public static partial class InlinedCallReconstructor
         }
         return any;
 
-        static bool RemoveTrailingGoto(Statement branch, string label)
+        static bool RemoveTrailingGoto(Statement? branch, string? label)
         {
             if (branch is BlockStatement b)
             {

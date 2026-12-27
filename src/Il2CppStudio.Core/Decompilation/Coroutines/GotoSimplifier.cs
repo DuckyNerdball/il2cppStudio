@@ -36,7 +36,7 @@ public static class GotoSimplifier
         }
     }
 
-    private static LabelStatement? LabelOf(BlockStatement body, string name) =>
+    private static LabelStatement? LabelOf(BlockStatement body, string? name) =>
         body.Descendants.OfType<LabelStatement>().FirstOrDefault(l => l.Label == name);
 
     /// <summary>True when execution reaches the label anyway if the goto is removed.</summary>

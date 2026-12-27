@@ -952,7 +952,7 @@ internal static class CompilePatterns
             return (true, s[prefix.Length..dot]);
         }
 
-        string? SimpleTypeName(AstType t) => t switch
+        string? SimpleTypeName(AstType? t) => t switch
         {
             SimpleType st => st.Identifier,
             MemberType mt => mt.MemberName,
@@ -1051,7 +1051,7 @@ internal static class CompilePatterns
             // The upstream printer emits a PrimitiveType for byte[] parameters
             // (and the pattern pass elsewhere sees SimpleType), so accept either
             // shape, plus an annotated System.Byte base.
-            bool IsByteArrayType(AstType t) =>
+            bool IsByteArrayType(AstType? t) =>
                 t is ComposedType { PointerRank: 0 } ct
                 && ct.ArraySpecifiers.Count >= 1
                 && ct.ArraySpecifiers.First().Dimensions == 1

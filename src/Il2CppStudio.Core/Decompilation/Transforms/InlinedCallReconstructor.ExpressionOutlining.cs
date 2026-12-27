@@ -404,7 +404,7 @@ public static partial class InlinedCallReconstructor
         }
     }
 
-    private static IEnumerable<BlockStatement> CollectBranchBlocks(Statement s)
+    private static IEnumerable<BlockStatement> CollectBranchBlocks(Statement? s)
     {
         if (s is null) yield break;
         if (s is BlockStatement b) { yield return b; yield break; }

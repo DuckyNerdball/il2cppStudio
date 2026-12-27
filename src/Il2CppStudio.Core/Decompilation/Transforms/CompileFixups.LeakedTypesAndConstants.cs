@@ -259,7 +259,7 @@ public static partial class CompileFixups
         return new PrimitiveType("object");
     }
 
-    private static bool IsDelegateCreation(Expression e) => e is ObjectCreateExpression oce && (
+    private static bool IsDelegateCreation(Expression? e) => e is ObjectCreateExpression oce && (
         oce.Annotation<ResolveResult>()?.Type.Kind == TypeKind.Delegate
         || oce.Type.Annotation<TypeResolveResult>()?.Type.Kind == TypeKind.Delegate
         || (oce.Arguments.Count == 1 && (oce.Arguments.Single() is AnonymousMethodExpression or LambdaExpression

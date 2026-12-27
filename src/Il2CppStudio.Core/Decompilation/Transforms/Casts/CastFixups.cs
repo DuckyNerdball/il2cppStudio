@@ -852,7 +852,7 @@ internal static class CastFixups
         }
     }
 
-    private static bool IsErasedObjectType(AstType type) => type switch
+    private static bool IsErasedObjectType(AstType? type) => type switch
     {
         PrimitiveType { Keyword: "object" } => true,
         SimpleType { Identifier: "Object", TypeArguments.Count: 0 } => true,
@@ -860,7 +860,7 @@ internal static class CastFixups
         _ => false,
     };
 
-    private static bool IsParameterMutated(AstNode body, string name) =>
+    private static bool IsParameterMutated(AstNode body, string? name) =>
         AstWalk.HasAny(body, n => n switch
         {
             AssignmentExpression { Left: IdentifierExpression id } when id.Identifier == name => true,

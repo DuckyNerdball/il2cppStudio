@@ -367,7 +367,7 @@ public static partial class CompileFixups
             return false;
         }
 
-        static bool IsRthAstType(AstType t) =>
+        static bool IsRthAstType(AstType? t) =>
             t is SimpleType { Identifier: "RuntimeTypeHandle" } or MemberType { MemberName: "RuntimeTypeHandle" };
     }
 

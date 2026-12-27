@@ -403,7 +403,7 @@ public static partial class CompileFixups
         }
     }
 
-    private static bool HasRvalueRoot(Expression e)
+    private static bool HasRvalueRoot(Expression? e)
     {
         while (true)
         {

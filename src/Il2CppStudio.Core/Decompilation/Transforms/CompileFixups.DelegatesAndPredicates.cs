@@ -24,7 +24,8 @@ public static partial class CompileFixups
         _ => e,
     };
 
-    private static Expression Unwrap(Expression e) => e switch
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? Unwrap(Expression? e) => e switch
     {
         ParenthesizedExpression p => Unwrap(p.Expression),
         CastExpression c => Unwrap(c.Expression),
@@ -83,7 +84,7 @@ public static partial class CompileFixups
         return false;
     }
 
-    private static bool IsAsmInvocation(Expression e) => e is InvocationExpression inv && inv.Target switch
+    private static bool IsAsmInvocation(Expression? e) => e is InvocationExpression inv && inv.Target switch
     {
         IdentifierExpression { Identifier: "Asm" } => true,
         MemberReferenceExpression { MemberName: "Asm" } => true,
@@ -136,7 +137,7 @@ public static partial class CompileFixups
         _ => expr.ToString().EndsWith("Unsafe", StringComparison.Ordinal),
     };
 
-    private static bool IsReinterpretCall(Expression e) => e is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } };
+    private static bool IsReinterpretCall(Expression? e) => e is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } };
 
     private static bool IsPrimitive(Expression e) =>
         e.Annotation<ResolveResult>()?.Type is { } t && t.GetDefinition()?.KnownTypeCode is >= KnownTypeCode.Boolean and <= KnownTypeCode.Double;

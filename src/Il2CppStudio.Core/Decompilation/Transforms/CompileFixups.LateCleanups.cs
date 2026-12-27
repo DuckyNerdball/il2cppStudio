@@ -163,7 +163,7 @@ public static partial class CompileFixups
 
     private static bool IsZeroByteCount(Expression sizeArg, Statement atStmt)
     {
-        static Expression UnwrapCasts(Expression e)
+        static Expression? UnwrapCasts(Expression? e)
         {
             while (true)
             {
@@ -172,7 +172,7 @@ public static partial class CompileFixups
                 return e;
             }
         }
-        static bool IsZeroExpr(Expression e)
+        static bool IsZeroExpr(Expression? e)
         {
             e = UnwrapCasts(e);
             return e switch

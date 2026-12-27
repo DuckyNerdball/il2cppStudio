@@ -1219,7 +1219,7 @@ public static class SharedGenericRecovery
     }
 
     // The AstBuilder writes System.Object as PrimitiveType("object") and names recovered from metadata as SimpleType.
-    internal static bool IsObject(AstType t) => t switch
+    internal static bool IsObject(AstType? t) => t switch
     {
         PrimitiveType { Keyword: "object" } => true,
         SimpleType { TypeArguments.Count: 0 } st => st.Identifier is "object" or "Object" or "__Canon",

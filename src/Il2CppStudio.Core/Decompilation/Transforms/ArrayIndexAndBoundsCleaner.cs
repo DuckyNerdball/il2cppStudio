@@ -397,20 +397,20 @@ public static class ArrayIndexAndBoundsCleaner
         return true;
     }
 
-    private static bool IsArrayLengthExpr(Expression expr)
+    private static bool IsArrayLengthExpr(Expression? expr)
     {
         expr = UnwrapCastAndParens(expr);
         return expr is MemberReferenceExpression { MemberName: "Length" or "LongLength" };
     }
 
-    private static bool IsUnsignedCastOrLiteral(Expression expr)
+    private static bool IsUnsignedCastOrLiteral(Expression? expr)
     {
         expr = UnwrapParens(expr);
         return expr is CastExpression { Type: PrimitiveType { Keyword: "uint" or "ulong" or "nuint" } }
             || expr is PrimitiveExpression { Value: uint or ulong };
     }
 
-    private static Expression UnwrapCastAndParens(Expression expr)
+    private static Expression? UnwrapCastAndParens(Expression? expr)
     {
         while (true)
         {

@@ -142,7 +142,7 @@ public static class DefiniteAssignment
         }
     }
 
-    private static bool IsDummyRefInit(Expression expr) =>
+    private static bool IsDummyRefInit(Expression? expr) =>
         expr is DirectionExpression { FieldDirection: FieldDirection.Ref, Expression: IndexerExpression { Target: ArrayCreateExpression } };
 
     private static DirectionExpression MakeDefaultRefExpr(ComposedType ct)

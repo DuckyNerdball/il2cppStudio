@@ -114,7 +114,7 @@ public static partial class CompileFixups
         }
     }
 
-    private static bool IsZeroIntLiteral(Expression e) =>
+    private static bool IsZeroIntLiteral(Expression? e) =>
         UnwrapParens(e) is PrimitiveExpression { Value: 0 or 0L or 0u or 0UL };
 
     // `0[i]` / `0.member`: the receiver register was erased to a zero literal. The
@@ -127,7 +127,7 @@ public static partial class CompileFixups
         var typeBuilder = new TypeSystemAstBuilder { AlwaysUseGlobal = true };
         foreach (var idx in AstWalk.Collect<IndexerExpression>(tree))
         {
-            if (idx.Parent is null || !IsZeroIntLiteral(idx.Target)) continue;
+            if (idx.Parent is null || idx.Target is not { } idxTarget || !IsZeroIntLiteral(idxTarget)) continue;
             IType? elemType = idx.Annotation<ResolveResult>()?.Type;
             if (elemType is null || elemType.Kind == TypeKind.Unknown)
             {
@@ -142,7 +142,7 @@ public static partial class CompileFixups
                 : new PrimitiveType("object");
             var arrType = new ComposedType { BaseType = elemAst };
             arrType.ArraySpecifiers.Add(new ArraySpecifier());
-            idx.Target = NativeIntrinsicsAst.Reinterpret(arrType, idx.Target.Detach());
+            idx.Target = NativeIntrinsicsAst.Reinterpret(arrType, idxTarget.Detach());
         }
 
         foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))

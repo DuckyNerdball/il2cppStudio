@@ -427,7 +427,7 @@ internal static class NativeEscapeSanitizer
         _ => false,
     };
 
-    internal static bool IsIntegralPrimitive(AstType type) => type is PrimitiveType primitive
+    internal static bool IsIntegralPrimitive(AstType? type) => type is PrimitiveType primitive
         && primitive.Keyword is "byte" or "sbyte" or "short" or "ushort" or "int" or "uint"
             or "long" or "ulong" or "nint" or "nuint" or "char";
 

@@ -252,7 +252,7 @@ public static partial class UnityInlineRecognizer
     {
         var parsed = new List<(int Sign, MemberReferenceExpression L, MemberReferenceExpression R)>(4);
         var ok = true;
-        void Walk(Expression e, int sign)
+        void Walk(Expression? e, int sign)
         {
             if (!ok) return;
             e = Unparen(e);

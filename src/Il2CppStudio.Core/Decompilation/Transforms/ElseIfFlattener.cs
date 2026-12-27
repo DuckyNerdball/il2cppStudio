@@ -38,7 +38,7 @@ public static class ElseIfFlattener
     }
 
     /// <summary>[temp decls…; if (…) …] → [if (folded) …].</summary>
-    private static int Hoist(Statement branch, BlockStatement body)
+    private static int Hoist(Statement? branch, BlockStatement body)
     {
         if (branch is BlockStatement guarded) NormalizeGuard(guarded);
         if (branch is not BlockStatement block || block.Statements.Count < 2 || block.Statements.Last() is not IfElseStatement inner) return 0;

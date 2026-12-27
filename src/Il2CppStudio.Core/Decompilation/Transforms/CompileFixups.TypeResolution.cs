@@ -15,7 +15,7 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 
 public static partial class CompileFixups
 {
-    private static bool IsIntMinValueConstant(Expression e) => UnwrapParens(e) switch
+    private static bool IsIntMinValueConstant(Expression? e) => UnwrapParens(e) switch
     {
         PrimitiveExpression { Value: int.MinValue } => true,
         MemberReferenceExpression mr => mr.MemberName == "MinValue"
@@ -27,7 +27,7 @@ public static partial class CompileFixups
         _ => false,
     };
 
-    private static bool IsZeroConstant(Expression e) =>
+    private static bool IsZeroConstant(Expression? e) =>
         UnwrapParens(e) is PrimitiveExpression { Value: 0 };
 
     private static bool IsTypeParameterAst(AstType type, AstNode context)

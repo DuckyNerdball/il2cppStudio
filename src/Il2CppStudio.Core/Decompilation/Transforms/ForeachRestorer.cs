@@ -275,14 +275,14 @@ public static class ForeachRestorer
         }
     }
 
-    private static bool IsArrayEnumeratorType(AstType type) => type switch
+    private static bool IsArrayEnumeratorType(AstType? type) => type switch
     {
         MemberType { MemberName: "ArrayEnumerator", Target: SimpleType { Identifier: "Array" } } => true,
         MemberType { MemberName: "ArrayEnumerator", Target: MemberType { MemberName: "Array" } } => true,
         _ => false,
     };
 
-    private static bool IsEmptyArrayEnumeratorInit(Expression init) => init switch
+    private static bool IsEmptyArrayEnumeratorInit(Expression? init) => init switch
     {
         DefaultValueExpression => true,
         ObjectCreateExpression { Type: var t, Arguments.Count: 0 } when IsArrayEnumeratorType(t) => true,
