@@ -52,6 +52,11 @@ public sealed class SyntheticArm64WasmLiftingTests
     [InlineData(0x2E22D420u, Arm64Mnemonic.FADDP, "32", "33,34")]   // faddp v0.2s, v1.2s, v2.2s
     [InlineData(0x0E22CC20u, Arm64Mnemonic.FMLA, "32", "32,33,34")] // fmla v0.2s, v1.2s, v2.2s: accumulator is read
     [InlineData(0x0EA2CC20u, Arm64Mnemonic.FMLS, "32", "32,33,34")] // fmls v0.2s, v1.2s, v2.2s: accumulator is read
+    [InlineData(0x0EA00820u, Arm64Mnemonic.REV64, "32", "33")]      // rev64 v0.2s, v1.2s
+    [InlineData(0x2EA2E420u, Arm64Mnemonic.FCMGT, "32", "33,34")]   // fcmgt v0.2s, v1.2s, v2.2s
+    [InlineData(0x2EA21C20u, Arm64Mnemonic.BIT, "32", "32,33,34")]  // bit v0.8b, v1.8b, v2.8b: destination is read
+    [InlineData(0x2EE21C20u, Arm64Mnemonic.BIF, "32", "32,33,34")]  // bif v0.8b, v1.8b, v2.8b: destination is read
+    [InlineData(0x2E621C20u, Arm64Mnemonic.BSL, "32", "32,33,34")]  // bsl v0.8b, v1.8b, v2.8b: destination is read
     [InlineData(0xBD400400u, Arm64Mnemonic.LDR, "32", "0")]         // ldr s0, [x0, #4]
     public void Arm64OperandClassificationIsExact(uint word, Arm64Mnemonic mnemonic, string defs, string reads)
     {

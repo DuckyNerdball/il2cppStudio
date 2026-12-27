@@ -1235,7 +1235,8 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         var isBranch = m is Arm64Mnemonic.B or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ or Arm64Mnemonic.BR or Arm64Mnemonic.BLR;
         var firstIsRead = isStore || isCompare || isBranch;
         // Accumulator forms read the destination lanes they overwrite.
-        var firstIsAccumulator = m is Arm64Mnemonic.FMLA or Arm64Mnemonic.FMLS;
+        var firstIsAccumulator = m is Arm64Mnemonic.FMLA or Arm64Mnemonic.FMLS
+            or Arm64Mnemonic.BIT or Arm64Mnemonic.BIF or Arm64Mnemonic.BSL;
 
         for (var oi = 0; oi < ins.OperandCount; oi++)
         {

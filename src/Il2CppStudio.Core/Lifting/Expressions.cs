@@ -1276,6 +1276,20 @@ public sealed class ConvExpr(Expr operand, TypeSignature target) : Expr
     public override void Emit(EmitContext ctx) => EmitAs(ctx, operand, target, numeric: true);
 }
 
+/// <summary>
+/// A raw-bit reinterpretation between same-width primitive kinds (the
+/// register bit move a bitwise lane operation performs), emitted through
+/// the exact managed bit-conversion surface rather than a numeric
+/// conversion or a native intrinsic.
+/// </summary>
+public sealed class BitCastExpr(Expr operand, TypeSignature target) : Expr
+{
+    public override TypeSignature Type => target;
+    public override ValueKind Kind => KindOf(target);
+    public Expr Operand => operand;
+    public override void Emit(EmitContext ctx) => EmitAs(ctx, operand, target);
+}
+
 /// <summary>A boolean comparison (result of cmp/test + condition code).</summary>
 public sealed class CompareExpr(Condition cond, Expr left, Expr right) : Expr
 {
