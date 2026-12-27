@@ -810,7 +810,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     /// own reason code so the count stays exact.
     /// </summary>
     /// <summary>
-    /// Shared-evidence shadow (batch 2: calls + dispatch): state facts for
+    /// Shared-evidence shadow (batches 1-2: places, calls + dispatch): state facts for
     /// this body, predict the place/call/guard decisions from facts alone,
     /// and count disagreements against the decisions this lift already
     /// made, places and calls by shape. Observation only — the result above

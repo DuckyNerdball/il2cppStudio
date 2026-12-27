@@ -5,9 +5,10 @@ using Il2CppStudio.Core.Provenance;
 namespace Il2CppStudio.Core.Lifting;
 
 /// <summary>
-/// Batch 0-2 x64 fact production for the shared evidence layer. This decoder
-/// states facts only — values, places, calls, guards, regions — and decides
-/// no managed meaning: place binding, call identity and guard elision are
+/// Batch 0-2 x64 fact production for the shared evidence layer (batch 3
+/// helper facts are stated by the runtime-helper classification). This
+/// decoder states facts only — values, places, calls, guards, regions — and
+/// decides no managed meaning: place binding, call identity and guard elision are
 /// predicted from the facts by <see cref="EvidenceResolver"/> and counted
 /// against the current path by <see cref="EvidenceDiffer"/>. Nothing here
 /// feeds emission.

@@ -564,4 +564,29 @@ public sealed class EvidenceShadowTests
         Assert.Equal(1, helpers.Disagreements[
             "declined:insufficient-evidence:trait vs identified:Cast:trait"]);
     }
+
+    [Fact]
+    public void HelperShadowObservationAggregatesWithoutThrowing()
+    {
+        var before = EvidenceShadow.Snapshot();
+        EvidenceShadow.ObserveHelpers(
+            () =>
+            {
+                var graph = new EvidenceGraph();
+                graph.AddHelper(Helper(0, 40) with { AnchorRole = "ObjectNew" });
+                return graph;
+            },
+            [new EvidenceDecision(EvidenceDecisionKind.HelperRole, 0,
+                "identified:ObjectNew:anchor")]);
+        var after = EvidenceShadow.Snapshot();
+        if (EvidenceShadow.Enabled)
+        {
+            Assert.True(after.Helpers >= before.Helpers + 1);
+            Assert.True(after.HelperElapsedMilliseconds >= before.HelperElapsedMilliseconds);
+        }
+        else
+        {
+            Assert.Equal(before.Helpers, after.Helpers);
+        }
+    }
 }
