@@ -307,9 +307,13 @@ public static partial class UnityInlineRecognizer
         if (entity is null) return set;
         AstWalk.Visit<VariableInitializer>(entity, vi => set.Add(vi.Name));
         if (entity is MethodDeclaration md)
-            foreach (var p in md.Parameters) set.Add(p.Name);
+        {
+            foreach (var p in md.Parameters) if (p.Name is { } name) set.Add(name);
+        }
         else if (entity is ConstructorDeclaration cd)
-            foreach (var p in cd.Parameters) set.Add(p.Name);
+        {
+            foreach (var p in cd.Parameters) if (p.Name is { } name) set.Add(name);
+        }
         else if (entity is Accessor)
             set.Add("value");
         return set;

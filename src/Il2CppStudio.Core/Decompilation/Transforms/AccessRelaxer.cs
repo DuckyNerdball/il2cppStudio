@@ -553,10 +553,10 @@ public static class AccessRelaxer
                 while (stack.Count > 0)
                 {
                     var cur = stack.Pop();
-                    if (cur is SimpleType st)
+                    if (cur is SimpleType { Identifier: { } identifier })
                     {
-                        if (isInternalOrPublic) needsInternal.Add(st.Identifier);
-                        if (isProtected) needsProtected.Add(st.Identifier);
+                        if (isInternalOrPublic) needsInternal.Add(identifier);
+                        if (isProtected) needsProtected.Add(identifier);
                     }
                     else if (cur is MemberType mt)
                     {

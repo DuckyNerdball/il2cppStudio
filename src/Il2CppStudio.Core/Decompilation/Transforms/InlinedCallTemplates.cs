@@ -728,7 +728,7 @@ public static class TemplateExtractor
                         typeDef?.FullName ?? GetTypeFullName(td),
                         info,
                         isStatic,
-                        pNames.ToHashSet(StringComparer.Ordinal));
+                        pNames.OfType<string>().ToHashSet(StringComparer.Ordinal));
                     if (qualifiedRetStmt is ReturnStatement { Expression: not null } qRet)
                         info.PureReadOnlyMethods[md.Name] = (pNames, (Expression)qRet.Expression.Clone());
                 }
@@ -754,7 +754,7 @@ public static class TemplateExtractor
         AstWalk.Visit<VariableInitializer>(entity, vi => set.Add(vi.Name));
         AstWalk.Visit<SingleVariableDesignation>(entity, svd => set.Add(svd.Identifier));
         if (entity is MethodDeclaration md)
-            foreach (var p in md.Parameters) set.Add(p.Name);
+            foreach (var p in md.Parameters) if (p.Name is { } name) set.Add(name);
         else if (entity is Accessor)
             set.Add("value");
         return set;

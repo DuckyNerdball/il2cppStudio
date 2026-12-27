@@ -184,7 +184,7 @@ public static class SelfAliasAndTailSink
                 localNames = new HashSet<string>(StringComparer.Ordinal);
                 AstWalk.Visit<VariableInitializer>(body, vi => localNames.Add(vi.Name));
                 if (body.Parent is MethodDeclaration md)
-                    foreach (var p in md.Parameters) localNames.Add(p.Name);
+                    foreach (var p in md.Parameters) if (p.Name is { } name) localNames.Add(name);
             }
             if (idx.IdsByName.TryGetValue(v.Name, out var uses))
             {

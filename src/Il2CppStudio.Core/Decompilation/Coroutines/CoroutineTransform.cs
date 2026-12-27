@@ -47,7 +47,7 @@ public static class CoroutineTransform
             var newBody = new BlockStatement();
             foreach (var s in layout) newBody.Statements.Add(s);
 
-            var parameters = factory.Parameters.Select(p => p.Name).ToHashSet();
+            var parameters = factory.Parameters.Select(p => p.Name).OfType<string>().ToHashSet();
             AvoidHoistedLocalCollisions(newBody, info, parameters);
             LocalCleanup.Run(newBody);
             if (!YieldRewriter.Rewrite(newBody, info, labels, parameters, out var failure))

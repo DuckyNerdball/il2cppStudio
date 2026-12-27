@@ -64,8 +64,9 @@ public static class TempInliner
                 var adjacent = !directAssign && !directIf && IsAdjacentUse(decl, use, v.Initializer);
                 if (!directAssign && !directIf && !adjacent && !IsPure(v.Initializer)) continue;
 
-                var names = Names(v.Initializer);
-                var readsMemory = ReadsNonLocalMemory(v.Initializer, localAndParamNames);
+                if (v.Initializer is not { } initializer) continue;
+                var names = Names(initializer);
+                var readsMemory = ReadsNonLocalMemory(initializer, localAndParamNames);
                 Statement? cursor = decl.NextSibling as Statement;
                 while (cursor is not null && !IsAncestor(use, cursor))
                 {
@@ -73,7 +74,7 @@ public static class TempInliner
                     cursor = cursor.NextSibling as Statement;
                 }
                 if (cursor is null || WritesBefore(ScopeOfUse(cursor, use), use, names, readsMemory)) continue;
-                var replacement = v.Initializer.Detach();
+                var replacement = initializer.Detach();
                 var alreadyTyped = replacement is CastExpression existingCast
                     && existingCast.Type.ToString() == decl.Type.ToString();
                 if (adjacent && !alreadyTyped && decl.Type is not SimpleType { Identifier: "var" })
@@ -269,9 +270,13 @@ public static class TempInliner
         if (entity is null) return set;
         AstWalk.Visit<VariableInitializer>(entity, vi => set.Add(vi.Name));
         if (entity is MethodDeclaration md)
-            foreach (var p in md.Parameters) set.Add(p.Name);
+        {
+            foreach (var p in md.Parameters) if (p.Name is { } name) set.Add(name);
+        }
         else if (entity is ConstructorDeclaration cd)
-            foreach (var p in cd.Parameters) set.Add(p.Name);
+        {
+            foreach (var p in cd.Parameters) if (p.Name is { } name) set.Add(name);
+        }
         else if (entity is Accessor)
             set.Add("value");
         return set;

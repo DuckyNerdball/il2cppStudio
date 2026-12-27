@@ -390,8 +390,9 @@ public static partial class UnityInlineRecognizer
         var set = new HashSet<string>(StringComparer.Ordinal);
         if (entity is MethodDeclaration md)
             foreach (var p in md.Parameters)
-                if (p.Type is PrimitiveType { Keyword: "float" } || p.Type?.Annotation<TypeResolveResult>()?.Type?.IsKnownType(KnownTypeCode.Single) == true)
-                    set.Add(p.Name);
+                if ((p.Type is PrimitiveType { Keyword: "float" } || p.Type?.Annotation<TypeResolveResult>()?.Type?.IsKnownType(KnownTypeCode.Single) == true)
+                    && p.Name is { } name)
+                    set.Add(name);
         foreach (var vd in AstWalk.Collect<VariableDeclarationStatement>(methodBody))
             if (vd.Type is PrimitiveType { Keyword: "float" } || vd.Type.Annotation<TypeResolveResult>()?.Type?.IsKnownType(KnownTypeCode.Single) == true)
                 foreach (var v in vd.Variables)

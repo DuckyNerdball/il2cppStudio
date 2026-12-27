@@ -134,7 +134,7 @@ public static class LocalTypeNarrowing
             _ => Array.Empty<ParameterDeclaration>(),
         };
         foreach (var p in parameters)
-            parameterNames.Add(p.Name);
+            if (p.Name is { } name) parameterNames.Add(name);
 
         var declarations = new Dictionary<string, List<VariableDeclarationStatement>>(StringComparer.Ordinal);
         foreach (var vds in AstWalk.Collect<VariableDeclarationStatement>(body))

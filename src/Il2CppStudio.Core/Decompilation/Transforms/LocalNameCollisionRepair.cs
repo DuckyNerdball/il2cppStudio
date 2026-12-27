@@ -35,9 +35,9 @@ public static class LocalNameCollisionRepair
             var taken = new HashSet<string>(StringComparer.Ordinal);
             AstWalk.Visit<IdentifierExpression>(body, id => taken.Add(id.Identifier));
             foreach (var vi in declarations) taken.Add(vi.Name);
-            foreach (var p in parameters) taken.Add(p.Name);
+            foreach (var p in parameters) if (p.Name is { } paramName) taken.Add(paramName);
 
-            foreach (var name in declarations.Select(v => v.Name).Concat(parameters.Select(p => p.Name)).Distinct().ToList())
+            foreach (var name in declarations.Select(v => v.Name).Concat(parameters.Select(p => p.Name)).OfType<string>().Distinct().ToList())
             {
                 if (!typeNames.Contains(name)) continue;
                 // A bare identifier of the same name that is a *member* of the enclosing type would be captured by the

@@ -187,7 +187,7 @@ public static class ArrayIndexAndBoundsCleaner
 
         if (traps.Count == 0) return;
         var referenced = new HashSet<string>(StringComparer.Ordinal);
-        AstWalk.Visit<GotoStatement>(body, g => referenced.Add(g.Label));
+        AstWalk.Visit<GotoStatement>(body, g => { if (g.Label is { } label) referenced.Add(label); });
         foreach (var (name, entry) in traps)
         {
             if (entry.Label.Parent is null || referenced.Contains(name)) continue;

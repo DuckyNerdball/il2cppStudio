@@ -109,7 +109,7 @@ public static class InheritedStaticSimplifier
                         {
                             switch (n)
                             {
-                                case ParameterDeclaration pd: declNames.Add(pd.Name); break;
+                                case ParameterDeclaration { Name: { } pdName }: declNames.Add(pdName); break;
                                 case VariableInitializer vi: declNames.Add(vi.Name); break;
                                 case SingleVariableDesignation svd: declNames.Add(svd.Identifier); break;
                                 case TypeParameterDeclaration tp: declNames.Add(tp.Name); break;

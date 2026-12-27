@@ -229,8 +229,8 @@ public static partial class InlinedCallReconstructor
     }
 
     private static bool MatchExpr(
-        Expression tExpr,
-        Expression cExpr,
+        Expression? tExpr,
+        Expression? cExpr,
         CalleeTemplate tmpl,
         CallerContext caller,
         Dictionary<string, Expression> aliases,

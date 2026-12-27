@@ -487,7 +487,7 @@ public static partial class InlinedCallReconstructor
             if (!progress)
             {
                 var usedLabels = new HashSet<string>(
-                    AstWalk.Collect<GotoStatement>(body).Select(static g => g.Label),
+                    AstWalk.Collect<GotoStatement>(body).Select(static g => g.Label).OfType<string>(),
                     StringComparer.Ordinal);
                 foreach (var lbl in AstWalk.Collect<LabelStatement>(body))
                 {

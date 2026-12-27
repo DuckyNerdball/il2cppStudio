@@ -201,11 +201,17 @@ public static class LocalDeclarationCleaner
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
         if (entity is MethodDeclaration m)
-            foreach (var p in m.Parameters) set.Add(p.Name);
+        {
+            foreach (var p in m.Parameters) if (p.Name is { } name) set.Add(name);
+        }
         else if (entity is ConstructorDeclaration c)
-            foreach (var p in c.Parameters) set.Add(p.Name);
+        {
+            foreach (var p in c.Parameters) if (p.Name is { } name) set.Add(name);
+        }
         else if (entity is OperatorDeclaration o)
-            foreach (var p in o.Parameters) set.Add(p.Name);
+        {
+            foreach (var p in o.Parameters) if (p.Name is { } name) set.Add(name);
+        }
         else if (entity is Accessor a && a.Parent is PropertyDeclaration pd && pd.Setter == a)
             set.Add("value");
         return set;

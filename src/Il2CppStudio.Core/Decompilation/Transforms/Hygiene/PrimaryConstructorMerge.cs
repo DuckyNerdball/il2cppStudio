@@ -58,10 +58,10 @@ internal static class PrimaryConstructorMerge
                 // The same name may be a parameter or local of this member, which then means that value, not the header.
                 var shadowed = new HashSet<string>(member switch
                 {
-                    MethodDeclaration m => m.Parameters.Select(p => p.Name),
-                    ConstructorDeclaration c => c.Parameters.Select(p => p.Name),
-                    OperatorDeclaration o => o.Parameters.Select(p => p.Name),
-                    IndexerDeclaration i => i.Parameters.Select(p => p.Name),
+                    MethodDeclaration m => m.Parameters.Select(p => p.Name).OfType<string>(),
+                    ConstructorDeclaration c => c.Parameters.Select(p => p.Name).OfType<string>(),
+                    OperatorDeclaration o => o.Parameters.Select(p => p.Name).OfType<string>(),
+                    IndexerDeclaration i => i.Parameters.Select(p => p.Name).OfType<string>(),
                     _ => Enumerable.Empty<string>(),
                 }, StringComparer.Ordinal);
                 foreach (var v in AstWalk.Collect<VariableInitializer>(member)) shadowed.Add(v.Name);
