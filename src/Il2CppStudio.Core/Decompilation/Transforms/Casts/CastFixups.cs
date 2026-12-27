@@ -209,37 +209,6 @@ internal static class CastFixups
                 operand.Detach()));
         }
 
-        static bool IsObjectArray(IType t) =>
-            t is ArrayType arr && arr.ElementType.IsKnownType(KnownTypeCode.Object);
-
-        static AstType? FindDeclaredSingleGenericArg(IdentifierExpression id)
-        {
-            var body = id.GetParent<BlockStatement>();
-            if (body is null) return null;
-            for (var cur = id.Parent; cur is not null; cur = cur.Parent)
-            {
-                if (cur is BlockStatement block)
-                {
-                    foreach (var vds in block.Statements.OfType<VariableDeclarationStatement>())
-                    {
-                        if (!vds.Variables.Any(v => v.Name == id.Identifier)) continue;
-                        var args = vds.Type switch
-                        {
-                            SimpleType { TypeArguments.Count: 1 } st => st.TypeArguments,
-                            MemberType { TypeArguments.Count: 1 } mt => mt.TypeArguments,
-                            _ => null,
-                        };
-                        if (args is null) return null;
-                        var arg = args.Single();
-                        if (arg is PrimitiveType { Keyword: "object" } or SimpleType { Identifier: "Object", TypeArguments.Count: 0 })
-                            return null;
-                        return arg;
-                    }
-                }
-                if (cur is EntityDeclaration) break;
-            }
-            return null;
-        }
     }
 
     /// <summary>True for expressions built entirely from native fallbacks (see <see cref="RetargetOpaqueCasts"/>).</summary>
@@ -363,28 +332,6 @@ internal static class CastFixups
             }
         }
 
-        static bool TryFindUnboundGenericNode(AstType type, out string name, out AstNodeCollection<AstType> typeArgs)
-        {
-            switch (type)
-            {
-                case SimpleType st when st.TypeArguments.Count > 0
-                    && st.TypeArguments.Any(static a => a is SimpleType { Identifier: null or "" }):
-                    name = st.Identifier ?? "";
-                    typeArgs = st.TypeArguments;
-                    return true;
-                case MemberType mt when mt.TypeArguments.Count > 0
-                    && mt.TypeArguments.Any(static a => a is SimpleType { Identifier: null or "" }):
-                    name = mt.MemberName ?? "";
-                    typeArgs = mt.TypeArguments;
-                    return true;
-                case MemberType mt when mt.Target is not null:
-                    return TryFindUnboundGenericNode(mt.Target, out name, out typeArgs);
-                default:
-                    name = "";
-                    typeArgs = null!;
-                    return false;
-            }
-        }
     }
 
     public static void RetargetInvalidValueCasts(SyntaxTree tree, ICompilation? compilation = null)
@@ -626,148 +573,6 @@ internal static class CastFixups
             var repl = new InvocationExpression(
                 NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach());
             cast.ReplaceWith(repl);
-        }
-
-        static bool IsStringAddition(Expression e) => UnwrapParens(e) is BinaryOperatorExpression { Operator: BinaryOperatorType.Add } b
-            && (IsKnownStringExpr(b.Left) || IsKnownStringExpr(b.Right));
-
-        static bool IsKnownStringExpr(Expression e) => UnwrapParens(e) switch
-        {
-            PrimitiveExpression { Value: string } => true,
-            var other => (other.Annotation<ResolveResult>()?.Type ?? other.Annotation<LocalResolveResult>()?.Type)?.IsKnownType(KnownTypeCode.String) == true,
-        };
-
-        static bool HasUserConversion(IType? source, IType? target)
-        {
-            if (source is null || target is null) return false;
-            static bool DeclaresConversion(IType owner, IType other) => owner.GetMembers(m => m.Name is "op_Implicit" or "op_Explicit")
-                .OfType<IMethod>().Any(op => op.IsOperator && op.Parameters.Count == 1
-                    && (op.Parameters[0].Type.Equals(owner) || op.Parameters[0].Type.Equals(other))
-                    && (op.ReturnType.Equals(owner) || op.ReturnType.Equals(other)));
-            return DeclaresConversion(source, target) || DeclaresConversion(target, source);
-        }
-
-        static bool IsByRefLike(IType? t)
-        {
-            if (t is null) return false;
-            try { if (t.GetDefinition()?.IsByRefLike == true) return true; }
-            catch (InvalidOperationException) { /* fall through to the structural check */ }
-            return t.Kind == TypeKind.Struct && t.GetDefinition()?.Fields.Any(f =>
-                f.ReturnType.Kind == TypeKind.ByReference
-                || f.ReturnType.Name is "ByReference" or "Span" or "ReadOnlySpan") == true;
-        }
-
-        static bool IsNonPrimitiveStruct(IType? t) =>
-            t is { Kind: TypeKind.Struct }
-            && t.TypeArguments.Count == 0
-            && !(t.Namespace == "System" && t.Name == "Nullable`1")
-            && t.FullName is not ("System.IntPtr" or "System.UIntPtr")
-            && t.GetDefinition()?.KnownTypeCode is not (>= KnownTypeCode.Boolean and <= KnownTypeCode.Decimal);
-
-        static bool IsNumericOrBoolPrimitive(IType? t) =>
-            t is not null && t.GetDefinition()?.KnownTypeCode is >= KnownTypeCode.Boolean and <= KnownTypeCode.Double;
-
-        static bool IsZeroLiteral(Expression e) => e switch
-        {
-            DefaultValueExpression => true,
-            PrimitiveExpression { Value: 0 or 0L or 0u or 0UL or 0f or 0d or false or (byte)0 or (sbyte)0 or (short)0 or (ushort)0 } => true,
-            _ => false,
-        };
-
-        static IType? ResolveBranchType(Expression branch, ICompilation? comp, string ns)
-        {
-            branch = UnwrapParens(branch);
-            if (FindDeclaredMemberOrLocalType(branch, comp, ns) is { } declared) return declared;
-            if (branch.Annotation<ResolveResult>()?.Type is { } resolved && resolved.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter))
-                return resolved;
-            if (branch.Annotation<LocalResolveResult>()?.Type is { } local && local.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter))
-                return local;
-            return (branch as MemberReferenceExpression)?.GetSymbol() switch
-            {
-                IField bf => bf.ReturnType,
-                IProperty bp => bp.ReturnType,
-                _ => null,
-            }
-            ?? (branch is CastExpression bce ? ResolveCastTargetType(bce.Type, comp, ns) : null);
-        }
-
-        static IType? ResolveCastTargetType(AstType astType, ICompilation? comp, string ns)
-        {
-            if (astType.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } annotated) return annotated;
-            if (astType is PrimitiveType pt && comp is not null)
-            {
-                return pt.Keyword switch
-                {
-                    "bool" => comp.FindType(KnownTypeCode.Boolean),
-                    "char" => comp.FindType(KnownTypeCode.Char),
-                    "sbyte" => comp.FindType(KnownTypeCode.SByte),
-                    "byte" => comp.FindType(KnownTypeCode.Byte),
-                    "short" => comp.FindType(KnownTypeCode.Int16),
-                    "ushort" => comp.FindType(KnownTypeCode.UInt16),
-                    "int" => comp.FindType(KnownTypeCode.Int32),
-                    "uint" => comp.FindType(KnownTypeCode.UInt32),
-                    "long" => comp.FindType(KnownTypeCode.Int64),
-                    "ulong" => comp.FindType(KnownTypeCode.UInt64),
-                    "float" => comp.FindType(KnownTypeCode.Single),
-                    "double" => comp.FindType(KnownTypeCode.Double),
-                    "decimal" => comp.FindType(KnownTypeCode.Decimal),
-                    "string" => comp.FindType(KnownTypeCode.String),
-                    _ => null,
-                };
-            }
-            return CompileFixups.TypeFromPrinted(astType, comp, ns);
-        }
-
-        static IType? ResolvePrimitiveLiteralType(object? value, ICompilation? comp) => comp is null ? null : value switch
-        {
-            bool => comp.FindType(KnownTypeCode.Boolean),
-            char => comp.FindType(KnownTypeCode.Char),
-            sbyte => comp.FindType(KnownTypeCode.SByte),
-            byte => comp.FindType(KnownTypeCode.Byte),
-            short => comp.FindType(KnownTypeCode.Int16),
-            ushort => comp.FindType(KnownTypeCode.UInt16),
-            int => comp.FindType(KnownTypeCode.Int32),
-            uint => comp.FindType(KnownTypeCode.UInt32),
-            long => comp.FindType(KnownTypeCode.Int64),
-            ulong => comp.FindType(KnownTypeCode.UInt64),
-            float => comp.FindType(KnownTypeCode.Single),
-            double => comp.FindType(KnownTypeCode.Double),
-            decimal => comp.FindType(KnownTypeCode.Decimal),
-            string => comp.FindType(KnownTypeCode.String),
-            _ => null,
-        };
-
-        static IType? ResolveInvocationReturnType(Expression expr, ICompilation? comp, string ns)
-        {
-            if (expr is not InvocationExpression inv) return null;
-            var method = (inv.Target.GetSymbol() as IMethod)
-                ?? (inv.Annotation<InvocationResolveResult>()?.Member as IMethod);
-            if (inv.Target is MemberReferenceExpression { TypeArguments.Count: > 0 } mr
-                && (method?.MemberDefinition as IMethod)?.ReturnType is ITypeParameter rtp
-                && rtp.Owner is IMethod
-                && rtp.Index < mr.TypeArguments.Count)
-            {
-                var argTypeAst = mr.TypeArguments.ElementAt(rtp.Index);
-                var mapped = argTypeAst.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } at
-                    ? at
-                    : CompileFixups.TypeFromPrinted(argTypeAst, comp, ns);
-                if (mapped is { Kind: not TypeKind.Unknown })
-                    return mapped;
-            }
-            var ret = method?.ReturnType;
-            if ((ret is null || ret.Kind is TypeKind.TypeParameter or TypeKind.Unknown || ret.IsKnownType(KnownTypeCode.Object))
-                && inv.Target is MemberReferenceExpression
-                {
-                    MemberName: "AddComponent" or "GetComponent" or "GetComponentInChildren" or "GetComponentInParent",
-                    TypeArguments.Count: 1
-                } gm)
-            {
-                var argTypeAst = gm.TypeArguments.First();
-                ret = argTypeAst.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } at
-                    ? at
-                    : CompileFixups.TypeFromPrinted(argTypeAst, comp, ns);
-            }
-            return ret;
         }
 
     }
@@ -1098,53 +903,251 @@ internal static class CastFixups
             }
         }
 
-        static string? TryMatchNullCastToTypeParam(Expression expr) => UnwrapParens(expr) switch
-        {
-            CastExpression
-            {
-                Type: SimpleType { TypeArguments.Count: 0 } tpAst,
-                Expression: CastExpression { Type: PrimitiveType { Keyword: "object" }, Expression: NullReferenceExpression },
-            } when !string.IsNullOrEmpty(tpAst.Identifier) => tpAst.Identifier,
-            CastExpression
-            {
-                Type: SimpleType { TypeArguments.Count: 0 } tpAst,
-                Expression: NullReferenceExpression,
-            } when !string.IsNullOrEmpty(tpAst.Identifier) => tpAst.Identifier,
-            _ => null,
-        };
+    }
 
-        static bool IsUnconstrainedTypeParameter(AstNode node, string name)
-        {
-            for (var n = node.Parent; n is not null; n = n.Parent)
-            {
-                if (n is MethodDeclaration md && md.TypeParameters.Any(p => p.Name == name))
-                    return !HasReferenceConstraint(md.Constraints, name, (md.GetSymbol() as IMethod)?.TypeParameters);
-                if (n is TypeDeclaration td && td.TypeParameters.Any(p => p.Name == name))
-                    return !HasReferenceConstraint(td.Constraints, name, (td.GetSymbol() as ITypeDefinition)?.TypeParameters);
-            }
-            return false;
-        }
+    private static bool IsObjectArray(IType t) =>
+        t is ArrayType arr && arr.ElementType.IsKnownType(KnownTypeCode.Object);
 
-        static bool HasReferenceConstraint(AstNodeCollection<Constraint> constraints, string name, IReadOnlyList<ITypeParameter>? symbols)
+    private static AstType? FindDeclaredSingleGenericArg(IdentifierExpression id)
+    {
+        var body = id.GetParent<BlockStatement>();
+        if (body is null) return null;
+        for (var cur = id.Parent; cur is not null; cur = cur.Parent)
         {
-            if (symbols?.FirstOrDefault(tp => tp.Name == name) is { } sym)
+            if (cur is BlockStatement block)
             {
-                if (sym.HasReferenceTypeConstraint) return true;
-                if (sym.DirectBaseTypes.Any(b => b.Kind == TypeKind.Class && !b.IsKnownType(KnownTypeCode.Object))) return true;
-            }
-            foreach (var c in constraints)
-            {
-                if (c.TypeParameter?.Identifier != name) continue;
-                foreach (var bt in c.BaseTypes)
+                foreach (var vds in block.Statements.OfType<VariableDeclarationStatement>())
                 {
-                    if (bt is PrimitiveType { Keyword: "class" }) return true;
-                    if (bt is SimpleType { Identifier: "class" }) return true;
-                    if (bt.Annotation<TypeResolveResult>()?.Type is { Kind: TypeKind.Class } cls
-                        && !cls.IsKnownType(KnownTypeCode.Object))
-                        return true;
+                    if (!vds.Variables.Any(v => v.Name == id.Identifier)) continue;
+                    var args = vds.Type switch
+                    {
+                        SimpleType { TypeArguments.Count: 1 } st => st.TypeArguments,
+                        MemberType { TypeArguments.Count: 1 } mt => mt.TypeArguments,
+                        _ => null,
+                    };
+                    if (args is null) return null;
+                    var arg = args.Single();
+                    if (arg is PrimitiveType { Keyword: "object" } or SimpleType { Identifier: "Object", TypeArguments.Count: 0 })
+                        return null;
+                    return arg;
                 }
             }
-            return false;
+            if (cur is EntityDeclaration) break;
         }
+        return null;
+    }
+
+    private static bool TryFindUnboundGenericNode(AstType type, out string name, out AstNodeCollection<AstType> typeArgs)
+    {
+        switch (type)
+        {
+            case SimpleType st when st.TypeArguments.Count > 0
+                && st.TypeArguments.Any(static a => a is SimpleType { Identifier: null or "" }):
+                name = st.Identifier ?? "";
+                typeArgs = st.TypeArguments;
+                return true;
+            case MemberType mt when mt.TypeArguments.Count > 0
+                && mt.TypeArguments.Any(static a => a is SimpleType { Identifier: null or "" }):
+                name = mt.MemberName ?? "";
+                typeArgs = mt.TypeArguments;
+                return true;
+            case MemberType mt when mt.Target is not null:
+                return TryFindUnboundGenericNode(mt.Target, out name, out typeArgs);
+            default:
+                name = "";
+                typeArgs = null!;
+                return false;
+        }
+    }
+
+    private static bool IsStringAddition(Expression e) => UnwrapParens(e) is BinaryOperatorExpression { Operator: BinaryOperatorType.Add } b
+        && (IsKnownStringExpr(b.Left) || IsKnownStringExpr(b.Right));
+
+    private static bool IsKnownStringExpr(Expression e) => UnwrapParens(e) switch
+    {
+        PrimitiveExpression { Value: string } => true,
+        var other => (other.Annotation<ResolveResult>()?.Type ?? other.Annotation<LocalResolveResult>()?.Type)?.IsKnownType(KnownTypeCode.String) == true,
+    };
+
+    private static bool HasUserConversion(IType? source, IType? target)
+    {
+        if (source is null || target is null) return false;
+        static bool DeclaresConversion(IType owner, IType other) => owner.GetMembers(m => m.Name is "op_Implicit" or "op_Explicit")
+            .OfType<IMethod>().Any(op => op.IsOperator && op.Parameters.Count == 1
+                && (op.Parameters[0].Type.Equals(owner) || op.Parameters[0].Type.Equals(other))
+                && (op.ReturnType.Equals(owner) || op.ReturnType.Equals(other)));
+        return DeclaresConversion(source, target) || DeclaresConversion(target, source);
+    }
+
+    private static bool IsByRefLike(IType? t)
+    {
+        if (t is null) return false;
+        try { if (t.GetDefinition()?.IsByRefLike == true) return true; }
+        catch (InvalidOperationException) { /* fall through to the structural check */ }
+        return t.Kind == TypeKind.Struct && t.GetDefinition()?.Fields.Any(f =>
+            f.ReturnType.Kind == TypeKind.ByReference
+            || f.ReturnType.Name is "ByReference" or "Span" or "ReadOnlySpan") == true;
+    }
+
+    private static bool IsNonPrimitiveStruct(IType? t) =>
+        t is { Kind: TypeKind.Struct }
+        && t.TypeArguments.Count == 0
+        && !(t.Namespace == "System" && t.Name == "Nullable`1")
+        && t.FullName is not ("System.IntPtr" or "System.UIntPtr")
+        && t.GetDefinition()?.KnownTypeCode is not (>= KnownTypeCode.Boolean and <= KnownTypeCode.Decimal);
+
+    private static bool IsNumericOrBoolPrimitive(IType? t) =>
+        t is not null && t.GetDefinition()?.KnownTypeCode is >= KnownTypeCode.Boolean and <= KnownTypeCode.Double;
+
+    private static bool IsZeroLiteral(Expression e) => e switch
+    {
+        DefaultValueExpression => true,
+        PrimitiveExpression { Value: 0 or 0L or 0u or 0UL or 0f or 0d or false or (byte)0 or (sbyte)0 or (short)0 or (ushort)0 } => true,
+        _ => false,
+    };
+
+    private static IType? ResolveBranchType(Expression branch, ICompilation? comp, string ns)
+    {
+        branch = UnwrapParens(branch);
+        if (FindDeclaredMemberOrLocalType(branch, comp, ns) is { } declared) return declared;
+        if (branch.Annotation<ResolveResult>()?.Type is { } resolved && resolved.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter))
+            return resolved;
+        if (branch.Annotation<LocalResolveResult>()?.Type is { } local && local.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter))
+            return local;
+        return (branch as MemberReferenceExpression)?.GetSymbol() switch
+        {
+            IField bf => bf.ReturnType,
+            IProperty bp => bp.ReturnType,
+            _ => null,
+        }
+        ?? (branch is CastExpression bce ? ResolveCastTargetType(bce.Type, comp, ns) : null);
+    }
+
+    private static IType? ResolveCastTargetType(AstType astType, ICompilation? comp, string ns)
+    {
+        if (astType.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } annotated) return annotated;
+        if (astType is PrimitiveType pt && comp is not null)
+        {
+            return pt.Keyword switch
+            {
+                "bool" => comp.FindType(KnownTypeCode.Boolean),
+                "char" => comp.FindType(KnownTypeCode.Char),
+                "sbyte" => comp.FindType(KnownTypeCode.SByte),
+                "byte" => comp.FindType(KnownTypeCode.Byte),
+                "short" => comp.FindType(KnownTypeCode.Int16),
+                "ushort" => comp.FindType(KnownTypeCode.UInt16),
+                "int" => comp.FindType(KnownTypeCode.Int32),
+                "uint" => comp.FindType(KnownTypeCode.UInt32),
+                "long" => comp.FindType(KnownTypeCode.Int64),
+                "ulong" => comp.FindType(KnownTypeCode.UInt64),
+                "float" => comp.FindType(KnownTypeCode.Single),
+                "double" => comp.FindType(KnownTypeCode.Double),
+                "decimal" => comp.FindType(KnownTypeCode.Decimal),
+                "string" => comp.FindType(KnownTypeCode.String),
+                _ => null,
+            };
+        }
+        return CompileFixups.TypeFromPrinted(astType, comp, ns);
+    }
+
+    private static IType? ResolvePrimitiveLiteralType(object? value, ICompilation? comp) => comp is null ? null : value switch
+    {
+        bool => comp.FindType(KnownTypeCode.Boolean),
+        char => comp.FindType(KnownTypeCode.Char),
+        sbyte => comp.FindType(KnownTypeCode.SByte),
+        byte => comp.FindType(KnownTypeCode.Byte),
+        short => comp.FindType(KnownTypeCode.Int16),
+        ushort => comp.FindType(KnownTypeCode.UInt16),
+        int => comp.FindType(KnownTypeCode.Int32),
+        uint => comp.FindType(KnownTypeCode.UInt32),
+        long => comp.FindType(KnownTypeCode.Int64),
+        ulong => comp.FindType(KnownTypeCode.UInt64),
+        float => comp.FindType(KnownTypeCode.Single),
+        double => comp.FindType(KnownTypeCode.Double),
+        decimal => comp.FindType(KnownTypeCode.Decimal),
+        string => comp.FindType(KnownTypeCode.String),
+        _ => null,
+    };
+
+    private static IType? ResolveInvocationReturnType(Expression expr, ICompilation? comp, string ns)
+    {
+        if (expr is not InvocationExpression inv) return null;
+        var method = (inv.Target.GetSymbol() as IMethod)
+            ?? (inv.Annotation<InvocationResolveResult>()?.Member as IMethod);
+        if (inv.Target is MemberReferenceExpression { TypeArguments.Count: > 0 } mr
+            && (method?.MemberDefinition as IMethod)?.ReturnType is ITypeParameter rtp
+            && rtp.Owner is IMethod
+            && rtp.Index < mr.TypeArguments.Count)
+        {
+            var argTypeAst = mr.TypeArguments.ElementAt(rtp.Index);
+            var mapped = argTypeAst.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } at
+                ? at
+                : CompileFixups.TypeFromPrinted(argTypeAst, comp, ns);
+            if (mapped is { Kind: not TypeKind.Unknown })
+                return mapped;
+        }
+        var ret = method?.ReturnType;
+        if ((ret is null || ret.Kind is TypeKind.TypeParameter or TypeKind.Unknown || ret.IsKnownType(KnownTypeCode.Object))
+            && inv.Target is MemberReferenceExpression
+            {
+                MemberName: "AddComponent" or "GetComponent" or "GetComponentInChildren" or "GetComponentInParent",
+                TypeArguments.Count: 1
+            } gm)
+        {
+            var argTypeAst = gm.TypeArguments.First();
+            ret = argTypeAst.Annotation<TypeResolveResult>()?.Type is { Kind: not TypeKind.Unknown } at
+                ? at
+                : CompileFixups.TypeFromPrinted(argTypeAst, comp, ns);
+        }
+        return ret;
+    }
+
+    private static string? TryMatchNullCastToTypeParam(Expression expr) => UnwrapParens(expr) switch
+    {
+        CastExpression
+        {
+            Type: SimpleType { TypeArguments.Count: 0 } tpAst,
+            Expression: CastExpression { Type: PrimitiveType { Keyword: "object" }, Expression: NullReferenceExpression },
+        } when !string.IsNullOrEmpty(tpAst.Identifier) => tpAst.Identifier,
+        CastExpression
+        {
+            Type: SimpleType { TypeArguments.Count: 0 } tpAst,
+            Expression: NullReferenceExpression,
+        } when !string.IsNullOrEmpty(tpAst.Identifier) => tpAst.Identifier,
+        _ => null,
+    };
+
+    private static bool IsUnconstrainedTypeParameter(AstNode node, string name)
+    {
+        for (var n = node.Parent; n is not null; n = n.Parent)
+        {
+            if (n is MethodDeclaration md && md.TypeParameters.Any(p => p.Name == name))
+                return !HasReferenceConstraint(md.Constraints, name, (md.GetSymbol() as IMethod)?.TypeParameters);
+            if (n is TypeDeclaration td && td.TypeParameters.Any(p => p.Name == name))
+                return !HasReferenceConstraint(td.Constraints, name, (td.GetSymbol() as ITypeDefinition)?.TypeParameters);
+        }
+        return false;
+    }
+
+    private static bool HasReferenceConstraint(AstNodeCollection<Constraint> constraints, string name, IReadOnlyList<ITypeParameter>? symbols)
+    {
+        if (symbols?.FirstOrDefault(tp => tp.Name == name) is { } sym)
+        {
+            if (sym.HasReferenceTypeConstraint) return true;
+            if (sym.DirectBaseTypes.Any(b => b.Kind == TypeKind.Class && !b.IsKnownType(KnownTypeCode.Object))) return true;
+        }
+        foreach (var c in constraints)
+        {
+            if (c.TypeParameter?.Identifier != name) continue;
+            foreach (var bt in c.BaseTypes)
+            {
+                if (bt is PrimitiveType { Keyword: "class" }) return true;
+                if (bt is SimpleType { Identifier: "class" }) return true;
+                if (bt.Annotation<TypeResolveResult>()?.Type is { Kind: TypeKind.Class } cls
+                    && !cls.IsKnownType(KnownTypeCode.Object))
+                    return true;
+            }
+        }
+        return false;
     }
 }
