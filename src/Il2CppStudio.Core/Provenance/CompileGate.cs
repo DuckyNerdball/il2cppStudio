@@ -201,23 +201,26 @@ public static partial class CompileGate
                 File.WriteAllText(path, text);
                 files.Add(path);
             }
-            var args = new List<string>
+            var (references, dropped) = ResolveCompilerReferences(compiler.References, extraReferences);
+            var rspLines = new List<string>(references.Count + files.Count + 8)
             {
-                compiler.CscDll,
                 "/nologo",
                 "/target:library",
                 "/langversion:12",
                 "/nullable:enable",
                 "/unsafe",
                 "/nostdlib",
-                $"/out:{Path.Combine(dir.FullName, "Synthetic.dll")}",
+                FormatResponseArgument($"/out:{Path.Combine(dir.FullName, "Synthetic.dll")}"),
             };
-            var (references, dropped) = ResolveCompilerReferences(compiler.References, extraReferences);
             foreach (var reference in references)
-                args.Add($"/reference:{reference}");
-            args.AddRange(files);
+                rspLines.Add(FormatResponseArgument($"/reference:{reference}"));
+            foreach (var file in files)
+                rspLines.Add(FormatResponseArgument(file));
 
-            var start = new ProcessStartInfo(compiler.Dotnet, args)
+            var rspPath = Path.Combine(dir.FullName, "csc.rsp");
+            File.WriteAllLines(rspPath, rspLines, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+            var start = new ProcessStartInfo(compiler.Dotnet, [compiler.CscDll, $"@{rspPath}"])
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -267,6 +270,58 @@ public static partial class CompileGate
         {
             try { dir.Delete(recursive: true); } catch { /* temp cleanup is best-effort */ }
         }
+    }
+
+    /// <summary>
+    /// Formats a single argument for a Roslyn <c>@csc.rsp</c> response file.
+    /// Wraps path-bearing arguments containing whitespace, quotes, comment markers
+    /// (<c>#</c>/<c>;</c>), or control characters in double quotes, doubling backslashes
+    /// immediately before an embedded quote or the closing quote.
+    /// </summary>
+    internal static string FormatResponseArgument(string arg)
+    {
+        var needsQuotes = arg.Length == 0;
+        if (!needsQuotes)
+        {
+            foreach (var c in arg)
+            {
+                if (char.IsWhiteSpace(c) || char.IsControl(c) || c is '"' or '#' or ';')
+                {
+                    needsQuotes = true;
+                    break;
+                }
+            }
+        }
+        if (!needsQuotes) return arg;
+
+        var sb = new System.Text.StringBuilder(arg.Length + 4);
+        sb.Append('"');
+        var backslashes = 0;
+        foreach (var c in arg)
+        {
+            if (c == '\\')
+            {
+                backslashes++;
+                continue;
+            }
+            if (c == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+                continue;
+            }
+            if (backslashes > 0)
+            {
+                sb.Append('\\', backslashes);
+                backslashes = 0;
+            }
+            sb.Append(c);
+        }
+        if (backslashes > 0)
+            sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
     }
 
     /// <summary>

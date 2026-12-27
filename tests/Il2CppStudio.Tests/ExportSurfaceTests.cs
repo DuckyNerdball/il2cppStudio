@@ -289,4 +289,28 @@ public sealed class ExportSurfaceTests
         }
         finally { Directory.Delete(root, recursive: true); }
     }
+
+    [Fact]
+    public void CompileGate_LargeSourceSetExceedingCommandLineLimit_UsesResponseFile()
+    {
+        var sources = new Dictionary<string, string>(StringComparer.Ordinal);
+        var padding = new string('a', 60);
+        var totalNameChars = 0;
+        for (var i = 0; i < 550; i++)
+        {
+            var fileName = i == 0
+                ? $"With Space 000_{padding}.cs"
+                : $"Synthetic_{i:D4}_{padding}.cs";
+            totalNameChars += fileName.Length + 1;
+            sources[fileName] = $"namespace SyntheticLarge {{ public sealed class C{i:D4} {{}} }}\n";
+        }
+        Assert.True(totalNameChars > 32_767, $"expected combined filenames > 32,767 chars, got {totalNameChars}");
+
+        var result = CompileGate.Check(sources);
+        if (!result.CompilerAvailable)
+            SdkCompilerGate.Unavailable(result.Note);
+        Assert.Equal(0, result.SyntaxErrors);
+        Assert.Equal(0, result.BindingErrors);
+        Assert.True(result.Passed);
+    }
 }
