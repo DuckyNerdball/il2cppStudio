@@ -153,6 +153,8 @@ public sealed class EvidenceShadowTests
 
         var call = Assert.Single(graph.Calls);
         Assert.Equal(CallTargetEvidenceKind.VTableSlot, call.TargetKind);
+        Assert.Equal(0x18, call.SlotOffset);
+        Assert.NotNull(call.BaseValueId);
         var region = Assert.Single(graph.Regions);
         Assert.Equal(RegionKind.Catch, region.Kind);
         Assert.Contains(graph.Obligations,
@@ -356,5 +358,66 @@ public sealed class EvidenceShadowTests
         Assert.Equal(1, calls.Disagreements["unresolved:global-slot vs elided:global-slot"]);
     }
 
+    [Fact]
+    public void X64CollectorStatesCallShapesFromSyntheticBytes()
+    {
+        // call rax; call [rip+0]; call [rsp+0x20]; call [rcx+rdx*8+0x10];
+        // call [rcx+0x18]; ret
+        var instructions = Decode(
+            0xFF, 0xD0,
+            0xFF, 0x15, 0x00, 0x00, 0x00, 0x00,
+            0xFF, 0x54, 0x24, 0x20,
+            0xFF, 0x54, 0xD1, 0x10,
+            0xFF, 0x51, 0x18,
+            0xC3);
+        var graph = X64ShadowEvidence.Build(instructions);
+        Assert.Equal(5, graph.Calls.Count);
 
+        Assert.Equal(CallTargetEvidenceKind.Indirect, graph.Calls[0].TargetKind);
+        Assert.Equal("register", EvidenceResolver.CallShape(graph.Calls[0]));
+        // RAX holds no proven value at entry, so the target value is unstated.
+        Assert.Null(graph.Calls[0].TargetValueId);
+        // Argument positions state the entry parameter values.
+        Assert.NotNull(graph.Calls[0].ArgumentValueIds);
+        Assert.Equal(4, graph.Calls[0].ArgumentValueIds!.Count);
+        Assert.All(graph.Calls[0].ArgumentValueIds!, id => Assert.True(id >= 0));
+
+        Assert.Equal(CallTargetEvidenceKind.GlobalSlot, graph.Calls[1].TargetKind);
+        Assert.NotNull(graph.Calls[1].TargetAddress);
+        // Caller-saved argument registers are clobbered by the first call.
+        Assert.All(graph.Calls[1].ArgumentValueIds!, id => Assert.Equal(-1, id));
+
+        Assert.Equal(CallTargetEvidenceKind.FrameSlot, graph.Calls[2].TargetKind);
+        Assert.Equal(0x20, graph.Calls[2].SlotOffset);
+
+        Assert.Equal(CallTargetEvidenceKind.IndexedSlot, graph.Calls[3].TargetKind);
+        Assert.Equal(0x10, graph.Calls[3].SlotOffset);
+
+        Assert.Equal(CallTargetEvidenceKind.VTableSlot, graph.Calls[4].TargetKind);
+        Assert.Equal(0x18, graph.Calls[4].SlotOffset);
+
+        var decisions = EvidenceResolver.Predict(graph)
+            .Where(d => d.Kind == EvidenceDecisionKind.CallResolution).ToList();
+        Assert.Equal(
+            ["unresolved:register", "unresolved:global-slot", "unresolved:frame-slot",
+             "unresolved:indexed-slot", "unresolved:vtable-slot"],
+            decisions.Select(d => d.Outcome).ToList());
+    }
+
+    [Fact]
+    public void X64CollectorStatesArgumentValuesInStatedAbiOrder()
+    {
+        // call +0; ret — with a two-register argument order stated, argument
+        // positions follow it instead of the default order.
+        var instructions = Decode(0xE8, 0x00, 0x00, 0x00, 0x00, 0xC3);
+        var graph = X64ShadowEvidence.Build(instructions,
+            argumentRegisters: [Register.RDI, Register.RSI]);
+        var call = Assert.Single(graph.Calls);
+        Assert.Equal(CallTargetEvidenceKind.DirectAddress, call.TargetKind);
+        Assert.NotNull(call.TargetAddress);
+        Assert.Equal(2, call.ArgumentValueIds!.Count);
+        Assert.All(call.ArgumentValueIds, id => Assert.True(id >= 0));
+        // Distinct entry values per position, in the stated order.
+        Assert.NotEqual(call.ArgumentValueIds[0], call.ArgumentValueIds[1]);
+    }
 }

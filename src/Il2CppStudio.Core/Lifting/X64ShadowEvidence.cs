@@ -5,7 +5,7 @@ using Il2CppStudio.Core.Provenance;
 namespace Il2CppStudio.Core.Lifting;
 
 /// <summary>
-/// Batch 0-1 x64 fact production for the shared evidence layer. This decoder
+/// Batch 0-2 x64 fact production for the shared evidence layer. This decoder
 /// states facts only — values, places, calls, guards, regions — and decides
 /// no managed meaning: place binding, call identity and guard elision are
 /// predicted from the facts by <see cref="EvidenceResolver"/> and counted
@@ -23,19 +23,19 @@ public static class X64ShadowEvidence
     public static EvidenceGraph Build(
         IReadOnlyList<Instruction> instructions,
         IReadOnlyList<(RegionKind Kind, int Start, int End)>? regions = null,
-        MethodLedger? ledger = null)
+        MethodLedger? ledger = null,
+        IReadOnlyList<Register>? argumentRegisters = null)
     {
         var graph = new EvidenceGraph();
         var registerValues = new Dictionary<Register, int>();
-        // Entry values: integer argument registers (both x64 ABIs' first
-        // four, stated as a superset) plus the frame/stack pointers. Without
-        // these, every place based on a parameter would decline for a missing
-        // base that the decoder actually knows.
-        foreach (var register in new[]
-                 {
-                     Register.RCX, Register.RDX, Register.R8, Register.R9,
-                     Register.RDI, Register.RSI, Register.RBP, Register.RSP,
-                 })
+        // Entry values: the ABI's integer argument registers (Win64 order
+        // unless the caller states another ABI's) plus the frame/stack
+        // pointers. Without these, every place based on a parameter would
+        // decline for a missing base that the decoder actually knows, and
+        // call argument positions would state no proven values.
+        argumentRegisters ??= [Register.RCX, Register.RDX, Register.R8, Register.R9];
+        foreach (var register in argumentRegisters
+                     .Concat([Register.RBP, Register.RSP]).Distinct())
         {
             var parameter = graph.AddValue(new FactProvenance(0,
                 instructions.Count > 0 ? instructions[0].IP : 0),
@@ -51,14 +51,29 @@ public static class X64ShadowEvidence
             if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
             {
                 var result = graph.AddValue(provenance, 8, ValueDefinitionKind.CallResult);
-                var (targetKind, targetAddress) = ClassifyCallTarget(ins);
-                graph.AddCall(provenance, targetKind, targetAddress, resultValueId: result.Id);
+                // Batch 2 call shape: state the dispatch shape, slot offset
+                // and proven base/index/target values, plus argument values
+                // by ABI position (-1 where unproven); binding that shape
+                // to a managed identity is the shadow resolver's
+                // (declining) prediction, not a decoder decision.
+                var target = ClassifyCallTarget(ins, registerValues);
+                var arguments = new int[argumentRegisters.Count];
+                for (var position = 0; position < arguments.Length; position++)
+                    arguments[position] = ProvenValue(registerValues,
+                        argumentRegisters[position]) ?? -1;
+                graph.AddCall(provenance, target.Kind, target.Address,
+                    argumentValueIds: arguments, resultValueId: result.Id,
+                    slotOffset: target.SlotOffset, baseValueId: target.BaseValueId,
+                    indexValueId: target.IndexValueId, targetValueId: target.TargetValueId);
                 // Caller-saved registers are clobbered; callee-saved values
-                // (Win64 set, a superset for this purpose) stay proven.
+                // stay proven. RDI/RSI are callee-saved only when they are
+                // not argument registers of the stated ABI.
                 foreach (var register in registerValues.Keys
-                             .Where(r => r is not (Register.RBX or Register.RBP or Register.RDI
-                                 or Register.RSI or Register.RSP or Register.R12 or Register.R13
-                                 or Register.R14 or Register.R15))
+                             .Where(r => r is not (Register.RBX or Register.RBP
+                                 or Register.RSP or Register.R12 or Register.R13
+                                 or Register.R14 or Register.R15)
+                                 && !(r is Register.RDI or Register.RSI
+                                      && !argumentRegisters.Contains(r)))
                              .ToList())
                     registerValues.Remove(register);
                 registerValues[Register.RAX] = result.Id;
@@ -103,20 +118,47 @@ public static class X64ShadowEvidence
         return graph;
     }
 
-    private static (CallTargetEvidenceKind, ulong?) ClassifyCallTarget(Instruction ins)
+    private readonly record struct CallTargetShape(
+        CallTargetEvidenceKind Kind, ulong? Address = null, long? SlotOffset = null,
+        int? BaseValueId = null, int? IndexValueId = null, int? TargetValueId = null);
+
+    private static int? ProvenValue(Dictionary<Register, int> registerValues, Register register) =>
+        registerValues.TryGetValue(register, out var valueId)
+        || registerValues.TryGetValue(register.GetFullRegister(), out valueId)
+            ? valueId : null;
+
+    private static CallTargetShape ClassifyCallTarget(
+        Instruction ins, Dictionary<Register, int> registerValues)
     {
-        if (ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
-            return (CallTargetEvidenceKind.DirectAddress, ins.NearBranchTarget);
-        if (ins.Op0Kind == OpKind.Memory)
-        {
-            // A slot load through a base register at a fixed offset is the
-            // vtable/interface dispatch shape; which of the two it is needs
-            // receiver identity, so the decoder states the weaker fact.
-            return ins.MemoryBase != Register.None && ins.MemoryIndex == Register.None
-                ? (CallTargetEvidenceKind.VTableSlot, null)
-                : (CallTargetEvidenceKind.Indirect, null);
-        }
-        return (CallTargetEvidenceKind.Indirect, null);
+        if (ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16)
+            return new CallTargetShape(CallTargetEvidenceKind.DirectAddress, ins.NearBranchTarget);
+        if (ins.Op0Kind == OpKind.Register)
+            return new CallTargetShape(CallTargetEvidenceKind.Indirect,
+                TargetValueId: ProvenValue(registerValues, ins.Op0Register));
+        if (ins.Op0Kind != OpKind.Memory)
+            return new CallTargetShape(CallTargetEvidenceKind.Unknown);
+        if (ins.IsIPRelativeMemoryOperand)
+            return new CallTargetShape(CallTargetEvidenceKind.GlobalSlot,
+                ins.IPRelativeMemoryAddress);
+        var offset = (long)ins.MemoryDisplacement64;
+        if (ins.MemoryIndex != Register.None)
+            return new CallTargetShape(CallTargetEvidenceKind.IndexedSlot,
+                SlotOffset: offset,
+                BaseValueId: ins.MemoryBase == Register.None
+                    ? null : ProvenValue(registerValues, ins.MemoryBase),
+                IndexValueId: ProvenValue(registerValues, ins.MemoryIndex));
+        if (ins.MemoryBase is Register.RSP or Register.RBP or Register.ESP or Register.EBP)
+            return new CallTargetShape(CallTargetEvidenceKind.FrameSlot, SlotOffset: offset);
+        if (ins.MemoryBase != Register.None)
+            // A slot load through a value base at a fixed offset is the
+            // vtable/interface/delegate dispatch shape; which of those it
+            // is needs receiver identity, so the decoder states the weaker
+            // fact with the offset and proven base.
+            return new CallTargetShape(CallTargetEvidenceKind.VTableSlot,
+                SlotOffset: offset,
+                BaseValueId: ProvenValue(registerValues, ins.MemoryBase));
+        return new CallTargetShape(CallTargetEvidenceKind.GlobalSlot,
+            ins.MemoryDisplacement64);
     }
 
     private static GuardCompareKind ClassifyGuard(IReadOnlyList<Instruction> instructions, int branchIndex)
