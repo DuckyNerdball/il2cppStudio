@@ -17,8 +17,11 @@
     <StripSymbols>true</StripSymbols>
     <NativeDebugSymbols Condition="'$(NativeDebugSymbols)' == ''">false</NativeDebugSymbols>
     <IlcGenerateStackTraceData>true</IlcGenerateStackTraceData>
-    <!-- Default to AVX2 on x64 for higher throughput; pass -p:Il2CppCpuBaseline=generic for pre-AVX2 x64 CPUs or override -p:IlcInstructionSet directly. -->
-    <Il2CppCpuBaseline Condition="'$(Il2CppCpuBaseline)' == ''">avx2</Il2CppCpuBaseline>
+    <!-- Default to x86-64-v3 on x64 (AVX2/BMI2/FMA/F16C/LZCNT/MOVBE, Haswell/Excavator and later)
+         for higher throughput. The binary refuses to start on pre-v3 CPUs; pass
+         -p:Il2CppCpuBaseline=generic for those, =avx2 for the narrower AVX2 bundle,
+         or override -p:IlcInstructionSet directly (a global property always wins). -->
+    <Il2CppCpuBaseline Condition="'$(Il2CppCpuBaseline)' == ''">x86-64-v3</Il2CppCpuBaseline>
     <IlcInstructionSet Condition="'$(IlcInstructionSet)' == '' and '$(Il2CppCpuBaseline)' != 'generic' and ($(RuntimeIdentifier.EndsWith('-x64')) or ('$(RuntimeIdentifier)' == '' and $(NETCoreSdkRuntimeIdentifier.EndsWith('-x64'))))">$(Il2CppCpuBaseline)</IlcInstructionSet>
   </PropertyGroup>
 
