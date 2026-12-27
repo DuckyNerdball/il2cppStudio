@@ -152,10 +152,15 @@ internal static class StructPropertyStoreHoister
         if (CanWriteBack(store.Member))
             block.Statements.InsertAfter(statements[last],
                 new ExpressionStatement(new AssignmentExpression(store.Property.Clone(), new IdentifierExpression(name))));
+        else
+            // No accessible setter and no backing field: keep the store
+            // visible as a native statement rather than losing it silently
+            // in the local copy.
+            block.Statements.InsertAfter(statements[last], VisibleStore(store.Property.ToString(), name));
     }
 
     /// <summary>
-    /// A store into a field of a struct returned by a method call (<c>GetPoint(i).x = v</c>) is the same
+    /// A store into a field of a struct returned by a method call (<c>GetItem(i).x = v</c>) is the same
     /// CS1612 shape with the getter written as a method. When the declaring type has exactly one paired
     /// setter by signature shape — same leading parameters as the getter, the getter's return type as the
     /// trailing parameter, void return — the run of stores goes through a local and is written back once
@@ -163,13 +168,50 @@ internal static class StructPropertyStoreHoister
     /// </summary>
     private sealed record InvocationStore(
         InvocationExpression Invocation, Expression? ReceiverTarget, IReadOnlyList<AstType> TypeArguments,
-        IMethod Getter, IMethod Setter, string Key);
+        IMethod Getter, IMethod? Setter, string Key, Expression Slot);
 
     private static InvocationStore? MatchInvocation(Statement statement)
     {
-        if (statement is not ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign } assign })
-            return null;
-        if (assign.Left is not MemberReferenceExpression { Target: InvocationExpression inv } fieldAccess) return null;
+        // Plain and compound stores, plus increment/decrement, into a member
+        // chain rooted at a struct-returning call: GetItem(i).x = v,
+        // GetItem(i).position.x += v, GetItem(i).x++.
+        Expression? left = statement switch
+        {
+            ExpressionStatement { Expression: AssignmentExpression assign } => assign.Left,
+            ExpressionStatement { Expression: UnaryOperatorExpression
+                { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement
+                    or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement } unary }
+                => unary.Expression,
+            _ => null,
+        };
+        if (left is null) return null;
+        // Walk the member/indexer chain down to the call; the innermost
+        // member is the slot whose target is replaced by the local.
+        Expression slot = left;
+        while (true)
+        {
+            switch (slot)
+            {
+                case MemberReferenceExpression { Target: InvocationExpression }:
+                case IndexerExpression { Target: InvocationExpression }:
+                    goto Found;
+                case MemberReferenceExpression mr when mr.Target is not null:
+                    slot = mr.Target;
+                    break;
+                case IndexerExpression ix when ix.Target is not null:
+                    slot = ix.Target;
+                    break;
+                default:
+                    return null;
+            }
+        }
+    Found:
+        var inv = slot switch
+        {
+            MemberReferenceExpression mr => (InvocationExpression)mr.Target!,
+            IndexerExpression ix => (InvocationExpression)ix.Target!,
+            _ => throw new InvalidOperationException(),
+        };
         Expression? receiverTarget;
         IReadOnlyList<AstType> typeArguments;
         IMethod? getter;
@@ -183,7 +225,8 @@ internal static class StructPropertyStoreHoister
                     ?? (getterRef.GetSymbol() as IMethod);
                 break;
             case IdentifierExpression idExpr:
-                // Implicit-this call: the lift prints a bare identifier target.
+                // Implicit-this (or implicit-type, for a static getter) call:
+                // the lift prints a bare identifier target.
                 receiverTarget = null;
                 typeArguments = [];
                 getter = (inv.Annotation<InvocationResolveResult>()?.Member as IMethod)
@@ -203,17 +246,26 @@ internal static class StructPropertyStoreHoister
         }
         if (getter is null) return null;
         if (getter.ReturnType.IsReferenceType == true || getter.ReturnType.Kind != TypeKind.Struct) return null;
-        switch (fieldAccess.Annotation<MemberResolveResult>()?.Member)
+        if (slot is MemberReferenceExpression fieldAccess)
         {
-            case IMethod:
-                return null;
-            case IProperty { CanSet: false }:
-                return null;
-            case IProperty { Setter.Accessibility: not (Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal) }:
-                return null;
+            switch (fieldAccess.Annotation<MemberResolveResult>()?.Member)
+            {
+                case IMethod:
+                    return null;
+                case IProperty { CanSet: false }:
+                    return null;
+                case IProperty { Setter.Accessibility: not (Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal) }:
+                    return null;
+            }
         }
-        if (FindPairedSetter(getter) is not { } setter) return null;
-        var receiver = receiverTarget is null ? "this" : Key(receiverTarget);
+        // No name-paired setter: the store still happened natively, so the
+        // run hoists through a local and the write-back stays visible as a
+        // native statement instead of silently dropping the store (or
+        // inventing an unrelated setter call).
+        var setter = FindPairedSetter(getter);
+        var receiver = receiverTarget is null
+            ? (getter.IsStatic ? "type:" + getter.DeclaringTypeDefinition?.FullName : "this")
+            : Key(receiverTarget);
         if (receiver is null) return null;
         var argKeys = new List<string>();
         foreach (var arg in inv.Arguments)
@@ -223,15 +275,28 @@ internal static class StructPropertyStoreHoister
         }
         var typeArgs = string.Join(",", typeArguments.Select(t => t.ToString()));
         var key = $"inv|{receiver}|{getter.DeclaringTypeDefinition?.FullName}.{getter.Name}({string.Join(",", argKeys)})<{typeArgs}>";
-        return new InvocationStore(inv, receiverTarget, typeArguments, getter, setter, key);
+        return new InvocationStore(inv, receiverTarget, typeArguments, getter, setter, key, slot);
     }
 
     private static IMethod? FindPairedSetter(IMethod getter)
     {
         var declaring = getter.DeclaringTypeDefinition;
         if (declaring is null) return null;
+        // Signature shape alone does not prove a write-back: an unrelated
+        // void method with the same shape would invent a call the native
+        // code never made. Require a name pairing — GetX/SetX, the same
+        // name overloaded, or the accessor pair of one property.
+        static bool NamePaired(IMethod getter, IMethod candidate)
+        {
+            if (getter.AccessorOwner is not null && getter.AccessorOwner == candidate.AccessorOwner)
+                return true;
+            if (candidate.Name == getter.Name) return true;
+            return getter.Name.StartsWith("Get", StringComparison.Ordinal)
+                && candidate.Name == "Set" + getter.Name[3..];
+        }
         var candidates = declaring.Methods.Where(m =>
             m != getter
+            && NamePaired(getter, m)
             && m.IsStatic == getter.IsStatic
             && m.ReturnType.IsKnownType(KnownTypeCode.Void)
             && m.Parameters.Count == getter.Parameters.Count + 1
@@ -260,12 +325,30 @@ internal static class StructPropertyStoreHoister
         };
 
         for (var i = first; i <= last; i++)
-            ((MemberReferenceExpression)((AssignmentExpression)((ExpressionStatement)statements[i]).Expression).Left).Target
-                = new IdentifierExpression(name);
+        {
+            // Each statement in the run matched the same key; re-find its
+            // slot (the innermost member/indexer rooted at the call).
+            if (MatchInvocation(statements[i]) is { } matched)
+            {
+                switch (matched.Slot)
+                {
+                    case MemberReferenceExpression mr: mr.Target = new IdentifierExpression(name); break;
+                    case IndexerExpression ix: ix.Target = new IdentifierExpression(name); break;
+                }
+            }
+        }
 
         block.Statements.InsertBefore(statements[first], declaration);
-        var setterRef = new MemberReferenceExpression(
-            store.ReceiverTarget?.Clone() ?? new ThisReferenceExpression(), store.Setter.Name);
+        Expression setterReceiver = store.ReceiverTarget?.Clone()
+            ?? (store.Getter.IsStatic && store.Getter.DeclaringTypeDefinition is { } declaring
+                ? new TypeReferenceExpression(new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(declaring))
+                : new ThisReferenceExpression());
+        if (store.Setter is null)
+        {
+            block.Statements.InsertAfter(statements[last], VisibleStore(store.Invocation.ToString(), name));
+            return;
+        }
+        var setterRef = new MemberReferenceExpression(setterReceiver, store.Setter.Name);
         foreach (var ta in store.TypeArguments)
             setterRef.TypeArguments.Add((AstType)ta.Clone());
         var writeBack = new InvocationExpression(setterRef);
@@ -274,6 +357,10 @@ internal static class StructPropertyStoreHoister
         writeBack.Arguments.Add(new IdentifierExpression(name));
         block.Statements.InsertAfter(statements[last], new ExpressionStatement(writeBack));
     }
+
+    private static ExpressionStatement VisibleStore(string target, string local) =>
+        new(new InvocationExpression(NativeIntrinsicsAst.Member("Stmt"),
+            new PrimitiveExpression($"store {target} = {local}")));
 
     private static bool IsPure(Expression? expression) => expression switch
     {
