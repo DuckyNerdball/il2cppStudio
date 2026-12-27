@@ -326,6 +326,9 @@ public sealed partial class RegisterTracker
                     (_entryLocals.TryGetValue(block, out var m) ? m : _entryLocals[block] = [])[r] = entryLocal;
             }
         }
+        // After registers and slots are restored, so a live address of an
+        // arm's bound local is visible to the phi-copy proof.
+        if (!isEntry) TryPhiCopyStructSlots(block);
     }
 
     private static bool SameValue(Expr a, Expr b) => AreStructurallyEqual(a, b);

@@ -1371,6 +1371,105 @@ public sealed class LifterStateTests
         Assert.NotSame(first, slots.BindCopy(-48, payload, 16));
     }
 
+    // Phi-copy struct-slot binding: a slot bound to a fresh copy local on
+    // each arm (or bound on one arm with proven contents on the other)
+    // binds at the join to one phi local, with a copy spliced at each
+    // arm's exit. Unproven contents, conflicting types, a live address
+    // of an arm's copy or an unlifted predecessor all decline.
+    [Theory]
+    [InlineData("both-bound", true)]
+    [InlineData("bound-and-whole-value", true)]
+    [InlineData("bound-and-zero", true)]
+    [InlineData("bound-and-absent", false)]
+    [InlineData("bound-and-piecewise", false)]
+    [InlineData("conflicting-types", false)]
+    [InlineData("live-address", false)]
+    [InlineData("unlifted-pred", false)]
+    public void PhiCopyStructSlot_BindsOnlyWithEveryArmProven(string shape, bool bound)
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var module = new ModuleDefinition("PhiCopy", KnownCorLibs.SystemRuntime_v8_0_0_0);
+            var regs = new RegisterTracker(new CilMethodBody(), module.CorLibTypeFactory) { RspDelta = 0x60 };
+            var slots = new StructSlotTable(regs);
+            regs.Slots = slots;
+            TypeSignature Payload(string name) => new TypeReference(module,
+                new AssemblyReference("Storage", new Version(1, 0)), "Widget", name)
+                .ToTypeSignature(isValueType: true);
+            var payload = Payload("Payload");
+
+            var armA = NewBlock();
+            var armB = NewBlock();
+            var join = NewBlock();
+            armA.Successors.Add(join);
+            armB.Successors.Add(join);
+            join.Predecessors.AddRange([armA, armB]);
+            if (shape == "unlifted-pred") join.Predecessors.Add(NewBlock());
+
+            regs.EnterBlock(armA, isEntry: true);
+            var copyA = slots.BindCopy(-48, payload, 16);
+            regs.SetSlotLocal(-48, copyA);
+            if (shape == "live-address")
+            {
+                // A live address of arm A's copy local: a post-join write
+                // through it would miss the phi place.
+                armA.LiveOut.Add(Register.RAX);
+                join.LiveIn.Add(Register.RAX);
+                regs.Set(Register.RAX, new AddressExpr(new LocalExpr(copyA)));
+            }
+            var (ctxA, ilA) = NewEmitContext(out _);
+            regs.SpillLiveOut(ctxA, armA);
+
+            regs.EnterBlock(armB, isEntry: false);
+            CilLocalVariable? copyB = null;
+            switch (shape)
+            {
+                case "both-bound":
+                case "live-address":
+                case "unlifted-pred":
+                    copyB = slots.BindCopy(-48, payload, 16);
+                    regs.SetSlotLocal(-48, copyB);
+                    break;
+                case "conflicting-types":
+                    copyB = slots.BindCopy(-48, Payload("Other"), 16);
+                    regs.SetSlotLocal(-48, copyB);
+                    break;
+                case "bound-and-whole-value":
+                    regs.SetSlot(-48, new LocalExpr(regs.NewLocal(payload)), width: 16);
+                    break;
+                case "bound-and-zero":
+                    regs.SetSlot(-48, new ConstExpr(0, ValueKind.I8), width: 16);
+                    break;
+                case "bound-and-piecewise":
+                    regs.SetSlot(-48, new ConstExpr(1, ValueKind.I4), width: 4);
+                    regs.SetSlot(-44, new ConstExpr(2, ValueKind.I4), width: 4);
+                    break;
+            }
+            var (ctxB, ilB) = NewEmitContext(out _);
+            regs.SpillLiveOut(ctxB, armB);
+
+            regs.EnterBlock(join, isEntry: false);
+
+            Assert.Equal(bound, slots.TryFind(-48, out var phi, out var offset, out var mutable));
+            if (!bound) return;
+            Assert.Equal(0, offset);
+            Assert.True(mutable);
+            Assert.NotSame(copyA, phi);
+            Assert.NotSame(copyB, phi);
+            Assert.Same(phi, Assert.IsType<LocalExpr>(regs.GetSlot(-48)).Local);
+            // Each arm's exit copies its proven contents into the phi local.
+            Assert.Contains(ilA, i => i.OpCode.Code == CilCode.Ldloc && ReferenceEquals(i.Operand, copyA));
+            Assert.Contains(ilA, i => i.OpCode.Code == CilCode.Stloc && ReferenceEquals(i.Operand, phi));
+            if (shape == "bound-and-zero")
+                Assert.Contains(ilB, i => i.OpCode.Code == CilCode.Initobj);
+            else
+                Assert.Contains(ilB, i => i.OpCode.Code == CilCode.Stloc && ReferenceEquals(i.Operand, phi));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
     // Place-typed extension: a 16-byte struct slot written once as a
     // chunk and bound to a struct local recovers at field width in a
     // later block whose merge dropped the slot. The bound local is the

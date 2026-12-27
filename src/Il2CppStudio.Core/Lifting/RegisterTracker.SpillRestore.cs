@@ -515,6 +515,209 @@ public sealed partial class RegisterTracker
         return [.. instrs];
     }
 
+    /// <summary>
+    /// Phi-copy struct-slot binding at a join: when every bound predecessor
+    /// agrees on the slot's type and size but the binding itself did not
+    /// survive the merge (a fresh copy local per arm, or a binding on only
+    /// some arms), bind the slot to one phi local and splice a copy of each
+    /// arm's proven slot contents into it at that arm's exit. An unbound arm
+    /// must prove its contents from its exit record: a whole struct value
+    /// of the same type in the slot, a whole-width chunk of one, or an exact
+    /// zero store covering the slot. Anything else declines and the slot
+    /// stays unbound, exactly as before. Restricted to the Win64 ABI outside
+    /// iterator bodies, with every predecessor lifted and entry-reachable,
+    /// and no live address of an arm's bound local (a write through that
+    /// address after the join would miss the phi copy; a slot-relative
+    /// address placeholder is fine, it resolves against the phi binding).
+    /// </summary>
+    private void TryPhiCopyStructSlots(NativeBlock block)
+    {
+        if (Slots is null || Slots.PendingPhiCandidates.Count == 0
+            || EnvSwitches.IsOn(EnvSwitches.NoStructPhiCopy)) return;
+        foreach (var cand in Slots.PendingPhiCandidates)
+        {
+            var boundCount = cand.Arms.Count(a => a.Local is not null);
+            string? decline = null;
+            var sources = new List<(NativeBlock Pred, Expr? Source, bool Zero,
+                IReadOnlyList<(AsmResolver.DotNet.IFieldDescriptor Field, TypeSignature FieldType, Expr Value)>? Lanes)>();
+            if (ArgumentLocations.Abi != NativeAbi.Win64) decline = "abi";
+            else if (!KeepHomeSlotsEnabled) decline = "iterator";
+            else if (Expr.KindOf(cand.Type) != ValueKind.Struct || cand.Size <= 0) decline = "kind";
+            else if (cand.Arms.Count != block.Predecessors.Count) decline = "unlifted-pred";
+            else if (block.Predecessors.Any(p => !p.IsEntryReachable)) decline = "unreachable-pred";
+            else if (cand.Arms.Any(a => _inlinedBlocks.Contains(a.Pred))) decline = "inlined-pred";
+            else if (cand.Arms.Any(a => !_exitSlotRecords.ContainsKey(a.Pred))) decline = "no-exit-record";
+            else if (Slots.Overlaps(cand.Key, cand.Size)) decline = "overlap-bound";
+            else if (LiveAddressOfAny(cand.Arms.Select(a => a.Local).OfType<CilLocalVariable>().ToHashSet()))
+                decline = "live-address";
+            else
+            {
+                foreach (var (pred, local, touched) in cand.Arms)
+                {
+                    if (local is not null)
+                    {
+                        sources.Add((pred, new LocalExpr(local), false, null));
+                        continue;
+                    }
+                    if (!_exitSlotRecords.TryGetValue(pred, out var rec))
+                    {
+                        decline = "no-exit-record";
+                        break;
+                    }
+                    var val = rec.Slots.GetValueOrDefault(cand.Key);
+                    switch (val)
+                    {
+                        case StructChunkExpr { Offset: 0 } chunk
+                            when chunk.Size >= cand.Size && chunk.Source.Type is { } chunkType
+                                && SignatureComparer.Default.Equals(chunkType, cand.Type)
+                                && IsStorable(chunk.Source) && chunk.Source is not NativeExpr:
+                            sources.Add((pred, chunk.Source, false, null));
+                            break;
+                        case ConstExpr { Value: 0 }
+                            when rec.SlotWidths.GetValueOrDefault(cand.Key) >= cand.Size:
+                            sources.Add((pred, null, true, null));
+                            break;
+                        case { Kind: ValueKind.Struct } whole
+                            when whole.Type is { } wholeType
+                                && SignatureComparer.Default.Equals(wholeType, cand.Type)
+                                && IsStorable(whole) && whole is not NativeExpr:
+                            sources.Add((pred, whole, false, null));
+                            break;
+                        default:
+                            // Piecewise contents: every field lane proven
+                            // in the arm's exit record composes the phi.
+                            if (TryPiecewiseLanes(rec, cand) is { } lanes)
+                            {
+                                sources.Add((pred, null, false, lanes));
+                                break;
+                            }
+                            decline = val is null
+                                ? rec.Slots.Keys.Any(k => k > cand.Key && k < cand.Key + cand.Size)
+                                    ? "unbound-piecewise" : "unbound-absent"
+                                : $"unbound-{val.GetType().Name}/{val.Kind}";
+                            if (val is null && ShapeCounters.Enabled)
+                            {
+                                var near = rec.Slots.Keys.Count(k =>
+                                    k >= cand.Key - 16 && k < cand.Key + cand.Size + 16);
+                                var slotLocal = rec.SlotLocals.GetValueOrDefault(cand.Key);
+                                ShapeCounters.Hit(
+                                    $"struct-slot-phi-absent:touched{(touched ? "yes" : "no")}"
+                                    + $":near{Math.Min(near, 8)}"
+                                    + $":slotlocal{(slotLocal is null ? "none" : SignatureComparer.Default.Equals(slotLocal.VariableType, cand.Type) ? "type-eq" : "other")}"
+                                    + $":size{cand.Size}");
+                            }
+                            break;
+                    }
+                    if (decline is not null) break;
+                }
+            }
+            ShapeCounters.Hit(
+                $"struct-slot-phi:preds{Math.Min(block.Predecessors.Count, 8)}"
+                + $":bound{boundCount}:size{cand.Size}"
+                + $":mutable{(cand.AnyMutable ? "yes" : "no")}"
+                + $":{(decline is null ? "applied" : $"decline-{decline}")}");
+            if (decline is not null) continue;
+
+            var phi = NewLocal(cand.Type);
+            foreach (var (pred, source, zero, lanes) in sources)
+            {
+                var rec = _exitSlotRecords[pred];
+                if (zero || lanes is not null)
+                {
+                    var tempBody = new CilMethodBody();
+                    var tempCtx = rec.Ctx.CloneFor(tempBody.Instructions);
+                    tempBody.Instructions.Add(CilOpCodes.Ldloca, phi);
+                    tempBody.Instructions.Add(CilOpCodes.Initobj, Expr.TypeToken(cand.Type));
+                    if (lanes is not null)
+                    {
+                        foreach (var (field, fieldType, laneValue) in lanes)
+                        {
+                            tempBody.Instructions.Add(CilOpCodes.Ldloca, phi);
+                            Expr.EmitAs(tempCtx, laneValue, fieldType);
+                            tempBody.Instructions.Add(CilOpCodes.Stfld, field);
+                        }
+                    }
+                    var instrs = tempBody.Instructions.ToArray();
+                    InsertAfter(rec.Ctx.IL, rec.Anchor, instrs);
+                    rec.Anchor = instrs[^1];
+                }
+                else SplicePhiCopy(rec, source!, phi);
+                NotePhiStore(phi);
+            }
+            // The phi local is the slot's place now: drop any merged value
+            // entries inside it so no stale arm value can be read directly.
+            for (var k = cand.Key; k < cand.Key + cand.Size; k++)
+                if (_slots.ContainsKey(k) || _slotWidths.ContainsKey(k))
+                    ClearSlot(k, "phi-copy");
+            Slots.BindPhi(cand.Key, phi, cand.Size, cand.AnyMutable);
+            SetSlotLocal(cand.Key, phi);
+        }
+    }
+
+    // Every instance field of the slot type proven as a clean lane value
+    // at its exact offset in the arm's exit record. A missing, wide,
+    // chunk or residue lane declines the whole composition.
+    private IReadOnlyList<(AsmResolver.DotNet.IFieldDescriptor Field, TypeSignature FieldType, Expr Value)>? TryPiecewiseLanes(
+        SlotExitRecord rec, StructSlotTable.PhiCandidate cand)
+    {
+        if (Mem is null) return null;
+        var td = Mem.TypeDefOf(cand.Type);
+        if (td < 0) return null;
+        var lanes = new List<(AsmResolver.DotNet.IFieldDescriptor, TypeSignature, Expr)>();
+        foreach (var f in Mem.FieldsOf(td, cand.Type).Where(f => !f.IsStatic))
+        {
+            var fieldType = Mem.FieldType(f, cand.Type);
+            var fieldSize = Mem.ValueSize(fieldType);
+            if (fieldSize <= 0 || f.Offset < 0 || f.Offset + fieldSize > cand.Size) return null;
+            var val = rec.Slots.GetValueOrDefault(cand.Key + f.Offset);
+            var width = rec.SlotWidths.GetValueOrDefault(cand.Key + f.Offset);
+            if (val is null || val is NativeExpr or MarkerExpr or AddressExpr
+                    or StackAddrPlaceholder or StructChunkExpr
+                || !IsStorable(val) || width > fieldSize)
+                return null;
+            var kindOk = val.Kind == Expr.KindOf(fieldType)
+                || val is ConstExpr { Value: 0 };
+            var typeOk = val.Type is null || val is ConstExpr
+                || SignatureComparer.Default.Equals(val.Type, fieldType)
+                || Expr.KindOf(fieldType) is ValueKind.I4 or ValueKind.I8
+                    or ValueKind.R4 or ValueKind.R8;
+            if (!kindOk || !typeOk) return null;
+            if (Mem.FieldRef(f, cand.Type) is not { } member) return null;
+            lanes.Add((member, fieldType, val));
+        }
+        return lanes.Count > 0 ? lanes : null;
+    }
+
+    private CilInstruction[] SplicePhiCopy(SlotExitRecord rec, Expr source, CilLocalVariable phi)
+    {
+        var tempBody = new CilMethodBody();
+        var tempCtx = rec.Ctx.CloneFor(tempBody.Instructions);
+        EmitSlotPhiValue(tempCtx, source, phi.VariableType);
+        tempBody.Instructions.Add(CilOpCodes.Stloc, phi);
+        var instrs = tempBody.Instructions.ToArray();
+        InsertAfter(rec.Ctx.IL, rec.Anchor, instrs);
+        if (instrs.Length > 0) rec.Anchor = instrs[^1];
+        return instrs;
+    }
+
+    // A live address of an arm's bound local would let a post-join write
+    // mutate that arm's copy instead of the phi place. Only shallow forms
+    // are checked: an address value travels as itself or inside address
+    // arithmetic, never nested inside a larger value expression.
+    private bool LiveAddressOfAny(HashSet<CilLocalVariable> locals)
+    {
+        if (locals.Count == 0) return false;
+        bool Hits(Expr? e, int depth) => depth > 4 ? false : e switch
+        {
+            AddressExpr { Target: LocalExpr target } => locals.Contains(target.Local),
+            BinaryExpr b => Hits(b.Left, depth + 1) || Hits(b.Right, depth + 1),
+            UnaryExpr u => Hits(u.Operand, depth + 1),
+            ConvExpr c => Hits(c.Operand, depth + 1),
+            _ => false,
+        };
+        return _regs.Values.Any(e => Hits(e, 0)) || _slots.Values.Any(e => Hits(e, 0));
+    }
+
     private static void EmitSlotPhiValue(EmitContext ctx, Expr val, TypeSignature targetType) =>
         JoinPhiHelpers.EmitPhiValue(ctx, val, targetType);
 
