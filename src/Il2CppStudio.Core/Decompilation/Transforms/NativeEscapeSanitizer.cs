@@ -130,6 +130,14 @@ internal static class NativeEscapeSanitizer
         return map.TryGetValue(id.Identifier, out var found) ? found : null;
     }
 
+    private static Expression UnwrapAddressOfArgument(Expression expr)
+    {
+        var inner = Unwrap(expr);
+        if (inner is UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf, Expression: var target })
+            return Unwrap(target).Detach();
+        return expr.Detach();
+    }
+
     private static void ReplacePointerDirections(SyntaxTree tree)
     {
         foreach (var dir in tree.Descendants.OfType<DirectionExpression>().ToList())
@@ -140,7 +148,7 @@ internal static class NativeEscapeSanitizer
             // `ref *(T*)x` denotes the storage at x. Spelling it as a reference to a
             // reinterpretation of x keeps the callee's writes aimed at that storage;
             // a fresh default slot would silently absorb them.
-            dir.Expression = NativeIntrinsicsAst.AsRef(StripOnePointer(ptrType), cast.Expression.Detach());
+            dir.Expression = NativeIntrinsicsAst.AsRef(StripOnePointer(ptrType), UnwrapAddressOfArgument(cast.Expression));
         }
     }
 
@@ -172,12 +180,12 @@ internal static class NativeEscapeSanitizer
                 // storage: a reference to the reinterpretation is assignable for
                 // both class and struct receivers, unlike a fresh default slot.
                 var rep = new MemberReferenceExpression(
-                    NativeIntrinsicsAst.AsRef(StripOnePointer(ct), cast.Expression.Detach()), p.MemberName);
+                    NativeIntrinsicsAst.AsRef(StripOnePointer(ct), UnwrapAddressOfArgument(cast.Expression)), p.MemberName);
                 foreach (var ta in p.TypeArguments.ToList()) rep.TypeArguments.Add(ta.Detach());
                 p.ReplaceWith(rep);
                 continue;
             }
-            var rep2 = new MemberReferenceExpression(MakeReinterpret(StripOnePointer(ct), cast.Expression.Detach()), p.MemberName);
+            var rep2 = new MemberReferenceExpression(MakeReinterpret(StripOnePointer(ct), UnwrapAddressOfArgument(cast.Expression)), p.MemberName);
             foreach (var ta in p.TypeArguments.ToList()) rep2.TypeArguments.Add(ta.Detach());
             p.ReplaceWith(rep2);
         }
@@ -192,7 +200,7 @@ internal static class NativeEscapeSanitizer
                 // storage through a reference to the reinterpretation, whatever the
                 // right side is. Dropping the store or the whole statement would
                 // hide the write and any nested effects.
-                u.ReplaceWith(NativeIntrinsicsAst.AsRef(StripOnePointer(ct), cast.Expression.Detach()));
+                u.ReplaceWith(NativeIntrinsicsAst.AsRef(StripOnePointer(ct), UnwrapAddressOfArgument(cast.Expression)));
                 continue;
             }
             if (IsPredicateOperand(u) && derefText?.StartsWith("global_", StringComparison.Ordinal) != true
@@ -201,7 +209,7 @@ internal static class NativeEscapeSanitizer
             // Every remaining dereference read keeps its provenance as a visible
             // reinterpretation; a fabricated default would present an invented
             // zero value as recovered code.
-            u.ReplaceWith(MakeReinterpret(StripOnePointer(ct), cast.Expression.Detach()));
+            u.ReplaceWith(MakeReinterpret(StripOnePointer(ct), UnwrapAddressOfArgument(cast.Expression)));
         }
     }
 

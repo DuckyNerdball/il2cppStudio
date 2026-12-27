@@ -72,6 +72,16 @@ public static class ProjectFileWriter
         // (a duplicate would be CS0433).
         if (!ReferenceDefinesType(refList, "System.Runtime.CompilerServices", "MethodImplAttribute"))
             shim += Environment.NewLine + MethodImplDefinition;
+        var hasSingleToInt32 = ReferenceDefinesMethod(refList, "System", "BitConverter", "SingleToInt32Bits");
+        var hasInt32ToSingle = ReferenceDefinesMethod(refList, "System", "BitConverter", "Int32BitsToSingle");
+        var hasGetUninitialized = ReferenceDefinesMethod(refList, "System.Runtime.CompilerServices", "RuntimeHelpers", "GetUninitializedObject");
+        if (!hasSingleToInt32 || !hasInt32ToSingle || !hasGetUninitialized)
+        {
+            var hasFormatterUninit = !hasGetUninitialized
+                && ReferenceDefinesMethod(refList, "System.Runtime.Serialization", "FormatterServices", "GetUninitializedObject");
+            shim += Environment.NewLine + BuildCorlibPolyfills(
+                !hasSingleToInt32, !hasInt32ToSingle, !hasGetUninitialized, hasFormatterUninit);
+        }
         File.WriteAllText(Path.Combine(assemblyDir, "Il2CppStudio.Native.cs"), shim);
         return path;
     }
@@ -185,6 +195,72 @@ public static class ProjectFileWriter
             }
         }
         return false;
+    }
+
+    /// <summary>True when any BCL-named reference defines the given method on a top-level type.</summary>
+    internal static bool ReferenceDefinesMethod(
+        IEnumerable<string> referencePaths, string ns, string typeName, string methodName)
+    {
+        foreach (var path in referencePaths)
+        {
+            var fileName = Path.GetFileNameWithoutExtension(path);
+            if (!fileName.Equals("mscorlib", StringComparison.OrdinalIgnoreCase)
+                && !fileName.Equals("System.Private.CoreLib", StringComparison.OrdinalIgnoreCase)
+                && !fileName.Equals("netstandard", StringComparison.OrdinalIgnoreCase)
+                && !fileName.StartsWith("System", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!File.Exists(path)) continue;
+            try
+            {
+                using var stream = File.OpenRead(path);
+                using var pe = new PEReader(stream);
+                if (!pe.HasMetadata) continue;
+                var reader = pe.GetMetadataReader();
+                foreach (var tdHandle in reader.TypeDefinitions)
+                {
+                    var td = reader.GetTypeDefinition(tdHandle);
+                    if (!td.GetDeclaringType().IsNil
+                        || !reader.StringComparer.Equals(td.Namespace, ns)
+                        || !reader.StringComparer.Equals(td.Name, typeName))
+                        continue;
+                    foreach (var mh in td.GetMethods())
+                    {
+                        var md = reader.GetMethodDefinition(mh);
+                        if (reader.StringComparer.Equals(md.Name, methodName))
+                            return true;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                or BadImageFormatException or InvalidOperationException)
+            {
+            }
+        }
+        return false;
+    }
+
+    private static string BuildCorlibPolyfills(
+        bool needSingleToInt32, bool needInt32ToSingle, bool needGetUninitialized, bool hasFormatterUninit)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("namespace Il2CppStudio.Native");
+        sb.AppendLine("{");
+        sb.AppendLine("    internal static class CorlibPolyfills");
+        sb.AppendLine("    {");
+        if (needSingleToInt32)
+            sb.AppendLine("        public static unsafe int SingleToInt32Bits(float value) => *(int*)&value;");
+        if (needInt32ToSingle)
+            sb.AppendLine("        public static unsafe float Int32BitsToSingle(int value) => *(float*)&value;");
+        if (needGetUninitialized)
+        {
+            var body = hasFormatterUninit
+                ? "System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type)"
+                : "throw new System.NotSupportedException(\"GetUninitializedObject\")";
+            sb.AppendLine($"        public static object GetUninitializedObject(System.Type type) => {body};");
+        }
+        sb.AppendLine("    }");
+        sb.Append('}');
+        return sb.ToString();
     }
 
     internal const string UnscopedRefUsage = "global::System.Diagnostics.CodeAnalysis.UnscopedRef";

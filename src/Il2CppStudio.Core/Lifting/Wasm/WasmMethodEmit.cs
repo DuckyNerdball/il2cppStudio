@@ -512,8 +512,18 @@ internal sealed partial class WasmMethodEmit(
                 return;
             }
             if (!_mem.Store(ctx, new AddressExpr(new LocalExpr(covering.Local!)), null, 0, offset - covering.Offset, size, value.Expr))
-                throw new WasmUnsupportedException($"cannot store into stack slot +0x{offset:X} of {covering.StructType!.Name}");
-            return;
+            {
+                // Stack bytes were reused for a different struct or scalar layout; evict
+                // overlapping struct slots and fall through so the new layout is recorded.
+                var evicted = _slots.Where(kv => kv.Value.StructType is not null
+                    && kv.Value.Offset < offset + size && offset < kv.Value.Offset + kv.Value.Size)
+                    .Select(kv => kv.Key).ToList();
+                foreach (var k in evicted) _slots.Remove(k);
+            }
+            else
+            {
+                return;
+            }
         }
         if (value.Expr is FrameAddrExpr fa)
         {
@@ -544,6 +554,10 @@ internal sealed partial class WasmMethodEmit(
             && (cur.Size != size || cur.Local is null || cur.FrameAddrTarget is not null || cur.BoxedTypeInfo is not null
                 || Expr.KindOf(cur.Local.VariableType) != KindOf(effectiveWasm)))
             _slots.Remove(offset);
+        var overlappingScalars = _slots.Where(kv => kv.Key != offset && kv.Value.StructType is null
+            && kv.Value.Offset < offset + size && offset < kv.Value.Offset + kv.Value.Size)
+            .Select(kv => kv.Key).ToList();
+        foreach (var k in overlappingScalars) _slots.Remove(k);
         var slot = ScalarSlot(offset, effectiveWasm, size);
         slot.FrameAddrTarget = null;
         slot.BoxedTypeInfo = null;

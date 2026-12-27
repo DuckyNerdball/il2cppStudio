@@ -33,6 +33,55 @@ public static partial class CompileFixups
         SpellSwitchLabelsInGoverningType(tree);
         CastFixups.RetargetDelegateCastLambdaParameters(tree);
         BindingRepair.Apply(tree, compilation);
+        RewriteMissingCorlibApis(tree, compilation);
+    }
+
+    internal static void RewriteMissingCorlibApis(SyntaxTree tree, ICompilation? compilation)
+    {
+        if (compilation is null || compilation.FindType(KnownTypeCode.Object).Kind == TypeKind.Unknown)
+            return;
+        var hasSingleToInt32 = HasStaticCorlibMethod(compilation, "System.BitConverter", "SingleToInt32Bits", 1);
+        var hasInt32ToSingle = HasStaticCorlibMethod(compilation, "System.BitConverter", "Int32BitsToSingle", 1);
+        var hasGetUninitialized = HasStaticCorlibMethod(compilation, "System.Runtime.CompilerServices.RuntimeHelpers", "GetUninitializedObject", 1);
+        if (hasSingleToInt32 && hasInt32ToSingle && hasGetUninitialized)
+            return;
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (inv.Parent is null || inv.Arguments.Count != 1 || inv.Target is not MemberReferenceExpression mr)
+                continue;
+            var replace = (!hasSingleToInt32 && mr.MemberName == "SingleToInt32Bits"
+                    && IsCorlibTypeTarget(mr.Target, "System.BitConverter", "BitConverter"))
+                || (!hasInt32ToSingle && mr.MemberName == "Int32BitsToSingle"
+                    && IsCorlibTypeTarget(mr.Target, "System.BitConverter", "BitConverter"))
+                || (!hasGetUninitialized && mr.MemberName == "GetUninitializedObject"
+                    && IsCorlibTypeTarget(mr.Target, "System.Runtime.CompilerServices.RuntimeHelpers", "RuntimeHelpers"));
+            if (replace)
+                mr.Target = CorlibPolyfillsTypeRef();
+        }
+    }
+
+    private static bool HasStaticCorlibMethod(ICompilation compilation, string fullTypeName, string methodName, int arity)
+    {
+        var type = compilation.FindType(new FullTypeName(fullTypeName));
+        return type.Kind != TypeKind.Unknown
+            && type.GetMethods(m => m.IsStatic && m.Name == methodName && m.Parameters.Count == arity).Any();
+    }
+
+    private static TypeReferenceExpression CorlibPolyfillsTypeRef() =>
+        new(new MemberType(
+            new MemberType(
+                new MemberType(new SimpleType("global"), "Il2CppStudio") { IsDoubleColon = true },
+                "Native"),
+            "CorlibPolyfills"));
+
+    private static bool IsCorlibTypeTarget(Expression target, string fullName, string simpleName)
+    {
+        if (target.Annotation<TypeResolveResult>()?.Type.FullName == fullName)
+            return true;
+        var text = target.ToString();
+        return text == simpleName
+            || text == fullName
+            || text == "global::" + fullName;
     }
 
     private static void SanitizeInaccessiblePointerAndByRefNodes(SyntaxTree tree)
@@ -53,8 +102,24 @@ public static partial class CompileFixups
         foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
         {
             if (call.Parent is null || call.Arguments.Count != 1) continue;
-            if (call.Target is not MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } mr) continue;
-            var arg = UnwrapParens(call.Arguments.Single());
+            if (call.Target is not MemberReferenceExpression { MemberName: "Reinterpret" or "AsRef", TypeArguments.Count: 1 } mr) continue;
+            var rawArg = call.Arguments.Single();
+            var unwrappedArg = UnwrapParens(rawArg);
+            if (NativeIntrinsicsAst.IsTarget(mr.Target))
+            {
+                if (unwrappedArg is UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf, Expression: var addrTarget })
+                {
+                    rawArg.ReplaceWith(UnwrapParens(addrTarget).Detach());
+                    continue;
+                }
+                if ((unwrappedArg.Annotation<ResolveResult>()?.Type ?? unwrappedArg.Annotation<LocalResolveResult>()?.Type)?.Kind == TypeKind.Pointer)
+                {
+                    rawArg.ReplaceWith(new CastExpression(new PrimitiveType("long"), unwrappedArg.Detach()));
+                    continue;
+                }
+            }
+            if (mr.MemberName != "Reinterpret") continue;
+            var arg = unwrappedArg;
             if (arg is CastExpression { Type: PrimitiveType { Keyword: "object" } } objCast)
                 arg = UnwrapParens(objCast.Expression);
             var t = arg.Annotation<ResolveResult>()?.Type ?? arg.Annotation<LocalResolveResult>()?.Type;

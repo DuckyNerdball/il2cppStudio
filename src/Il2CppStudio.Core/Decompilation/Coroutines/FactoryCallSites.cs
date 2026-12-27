@@ -60,11 +60,31 @@ public static class FactoryCallSites
             var factoryIsStatic = factory.Modifiers.HasFlag(Modifiers.Static);
             foreach (var expr in outer.Descendants.OfType<Expression>().Where(e => e is ObjectCreateExpression or CastExpression).ToList())
             {
-                if (expr.Parent is null || expr.Parent is VariableInitializer or AssignmentExpression or MemberReferenceExpression) continue;
+                AstNode anchor = expr;
+                while (anchor.Parent is ParenthesizedExpression) anchor = anchor.Parent;
+                if (anchor.Parent is null || anchor.Parent is VariableInitializer or AssignmentExpression) continue;
                 if (!TryMatchStateMachineAlloc(expr, machineName, typeArity, out var typeArguments, out var validInitState) || !validInitState) continue;
                 if (expr.Ancestors.OfType<TypeDeclaration>().FirstOrDefault() != outer) continue;
                 if (!factoryIsStatic && expr.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Modifiers.HasFlag(Modifiers.Static) == true)
                     continue;
+                if (anchor.Parent is MemberReferenceExpression mr)
+                {
+                    if (mr.Target == anchor
+                        && mr.MemberName == StateMachineInfo.StateField
+                        && mr.Parent is AssignmentExpression
+                        {
+                            Operator: AssignmentOperatorType.Assign,
+                            Left: var lhs,
+                            Right: PrimitiveExpression { Value: 0 },
+                        } assign
+                        && lhs == mr
+                        && assign.Parent is ExpressionStatement)
+                    {
+                        assign.ReplaceWith(new InvocationExpression(new IdentifierExpression(factory.Name, typeArguments)));
+                        count++;
+                    }
+                    continue;
+                }
                 expr.ReplaceWith(new InvocationExpression(new IdentifierExpression(factory.Name, typeArguments)));
                 count++;
             }

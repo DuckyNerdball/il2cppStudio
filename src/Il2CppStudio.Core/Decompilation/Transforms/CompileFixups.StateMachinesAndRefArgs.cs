@@ -82,9 +82,13 @@ public static partial class CompileFixups
             if (operand is UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf, Expression: var rawAddr })
             {
                 var addrInner = UnwrapParens(rawAddr);
-                if (addrInner is MemberReferenceExpression or IndexerExpression
+                var isNonPointerMember = addrInner is MemberReferenceExpression or IndexerExpression
                     && (addrInner is MemberReferenceExpression mrAddr ? mrAddr.Target : ((IndexerExpression)addrInner).Target)
-                        ?.Annotation<ResolveResult>()?.Type is not PointerType)
+                        ?.Annotation<ResolveResult>()?.Type is not PointerType;
+                var isNonAddressable = addrInner is CastExpression or PrimitiveExpression or InvocationExpression
+                    or BinaryOperatorExpression or ObjectCreateExpression or DefaultValueExpression
+                    or NullReferenceExpression or ConditionalExpression or ThisReferenceExpression;
+                if (isNonPointerMember || isNonAddressable)
                 {
                     AstNode castAnchor = cast;
                     while (castAnchor.Parent is ParenthesizedExpression) castAnchor = castAnchor.Parent;
