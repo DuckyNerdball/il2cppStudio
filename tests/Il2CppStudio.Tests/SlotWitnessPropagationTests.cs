@@ -80,6 +80,10 @@ public sealed class SlotWitnessPropagationTests
         public int Apply() => SlotWitnessPropagation.Apply(
             Body, Intrinsics, Module, [], isStatic: true);
 
+        public int Apply(Func<TypeSignature, TypeSignature, IFieldDescriptor?> firstField) =>
+            SlotWitnessPropagation.Apply(
+                Body, Intrinsics, Module, [], isStatic: true, firstField);
+
         public bool Has(CilCode code) => Body.Instructions.Any(i => i.OpCode.Code == code);
     }
 
@@ -1340,4 +1344,99 @@ public sealed class SlotWitnessPropagationTests
             i.Operand is MethodSpecification spec
             && ReferenceEquals(spec.Method, f.Intrinsics.Reinterpret)));
     }
+    // A synthetic two-float struct: the layout resolver proves the
+    // offset-zero field, so a reinterpretation of the struct value
+    // to float is that field load. Without the resolver, or to any
+    // other target type, the residue stays visible.
+    private static (TypeDefinition Struct, FieldDefinition First) AddPairStruct(Fixture f)
+    {
+        var pair = new TypeDefinition("Pair", "Synthetic",
+            TypeAttributes.Public | TypeAttributes.Sealed,
+            f.CorLib.CorLibScope.CreateTypeReference("System", "ValueType"));
+        var first = new FieldDefinition("first", FieldAttributes.Public,
+            new FieldSignature(f.CorLib.Single));
+        pair.Fields.Add(first);
+        pair.Fields.Add(new FieldDefinition("second", FieldAttributes.Public,
+            new FieldSignature(f.CorLib.Single)));
+        f.Module.TopLevelTypes.Add(pair);
+        return (pair, first);
+    }
+
+    [Fact]
+    public void StructLocalFirstField_BecomesFieldLoad()
+    {
+        var f = NewFixture();
+        var (pair, first) = AddPairStruct(f);
+        var local = f.AddLocal(pair.ToTypeSignature(true));
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.Single);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        var applied = f.Apply((source, target) =>
+            source.FullName == pair.FullName
+            && target.ElementType == ElementType.R4 ? first : null);
+
+        Assert.Equal(1, applied);
+        Assert.True(f.Has(CilCode.Ldloca));
+        Assert.True(f.Has(CilCode.Ldfld));
+        Assert.False(f.Has(CilCode.Call));
+        Assert.False(f.Has(CilCode.Box));
+    }
+
+    [Fact]
+    public void StructFieldFirstField_MaterialisesTemp()
+    {
+        var f = NewFixture();
+        var (pair, first) = AddPairStruct(f);
+        var field = f.AddField(pair.ToTypeSignature(true), isStatic: true);
+        f.Body.Instructions.Add(CilOpCodes.Ldsfld, field);
+        f.EmitReinterpret(f.CorLib.Single);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        var applied = f.Apply((source, target) =>
+            source.FullName == pair.FullName
+            && target.ElementType == ElementType.R4 ? first : null);
+
+        Assert.Equal(1, applied);
+        Assert.True(f.Has(CilCode.Stloc));
+        Assert.True(f.Has(CilCode.Ldloca));
+        Assert.True(f.Has(CilCode.Ldfld));
+        Assert.False(f.Has(CilCode.Call));
+        Assert.False(f.Has(CilCode.Box));
+    }
+
+    [Fact]
+    public void StructFirstField_WithoutResolverDeclines()
+    {
+        var f = NewFixture();
+        var (pair, _) = AddPairStruct(f);
+        var local = f.AddLocal(pair.ToTypeSignature(true));
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.Single);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.True(f.Has(CilCode.Call));
+        Assert.False(f.Has(CilCode.Ldfld));
+    }
+
+    [Fact]
+    public void StructFirstField_WrongTargetDeclines()
+    {
+        var f = NewFixture();
+        var (pair, first) = AddPairStruct(f);
+        var local = f.AddLocal(pair.ToTypeSignature(true));
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.Int32);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        var applied = f.Apply((source, target) =>
+            source.FullName == pair.FullName
+            && target.ElementType == ElementType.R4 ? first : null);
+
+        Assert.Equal(0, applied);
+        Assert.True(f.Has(CilCode.Call));
+        Assert.False(f.Has(CilCode.Ldfld));
+    }
+
 }

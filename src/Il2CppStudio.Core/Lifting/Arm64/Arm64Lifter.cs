@@ -263,7 +263,7 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
 
             ProvenNullLocals.Apply(body, stub.Intrinsics);
             SlotWitnessPropagation.Apply(body, stub.Intrinsics, stub.Module,
-                shape.Parameters, shape.IsStatic);
+                shape.Parameters, shape.IsStatic, mem.FirstFieldOfType);
             body.Instructions.OptimizeMacros();
             if (donorSpec >= 0)
                 GenericBodyReparameterizer.Apply(body, stub.Module, sym.Registration, stubs, donorSpec, method);

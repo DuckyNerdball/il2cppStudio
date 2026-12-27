@@ -48,7 +48,10 @@ namespace Il2CppStudio.Core.Lifting;
 /// increase the intrinsic count, so witnessed loads must at least
 /// match relocated stores.
 ///
-/// A value producer whose type is already proven — the slot type
+/// A struct producer reinterpreted to exactly its single
+/// offset-zero field type is that field load, proven by the layout
+/// resolver the lifter supplies; a union or other first field
+/// declines. A value producer whose type is already proven — the slot type
 /// itself, the argument of a nullable slot, an enum and its
 /// underlying integer, a signed/unsigned pair of one stack width —
 /// likewise carries no missing identity. Identity arithmetic and
@@ -85,7 +88,8 @@ public static class SlotWitnessPropagation
     /// argument indexing. Returns the number of intrinsics removed.
     /// </summary>
     public static int Apply(CilMethodBody body, NativeIntrinsics intrinsics,
-        ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic)
+        ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
+        Func<TypeSignature, TypeSignature, IFieldDescriptor?>? firstField = null)
     {
         if (EnvSwitches.IsOn(EnvSwitches.NoSlotWitness))
             return 0;
@@ -106,7 +110,7 @@ public static class SlotWitnessPropagation
             jumpTargets = JumpTargets(body);
             graph = BodyGraph.Build(body);
             provenZero = ProvenZeroLocals(body, jumpTargets);
-            rewritten += RewriteDirectProducers(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero);
+            rewritten += RewriteDirectProducers(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero, firstField);
             jumpTargets = JumpTargets(body);
             graph = BodyGraph.Build(body);
             provenZero = ProvenZeroLocals(body, jumpTargets);
@@ -121,7 +125,8 @@ public static class SlotWitnessPropagation
 
     private static int RewriteDirectProducers(CilMethodBody body, NativeIntrinsics intrinsics,
         ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
-        HashSet<CilInstruction> jumpTargets, BodyGraph graph, HashSet<CilLocalVariable> provenZero)
+        HashSet<CilInstruction> jumpTargets, BodyGraph graph, HashSet<CilLocalVariable> provenZero,
+        Func<TypeSignature, TypeSignature, IFieldDescriptor?>? firstField)
     {
         var instructions = body.Instructions;
         var rewritten = 0;
@@ -188,11 +193,21 @@ public static class SlotWitnessPropagation
             // producer for a value slot (its stack type is proven);
             // the reference/zero handling below only covers
             // reference slots.
+            var countBefore = instructions.Count;
             if ((kind == Producer.None || target.IsValueType)
                 && TryRewriteValueProducer(body, intrinsics, module, parameters, isStatic,
-                    i, box, call, target, jumpTargets, graph, provenZero))
+                    i, box, call, target, jumpTargets, graph, provenZero, firstField))
             {
                 rewritten++;
+                if (instructions.Count != countBefore)
+                {
+                    // The first-field extraction inserted an
+                    // instruction, shifting later indices past the
+                    // graph: rebuild before any further proof.
+                    jumpTargets = JumpTargets(body);
+                    graph = BodyGraph.Build(body);
+                    provenZero = ProvenZeroLocals(body, jumpTargets);
+                }
                 continue;
             }
             if (kind == Producer.None)
@@ -265,7 +280,8 @@ public static class SlotWitnessPropagation
         ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
         int producerIndex, CilInstruction? box, CilInstruction call,
         TypeSignature target, HashSet<CilInstruction> jumpTargets,
-        BodyGraph graph, HashSet<CilLocalVariable> provenZero)
+        BodyGraph graph, HashSet<CilLocalVariable> provenZero,
+        Func<TypeSignature, TypeSignature, IFieldDescriptor?>? firstField)
     {
         var instructions = body.Instructions;
         var producer = instructions[producerIndex];
@@ -345,6 +361,56 @@ public static class SlotWitnessPropagation
         if (!target.IsValueType) return false;
         var sourceType = ProducerValueType(body, producer, module, parameters, isStatic);
         if (sourceType is null) return false;
+
+        // First-field extraction: a struct value reinterpreted to
+        // exactly the type of its single offset-zero field is that
+        // field load. The field identity comes from the layout
+        // resolver, never from the slot alone: a union, an enum, or
+        // a first field of another type declines and stays residue.
+        if (firstField is not null && sourceType.IsValueType
+            && !SignatureComparer.Default.Equals(sourceType, target)
+            && firstField(sourceType, target) is { } first)
+        {
+            if (LoadLocalOf(body, producer) is { } structLocal)
+            {
+                ReplaceWith(producer, CilOpCodes.Ldloca, structLocal);
+                ReplaceWith(box ?? call, CilOpCodes.Ldfld, first);
+                if (box is not null) Nop(call);
+            }
+            else if (producer.OpCode.Code is CilCode.Ldarg or CilCode.Ldarg_S
+                or CilCode.Ldarg_0 or CilCode.Ldarg_1 or CilCode.Ldarg_2 or CilCode.Ldarg_3
+                && producer.Operand is AsmResolver.DotNet.Collections.Parameter parameter)
+            {
+                ReplaceWith(producer, CilOpCodes.Ldarga, parameter);
+                ReplaceWith(box ?? call, CilOpCodes.Ldfld, first);
+                if (box is not null) Nop(call);
+            }
+            else
+            {
+                // Any other struct producer (field load, call result)
+                // materialises into a temp local first, so the field
+                // load reads the same value the reinterpretation did.
+                var temp = new CilLocalVariable(sourceType);
+                body.LocalVariables.Add(temp);
+                if (box is not null)
+                {
+                    ReplaceWith(box, CilOpCodes.Stloc, temp);
+                    ReplaceWith(call, CilOpCodes.Ldloca, temp);
+                    instructions.Insert(producerIndex + 3,
+                        new CilInstruction(CilOpCodes.Ldfld, first));
+                }
+                else
+                {
+                    ReplaceWith(call, CilOpCodes.Ldfld, first);
+                    instructions.Insert(producerIndex + 1,
+                        new CilInstruction(CilOpCodes.Ldloca, temp));
+                    instructions.Insert(producerIndex + 1,
+                        new CilInstruction(CilOpCodes.Stloc, temp));
+                }
+            }
+            ShapeCounters.Hit($"slot-witness-value:first-field:{target.ElementType}");
+            return true;
+        }
 
         if (target is GenericInstanceTypeSignature
                 { GenericType.FullName: "System.Nullable`1" } nullable

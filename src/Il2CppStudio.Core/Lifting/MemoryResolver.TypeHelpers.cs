@@ -262,6 +262,29 @@ public sealed partial class MemoryResolver
         _ => false,
     };
 
+    /// <summary>
+    /// The single instance field at offset zero of a value type whose
+    /// type is exactly <paramref name="target"/>, or null. This is the
+    /// proof behind first-field extraction: the low bytes of the
+    /// struct value are that field, so a reinterpretation of the
+    /// struct to the field type is a field load, nothing invented.
+    /// An enum, a reference type, no offset-zero field, a union with
+    /// several offset-zero fields (which field the bits name is
+    /// ambiguous), or a first field of any other type declines.
+    /// </summary>
+    public IFieldDescriptor? FirstFieldOfType(TypeSignature source, TypeSignature target)
+    {
+        if (!source.IsValueType || target is ByReferenceTypeSignature) return null;
+        var td = TypeDefOf(source);
+        if (td < 0 || IsEnumType(source)) return null;
+        var atZero = FieldsOf(td, source)
+            .Where(f => !f.IsStatic && f.Offset == 0).ToList();
+        if (atZero.Count != 1) return null;
+        var field = atZero[0];
+        return SignatureComparer.Default.Equals(FieldType(field, source), target)
+            ? FieldRef(field, source) : null;
+    }
+
     public IFieldDescriptor? FieldRef(ResolvedField f) => _stubs.FieldRefFor(_module, f.FieldIndex, f.DeclaringTypeDef);
 
     /// <summary>
