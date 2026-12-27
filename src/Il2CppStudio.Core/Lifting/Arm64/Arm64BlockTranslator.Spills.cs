@@ -287,7 +287,7 @@ internal sealed partial class Arm64BlockTranslator
         // flag producer at block exit, after spill rewrites have
         // replaced its operands with the locals that hold them, so a
         // successor whose predecessors all agree can keep using it.
-        _exitFlags[block] = (_flagKind, _flagLeft, _flagRight);
+        RecordExitFlags(ctx, block);
     }
 
     private ulong[] ComputeLiveAfterMap(List<Arm64Insn> insns, Arm64Block b)

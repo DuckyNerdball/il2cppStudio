@@ -81,17 +81,27 @@ internal sealed partial class Arm64BlockTranslator
 
     /// <summary>
     /// The exact condition a flag source determines, or visible residue for a condition it does not
-    /// determine (overflow/carry after an arithmetic result, sign/overflow after a compare, any
-    /// condition on unknown flags). Never an unconditional branch, a constant, or a substituted
-    /// comparison: those fabricate control flow the native code does not have.
+    /// determine (any condition on unknown flags, or an arithmetic result whose operands are not
+    /// retained). Sign and overflow after an integer compare are exact over the wrapped
+    /// difference, and carry/overflow after an integer add are exact over its retained operands:
+    /// N is the result sign bit, V the signed-overflow sign test, and C the unsigned wrap test.
+    /// Never an unconditional branch, a constant, or a substituted comparison: those fabricate
+    /// control flow the native code does not have.
     /// </summary>
     internal static Expr Arm64Condition(FlagKind kind, Expr? left, Expr? right, Arm64ConditionalKind c)
     {
         if (c == Arm64ConditionalKind.AL) return new ConstExpr(1, ValueKind.I4);
         if (kind == FlagKind.Unknown || left is null)
+        {
+            ShapeCounters.Hit($"arm64-cond-residue:kind={kind}:cond={c}");
             return new NativeExpr($"arm64_cond_{c.ToString().ToLowerInvariant()}", ValueKind.I4);
+        }
         var r = right ?? ZeroLike(left);
-        Expr Residue() => new NativeExpr($"arm64_cond_{c.ToString().ToLowerInvariant()}", ValueKind.I4);
+        Expr Residue()
+        {
+            ShapeCounters.Hit($"arm64-cond-residue:kind={kind}:cond={c}");
+            return new NativeExpr($"arm64_cond_{c.ToString().ToLowerInvariant()}", ValueKind.I4);
+        }
         switch (kind)
         {
             case FlagKind.Test:
@@ -118,14 +128,39 @@ internal sealed partial class Arm64BlockTranslator
             }
             case FlagKind.ResultSignZero:
             {
-                // Arithmetic result: N and Z are exact; carry and overflow are not modeled.
+                // Arithmetic result: N and Z are exact over the result. When the
+                // result is a retained integer add, C and V are exact over its
+                // operands too, so every condition is determined; any other
+                // result shape declines the carry/overflow conditions.
                 var zero = ZeroLike(left);
+                switch (c)
+                {
+                    case Arm64ConditionalKind.EQ: return new CompareExpr(Condition.Eq, left, zero);
+                    case Arm64ConditionalKind.NE: return new CompareExpr(Condition.Ne, left, zero);
+                    case Arm64ConditionalKind.MI: return new CompareExpr(Condition.Lt, left, zero);
+                    case Arm64ConditionalKind.PL: return new CompareExpr(Condition.Ge, left, zero);
+                }
+                if (left is not BinaryExpr { Op.Code: CilCode.Add } sum
+                    || !IsIntegerKind(sum.Kind) || !IsIntegerKind(sum.Left.Kind)
+                    || !IsIntegerKind(sum.Right.Kind))
+                    return Residue();
+                var n = new CompareExpr(Condition.Lt, left, zero);
+                var v = OverflowOfAdd(sum.Left, sum.Right, left, sum.Kind);
+                var carry = new CompareExpr(Condition.LtUn, left, sum.Left);
+                var notZero = new CompareExpr(Condition.Ne, left, zero);
+                var isZero = new CompareExpr(Condition.Eq, left, zero);
                 return c switch
                 {
-                    Arm64ConditionalKind.EQ => new CompareExpr(Condition.Eq, left, zero),
-                    Arm64ConditionalKind.NE => new CompareExpr(Condition.Ne, left, zero),
-                    Arm64ConditionalKind.MI => new CompareExpr(Condition.Lt, left, zero),
-                    Arm64ConditionalKind.PL => new CompareExpr(Condition.Ge, left, zero),
+                    Arm64ConditionalKind.GE => new CompareExpr(Condition.Eq, n, v),
+                    Arm64ConditionalKind.LT => new CompareExpr(Condition.Ne, n, v),
+                    Arm64ConditionalKind.GT => BoolAnd(notZero, new CompareExpr(Condition.Eq, n, v)),
+                    Arm64ConditionalKind.LE => BoolOr(isZero, new CompareExpr(Condition.Ne, n, v)),
+                    Arm64ConditionalKind.HS => carry,
+                    Arm64ConditionalKind.LO => BoolNot(carry),
+                    Arm64ConditionalKind.HI => BoolAnd(carry, notZero),
+                    Arm64ConditionalKind.LS => BoolOr(BoolNot(carry), isZero),
+                    Arm64ConditionalKind.VS => v,
+                    Arm64ConditionalKind.VC => BoolNot(v),
                     _ => Residue(),
                 };
             }
@@ -148,10 +183,11 @@ internal sealed partial class Arm64BlockTranslator
                     Arm64ConditionalKind.VC => new CompareExpr(Condition.Ordered, left, r),
                     _ => Residue(),
                 };
-            default: // Compare: signed/unsigned order is exact; N (mi/pl) and V (vs/vc) are not the order.
+            default: // Compare: order is exact, and so are N and V over the wrapped difference.
                 // A value compared with itself subtracts to zero with
-                // no overflow, and two constants determine every flag
-                // exactly at their operand width.
+                // no overflow, two constants determine every flag
+                // exactly at their operand width, and subtracting zero
+                // cannot overflow: fold those before the general form.
                 if (c is Arm64ConditionalKind.MI or Arm64ConditionalKind.PL
                         or Arm64ConditionalKind.VS or Arm64ConditionalKind.VC)
                 {
@@ -161,53 +197,229 @@ internal sealed partial class Arm64BlockTranslator
                     if (left is ConstExpr lc && r is ConstExpr rc)
                     {
                         var width = lc.Kind == ValueKind.I8 || rc.Kind == ValueKind.I8 ? 64 : 32;
-                        var diff = width == 64
+                        var constDiff = width == 64
                             ? unchecked(lc.Value - rc.Value)
                             : unchecked((int)lc.Value - (int)rc.Value);
-                        var overflow = width == 64
-                            ? (lc.Value ^ rc.Value) < 0 && (lc.Value ^ diff) < 0
-                            : ((int)lc.Value ^ (int)rc.Value) < 0 && ((int)lc.Value ^ (int)diff) < 0;
+                        var constOverflow = width == 64
+                            ? (lc.Value ^ rc.Value) < 0 && (lc.Value ^ constDiff) < 0
+                            : ((int)lc.Value ^ (int)rc.Value) < 0 && ((int)lc.Value ^ (int)constDiff) < 0;
                         var set = c switch
                         {
-                            Arm64ConditionalKind.MI => diff < 0,
-                            Arm64ConditionalKind.PL => diff >= 0,
-                            Arm64ConditionalKind.VS => overflow,
-                            _ => !overflow,
+                            Arm64ConditionalKind.MI => constDiff < 0,
+                            Arm64ConditionalKind.PL => constDiff >= 0,
+                            Arm64ConditionalKind.VS => constOverflow,
+                            _ => !constOverflow,
                         };
                         return new ConstExpr(set ? 1 : 0, ValueKind.I4);
                     }
-                }
-                // Subtracting zero cannot overflow, so against a zero
-                // right operand N is exactly the left sign and V is
-                // exactly clear; against anything else they stay residue.
-                if (r is ConstExpr { Value: 0 }
-                    && c is Arm64ConditionalKind.MI or Arm64ConditionalKind.PL
-                        or Arm64ConditionalKind.VS or Arm64ConditionalKind.VC)
-                {
-                    var zero = ZeroLike(left);
-                    return c switch
+                    if (r is ConstExpr { Value: 0 })
                     {
-                        Arm64ConditionalKind.MI => new CompareExpr(Condition.Lt, left, zero),
-                        Arm64ConditionalKind.PL => new CompareExpr(Condition.Ge, left, zero),
-                        Arm64ConditionalKind.VS => new ConstExpr(0, ValueKind.I4),
-                        _ => new ConstExpr(1, ValueKind.I4),
-                    };
+                        var zero = ZeroLike(left);
+                        return c switch
+                        {
+                            Arm64ConditionalKind.MI => new CompareExpr(Condition.Lt, left, zero),
+                            Arm64ConditionalKind.PL => new CompareExpr(Condition.Ge, left, zero),
+                            Arm64ConditionalKind.VS => new ConstExpr(0, ValueKind.I4),
+                            _ => new ConstExpr(1, ValueKind.I4),
+                        };
+                    }
                 }
+                switch (c)
+                {
+                    case Arm64ConditionalKind.EQ: return SimplifyCompare(Condition.Eq, left, r);
+                    case Arm64ConditionalKind.NE: return SimplifyCompare(Condition.Ne, left, r);
+                    case Arm64ConditionalKind.LT: return new CompareExpr(Condition.Lt, left, r);
+                    case Arm64ConditionalKind.LE: return new CompareExpr(Condition.Le, left, r);
+                    case Arm64ConditionalKind.GT: return new CompareExpr(Condition.Gt, left, r);
+                    case Arm64ConditionalKind.GE: return new CompareExpr(Condition.Ge, left, r);
+                    case Arm64ConditionalKind.LO: return new CompareExpr(Condition.LtUn, left, r);
+                    case Arm64ConditionalKind.LS: return new CompareExpr(Condition.LeUn, left, r);
+                    case Arm64ConditionalKind.HI: return new CompareExpr(Condition.GtUn, left, r);
+                    case Arm64ConditionalKind.HS: return new CompareExpr(Condition.GeUn, left, r);
+                }
+                if (!IsIntegerKind(left.Kind) || !IsIntegerKind(r.Kind))
+                    return Residue();
+                var diffKind = left.Kind == ValueKind.I8 || r.Kind == ValueKind.I8
+                    ? ValueKind.I8 : ValueKind.I4;
+                var diff = new BinaryExpr(CilOpCodes.Sub, left, r, diffKind);
+                var diffZero = new ConstExpr(0, diffKind);
                 return c switch
                 {
-                    Arm64ConditionalKind.EQ => SimplifyCompare(Condition.Eq, left, r),
-                    Arm64ConditionalKind.NE => SimplifyCompare(Condition.Ne, left, r),
-                    Arm64ConditionalKind.LT => new CompareExpr(Condition.Lt, left, r),
-                    Arm64ConditionalKind.LE => new CompareExpr(Condition.Le, left, r),
-                    Arm64ConditionalKind.GT => new CompareExpr(Condition.Gt, left, r),
-                    Arm64ConditionalKind.GE => new CompareExpr(Condition.Ge, left, r),
-                    Arm64ConditionalKind.LO => new CompareExpr(Condition.LtUn, left, r),
-                    Arm64ConditionalKind.LS => new CompareExpr(Condition.LeUn, left, r),
-                    Arm64ConditionalKind.HI => new CompareExpr(Condition.GtUn, left, r),
-                    Arm64ConditionalKind.HS => new CompareExpr(Condition.GeUn, left, r),
+                    // MI/PL read N alone: the sign bit of the wrapped difference,
+                    // which is not the signed order when the subtraction overflows.
+                    Arm64ConditionalKind.MI => new CompareExpr(Condition.Lt, diff, diffZero),
+                    Arm64ConditionalKind.PL => new CompareExpr(Condition.Ge, diff, diffZero),
+                    Arm64ConditionalKind.VS => OverflowOfSub(left, r, diff, diffKind),
+                    Arm64ConditionalKind.VC => BoolNot(OverflowOfSub(left, r, diff, diffKind)),
                     _ => Residue(),
                 };
         }
+    }
+
+    private static bool IsIntegerKind(ValueKind kind) => kind is ValueKind.I4 or ValueKind.I8;
+
+    private static Expr BoolAnd(Expr a, Expr b) =>
+        new BinaryExpr(CilOpCodes.And, a, b, ValueKind.I4);
+
+    private static Expr BoolOr(Expr a, Expr b) =>
+        new BinaryExpr(CilOpCodes.Or, a, b, ValueKind.I4);
+
+    private static Expr BoolNot(Expr a) =>
+        new CompareExpr(Condition.Eq, a, new ConstExpr(0, ValueKind.I4));
+
+    // Signed overflow of a - b: the operands differ in sign and the result
+    // sign differs from the minuend sign.
+    private static Expr OverflowOfSub(Expr a, Expr b, Expr diff, ValueKind kind) =>
+        new CompareExpr(Condition.Lt,
+            new BinaryExpr(CilOpCodes.And,
+                new BinaryExpr(CilOpCodes.Xor, a, b, kind),
+                new BinaryExpr(CilOpCodes.Xor, a, diff, kind), kind),
+            new ConstExpr(0, kind));
+
+    // Signed overflow of a + b: the result sign differs from both operand signs.
+    private static Expr OverflowOfAdd(Expr a, Expr b, Expr sum, ValueKind kind) =>
+        new CompareExpr(Condition.Lt,
+            new BinaryExpr(CilOpCodes.And,
+                new BinaryExpr(CilOpCodes.Xor, a, sum, kind),
+                new BinaryExpr(CilOpCodes.Xor, b, sum, kind), kind),
+            new ConstExpr(0, kind));
+
+    /// <summary>
+    /// Whether the block reads the incoming NZCV flags before anything
+    /// redefines or clobbers them: a conditional branch or select, or a
+    /// conditional compare (which also reads the prior condition). A
+    /// flag-setting instruction or a call first means the incoming flags
+    /// are dead in this block.
+    /// </summary>
+    internal static bool BlockConsumesInheritedFlags(List<Arm64Insn> insns, Arm64Block block)
+    {
+        for (var i = block.Start; i < block.End && i < insns.Count; i++)
+        {
+            var ins = insns[i].Ins;
+            switch (ins.Mnemonic)
+            {
+                case Arm64Mnemonic.CSET or Arm64Mnemonic.CSEL or Arm64Mnemonic.CSINC
+                    or Arm64Mnemonic.CSINV or Arm64Mnemonic.CSNEG or Arm64Mnemonic.FCSEL
+                    or Arm64Mnemonic.CINC or Arm64Mnemonic.CINV or Arm64Mnemonic.CNEG
+                    or Arm64Mnemonic.CCMP or Arm64Mnemonic.FCCMP:
+                    return true;
+                case Arm64Mnemonic.B when ins.OperandCount == 2:
+                    return true;
+                case Arm64Mnemonic.CMP or Arm64Mnemonic.CMN or Arm64Mnemonic.TST
+                    or Arm64Mnemonic.FCMP or Arm64Mnemonic.FCMPE
+                    or Arm64Mnemonic.ADDS or Arm64Mnemonic.SUBS
+                    or Arm64Mnemonic.ANDS or Arm64Mnemonic.BICS or Arm64Mnemonic.NEGS
+                    or Arm64Mnemonic.BL or Arm64Mnemonic.BLR or Arm64Mnemonic.RET:
+                    return false;
+            }
+        }
+        return false;
+    }
+
+    // A flag operand that may be snapshotted into a join local at a block
+    // exit: a pure value over locals, arguments and constants. Field,
+    // array and indirect reads decline: re-reading them on a path that
+    // never consumes the flags could fault or observe a later mutation,
+    // and residue or call forms are not proven values at all.
+    private static bool IsSnapshotableFlagOperand(Expr e) => e switch
+    {
+        ConstExpr or FloatExpr or StringExpr or ArgExpr or LocalExpr or MarkerExpr => true,
+        BinaryExpr b => IsSnapshotableFlagOperand(b.Left) && IsSnapshotableFlagOperand(b.Right),
+        UnaryExpr u => IsSnapshotableFlagOperand(u.Operand),
+        ConvExpr cv => IsSnapshotableFlagOperand(cv.Operand),
+        CompareExpr cmp => IsSnapshotableFlagOperand(cmp.Left) && IsSnapshotableFlagOperand(cmp.Right),
+        CondSelectExpr cs => IsSnapshotableFlagOperand(cs.Cond)
+            && IsSnapshotableFlagOperand(cs.TrueVal) && IsSnapshotableFlagOperand(cs.FalseVal),
+        MathCallExpr mc => mc.Args.All(IsSnapshotableFlagOperand),
+        AddressExpr ae => ae.Target is LocalExpr or ArgExpr,
+        StructChunkExpr sc => sc.Source is LocalExpr or ArgExpr,
+        IsInstExpr ii => IsSnapshotableFlagOperand(ii.Operand),
+        BitCastExpr bc => IsSnapshotableFlagOperand(bc.Operand),
+        _ => false,
+    };
+
+    private TypeSignature FlagSnapshotType(Expr e) => e.Kind switch
+    {
+        ValueKind.I4 => _f.Int32,
+        ValueKind.I8 => _f.Int64,
+        ValueKind.R4 => _f.Single,
+        ValueKind.R8 => _f.Double,
+        ValueKind.Ref => e.Type ?? _f.Object,
+        ValueKind.Native => _f.IntPtr,
+        _ => _f.Int64,
+    };
+
+    /// <summary>
+    /// Record the flags live at a block exit. When a not-yet-entered
+    /// successor consumes the incoming flags before redefining them, the
+    /// operands are snapshotted into join locals shared by every
+    /// predecessor of that successor, so the successor reads the exact
+    /// flag source whichever predecessor ran and whatever the successor
+    /// stores before consuming. Without such a successor the raw source
+    /// is recorded and inheritance still requires every predecessor to
+    /// agree on it exactly.
+    /// </summary>
+    private void RecordExitFlags(EmitContext ctx, Arm64Block block)
+    {
+        if (_flagKind == FlagKind.Unknown || _flagLeft is null)
+        {
+            _exitFlags[block] = (FlagKind.Unknown, null, null);
+            return;
+        }
+        var consuming = _curInsns is { } insns
+            ? block.Successors.Where(s => !_enteredBlocks.Contains(s)
+                && BlockConsumesInheritedFlags(insns, s)).ToList()
+            : [];
+        if (consuming.Count == 0)
+        {
+            _exitFlags[block] = (_flagKind, _flagLeft, _flagRight);
+            return;
+        }
+        if (!IsSnapshotableFlagOperand(_flagLeft)
+            || _flagLeft.Kind is ValueKind.Struct
+            || (_flagRight is not null && (!IsSnapshotableFlagOperand(_flagRight)
+                || _flagRight.Kind is ValueKind.Struct)))
+        {
+            ShapeCounters.Hit($"arm64-flag-inherit:decline:operand-form:kind={_flagKind}");
+            _exitFlags[block] = (FlagKind.Unknown, null, null);
+            return;
+        }
+        // A join local created by another predecessor must hold this
+        // operand at its exact width: a narrower local would truncate a
+        // wider compare operand and change the condition on this path.
+        var kindMismatch = consuming.Any(succ =>
+            (_flagJoinLocals.TryGetValue((succ, 0), out var ll)
+                && Expr.KindOf(ll.VariableType) != _flagLeft.Kind)
+            || (_flagRight is not null
+                && _flagJoinLocals.TryGetValue((succ, 1), out var rl)
+                && Expr.KindOf(rl.VariableType) != _flagRight.Kind));
+        if (kindMismatch)
+        {
+            ShapeCounters.Hit($"arm64-flag-inherit:decline:operand-kind:kind={_flagKind}");
+            _exitFlags[block] = (FlagKind.Unknown, null, null);
+            return;
+        }
+        Expr? snapLeft = null, snapRight = null;
+        foreach (var succ in consuming)
+        {
+            var leftLocal = _flagJoinLocals.TryGetValue((succ, 0), out var existingLeft)
+                ? existingLeft
+                : _flagJoinLocals[(succ, 0)] = NewLocal(FlagSnapshotType(_flagLeft));
+            Expr.EmitAs(ctx, _flagLeft, leftLocal.VariableType);
+            ctx.IL.Add(CilOpCodes.Stloc, leftLocal);
+            snapLeft ??= new LocalExpr(leftLocal);
+            if (_flagRight is not null)
+            {
+                var rightLocal = _flagJoinLocals.TryGetValue((succ, 1), out var existingRight)
+                    ? existingRight
+                    : _flagJoinLocals[(succ, 1)] = NewLocal(FlagSnapshotType(_flagRight));
+                Expr.EmitAs(ctx, _flagRight, rightLocal.VariableType);
+                ctx.IL.Add(CilOpCodes.Stloc, rightLocal);
+                snapRight ??= new LocalExpr(rightLocal);
+            }
+        }
+        ShapeCounters.Hit($"arm64-flag-inherit:snapshot:kind={_flagKind}");
+        _exitFlags[block] = (_flagKind, snapLeft, snapRight);
     }
 
     private void SetFlagCompare(Expr left, Expr right)

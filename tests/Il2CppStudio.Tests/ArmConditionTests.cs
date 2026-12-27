@@ -1,8 +1,10 @@
 using AsmArm64;
+using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.PE.DotNet.Cil;
 using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Lifting.Arm32;
 using Il2CppStudio.Core.Lifting.Arm64;
+using Arm64Block = Il2CppStudio.Core.Lifting.Arm64.Arm64Block;
 
 namespace Il2CppStudio.Tests;
 
@@ -21,12 +23,15 @@ public class ArmConditionTests
     [InlineData(Arm64ConditionalKind.VC)]
     [InlineData(Arm64ConditionalKind.MI)]
     [InlineData(Arm64ConditionalKind.PL)]
-    public void Arm64CompareOverflowAndSignConditionsAreResidue(Arm64ConditionalKind cond)
+    public void Arm64CompareOverflowAndSignConditionsAreExact(Arm64ConditionalKind cond)
     {
+        // N is the sign bit of the wrapped difference and V its signed
+        // overflow, both exact over the retained compare operands;
+        // neither is the signed order.
         var expr = Arm64BlockTranslator.Arm64Condition(
             Arm64BlockTranslator.FlagKind.Compare, Value, Right, cond);
 
-        Assert.IsType<NativeExpr>(expr);
+        Assert.IsType<CompareExpr>(expr);
     }
 
     [Theory]
@@ -72,6 +77,20 @@ public class ArmConditionTests
     }
 
     [Fact]
+    public void Arm64CompareSignReadsWrappedDifferenceNotOrder()
+    {
+        var expr = Assert.IsType<CompareExpr>(Arm64BlockTranslator.Arm64Condition(
+            Arm64BlockTranslator.FlagKind.Compare,
+            new BinaryExpr(CilOpCodes.Add, Left, new ConstExpr(0, ValueKind.I4), ValueKind.I4),
+            Right, Arm64ConditionalKind.MI));
+
+        Assert.Equal(Condition.Lt, expr.Condition);
+        var diff = Assert.IsType<BinaryExpr>(expr.Left);
+        Assert.Equal(CilCode.Sub, diff.Op.Code);
+        Assert.Same(Right, diff.Right);
+    }
+
+    [Fact]
     public void Arm64CompareSignedOrderIsExact()
     {
         var expr = Assert.IsType<CompareExpr>(Arm64BlockTranslator.Arm64Condition(
@@ -101,6 +120,48 @@ public class ArmConditionTests
             Arm64BlockTranslator.FlagKind.ResultSignZero, Left, Right, Arm64ConditionalKind.MI));
 
         Assert.Equal(Condition.Lt, expr.Condition);
+    }
+
+    [Theory]
+    [InlineData(Arm64ConditionalKind.VS)]
+    [InlineData(Arm64ConditionalKind.VC)]
+    [InlineData(Arm64ConditionalKind.HS)]
+    [InlineData(Arm64ConditionalKind.LO)]
+    [InlineData(Arm64ConditionalKind.HI)]
+    [InlineData(Arm64ConditionalKind.LS)]
+    [InlineData(Arm64ConditionalKind.LT)]
+    [InlineData(Arm64ConditionalKind.GE)]
+    [InlineData(Arm64ConditionalKind.GT)]
+    [InlineData(Arm64ConditionalKind.LE)]
+    public void Arm64AddResultCarryOverflowConditionsAreExact(Arm64ConditionalKind cond)
+    {
+        var sum = new BinaryExpr(CilOpCodes.Add, Left, Right, ValueKind.I4);
+        var expr = Arm64BlockTranslator.Arm64Condition(
+            Arm64BlockTranslator.FlagKind.ResultSignZero, sum,
+            new ConstExpr(0, ValueKind.I4), cond);
+
+        Assert.IsNotType<NativeExpr>(expr);
+    }
+
+    [Theory]
+    // mov w0,#1 ; cset w0,eq   -- consumes the incoming flags
+    [InlineData(new uint[] { 0x52800020, 0x1A9F17E0 }, true)]
+    // mov w0,#1 ; b.eq +8      -- conditional branch consumes
+    [InlineData(new uint[] { 0x52800020, 0x54000040 }, true)]
+    // cmp x11,x1 ; cset w0,eq  -- flag setter first, incoming flags dead
+    [InlineData(new uint[] { 0xEB01017F, 0x1A9F17E0 }, false)]
+    // bl +0 ; cset w0,eq       -- call clobbers the incoming flags
+    [InlineData(new uint[] { 0x94000000, 0x1A9F17E0 }, false)]
+    // mov w0,#1 ; ret          -- no consumer at all
+    [InlineData(new uint[] { 0x52800020, 0xD65F03C0 }, false)]
+    public void Arm64BlockFlagConsumerScan(uint[] words, bool expected)
+    {
+        var insns = words.Select((w, i) =>
+            new Arm64Insn(0x1000UL + (ulong)(4 * i), Arm64Instruction.Decode(w))).ToList();
+        var block = new Arm64Block(0, 0x1000UL) { End = words.Length };
+
+        Assert.Equal(expected,
+            Arm64BlockTranslator.BlockConsumesInheritedFlags(insns, block));
     }
 
     [Theory]

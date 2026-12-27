@@ -39,6 +39,11 @@ internal sealed partial class Arm64BlockTranslator
     private readonly Dictionary<int, (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)> _spillFloat4s = [];
     private readonly Dictionary<Arm64Block, Dictionary<int, Expr>> _exit = [];
     private readonly Dictionary<Arm64Block, (FlagKind Kind, Expr? Left, Expr? Right)> _exitFlags = [];
+    // Shared snapshot locals for a flag-consuming successor, and the
+    // blocks already entered (a back-edge predecessor cannot snapshot
+    // for its header).
+    private readonly Dictionary<(Arm64Block Succ, int Side), CilLocalVariable> _flagJoinLocals = [];
+    private readonly HashSet<Arm64Block> _enteredBlocks = [];
     private readonly Dictionary<Arm64Block, long> _exitSpDelta = [];
     private readonly Dictionary<Arm64Block, Dictionary<int, CilLocalVariable>> _entryLocals = [];
     private readonly Dictionary<Arm64Block, Dictionary<int, (CilLocalVariable Lo, CilLocalVariable Hi)>> _entryFloatPairs = [];
@@ -186,8 +191,10 @@ internal sealed partial class Arm64BlockTranslator
         if (isEntry)
         {
             InitializeEntry();
+            _enteredBlocks.Add(block);
             return;
         }
+        _enteredBlocks.Add(block);
         var preds = block.Predecessors;
         RestoreEntryFlags(block);
         if (preds.FirstOrDefault(_exitSpDelta.ContainsKey) is { } predSp)
@@ -279,6 +286,9 @@ internal sealed partial class Arm64BlockTranslator
         _edgeZeroFacts.Clear();
         _entryFloatPairs.Clear();
         _entryFloat4s.Clear();
+        _exitFlags.Clear();
+        _flagJoinLocals.Clear();
+        _enteredBlocks.Clear();
         _spillFloatPairs.Clear();
         _spillFloat4s.Clear();
         _needsArrayBiasJoin.Clear();
