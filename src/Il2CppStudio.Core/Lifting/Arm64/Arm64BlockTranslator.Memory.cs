@@ -178,9 +178,28 @@ internal sealed partial class Arm64BlockTranslator
             && baseExpr is BinaryExpr { Op.Code: CilCode.Add, Right: ConstExpr addConst }
             && disp + addConst.Value == 0x135
             && baseExpr is BinaryExpr addBase)
+            // The descriptor register is whichever register currently
+            // holds the unshifted descriptor value, not only x0: the
+            // zero edge commonly moves it from a callee-saved register
+            // into x0, and recording -1 there made that exact guard
+            // decline as x0-unproven. No register holding it (a join
+            // local reloaded under a different form) still declines.
             _initFlagCandidates[residue] = (addBase.Left,
-                ReferenceEquals(addBase.Left, GetRegRaw(0)) ? 0 : -1);
+                RegisterHolding(addBase.Left));
         return residue;
+    }
+
+    /// <summary>
+    /// The register currently holding exactly this value, or -1 when
+    /// none does. Identity first, then the same-value forms a spill
+    /// reload produces; a different value in every register declines.
+    /// </summary>
+    private int RegisterHolding(Expr value)
+    {
+        for (var r = 0; r <= 30; r++)
+            if (_regs.TryGetValue(r, out var held) && SameValue(held, value))
+                return r;
+        return -1;
     }
 
     /// <summary>

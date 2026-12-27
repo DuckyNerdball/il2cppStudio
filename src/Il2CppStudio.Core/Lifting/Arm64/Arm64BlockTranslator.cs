@@ -1000,11 +1000,18 @@ internal sealed partial class Arm64BlockTranslator
             if (ins.Mnemonic == Arm64Mnemonic.B && ins.OperandCount == 1
                 && i == end - 1 && calls == 1)
                 continue;
-            var isBaseMove = ins.Mnemonic == Arm64Mnemonic.MOV && ins.OperandCount >= 2
+            var isBaseMove = ins.OperandCount >= 2
                 && ins.GetOperand(0).Kind == Arm64OperandKind.Register
                 && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0)) == 0
                 && ins.GetOperand(1).Kind == Arm64OperandKind.Register
-                && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(1)) == baseReg;
+                && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(1)) == baseReg
+                && (ins.Mnemonic == Arm64Mnemonic.MOV
+                    // add x0, base, #0 is the same move; any nonzero
+                    // displacement passes a different pointer and
+                    // declines below as a clobbered x0.
+                    || (ins.Mnemonic == Arm64Mnemonic.ADD && ins.OperandCount >= 3
+                        && ins.GetOperand(2).Kind == Arm64OperandKind.Immediate
+                        && ImmOp(ins, 2) == 0));
             if (isBaseMove && calls == 0) { x0IsBase = true; continue; }
             if (ins.Mnemonic is not (Arm64Mnemonic.MOV or Arm64Mnemonic.MOVZ or Arm64Mnemonic.MOVK
                 or Arm64Mnemonic.ADRP or Arm64Mnemonic.ADR or Arm64Mnemonic.LDR

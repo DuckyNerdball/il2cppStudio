@@ -55,6 +55,21 @@ public sealed class Arm64ClassInitGuardTests
     }
 
     [Fact]
+    public void AddZeroBaseIntoX0ThenInitCallIsGuard()
+    {
+        // add x0, x8, #0; bl +16
+        Assert.True(Shape(Insns(0x91000100u, 0x94000004u), baseReg: 8));
+    }
+
+    [Fact]
+    public void AddDisplacedBaseIntoX0Declines()
+    {
+        // add x0, x8, #16; bl +16: a displaced pointer is not the
+        // descriptor the flag load read through.
+        Assert.False(Shape(Insns(0x91004100u, 0x94000004u), baseReg: 8));
+    }
+
+    [Fact]
     public void DifferentArgumentRegisterDeclines()
     {
         // mov x0, x9; bl +16, but the flag base is x8
