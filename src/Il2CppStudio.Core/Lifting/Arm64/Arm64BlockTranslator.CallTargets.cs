@@ -650,6 +650,8 @@ internal sealed partial class Arm64BlockTranslator
         var sizeExpr = GetRegRaw(2);
         if (sizeExpr is not ConstExpr { Value: > 0 and <= 4096 } sizeConst)
         {
+            if (TryEmitGenericDynamicCopy(ctx, name, dst, GetRegRaw(1), sizeExpr))
+                return true;
             Counter($"arm64-copy-decline:{name}:size-{ExprForm(sizeExpr)}"
                 + $":dst-{ExprForm(dst)}:src-{ExprForm(GetRegRaw(1))}");
             return false;
@@ -681,18 +683,75 @@ internal sealed partial class Arm64BlockTranslator
                 && disp2 == _mem.ArrayDataOffset
                 && TryResolveArrayElementAddress(inner2, disp2) is AddressExpr element2)
                 return element2;
+            // A spill/join local whose native register only ever holds
+            // one field address of one base instance is that field
+            // place; the address arithmetic alone proves nothing, the
+            // reaching definitions do.
+            if (expr is LocalExpr addressLocal)
+            {
+                if (TryNativeAddressLocal(addressLocal, out var addressBase, out var addressOffset, out var addrReason)
+                    && addressBase is not null
+                    && _mem.ResolveFieldAddress(addressBase, addressOffset) is { } fieldPlace)
+                {
+                    Counter("arm64-copy:address-local");
+                    return fieldPlace;
+                }
+                Counter($"arm64-copy-decline:address-local:{addrReason}");
+            }
+            // A static-fields marker (plus a constant displacement) is
+            // the static field place at that displacement.
+            if (TryFlattenMarkerAdd(expr, out var marker, out var markerDisp)
+                && marker.Marker == MarkerKind.StaticFields
+                && _mem.ResolveFieldAddress(marker, markerDisp) is { } staticPlace)
+            {
+                Counter("arm64-copy:static-marker");
+                return staticPlace;
+            }
+            // Instance-plus-constant field address arithmetic.
+            if (expr is BinaryExpr { Op.Code: CilCode.Add or CilCode.Sub } fieldAdd
+                && TryFieldAddressArithmetic(fieldAdd) is { } arithPlace)
+                return arithPlace;
+            // Array data through a byte-offset induction local whose
+            // congruence to the element size is proven natively.
+            if (TryArrayByteOffsetPlace(expr) is { } bytePlace)
+                return bytePlace;
+            // A dynamic stack buffer already bound to a generic local
+            // by a proven klass-size copy is that local's address.
+            if (TryDynamicBufferLocal(expr, out var bufferLocal, out _))
+                return new AddressExpr(new LocalExpr(bufferLocal));
             return null;
         }
 
-        (TypeSignature Type, Expr Value)? ResolveSource(Expr expr)
+        (TypeSignature Type, Expr Value)? ResolveSource(Expr expr, int copySize)
         {
             if (expr is StackAddrPlaceholder sp
                 && TryFindStackStruct(sp.Key, out var start, out var entry)
                 && start == sp.Key && Expr.KindOf(entry.Type) == ValueKind.Struct)
+            {
+                if (IsExactStructCopySize(copySize, _mem.ValueSize(entry.Type)))
+                    return (entry.Type, new LocalExpr(entry.Local));
+                // A copy of exactly the first field's size out of a
+                // larger bound struct is that field's value.
+                if (_mem.ValueSize(entry.Type) > copySize
+                    && FirstFieldPlace(new LocalExpr(entry.Local), entry.Type, copySize) is { } firstField)
+                {
+                    Counter("arm64-copy:parent-field-src");
+                    return firstField;
+                }
                 return (entry.Type, new LocalExpr(entry.Local));
+            }
             if (ResolvePlaceAddress(expr) is { Target: { Type: { } targetType } target }
                 && Expr.KindOf(targetType) == ValueKind.Struct)
                 return (targetType, target);
+            // A by-reference local/argument of a struct type is that
+            // struct place: the register holds its address.
+            if (expr is LocalExpr or ArgExpr
+                && expr.Type is ByReferenceTypeSignature { BaseType: { } byRefType }
+                && Expr.KindOf(byRefType) == ValueKind.Struct)
+            {
+                Counter("arm64-copy:byref-struct-src");
+                return (byRefType, new IndirectStructExpr(byRefType, expr));
+            }
             return null;
         }
 
@@ -731,11 +790,31 @@ internal sealed partial class Arm64BlockTranslator
                 Counter("arm64-copy:memset-address");
                 return true;
             }
-            Counter($"arm64-copy-decline:memset:place:dst-{ExprForm(dst)}:size{size}");
+            // Zeroing a run of fields that tiles the copied range
+            // exactly is a default assignment to each field in the
+            // run; padding between fields is unobservable.
+            if (GetRegRaw(1) is ConstExpr { Value: 0 }
+                && dstAddress is { Target: FieldExpr }
+                && TryEmitFieldRunMemset(ctx, dstAddress, size))
+            {
+                Elided++;
+                ClobberVolatiles();
+                _regs[0] = dst;
+                Counter("arm64-copy:memset-field-run");
+                return true;
+            }
+            Counter($"arm64-copy-decline:memset:place:dst-{ExprForm(dst)}:size{size}"
+                + $":{CopyPlaceDetail(dst, size)}");
             return false;
         }
 
-        var source = ResolveSource(GetRegRaw(1));
+        // A copy between generic-parameter places (or a stack buffer
+        // and one) of more than a pointer is the assignment of that
+        // parameter value, whatever the donor instantiation's size.
+        if (TryEmitGenericParamCopy(ctx, name, dst, GetRegRaw(1), size))
+            return true;
+
+        var source = ResolveSource(GetRegRaw(1), size);
         if (source is null && GetRegRaw(1) is StackAddrPlaceholder unboundSrc
             && !TryFindStackStruct(unboundSrc.Key, out _, out _))
         {
@@ -749,6 +828,13 @@ internal sealed partial class Arm64BlockTranslator
                 && boundStart == boundDst.Key
                 && Expr.KindOf(boundEntry.Type) == ValueKind.Struct)
                 boundType = boundEntry.Type;
+            else if (dst is StackAddrPlaceholder parentDst
+                && TryFindStackStruct(parentDst.Key, out var parentStart, out var parentEntry)
+                && parentStart == parentDst.Key
+                && Expr.KindOf(parentEntry.Type) == ValueKind.Struct
+                && _mem.ValueSize(parentEntry.Type) > size
+                && FirstFieldPlace(new LocalExpr(parentEntry.Local), parentEntry.Type, size) is { } parentField)
+                boundType = parentField.Type;
             else if (dstAddress is { Target: { Type: { } placeType } }
                 && Expr.KindOf(placeType) == ValueKind.Struct)
                 boundType = placeType;
@@ -760,11 +846,24 @@ internal sealed partial class Arm64BlockTranslator
                 Counter($"arm64-copy:{name}-src-bound-by-dst");
             }
         }
+        if (source is null
+            && GetRegRaw(1) is StackAddrPlaceholder slotSrc
+            && dst is StackAddrPlaceholder slotDst
+            && !TryFindStackStruct(slotSrc.Key, out _, out _)
+            && !TryFindStackStruct(slotDst.Key, out _, out _)
+            && SlotContentStructType(slotSrc.Key, size) is { } slotType)
+        {
+            var slotLocal = BindStackStruct(ctx, slotSrc.Key, slotType);
+            source = (slotType, new LocalExpr(slotLocal));
+            Counter($"arm64-copy:{name}-src-bound-by-slots");
+        }
         if (source is null || !IsExactStructCopySize(size, _mem.ValueSize(source.Value.Type)))
         {
             Counter($"arm64-copy-decline:{name}:src-{ExprForm(GetRegRaw(1))}"
                 + $":dst-{ExprForm(dst)}:size{size}"
-                + $":{(source is null ? "unproven" : "size")}");
+                + $":{(source is null ? "unproven" : "size")}"
+                + $":srcplace-{CopyPlaceDetail(GetRegRaw(1), size)}"
+                + $":dstplace-{CopyPlaceDetail(dst, size)}");
             return false;
         }
         var (srcType, srcValue) = source.Value;
@@ -773,6 +872,19 @@ internal sealed partial class Arm64BlockTranslator
             CilLocalVariable dstLocal;
             if (TryFindStackStruct(dstSp.Key, out var dstStart, out var dstEntry))
             {
+                if (dstStart == dstSp.Key
+                    && !SignatureComparer.Default.Equals(dstEntry.Type, srcType)
+                    && _mem.ValueSize(dstEntry.Type) > size
+                    && FirstFieldPlace(new LocalExpr(dstEntry.Local), dstEntry.Type, size) is { } dstField
+                    && SignatureComparer.Default.Equals(dstField.Type, srcType)
+                    && _mem.Store(ctx, new AddressExpr(dstField.Value), null, 1, 0, size, srcValue))
+                {
+                    Elided++;
+                    ClobberVolatiles();
+                    _regs[0] = dst;
+                    Counter($"arm64-copy:{name}-parent-field-dst");
+                    return true;
+                }
                 if (dstStart != dstSp.Key
                     || !SignatureComparer.Default.Equals(dstEntry.Type, srcType))
                 {
@@ -821,11 +933,578 @@ internal sealed partial class Arm64BlockTranslator
             Counter($"arm64-copy:{name}-struct-local");
             return true;
         }
+        if (dst is LocalExpr or ArgExpr
+            && dst.Type is ByReferenceTypeSignature { BaseType: { } dstByRefType }
+            && SignatureComparer.Default.Equals(dstByRefType, srcType))
+        {
+            Elided++;
+            dst.Emit(ctx);
+            Expr.EmitAs(ctx, srcValue, srcType);
+            ctx.IL.Add(CilOpCodes.Stobj, Expr.TypeToken(srcType));
+            ClobberVolatiles();
+            _regs[0] = dst;
+            Counter($"arm64-copy:{name}-byref-struct-dst");
+            return true;
+        }
         Counter($"arm64-copy-decline:{name}:dst-{ExprForm(dst)}:size{size}"
             + (dstAddress is { Target: { Type: { } resolvedType } }
                 ? $":resolved-size{_mem.ValueSize(resolvedType)}:same{(SignatureComparer.Default.Equals(resolvedType, srcType) ? "yes" : "no")}"
                 : ":resolved-no"));
         return false;
+    }
+
+    // The struct field at offset zero of exactly the copied size
+    // inside a larger bound struct, when the layout proves one.
+    private (TypeSignature Type, Expr Value)? FirstFieldPlace(Expr structValue, TypeSignature type, int size)
+    {
+        var td = _mem.TypeDefOf(type);
+        if (td < 0) return null;
+        (TypeSignature Type, Expr Value)? found = null;
+        foreach (var f in _mem.FieldsOf(td, type))
+        {
+            if (f.IsStatic || f.Offset + size > _mem.ValueSize(type)) continue;
+            var fType = _mem.FieldType(f, type);
+            if (Expr.KindOf(fType) != ValueKind.Struct
+                || !IsExactStructCopySize(size, _mem.ValueSize(fType)))
+                continue;
+            if (_mem.StructField(structValue, td, f.Offset, desiredSize: size, stopAtExactField: true)
+                    is not FieldExpr field)
+                continue;
+            if (found is not null)
+            {
+                Counter($"arm64-copy-decline:parent-field:ambiguous:copy{size}");
+                return null;
+            }
+            found = (fType, field);
+        }
+        if (found is null)
+            Counter($"arm64-copy-decline:parent-field:none:copy{size}");
+        return found;
+    }
+
+    private AddressExpr? TryFieldAddressArithmetic(BinaryExpr expr)
+    {
+        Expr? baseExpr = null;
+        long disp = 0;
+        if (expr.Right is ConstExpr rightConst)
+        {
+            baseExpr = expr.Left;
+            disp = expr.Op.Code == CilCode.Sub ? -rightConst.Value : rightConst.Value;
+        }
+        else if (expr.Op.Code == CilCode.Add && expr.Left is ConstExpr leftConst)
+        {
+            baseExpr = expr.Right;
+            disp = leftConst.Value;
+        }
+        if (baseExpr is null || disp == 0 || baseExpr.Type is null
+            || baseExpr.Type is SzArrayTypeSignature
+            || Expr.KindOf(baseExpr.Type) != ValueKind.Ref)
+            return null;
+        return _mem.ResolveFieldAddress(baseExpr, disp);
+    }
+
+    // Array element address through a byte-offset induction local:
+    // array + local +/- constant, where the local's native register
+    // starts at a proven constant and only moves by whole elements.
+    // The index is then exact division, never a guessed quotient.
+    private AddressExpr? TryArrayByteOffsetPlace(Expr expr)
+    {
+        Expr? array = null;
+        LocalExpr? offsetLocal = null;
+        long delta = 0;
+        bool Parse(Expr e, long sign)
+        {
+            switch (e)
+            {
+                case BinaryExpr { Op.Code: CilCode.Add } add:
+                    return Parse(add.Left, sign) && Parse(add.Right, sign);
+                case BinaryExpr { Op.Code: CilCode.Sub } sub when sign > 0:
+                    return Parse(sub.Left, sign) && Parse(sub.Right, -sign);
+                case ConstExpr c:
+                    delta += sign * c.Value;
+                    return true;
+                case LocalExpr local when offsetLocal is null && sign > 0:
+                    offsetLocal = local;
+                    return true;
+                default:
+                    if (array is null && sign > 0 && e.Type is SzArrayTypeSignature)
+                    {
+                        array = e;
+                        return true;
+                    }
+                    return false;
+            }
+        }
+        if (!Parse(expr, 1) || array?.Type is not SzArrayTypeSignature sz
+            || offsetLocal is null || Expr.KindOf(sz.BaseType) != ValueKind.Struct)
+            return null;
+        var elemSize = _mem.ValueSize(sz.BaseType);
+        if (elemSize <= 0) return null;
+        if (!TryNativeCongruenceLocal(offsetLocal, elemSize, out var initial, out var reason))
+        {
+            Counter($"arm64-copy-decline:byte-offset:{reason}");
+            return null;
+        }
+        var adjust = delta - _mem.ArrayDataOffset;
+        if ((initial + adjust) % elemSize != 0)
+        {
+            Counter("arm64-copy-decline:byte-offset:congruence");
+            return null;
+        }
+        Expr index = adjust == 0
+            ? new BinaryExpr(CilOpCodes.Div, offsetLocal, new ConstExpr(elemSize, ValueKind.I4), ValueKind.I4)
+            : new BinaryExpr(CilOpCodes.Div,
+                new BinaryExpr(CilOpCodes.Add, offsetLocal, new ConstExpr(adjust, ValueKind.I8), ValueKind.I8),
+                new ConstExpr(elemSize, ValueKind.I4), ValueKind.I4);
+        Counter("arm64-copy:array-byte-offset");
+        return new AddressExpr(new ArrayElementExpr(array, index, sz.BaseType));
+    }
+
+    // Zeroing a field run: every field in the run gets its default,
+    // and the run must tile the copied range exactly at its end.
+    private bool TryEmitFieldRunMemset(EmitContext ctx, AddressExpr dstAddress, int size)
+    {
+        if (dstAddress.Target is not FieldExpr field || field.Instance.Type is not { } instType)
+            return false;
+        var instance = field.Instance;
+        if (instance is not (ArgExpr or LocalExpr or FieldExpr or StaticFieldExpr
+                or ArrayElementExpr or ThisStructExpr or IndirectStructExpr))
+            return false;
+        var td = _mem.TypeDefOf(instType);
+        if (td < 0) return false;
+        var fields = _mem.FieldsOf(td, instType).Where(f => !f.IsStatic)
+            .OrderBy(f => f.Offset).ToList();
+        var startFound = fields.Where(f =>
+            _sym.Metadata.GetString(_sym.Metadata.Fields[f.FieldIndex].NameIndex)
+                == field.Field.Name?.ToString()).Cast<ResolvedField?>().FirstOrDefault();
+        if (startFound is not { } start) return false;
+        var run = new List<(ResolvedField Field, TypeSignature Type, IFieldDescriptor Ref)>();
+        var cursor = start.Offset;
+        foreach (var f in fields.Where(f => f.Offset >= start.Offset))
+        {
+            if (f.Offset < cursor) return false; // overlapping layout
+            if (f.Offset >= start.Offset + size) break;
+            var fType = _mem.FieldType(f, instType);
+            var fSize = Math.Max(1, _mem.ValueSize(fType));
+            if (f.Offset + fSize > start.Offset + size) return false; // straddles the end
+            if (_mem.FieldRef(f) is not { } fRef) return false;
+            run.Add((f, fType, fRef));
+            cursor = f.Offset + fSize;
+        }
+        if (run.Count < 2 || cursor != start.Offset + size) return false;
+        foreach (var (_, fType, fRef) in run)
+        {
+            var place = new FieldExpr(instance, fRef, fType);
+            if (Expr.KindOf(fType) == ValueKind.Struct || fType is GenericParameterSignature)
+            {
+                new AddressExpr(place).Emit(ctx);
+                ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(fType));
+            }
+            else
+            {
+                EmitFieldInstance(ctx, instance);
+                if (Expr.KindOf(fType) == ValueKind.Ref)
+                    ctx.IL.Add(CilOpCodes.Ldnull);
+                else
+                    Expr.EmitAs(ctx, new ConstExpr(0, ValueKind.I4), fType);
+                ctx.IL.Add(CilOpCodes.Stfld, fRef);
+            }
+        }
+        return true;
+    }
+
+    private static void EmitFieldInstance(EmitContext ctx, Expr instance)
+    {
+        switch (instance)
+        {
+            case LocalExpr { Kind: ValueKind.Struct } local:
+                ctx.IL.Add(CilOpCodes.Ldloca, local.Local);
+                break;
+            case ArgExpr { Kind: ValueKind.Struct } arg:
+                ctx.IL.Add(CilOpCodes.Ldarga, arg.Parameter);
+                break;
+            case ThisStructExpr:
+                ctx.IL.Add(CilOpCodes.Ldarg_0);
+                break;
+            case IndirectStructExpr indirect:
+                indirect.Address.Emit(ctx);
+                break;
+            default:
+                instance.Emit(ctx);
+                break;
+        }
+    }
+
+    internal static GenericParameterSignature? GenericParamOf(TypeSignature? type) => type switch
+    {
+        GenericParameterSignature gp => gp,
+        ByReferenceTypeSignature { BaseType: GenericParameterSignature gp } => gp,
+        _ => null,
+    };
+
+    private GenericParameterSignature? SingleGenericParameter()
+    {
+        var typeParams = _method.DeclaringType?.GenericParameters.Count ?? 0;
+        var methodParams = _method.GenericParameters.Count;
+        if (typeParams + methodParams != 1) return null;
+        return typeParams == 1
+            ? new GenericParameterSignature(GenericParameterType.Type, 0)
+            : new GenericParameterSignature(GenericParameterType.Method, 0);
+    }
+
+    // A generic-parameter place: an argument of type T or ref T, or
+    // a stack buffer the copy binds to T. The value emission and
+    // store are the managed assignment forms for that place.
+    private bool TryEmitGenericParamCopy(EmitContext ctx, string name, Expr dst, Expr src, int size)
+    {
+        if (size <= 8) return false;
+        var srcParam = src switch
+        {
+            ArgExpr srcArg => GenericParamOf(srcArg.Type),
+            LocalExpr srcLocal => GenericParamOf(srcLocal.Type),
+            StackAddrPlaceholder srcSp when TryFindStackStruct(srcSp.Key, out _, out var srcEntry)
+                => GenericParamOf(srcEntry.Type),
+            _ => null,
+        };
+        var dstParam = dst switch
+        {
+            ArgExpr dstArg => GenericParamOf(dstArg.Type),
+            LocalExpr dstLocal => GenericParamOf(dstLocal.Type),
+            _ => null,
+        };
+        if (srcParam is null && dstParam is null) return false;
+        if (srcParam is not null && dstParam is not null
+            && !SignatureComparer.Default.Equals(srcParam, dstParam))
+            return false;
+        var param = (srcParam ?? dstParam)!;
+        // Validate both places before emitting anything.
+        bool PlaceOk(Expr e, bool isDst) => e switch
+        {
+            ArgExpr arg => GenericParamOf(arg.Type) is { } gp
+                && SignatureComparer.Default.Equals(gp, param),
+            LocalExpr local => GenericParamOf(local.Type) is { } gp
+                && SignatureComparer.Default.Equals(gp, param),
+            StackAddrPlaceholder sp when isDst => !TryFindStackStruct(sp.Key, out _, out _)
+                || TryFindStackStruct(sp.Key, out var s, out var entry)
+                    && s == sp.Key && SignatureComparer.Default.Equals(entry.Type, param),
+            StackAddrPlaceholder sp => TryFindStackStruct(sp.Key, out var s, out var entry)
+                && s == sp.Key && SignatureComparer.Default.Equals(entry.Type, param),
+            _ => false,
+        };
+        if (!PlaceOk(src, false) || !PlaceOk(dst, true)) return false;
+
+        void EmitSrc()
+        {
+            switch (src)
+            {
+                case ArgExpr { Type: ByReferenceTypeSignature } arg:
+                    ctx.IL.Add(CilOpCodes.Ldarg, arg.Parameter);
+                    ctx.IL.Add(CilOpCodes.Ldobj, Expr.TypeToken(param));
+                    break;
+                case ArgExpr arg:
+                    ctx.IL.Add(CilOpCodes.Ldarg, arg.Parameter);
+                    break;
+                case StackAddrPlaceholder sp:
+                    TryFindStackStruct(sp.Key, out _, out var entry);
+                    ctx.IL.Add(CilOpCodes.Ldloc, entry.Local);
+                    break;
+                case LocalExpr { Type: ByReferenceTypeSignature } local:
+                    ctx.IL.Add(CilOpCodes.Ldloc, local.Local);
+                    ctx.IL.Add(CilOpCodes.Ldobj, Expr.TypeToken(param));
+                    break;
+                case LocalExpr local:
+                    ctx.IL.Add(CilOpCodes.Ldloc, local.Local);
+                    break;
+            }
+        }
+        switch (dst)
+        {
+            case ArgExpr { Type: ByReferenceTypeSignature } arg:
+                ctx.IL.Add(CilOpCodes.Ldarg, arg.Parameter);
+                EmitSrc();
+                ctx.IL.Add(CilOpCodes.Stobj, Expr.TypeToken(param));
+                break;
+            case ArgExpr arg:
+                EmitSrc();
+                ctx.IL.Add(CilOpCodes.Starg, arg.Parameter);
+                break;
+            case LocalExpr { Type: ByReferenceTypeSignature } local:
+                ctx.IL.Add(CilOpCodes.Ldloc, local.Local);
+                EmitSrc();
+                ctx.IL.Add(CilOpCodes.Stobj, Expr.TypeToken(param));
+                break;
+            case LocalExpr local:
+                EmitSrc();
+                ctx.IL.Add(CilOpCodes.Stloc, local.Local);
+                break;
+            case StackAddrPlaceholder sp:
+            {
+                CilLocalVariable local;
+                if (TryFindStackStruct(sp.Key, out _, out var entry))
+                    local = entry.Local;
+                else
+                {
+                    local = NewLocal(param);
+                    ClearSlotRange(sp.Key, size);
+                    _stackStructs[sp.Key] = (local, param, size);
+                }
+                EmitSrc();
+                ctx.IL.Add(CilOpCodes.Stloc, local);
+                break;
+            }
+            default:
+                return false;
+        }
+        Elided++;
+        ClobberVolatiles();
+        _regs[0] = dst;
+        Counter($"arm64-copy:{name}-generic-param");
+        return true;
+    }
+
+    // The identity of a dynamic stack buffer expression:
+    // stack placeholder minus the aligned klass-size form. The size
+    // form class is part of the identity; a different size form is
+    // a different buffer.
+    internal static string? DynamicBufferKey(Expr expr)
+    {
+        if (expr is not BinaryExpr { Op.Code: CilCode.Sub, Left: StackAddrPlaceholder stack,
+                Right: BinaryExpr { Op.Code: CilCode.And, Left: BinaryExpr { Op.Code: CilCode.Add,
+                    Left: var sizeLike, Right: ConstExpr { Value: 15 } },
+                    Right: ConstExpr } })
+            return null;
+        var sizeClass = sizeLike switch
+        {
+            MarkerExpr marker => $"marker-{marker.Marker}",
+            NativeExpr => "native",
+            LocalExpr => "local",
+            _ => null,
+        };
+        return sizeClass is null ? null : $"{stack.Key}:{sizeClass}";
+    }
+
+    private bool TryDynamicBufferLocal(Expr expr, out CilLocalVariable local, out TypeSignature? type)
+    {
+        local = null!;
+        type = null;
+        if (DynamicBufferKey(expr) is { } key
+            && _dynamicBuffers.TryGetValue(key, out var bound))
+        {
+            local = bound.Local;
+            type = bound.Type;
+            return true;
+        }
+        return false;
+    }
+
+    // A klass-size copy into a dynamic stack buffer: the buffer is
+    // a local of the generic parameter type the source proves (or,
+    // for a zeroing with no source type, the single generic
+    // parameter in scope). The size expression itself is never
+    // trusted as a number; it only has to be the same size form the
+    // buffer allocation aligns.
+    private bool TryEmitGenericDynamicCopy(EmitContext ctx, string name, Expr dst, Expr src, Expr sizeExpr)
+    {
+        var dstKey = DynamicBufferKey(dst);
+        var srcKey = DynamicBufferKey(src);
+        if (dstKey is null && srcKey is null)
+        {
+            Counter($"arm64-copy-decline:{name}:generic-no-buffer:dst-{ExprForm(dst)}:src-{ExprForm(src)}");
+            return false;
+        }
+        // The copy size must be the buffer's size form.
+        var sizeClass = sizeExpr switch
+        {
+            MarkerExpr marker => $"marker-{marker.Marker}",
+            NativeExpr => "native",
+            LocalExpr => "local",
+            _ => null,
+        };
+        if (sizeClass is null
+            || (dstKey is not null && !dstKey.EndsWith(sizeClass, StringComparison.Ordinal))
+            || (srcKey is not null && !srcKey.EndsWith(sizeClass, StringComparison.Ordinal)))
+        {
+            Counter($"arm64-copy-decline:{name}:generic-size-form");
+            return false;
+        }
+        TypeSignature? param = null;
+        if (src is ArgExpr srcArg) param = GenericParamOf(srcArg.Type);
+        else if (src is LocalExpr srcLocal) param = GenericParamOf(srcLocal.Type);
+        else if (srcKey is not null && _dynamicBuffers.TryGetValue(srcKey, out var srcBound))
+            param = srcBound.Type;
+        // With exactly one generic parameter in scope, the
+        // klass-size copy is that parameter's copy: a pointer-sized
+        // source local is a ref T place, and a memset zeroes T.
+        // More than one parameter leaves the identity ambiguous.
+        var srcPointer = false;
+        if (name == "memset")
+        {
+            if (src is not ConstExpr { Value: 0 }) return false;
+            param ??= SingleGenericParameter();
+        }
+        else if (param is null && src is LocalExpr { Type: null or CorLibTypeSignature } srcPtr
+            && Expr.KindOf(srcPtr.Type) is ValueKind.I8 or ValueKind.Native)
+        {
+            param = SingleGenericParameter();
+            srcPointer = param is not null;
+        }
+        if (param is null)
+        {
+            Counter($"arm64-copy-decline:{name}:generic-no-type:src-{ExprForm(src)}");
+            return false;
+        }
+        if (dstKey is not null && _dynamicBuffers.TryGetValue(dstKey, out var dstBound)
+            && !SignatureComparer.Default.Equals(dstBound.Type, param))
+            return false;
+        // Validate the destination place before emitting.
+        var dstIsBuffer = dstKey is not null;
+        var dstArgParam = dst is ArgExpr dstArg ? GenericParamOf(dstArg.Type) : null;
+        if (!dstIsBuffer && (dstArgParam is null
+                || !SignatureComparer.Default.Equals(dstArgParam, param)))
+        {
+            Counter($"arm64-copy-decline:{name}:generic-dst-place:dst-{ExprForm(dst)}");
+            return false;
+        }
+        if (name != "memset" && srcKey is null && src is not ArgExpr and not LocalExpr)
+            return false;
+
+        CilLocalVariable? bufferLocal = null;
+        if (dstIsBuffer)
+        {
+            bufferLocal = _dynamicBuffers.TryGetValue(dstKey!, out var existing)
+                ? existing.Local
+                : NewLocal(param);
+            _dynamicBuffers[dstKey!] = (bufferLocal, param);
+        }
+        void EmitSrc()
+        {
+            switch (src)
+            {
+                case ArgExpr { Type: ByReferenceTypeSignature } arg:
+                    ctx.IL.Add(CilOpCodes.Ldarg, arg.Parameter);
+                    ctx.IL.Add(CilOpCodes.Ldobj, Expr.TypeToken(param));
+                    break;
+                case ArgExpr arg:
+                    ctx.IL.Add(CilOpCodes.Ldarg, arg.Parameter);
+                    break;
+                case LocalExpr { Type: ByReferenceTypeSignature } local:
+                    ctx.IL.Add(CilOpCodes.Ldloc, local.Local);
+                    ctx.IL.Add(CilOpCodes.Ldobj, Expr.TypeToken(param));
+                    break;
+                case LocalExpr local:
+                    ctx.IL.Add(CilOpCodes.Ldloc, local.Local);
+                    if (srcPointer)
+                        ctx.IL.Add(CilOpCodes.Ldobj, Expr.TypeToken(param));
+                    break;
+                default:
+                    ctx.IL.Add(CilOpCodes.Ldloc, _dynamicBuffers[srcKey!].Local);
+                    break;
+            }
+        }
+        if (name == "memset")
+        {
+            ctx.IL.Add(CilOpCodes.Ldloca, bufferLocal!);
+            ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(param));
+        }
+        else if (dstIsBuffer)
+        {
+            EmitSrc();
+            ctx.IL.Add(CilOpCodes.Stloc, bufferLocal!);
+        }
+        else
+        {
+            var arg = (ArgExpr)dst;
+            if (arg.Type is ByReferenceTypeSignature)
+            {
+                ctx.IL.Add(CilOpCodes.Ldarg, arg.Parameter);
+                EmitSrc();
+                ctx.IL.Add(CilOpCodes.Stobj, Expr.TypeToken(param));
+            }
+            else
+            {
+                EmitSrc();
+                ctx.IL.Add(CilOpCodes.Starg, arg.Parameter);
+            }
+        }
+        Elided++;
+        ClobberVolatiles();
+        if (dstIsBuffer)
+        {
+            var address = new AddressExpr(new LocalExpr(bufferLocal!));
+            foreach (var reg in _regs.Keys.ToList())
+                if (SameValue(_regs[reg], dst)) _regs[reg] = address;
+            foreach (var slot in _slots.Keys.ToList())
+                if (SameValue(_slots[slot], dst)) _slots[slot] = address;
+            _regs[0] = address;
+        }
+        else
+            _regs[0] = dst;
+        Counter($"arm64-copy:{name}-generic-dynamic");
+        return true;
+    }
+
+    // The struct type a stack buffer's held field stores prove:
+    // exactly one value type of the copied size whose field layout
+    // matches every typed store at a field start, with at least
+    // four matching field starts. Ambiguity declines.
+    private TypeSignature? SlotContentStructType(long key, int size)
+    {
+        var held = _slots.Where(kv => kv.Key >= key && kv.Key < key + size)
+            .ToDictionary(kv => (int)(kv.Key - key), kv => kv.Value);
+        if (held.Count < 8) return null;
+        TypeSignature? best = null;
+        var sizeCandidates = 0;
+        var bestMatches = 0;
+        var secondMatches = 0;
+        var candidates = 0;
+        var maxMatches = 0;
+        var mismatched = 0;
+        for (var td = 0; td < _sym.Metadata.TypeDefinitions.Length; td++)
+        {
+            if (!_sym.Metadata.TypeDefinitions[td].IsValueType) continue;
+            if (_sym.Registration.GetValueTypeSize(td) != size) continue;
+            sizeCandidates++;
+            if (_stubs.GetTypeDef(td)?.ToTypeSignature(true) is not { } sig) continue;
+            if (sig is GenericInstanceTypeSignature) continue;
+            var matches = 0;
+            var mismatch = false;
+            foreach (var f in _mem.FieldsOf(td, sig))
+            {
+                if (f.IsStatic || !held.TryGetValue(f.Offset, out var heldValue)) continue;
+                var fType = _mem.FieldType(f, sig);
+                if (heldValue.Type is not null
+                    && SignatureComparer.Default.Equals(heldValue.Type, fType))
+                    matches++;
+                else if (Expr.KindOf(fType) == ValueKind.Ref
+                    && heldValue.Kind is ValueKind.Ref or ValueKind.I8)
+                    matches++;
+                else if (Expr.KindOf(fType) == heldValue.Kind
+                    && heldValue.Kind is ValueKind.R4 or ValueKind.R8 or ValueKind.I4)
+                    matches++;
+                else
+                {
+                    mismatch = true;
+                    break;
+                }
+            }
+            maxMatches = Math.Max(maxMatches, matches);
+            if (mismatch) mismatched++;
+            if (mismatch || matches < 4) continue;
+            candidates++;
+            if (matches > bestMatches)
+            {
+                secondMatches = bestMatches;
+                bestMatches = matches;
+                best = sig;
+            }
+            else if (matches > secondMatches)
+                secondMatches = matches;
+        }
+        Counter($"arm64-copy:slot-content:sizecandidates{Math.Min(sizeCandidates, 99)}"
+            + $":candidates{Math.Min(candidates, 9)}"
+            + $":matches{Math.Min(bestMatches, 9)}:second{Math.Min(secondMatches, 9)}"
+            + $":maxmatches{Math.Min(maxMatches, 9)}:mismatched{Math.Min(mismatched, 99)}:size{size}");
+        return best is not null && bestMatches > secondMatches ? best : null;
     }
 
     // Generic expression form for the opt-in shape counters: the
@@ -839,6 +1518,8 @@ internal sealed partial class Arm64BlockTranslator
             null => "untyped",
             { IsValueType: true } => "value",
             SzArrayTypeSignature => "array",
+            GenericParameterSignature => "typeparam",
+            ByReferenceTypeSignature => "byref",
             _ when expr.Type.FullName == "System.String" => "string",
             _ when expr.Type.FullName == "System.Object" => "object",
             _ => "class",
@@ -853,6 +1534,14 @@ internal sealed partial class Arm64BlockTranslator
             BinaryExpr inner => $"{inner.Op.Code.ToString().ToLowerInvariant()}"
                 + $"({OperandForm(inner.Left)},{OperandForm(inner.Right)})",
             ConvExpr conv => $"conv({OperandForm(conv.Operand)})",
+            LocalExpr localOperand => $"LocalExpr/{LocalProvenance(localOperand.Local)}"
+                + $":{(localOperand.Type is SzArrayTypeSignature ? "array"
+                : localOperand.Type is { IsValueType: true } ? "value"
+                : localOperand.Type is null ? "untyped" : "class")}"
+                + $":{LocalStoreForm(localOperand.Local)}",
+            ArgExpr argOperand => $"ArgExpr/{(argOperand.Type is GenericParameterSignature ? "typeparam"
+                : argOperand.Type is ByReferenceTypeSignature ? "byref" : "plain")}",
+            MarkerExpr markerOperand => $"MarkerExpr/{markerOperand.Marker}",
             _ => $"{operand.GetType().Name}/{(operand.Type is SzArrayTypeSignature ? "array"
                 : operand.Type is { IsValueType: true } ? "value"
                 : operand.Type is null ? "untyped" : "class")}",
@@ -869,7 +1558,112 @@ internal sealed partial class Arm64BlockTranslator
                 ? $"[stack-struct{(start == stack.Key ? "" : "-interior")}"
                     + $":size{_mem.ValueSize(entry.Type)}]"
                 : "[stack-unbound]";
+        if (expr is MarkerExpr marker)
+            form += $"[marker:{marker.Marker}:base{(marker.Base is null ? "no" : marker.Base.GetType().Name)}"
+                + $":usage{(marker.Usage is { } usage ? usage.Kind.ToString() : "no")}]";
+        if (expr is LocalExpr localExpr)
+            form += $"[local:{LocalProvenance(localExpr.Local)}:{LocalStoreForm(localExpr.Local)}]";
+        if (expr is ArgExpr argExpr)
+            form += $"[arg:{(argExpr.Type is GenericParameterSignature ? "typeparam"
+                : argExpr.Type is ByReferenceTypeSignature ? "byref" : "plain")}]";
         return form;
+    }
+
+    // What an unbound stack buffer already holds, and whether a
+    // field place's parent layout tiles the copied run exactly:
+    // both rank the remaining copy shapes by proven content.
+    private string CopyPlaceDetail(Expr expr, int size)
+    {
+        if (expr is StackAddrPlaceholder stack
+            && !TryFindStackStruct(stack.Key, out _, out _))
+        {
+            var held = _slots.Where(kv => kv.Key >= stack.Key && kv.Key < stack.Key + size)
+                .OrderBy(kv => kv.Key).ToList();
+            var forms = held.Select(kv => $"{kv.Key - stack.Key}:{kv.Value.GetType().Name}/{kv.Value.Kind}")
+                .Take(6);
+            return $"slots{held.Count}[{string.Join(",", forms)}]";
+        }
+        if (expr is AddressExpr { Target: FieldExpr field } && field.Instance.Type is { } instType)
+        {
+            var td = _mem.TypeDefOf(instType);
+            if (td < 0) return "field-parent-unresolved";
+            var fields = _mem.FieldsOf(td, instType).Where(f => !f.IsStatic)
+                .OrderBy(f => f.Offset).ToList();
+            var startFound = fields.Where(f =>
+                _sym.Metadata.GetString(_sym.Metadata.Fields[f.FieldIndex].NameIndex)
+                    == field.Field.Name?.ToString()).Cast<ResolvedField?>().FirstOrDefault();
+            if (startFound is not { } start)
+                return "field-parent-nomatch";
+            var cursor = start.Offset;
+            var run = 0;
+            foreach (var f in fields.Where(f => f.Offset >= start.Offset))
+            {
+                if (f.Offset > cursor) break;
+                var fType = _stubs.ToSig(_module, _sym.Metadata.Fields[f.FieldIndex].TypeIndex);
+                cursor = Math.Max(cursor, f.Offset + Math.Max(1, _mem.ValueSize(fType)));
+                run++;
+                if (cursor - start.Offset >= size) break;
+            }
+            return $"field-run{run}:cover{cursor - start.Offset}:size{size}"
+                + $":instsize{_mem.ValueSize(instType)}";
+        }
+        return "none";
+    }
+
+    private string LocalProvenance(CilLocalVariable local)
+    {
+        if (_joinLocals.Values.Contains(local)) return "join";
+        if (_spillLocals.Values.Contains(local)) return "spill";
+        if (_entryLocals.Values.Any(m => m.Values.Contains(local))) return "entry";
+        if (_derefedRefLocals.Contains(local)) return "derefed-ref";
+        if (_byRefOffsetBias.ContainsKey(local)) return "byref-bias";
+        if (_gotLocals.Contains(local)) return "got";
+        if (_stackStructs.Values.Any(e => e.Local == local)) return "stack-struct";
+        return "other";
+    }
+
+    // The stores to a local emitted so far, classified by producer
+    // form only: constant (with value class), self-copy, or other.
+    // A future block can still store to the local, so this ranks a
+    // const-store proof; it does not by itself prove one.
+    private string LocalStoreForm(CilLocalVariable local)
+    {
+        var consts = 0;
+        var self = 0;
+        var other = 0;
+        var addrTaken = 0;
+        long? constValue = null;
+        var agree = true;
+        var instructions = _body.Instructions;
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            var ins = instructions[i];
+            if (ins.Operand is not CilLocalVariable operand || operand != local) continue;
+            if (ins.OpCode.Code == CilCode.Ldloca) { addrTaken++; continue; }
+            if (ins.OpCode.Code != CilCode.Stloc) continue;
+            var producer = i > 0 ? instructions[i - 1] : null;
+            if (producer is not null && producer.OpCode.Code is CilCode.Conv_I8 or CilCode.Conv_U8
+                    or CilCode.Conv_I4 or CilCode.Conv_U4 or CilCode.Conv_I or CilCode.Conv_U
+                && i > 1)
+                producer = instructions[i - 2];
+            switch (producer?.OpCode.Code)
+            {
+                case CilCode.Ldc_I4 or CilCode.Ldc_I8 when producer.Operand is int or long:
+                    var v = Convert.ToInt64(producer.Operand);
+                    consts++;
+                    if (constValue is null) constValue = v;
+                    else if (constValue != v) agree = false;
+                    break;
+                case CilCode.Ldloc when producer.Operand is CilLocalVariable srcLocal && srcLocal == local:
+                    self++;
+                    break;
+                default:
+                    other++;
+                    break;
+            }
+        }
+        return $"stores-c{consts}{(constValue is { } cv && cv is > 0 and <= 0x400 ? cv.ToString() : "")}"
+            + $"{(agree ? "" : "-disagree")}-s{self}-o{other}-a{addrTaken}";
     }
 
     /// <summary>

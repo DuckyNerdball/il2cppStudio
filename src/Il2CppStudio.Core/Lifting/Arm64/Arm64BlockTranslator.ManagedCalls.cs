@@ -222,6 +222,11 @@ internal sealed partial class Arm64BlockTranslator
                 ctx.IL.Add(CilOpCodes.Ldloca, loc);
                 return;
             }
+            if (TryDynamicBufferLocal(e, out var bufferLocal, out _))
+            {
+                ctx.IL.Add(CilOpCodes.Ldloca, bufferLocal);
+                return;
+            }
             if (e is AddressExpr || e.Type is ByReferenceTypeSignature)
             {
                 e.Emit(ctx);

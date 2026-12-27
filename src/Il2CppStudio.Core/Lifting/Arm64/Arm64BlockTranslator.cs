@@ -57,6 +57,13 @@ internal sealed partial class Arm64BlockTranslator
     private readonly HashSet<CilLocalVariable> _derefedRefLocals = [];
     private readonly Dictionary<CilLocalVariable, long> _byRefOffsetBias = [];
     private readonly Dictionary<long, Expr> _copiedStructSources = [];
+    // Entry/current block for native reaching-definition proofs, and
+    // dynamic stack buffers bound to a generic local by a proven
+    // klass-size copy (keyed by the buffer address expression form).
+    private Arm64Block? _entryBlock;
+    private Arm64Block? _currentBlock;
+    private readonly Dictionary<string, (CilLocalVariable Local, TypeSignature Type)> _dynamicBuffers = [];
+    private readonly Dictionary<int, List<(int Index, string Form, long Value, int Base)>> _nativeRegDefs = [];
     private readonly Dictionary<Arm64Block, (Expr Index, int MaxInc)> _fallthroughBounds = [];
     private (Expr Index, int MaxInc)? _activeBound;
     private readonly HashSet<(long Slot, int RegKey)> _calleeSaveSlots = [];
@@ -194,8 +201,12 @@ internal sealed partial class Arm64BlockTranslator
         _flagLeft = _flagRight = null;
         _inPrologue = false;
         _activeBound = isEntry ? null : _fallthroughBounds.GetValueOrDefault(block);
+        _currentBlock = block;
         if (isEntry)
         {
+            _entryBlock = block;
+            _dynamicBuffers.Clear();
+            _nativeRegDefs.Clear();
             InitializeEntry();
             _enteredBlocks.Add(block);
             return;

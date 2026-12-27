@@ -1,4 +1,5 @@
 using AsmResolver.DotNet;
+using AsmResolver.DotNet.Signatures;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.PE.DotNet.Cil;
 using Il2CppStudio.Core.Lifting;
@@ -56,5 +57,41 @@ public sealed class Arm64StructCopyTests
         Assert.False(Arm64BlockTranslator.IsExactStructCopySize(32, 24));
         Assert.False(Arm64BlockTranslator.IsExactStructCopySize(0, 0));
         Assert.False(Arm64BlockTranslator.IsExactStructCopySize(-8, 24));
+    }
+
+    [Fact]
+    public void DynamicBufferFormIsStackMinusAlignedKlassSize()
+    {
+        var module = new ModuleDefinition("DynamicBuffer", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var size = new LocalExpr(new CilLocalVariable(corlib.Int64));
+        // sp - ((size + 15) & mask): the aligned dynamic stack
+        // buffer a generic copy is sized by.
+        var buffer = new BinaryExpr(CilOpCodes.Sub,
+            new StackAddrPlaceholder(64),
+            new BinaryExpr(CilOpCodes.And,
+                new BinaryExpr(CilOpCodes.Add, size,
+                    new ConstExpr(15, ValueKind.I8), ValueKind.I8),
+                new ConstExpr(-16, ValueKind.I8), ValueKind.I8),
+            ValueKind.I8);
+        Assert.Equal("64:local", Arm64BlockTranslator.DynamicBufferKey(buffer));
+        // A fixed-size stack slot is not a dynamic buffer.
+        Assert.Null(Arm64BlockTranslator.DynamicBufferKey(new StackAddrPlaceholder(64)));
+        // An unaligned size form proves no buffer identity.
+        var unaligned = new BinaryExpr(CilOpCodes.Sub,
+            new StackAddrPlaceholder(64), size, ValueKind.I8);
+        Assert.Null(Arm64BlockTranslator.DynamicBufferKey(unaligned));
+    }
+
+    [Fact]
+    public void GenericParameterIdentityUnwrapsByReference()
+    {
+        var param = new GenericParameterSignature(GenericParameterType.Type, 0);
+        Assert.Same(param, Arm64BlockTranslator.GenericParamOf(param));
+        Assert.Same(param, Arm64BlockTranslator.GenericParamOf(
+            new ByReferenceTypeSignature(param)));
+        var module = new ModuleDefinition("GenericParam", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        Assert.Null(Arm64BlockTranslator.GenericParamOf(module.CorLibTypeFactory.Int64));
+        Assert.Null(Arm64BlockTranslator.GenericParamOf(null));
     }
 }

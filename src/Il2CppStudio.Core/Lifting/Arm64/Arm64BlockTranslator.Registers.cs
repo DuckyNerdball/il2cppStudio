@@ -395,7 +395,7 @@ internal sealed partial class Arm64BlockTranslator
         if (arrExpr!.Type is not SzArrayTypeSignature sz) return null;
         var elemSize = _mem.ValueSize(sz.BaseType);
         if (elemSize <= 0) return null;
-        var idx = ScaledElementIndex(scaled, elemSize)
+        var idx = ScaledElementIndexProven(scaled, elemSize)
             ?? new BinaryExpr(CilOpCodes.Div, UnwrapIntConvLocal(scaled), new ConstExpr(elemSize, ValueKind.I8), ValueKind.I4);
         return new AddressExpr(new ArrayElementExpr(arrExpr, idx, sz.BaseType));
     }
@@ -406,7 +406,7 @@ internal sealed partial class Arm64BlockTranslator
         if (baseExpr is not BinaryExpr { Op.Code: CilCode.Add, Left: var arr, Right: var scaled } || arr.Type is not SzArrayTypeSignature sz)
             return null;
         var elemSize = _mem.ValueSize(sz.BaseType);
-        var idx = ScaledElementIndex(scaled, elemSize);
+        var idx = ScaledElementIndexProven(scaled, elemSize);
         if (idx is null && (elemSize & (elemSize - 1)) == 0)
             idx = new BinaryExpr(CilOpCodes.Div, UnwrapIntConvLocal(scaled), new ConstExpr(elemSize, ValueKind.I4), ValueKind.I4);
         return idx is null ? null : new AddressExpr(new ArrayElementExpr(arr, idx, sz.BaseType));
@@ -448,6 +448,350 @@ internal sealed partial class Arm64BlockTranslator
         while (e is ConvExpr c && c.Operand.Kind is ValueKind.I4 or ValueKind.I8 && c.Kind is ValueKind.I4 or ValueKind.I8)
             e = c.Operand;
         return e;
+    }
+
+    // The scaled index when the stride operand is a spill/join local
+    // whose native register is proven constant (below): the product
+    // is index * element-size exactly as the constant-stride form is.
+    private Expr? ScaledElementIndexProven(Expr scaled, int elemSize)
+    {
+        if (ScaledElementIndex(scaled, elemSize) is { } proven) return proven;
+        if (UnwrapIntConvLocal(scaled) is not BinaryExpr { Op.Code: CilCode.Mul, Left: var mulL, Right: var mulR })
+            return null;
+        foreach (var (stride, index) in new[] { (mulL, mulR), (mulR, mulL) })
+        {
+            if (UnwrapIntConvLocal(stride) is LocalExpr strideLocal)
+            {
+                if (TryNativeConstLocal(strideLocal, out var strideValue, out var reason)
+                    && strideValue == elemSize)
+                {
+                    Counter("arm64-copy:stride-const-local");
+                    return UnwrapIntConvLocal(index);
+                }
+                Counter($"arm64-copy-decline:stride-const-local:{reason}");
+            }
+        }
+        return null;
+    }
+
+    // Native reaching-definition proof for a spill/join local. The
+    // local stands for one native register (its join/entry/spill
+    // binding); every native definition of that register in the
+    // whole function must agree with the claimed form, the register
+    // must not be live-in at the entry block (so every path to a
+    // use passes a definition first), and a caller-saved register
+    // additionally requires no call anywhere (a call clobbers it).
+    // Any other definition -- a load, an arithmetic result, a
+    // disagreeing constant -- declines: the value at the use is
+    // then not proven, however the emitted stores so far look.
+    private int? RegForLocal(CilLocalVariable local)
+    {
+        var regs = new HashSet<int>();
+        foreach (var (key, value) in _joinLocals)
+            if (value == local) regs.Add(key.Reg);
+        foreach (var map in _entryLocals.Values)
+            foreach (var (reg, value) in map)
+                if (value == local) regs.Add(reg);
+        foreach (var (key, value) in _spillLocals)
+            if (value == local) regs.Add(key.Reg);
+        return regs.Count == 1 ? regs.Single() : null;
+    }
+
+    private List<(int Index, string Form, long Value, int Base)> NativeRegDefs(int reg)
+    {
+        if (_nativeRegDefs.TryGetValue(reg, out var cached)) return cached;
+        var defs = new List<(int, string, long, int)>();
+        if (_curInsns is not null)
+        {
+            var defList = new List<int>(2);
+            var readList = new List<int>(4);
+            for (var i = 0; i < _curInsns.Count; i++)
+            {
+                var ins = _curInsns[i].Ins;
+                if (ins.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR)
+                {
+                    if (reg <= 18) defs.Add((i, "call", 0, -1));
+                    continue;
+                }
+                defList.Clear();
+                readList.Clear();
+                Arm64Lifter.ClassifyOperands(ins, defList, readList);
+                if (!defList.Contains(reg)) continue;
+                defs.Add((i, ClassifyNativeDef(ins, reg, out var value, out var baseReg), value, baseReg));
+            }
+        }
+        _nativeRegDefs[reg] = defs;
+        return defs;
+    }
+
+    private static string ClassifyNativeDef(in Arm64Instruction ins, int reg, out long value, out int baseReg)
+    {
+        value = 0;
+        baseReg = -1;
+        if (ins.OperandCount < 2 || ins.GetOperand(0).Kind != Arm64OperandKind.Register
+            || RegOp(ins, 0) != reg)
+            return "other";
+        var dst = (Arm64RegisterOperand)ins.GetOperand(0);
+        var isW = dst.Value.Kind == Arm64RegisterKind.W;
+        static long ShiftedImm(Arm64Instruction instruction, int idx)
+        {
+            var imm = ImmOp(instruction, idx);
+            if (instruction.OperandCount > idx + 1
+                && instruction.GetOperand(idx + 1).Kind == Arm64OperandKind.Shift)
+                imm <<= ((Arm64ShiftOperand)instruction.GetOperand(idx + 1)).Amount;
+            return imm;
+        }
+        switch (ins.Mnemonic)
+        {
+            case Arm64Mnemonic.MOV or Arm64Mnemonic.MOVZ or Arm64Mnemonic.MOVN
+                when ins.GetOperand(1).Kind == Arm64OperandKind.Immediate:
+                value = ShiftedImm(ins, 1);
+                if (ins.Mnemonic == Arm64Mnemonic.MOVN) value = ~value;
+                if (isW) value &= 0xFFFFFFFFL;
+                return "const";
+            case Arm64Mnemonic.MOV when ins.GetOperand(1).Kind == Arm64OperandKind.Register
+                && RegOp(ins, 1) == reg:
+                return "self";
+            case Arm64Mnemonic.MOV when ins.GetOperand(1).Kind == Arm64OperandKind.Register
+                && RegOp(ins, 1) == 31:
+                value = 0;
+                return "const";
+            case Arm64Mnemonic.ORR when ins.OperandCount >= 3
+                && ins.GetOperand(1).Kind == Arm64OperandKind.Register && RegOp(ins, 1) == 31
+                && ins.GetOperand(2).Kind == Arm64OperandKind.Immediate:
+                value = ShiftedImm(ins, 2);
+                if (isW) value &= 0xFFFFFFFFL;
+                return "const";
+            case Arm64Mnemonic.ORR when ins.OperandCount >= 3
+                && ins.GetOperand(1).Kind == Arm64OperandKind.Register && RegOp(ins, 1) == reg
+                && ((ins.GetOperand(2).Kind == Arm64OperandKind.Register && RegOp(ins, 2) == reg)
+                    || (ins.GetOperand(2).Kind == Arm64OperandKind.Immediate && ImmOp(ins, 2) == 0)):
+                return "self";
+            case Arm64Mnemonic.ADD or Arm64Mnemonic.SUB
+                when ins.OperandCount >= 3
+                && ins.GetOperand(1).Kind == Arm64OperandKind.Register
+                && ins.GetOperand(2).Kind == Arm64OperandKind.Immediate:
+                var imm = ShiftedImm(ins, 2);
+                if (ins.Mnemonic == Arm64Mnemonic.SUB) imm = -imm;
+                if (RegOp(ins, 1) == reg)
+                {
+                    if (imm == 0) return "self";
+                    // A 32-bit self-add wraps modulo 2^32, which does
+                    // not preserve a byte-offset congruence.
+                    if (isW) return "other";
+                    value = imm;
+                    return "add-self";
+                }
+                if (RegOp(ins, 1) == 31)
+                {
+                    value = imm;
+                    if (isW) value &= 0xFFFFFFFFL;
+                    return "const";
+                }
+                baseReg = RegOp(ins, 1);
+                value = imm;
+                return "addr";
+            default:
+                return "other";
+        }
+    }
+
+    // Blocks that can reach the current block, itself included.
+    private HashSet<Arm64Block> CurrentAncestors()
+    {
+        var ancestors = new HashSet<Arm64Block>();
+        if (_currentBlock is null) return ancestors;
+        var stack = new Stack<Arm64Block>();
+        stack.Push(_currentBlock);
+        while (stack.Count > 0)
+        {
+            var block = stack.Pop();
+            if (!ancestors.Add(block)) continue;
+            foreach (var pred in block.Predecessors) stack.Push(pred);
+        }
+        return ancestors;
+    }
+
+    // Definitions that can reach the current use. A definition in
+    // a block that cannot reach the use (a callee-save restore in
+    // the epilogue, say) never affects the value at the use.
+    private List<(int Index, string Form, long Value, int Base)> ReachingDefs(
+        List<(int Index, string Form, long Value, int Base)> defs)
+    {
+        var ancestors = CurrentAncestors();
+        if (ancestors.Count == 0) return defs;
+        return defs.Where(d => ancestors.Any(b => d.Index >= b.Start && d.Index < b.End))
+            .ToList();
+    }
+
+    // A constant definition that dominates the current use: every
+    // path to the use passes it, so the register holds that
+    // constant (or a congruence-preserving move from it) at the
+    // use, provided no call clobbers a caller-saved register after
+    // the definition on a path to the use.
+    private bool DominatingConstDef(int reg, List<(int Index, string Form, long Value, int Base)> defs,
+        out long constValue, out string reason)
+    {
+        constValue = 0;
+        reason = "";
+        if (_entryBlock is null || _currentBlock is null || _curInsns is null)
+        {
+            reason = "no-entry";
+            return false;
+        }
+        var ancestors = CurrentAncestors();
+        if (!ancestors.Contains(_entryBlock)) { reason = "no-entry-path"; return false; }
+        var dom = ancestors.ToDictionary(b => b,
+            b => b == _entryBlock ? new HashSet<Arm64Block> { b } : new HashSet<Arm64Block>(ancestors));
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var block in ancestors)
+            {
+                if (block == _entryBlock) continue;
+                var preds = block.Predecessors.Where(ancestors.Contains).ToList();
+                if (preds.Count == 0) continue;
+                var next = new HashSet<Arm64Block>(dom[preds[0]]);
+                foreach (var pred in preds.Skip(1)) next.IntersectWith(dom[pred]);
+                next.Add(block);
+                if (!next.SetEquals(dom[block]))
+                {
+                    dom[block] = next;
+                    changed = true;
+                }
+            }
+        }
+        Arm64Block? BlockOf(int index) =>
+            ancestors.FirstOrDefault(b => index >= b.Start && index < b.End);
+        var constDefs = defs.Where(d => d.Form == "const").ToList();
+        if (constDefs.Count == 0) { reason = "no-const-def"; return false; }
+        (int Index, string Form, long Value, int Base)? dominating = null;
+        Arm64Block? defBlock = null;
+        foreach (var def in constDefs)
+        {
+            var block = BlockOf(def.Index);
+            if (block is null) continue;
+            if (block == _currentBlock && def.Index >= _curInsnIdx) continue;
+            if (!dom[_currentBlock].Contains(block)) continue;
+            dominating = def;
+            defBlock = block;
+            break;
+        }
+        if (dominating is not { } domDef || defBlock is null)
+        {
+            reason = "no-dominating-const";
+            return false;
+        }
+        if (reg is < 19 or > 28)
+        {
+            for (var i = 0; i < _curInsns.Count; i++)
+            {
+                if (_curInsns[i].Ins.Mnemonic is not (Arm64Mnemonic.BL or Arm64Mnemonic.BLR))
+                    continue;
+                var callBlock = BlockOf(i);
+                if (callBlock is null) continue; // cannot reach the use
+                if (callBlock == _currentBlock && i >= _curInsnIdx) continue;
+                if (callBlock == defBlock && i < domDef.Index) continue;
+                if (dom[defBlock].Contains(callBlock) && callBlock != defBlock) continue;
+                reason = "caller-saved-call";
+                return false;
+            }
+        }
+        constValue = domDef.Value;
+        return true;
+    }
+
+    private string OtherDefReason((int Index, string Form, long Value, int Base) def) =>
+        def.Form == "other" && _curInsns is not null && def.Index < _curInsns.Count
+            ? $"def-other-{_curInsns[def.Index].Ins.Mnemonic}"
+            : $"def-{def.Form}";
+
+    private bool TryNativeConstLocal(LocalExpr local, out long value, out string reason)
+    {
+        value = 0;
+        reason = "no-reg";
+        if (RegForLocal(local.Local) is not { } reg) return false;
+        var defs = ReachingDefs(NativeRegDefs(reg));
+        if (!DominatingConstDef(reg, defs, out value, out reason)) return false;
+        foreach (var def in defs)
+        {
+            if (def.Form == "self") continue;
+            if (def.Form == "const" && def.Value == value) continue;
+            reason = OtherDefReason(def);
+            return false;
+        }
+        reason = "";
+        return true;
+    }
+
+    // The local's register starts at a proven constant on every
+    // path to the use and only ever moves by multiples of the
+    // modulus (or is
+    // rewritten with the same constant): its value is congruent to
+    // the initial constant modulo the modulus at every use.
+    private bool TryNativeCongruenceLocal(LocalExpr local, int modulus, out long initial, out string reason)
+    {
+        initial = 0;
+        reason = "no-reg";
+        if (modulus <= 0 || RegForLocal(local.Local) is not { } reg) return false;
+        var defs = ReachingDefs(NativeRegDefs(reg));
+        if (!DominatingConstDef(reg, defs, out initial, out reason)) return false;
+        foreach (var def in defs)
+        {
+            switch (def.Form)
+            {
+                case "self":
+                    continue;
+                case "const" when def.Value == initial:
+                    continue;
+                case "add-self" when def.Value % modulus == 0:
+                    continue;
+                default:
+                    reason = OtherDefReason(def);
+                    return false;
+            }
+        }
+        reason = "";
+        return true;
+    }
+
+    // The local's register only ever holds base+offset for one base
+    // register and offset, and that address is computed in the
+    // current block before the use with the base unredefined since:
+    // the local is that field place of the base instance.
+    private bool TryNativeAddressLocal(LocalExpr local, out Expr? baseExpr, out long offset, out string reason)
+    {
+        baseExpr = null;
+        offset = 0;
+        reason = "no-reg";
+        if (RegForLocal(local.Local) is not { } reg) return false;
+        var defs = ReachingDefs(NativeRegDefs(reg));
+        var addrDefs = defs.Where(d => d.Form == "addr").ToList();
+        if (addrDefs.Count == 0) { reason = "no-addr-def"; return false; }
+        var baseReg = addrDefs[0].Base;
+        offset = addrDefs[0].Value;
+        foreach (var def in defs)
+        {
+            if (def.Form == "self") continue;
+            if (def.Form == "addr" && def.Base == baseReg && def.Value == offset) continue;
+            reason = OtherDefReason(def);
+            return false;
+        }
+        if (_currentBlock is null) { reason = "no-block"; return false; }
+        var currentDef = addrDefs.Where(d => d.Index >= _currentBlock.Start && d.Index < _curInsnIdx)
+            .OrderByDescending(d => d.Index).FirstOrDefault();
+        if (currentDef.Form is null) { reason = "no-current-def"; return false; }
+        // The base instance must be the same value the address was
+        // computed from: no redefinition of the base since.
+        if (NativeRegDefs(baseReg).Any(d => d.Index > currentDef.Index && d.Index < _curInsnIdx))
+        {
+            reason = "base-redefined";
+            return false;
+        }
+        baseExpr = GetRegRaw(baseReg);
+        reason = "";
+        return true;
     }
 
     private Expr ReadVectorLane(in Arm64RegisterOperand rop)
