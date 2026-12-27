@@ -650,57 +650,115 @@ internal sealed partial class Arm64BlockTranslator
         var sizeExpr = GetRegRaw(2);
         if (sizeExpr is not ConstExpr { Value: > 0 and <= 4096 } sizeConst)
         {
-            Counter($"arm64-copy-decline:{name}:size");
+            Counter($"arm64-copy-decline:{name}:size-{ExprForm(sizeExpr)}"
+                + $":dst-{ExprForm(dst)}:src-{ExprForm(GetRegRaw(1))}");
             return false;
         }
         var size = (int)sizeConst.Value;
 
-        (TypeSignature Type, Expr Value)? ResolveSource(Expr expr) => expr switch
+        // A proven struct place behind an address expression, or
+        // behind array-element address arithmetic the place resolver
+        // already proves (array data base plus a scaled index, in
+        // either association). The arithmetic form alone proves
+        // nothing: the resolver requires the array type and an exact
+        // element stride, and the copy size must still equal the
+        // element type's size below.
+        AddressExpr? ResolvePlaceAddress(Expr expr)
         {
-            StackAddrPlaceholder sp when TryFindStackStruct(sp.Key, out var start, out var entry)
-                && start == sp.Key && Expr.KindOf(entry.Type) == ValueKind.Struct
-                => (entry.Type, new LocalExpr(entry.Local)),
-            AddressExpr { Target: { Type: { } targetType } target }
-                when Expr.KindOf(targetType) == ValueKind.Struct
-                => (targetType, target),
-            _ => null,
-        };
+            if (expr is AddressExpr address
+                && address.Target is LocalExpr or ArgExpr or FieldExpr
+                    or StaticFieldExpr or ArrayElementExpr or ThisStructExpr
+                    or IndirectStructExpr)
+                return address;
+            if (TryResolveEmbeddedArrayElementAddress(expr, _mem.ArrayDataOffset)
+                    is AddressExpr embedded)
+                return embedded;
+            if (expr is BinaryExpr { Op.Code: CilCode.Add, Left: var inner, Right: ConstExpr { Value: var disp } }
+                && disp == _mem.ArrayDataOffset
+                && TryResolveArrayElementAddress(inner, disp) is AddressExpr element)
+                return element;
+            if (expr is BinaryExpr { Op.Code: CilCode.Add, Left: ConstExpr { Value: var disp2 }, Right: var inner2 }
+                && disp2 == _mem.ArrayDataOffset
+                && TryResolveArrayElementAddress(inner2, disp2) is AddressExpr element2)
+                return element2;
+            return null;
+        }
+
+        (TypeSignature Type, Expr Value)? ResolveSource(Expr expr)
+        {
+            if (expr is StackAddrPlaceholder sp
+                && TryFindStackStruct(sp.Key, out var start, out var entry)
+                && start == sp.Key && Expr.KindOf(entry.Type) == ValueKind.Struct)
+                return (entry.Type, new LocalExpr(entry.Local));
+            if (ResolvePlaceAddress(expr) is { Target: { Type: { } targetType } target }
+                && Expr.KindOf(targetType) == ValueKind.Struct)
+                return (targetType, target);
+            return null;
+        }
+
+        var dstAddress = ResolvePlaceAddress(dst);
 
         if (name == "memset")
         {
-            if (GetRegRaw(1) is not ConstExpr { Value: 0 }
-                || dst is not StackAddrPlaceholder memsetDst
-                || !TryFindStackStruct(memsetDst.Key, out var memsetStart, out var memsetEntry)
-                || memsetStart != memsetDst.Key
-                || Expr.KindOf(memsetEntry.Type) != ValueKind.Struct
-                || !IsExactStructCopySize(size, _mem.ValueSize(memsetEntry.Type)))
+            if (GetRegRaw(1) is ConstExpr { Value: 0 }
+                && dst is StackAddrPlaceholder memsetDst
+                && TryFindStackStruct(memsetDst.Key, out var memsetStart, out var memsetEntry)
+                && memsetStart == memsetDst.Key
+                && Expr.KindOf(memsetEntry.Type) == ValueKind.Struct
+                && IsExactStructCopySize(size, _mem.ValueSize(memsetEntry.Type)))
             {
-                Counter($"arm64-copy-decline:memset:place:dst-{ExprForm(dst)}:size{size}");
-                return false;
+                Elided++;
+                ctx.IL.Add(CilOpCodes.Ldloca, memsetEntry.Local);
+                ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(memsetEntry.Type));
+                ClobberVolatiles();
+                _regs[0] = dst;
+                Counter("arm64-copy:memset-struct");
+                return true;
             }
-            Elided++;
-            ctx.IL.Add(CilOpCodes.Ldloca, memsetEntry.Local);
-            ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(memsetEntry.Type));
-            ClobberVolatiles();
-            _regs[0] = dst;
-            Counter("arm64-copy:memset-struct");
-            return true;
+            // Zeroing a proven struct field/element/local place of
+            // exactly the copied size is initobj on that place; the
+            // address expression itself proves the place identity.
+            if (GetRegRaw(1) is ConstExpr { Value: 0 }
+                && dstAddress is { Target: { Type: { } memsetType } }
+                && Expr.KindOf(memsetType) == ValueKind.Struct
+                && IsExactStructCopySize(size, _mem.ValueSize(memsetType)))
+            {
+                Elided++;
+                dstAddress.Emit(ctx);
+                ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(memsetType));
+                ClobberVolatiles();
+                _regs[0] = dst;
+                Counter("arm64-copy:memset-address");
+                return true;
+            }
+            Counter($"arm64-copy-decline:memset:place:dst-{ExprForm(dst)}:size{size}");
+            return false;
         }
 
         var source = ResolveSource(GetRegRaw(1));
-        if (source is null && dst is StackAddrPlaceholder boundDst
-            && GetRegRaw(1) is StackAddrPlaceholder unboundSrc
-            && TryFindStackStruct(boundDst.Key, out var boundStart, out var boundEntry)
-            && boundStart == boundDst.Key
-            && Expr.KindOf(boundEntry.Type) == ValueKind.Struct
-            && IsExactStructCopySize(size, _mem.ValueSize(boundEntry.Type))
+        if (source is null && GetRegRaw(1) is StackAddrPlaceholder unboundSrc
             && !TryFindStackStruct(unboundSrc.Key, out _, out _))
         {
             // The destination place proves the type; the source stack
             // slot is bound to it and populated from its field slots.
-            var srcLocal = BindStackStruct(ctx, unboundSrc.Key, boundEntry.Type);
-            source = (boundEntry.Type, new LocalExpr(srcLocal));
-            Counter($"arm64-copy:{name}-src-bound-by-dst");
+            // The destination may be a bound stack slot or a proven
+            // struct place behind an address expression.
+            TypeSignature? boundType = null;
+            if (dst is StackAddrPlaceholder boundDst
+                && TryFindStackStruct(boundDst.Key, out var boundStart, out var boundEntry)
+                && boundStart == boundDst.Key
+                && Expr.KindOf(boundEntry.Type) == ValueKind.Struct)
+                boundType = boundEntry.Type;
+            else if (dstAddress is { Target: { Type: { } placeType } }
+                && Expr.KindOf(placeType) == ValueKind.Struct)
+                boundType = placeType;
+            if (boundType is not null
+                && IsExactStructCopySize(size, _mem.ValueSize(boundType)))
+            {
+                var srcLocal = BindStackStruct(ctx, unboundSrc.Key, boundType);
+                source = (boundType, new LocalExpr(srcLocal));
+                Counter($"arm64-copy:{name}-src-bound-by-dst");
+            }
         }
         if (source is null || !IsExactStructCopySize(size, _mem.ValueSize(source.Value.Type)))
         {
@@ -738,9 +796,9 @@ internal sealed partial class Arm64BlockTranslator
             Counter($"arm64-copy:{name}-struct-stack");
             return true;
         }
-        if (dst is AddressExpr { Target: { Type: { } dstType } }
+        if (dstAddress is { Target: { Type: { } dstType } }
             && SignatureComparer.Default.Equals(dstType, srcType)
-            && _mem.Store(ctx, (AddressExpr)dst, null, 1, 0, size, srcValue))
+            && _mem.Store(ctx, dstAddress, null, 1, 0, size, srcValue))
         {
             Elided++;
             ClobberVolatiles();
@@ -748,7 +806,25 @@ internal sealed partial class Arm64BlockTranslator
             Counter($"arm64-copy:{name}-struct-address");
             return true;
         }
-        Counter($"arm64-copy-decline:{name}:dst-{ExprForm(dst)}:size{size}");
+        // The destination register itself carries a struct local
+        // whose address was taken: the copy is that local's
+        // assignment, with the source already proven above.
+        if (dst is LocalExpr { Type: { } localType } dstLocalExpr
+            && Expr.KindOf(localType) == ValueKind.Struct
+            && SignatureComparer.Default.Equals(localType, srcType))
+        {
+            Elided++;
+            Expr.EmitAs(ctx, srcValue, srcType);
+            ctx.IL.Add(CilOpCodes.Stloc, dstLocalExpr.Local);
+            ClobberVolatiles();
+            _regs[0] = dst;
+            Counter($"arm64-copy:{name}-struct-local");
+            return true;
+        }
+        Counter($"arm64-copy-decline:{name}:dst-{ExprForm(dst)}:size{size}"
+            + (dstAddress is { Target: { Type: { } resolvedType } }
+                ? $":resolved-size{_mem.ValueSize(resolvedType)}:same{(SignatureComparer.Default.Equals(resolvedType, srcType) ? "yes" : "no")}"
+                : ":resolved-no"));
         return false;
     }
 
@@ -768,19 +844,26 @@ internal sealed partial class Arm64BlockTranslator
             _ => "class",
         };
         var form = $"{expr.GetType().Name}/{expr.Kind}/{typeClass}";
-        if (expr is BinaryExpr binary)
+        string OperandForm(Expr operand) => operand switch
         {
-            var offset = binary.Right is ConstExpr { Value: var value }
-                ? value == 0 ? "const0"
-                    : value is > 0 and <= 0x100 ? $"const{value:x}"
-                    : value is < 0 and >= -0x100 ? $"constneg{-value:x}"
-                    : "constlarge"
-                : binary.Right.GetType().Name;
+            ConstExpr { Value: var v } => v == 0 ? "const0"
+                : v is > 0 and <= 0x100 ? $"const{v:x}"
+                : v is < 0 and >= -0x100 ? $"constneg{-v:x}"
+                : "constlarge",
+            BinaryExpr inner => $"{inner.Op.Code.ToString().ToLowerInvariant()}"
+                + $"({OperandForm(inner.Left)},{OperandForm(inner.Right)})",
+            ConvExpr conv => $"conv({OperandForm(conv.Operand)})",
+            _ => $"{operand.GetType().Name}/{(operand.Type is SzArrayTypeSignature ? "array"
+                : operand.Type is { IsValueType: true } ? "value"
+                : operand.Type is null ? "untyped" : "class")}",
+        };
+        if (expr is BinaryExpr binary)
             form += $"[{binary.Op.Code.ToString().ToLowerInvariant()}"
-                + $":{binary.Left.GetType().Name},{offset}]";
-        }
+                + $":{OperandForm(binary.Left)},{OperandForm(binary.Right)}]";
         if (expr is AddressExpr address)
-            form += $"[addr:{address.Target.GetType().Name}]";
+            form += $"[addr:{address.Target.GetType().Name}"
+                + $":{(address.Target.Type is { } tt ? Expr.KindOf(tt).ToString() : "untyped")}"
+                + $":size{(address.Target.Type is { } ts ? _mem.ValueSize(ts) : -1)}]";
         if (expr is StackAddrPlaceholder stack)
             form += TryFindStackStruct(stack.Key, out var start, out var entry)
                 ? $"[stack-struct{(start == stack.Key ? "" : "-interior")}"

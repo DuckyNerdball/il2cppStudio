@@ -1457,6 +1457,18 @@ public static class SlotWitnessPropagation
         : name.StartsWith("arm64_indirect", StringComparison.Ordinal) ? "indirect"
         : name.StartsWith("arm64_tail", StringComparison.Ordinal) ? "tail"
         : name.StartsWith("il2cpp_", StringComparison.Ordinal) ? name
+        : name.Contains("memcpy", StringComparison.Ordinal)
+            || name.Contains("memmove", StringComparison.Ordinal)
+            || name.Contains("memset", StringComparison.Ordinal)
+            || name.Contains("memcmp", StringComparison.Ordinal) ? "copy"
+        : name.Contains("malloc", StringComparison.Ordinal)
+            || name.Contains("calloc", StringComparison.Ordinal)
+            || name.Contains("realloc", StringComparison.Ordinal)
+            || name.Contains("free", StringComparison.Ordinal) ? "alloc"
+        : name.Contains("strlen", StringComparison.Ordinal)
+            || name.Contains("strcpy", StringComparison.Ordinal)
+            || name.Contains("strcmp", StringComparison.Ordinal)
+            || name.Contains("strcat", StringComparison.Ordinal) ? "cstring"
         : name.StartsWith("pthread_", StringComparison.Ordinal) ? "pthread"
         : name.StartsWith("__cxa", StringComparison.Ordinal) ? "cxa"
         : name.StartsWith("mono_", StringComparison.Ordinal) ? "mono"
@@ -1465,9 +1477,14 @@ public static class SlotWitnessPropagation
         : name.StartsWith("gl", StringComparison.Ordinal)
             || name.StartsWith("egl", StringComparison.Ordinal) ? "gl"
         : name.StartsWith("__", StringComparison.Ordinal) ? "dunder"
-        : name.Contains("memcpy", StringComparison.Ordinal)
-            || name.Contains("memmove", StringComparison.Ordinal)
-            || name.Contains("memset", StringComparison.Ordinal) ? "copy"
+        : name.Contains("string", StringComparison.OrdinalIgnoreCase) ? "word-string"
+        : name.Contains("object", StringComparison.OrdinalIgnoreCase) ? "word-object"
+        : name.Contains("class", StringComparison.OrdinalIgnoreCase) ? "word-class"
+        : name.Contains("array", StringComparison.OrdinalIgnoreCase) ? "word-array"
+        : name.Contains("exception", StringComparison.OrdinalIgnoreCase) ? "word-exception"
+        : name.Contains("thread", StringComparison.OrdinalIgnoreCase) ? "word-thread"
+        : name.Contains("unity", StringComparison.OrdinalIgnoreCase) ? "word-unity"
+        : name.Contains("android", StringComparison.OrdinalIgnoreCase) ? "word-android"
         : "other-export";
 
     private static string CallNativeName(CilMethodBody body, NativeIntrinsics intrinsics,

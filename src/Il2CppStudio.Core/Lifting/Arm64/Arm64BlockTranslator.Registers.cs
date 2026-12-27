@@ -395,22 +395,9 @@ internal sealed partial class Arm64BlockTranslator
         if (arrExpr!.Type is not SzArrayTypeSignature sz) return null;
         var elemSize = _mem.ValueSize(sz.BaseType);
         if (elemSize <= 0) return null;
-        Expr? idx = null;
-        if (scaled is ConstExpr { Value: var cv })
-        {
-            if (cv < 0 || cv % elemSize != 0) return null;
-            idx = new ConstExpr(cv / elemSize, ValueKind.I4);
-        }
-        else if (elemSize == 1)
-            idx = UnwrapIntConvLocal(scaled);
-        else if (scaled is BinaryExpr { Op.Code: CilCode.Shl, Left: var shL, Right: ConstExpr { Value: >= 1 and <= 5 and var sh } }
-            && (1 << (int)sh) == elemSize)
-            idx = UnwrapIntConvLocal(shL);
-        else if (scaled is BinaryExpr { Op.Code: CilCode.Mul, Left: var mulL, Right: ConstExpr { Value: var mv } } && mv == elemSize)
-            idx = UnwrapIntConvLocal(mulL);
-        else
-            idx = new BinaryExpr(CilOpCodes.Div, UnwrapIntConvLocal(scaled), new ConstExpr(elemSize, ValueKind.I8), ValueKind.I4);
-        return idx is null ? null : new AddressExpr(new ArrayElementExpr(arrExpr, idx, sz.BaseType));
+        var idx = ScaledElementIndex(scaled, elemSize)
+            ?? new BinaryExpr(CilOpCodes.Div, UnwrapIntConvLocal(scaled), new ConstExpr(elemSize, ValueKind.I8), ValueKind.I4);
+        return new AddressExpr(new ArrayElementExpr(arrExpr, idx, sz.BaseType));
     }
 
     private Expr? TryResolveArrayElementAddress(Expr baseExpr, long disp)
@@ -419,17 +406,41 @@ internal sealed partial class Arm64BlockTranslator
         if (baseExpr is not BinaryExpr { Op.Code: CilCode.Add, Left: var arr, Right: var scaled } || arr.Type is not SzArrayTypeSignature sz)
             return null;
         var elemSize = _mem.ValueSize(sz.BaseType);
-        Expr? idx = null;
-        if (elemSize == 1)
-            idx = UnwrapIntConvLocal(scaled);
-        else if (scaled is BinaryExpr { Op.Code: CilCode.Shl, Left: var shL, Right: ConstExpr { Value: >= 1 and <= 5 and var sh } }
-            && (1 << (int)sh) == elemSize)
-            idx = UnwrapIntConvLocal(shL);
-        else if (scaled is BinaryExpr { Op.Code: CilCode.Mul, Left: var mulL, Right: ConstExpr { Value: var mv } } && mv == elemSize)
-            idx = UnwrapIntConvLocal(mulL);
-        else if ((elemSize & (elemSize - 1)) == 0)
+        var idx = ScaledElementIndex(scaled, elemSize);
+        if (idx is null && (elemSize & (elemSize - 1)) == 0)
             idx = new BinaryExpr(CilOpCodes.Div, UnwrapIntConvLocal(scaled), new ConstExpr(elemSize, ValueKind.I4), ValueKind.I4);
         return idx is null ? null : new AddressExpr(new ArrayElementExpr(arr, idx, sz.BaseType));
+    }
+
+
+    // The element index behind a scaled byte offset, only when the
+    // scaling itself proves it: a constant multiple of the element
+    // size, a shift by the element size's power of two, or a product
+    // with exactly the element size (either operand order, numeric
+    // conversions around the constant or the whole product unwrapped
+    // -- the widening conversion the native multiply carries is not
+    // part of the index identity). Any other scaled form declines;
+    // dividing an unproven offset would invent an index.
+    internal static Expr? ScaledElementIndex(Expr scaled, int elemSize)
+    {
+        if (elemSize <= 0) return null;
+        var unwrapped = UnwrapIntConvLocal(scaled);
+        if (unwrapped is ConstExpr { Value: var cv })
+            return cv >= 0 && cv % elemSize == 0
+                ? new ConstExpr(cv / elemSize, ValueKind.I4) : null;
+        if (elemSize == 1) return unwrapped;
+        if (unwrapped is BinaryExpr { Op.Code: CilCode.Shl, Left: var shL, Right: var shR }
+            && UnwrapIntConvLocal(shR) is ConstExpr { Value: >= 1 and <= 5 and var sh }
+            && (1 << (int)sh) == elemSize)
+            return UnwrapIntConvLocal(shL);
+        if (unwrapped is BinaryExpr { Op.Code: CilCode.Mul, Left: var mulL, Right: var mulR })
+        {
+            if (UnwrapIntConvLocal(mulR) is ConstExpr { Value: var mv } && mv == elemSize)
+                return UnwrapIntConvLocal(mulL);
+            if (UnwrapIntConvLocal(mulL) is ConstExpr { Value: var mv2 } && mv2 == elemSize)
+                return UnwrapIntConvLocal(mulR);
+        }
+        return null;
     }
 
     private static Expr UnwrapIntConvLocal(Expr e)
