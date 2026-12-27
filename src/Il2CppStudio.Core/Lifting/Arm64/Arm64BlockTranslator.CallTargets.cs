@@ -579,6 +579,27 @@ internal sealed partial class Arm64BlockTranslator
             Counter($"arm64-call:direct:unresolved-const-x0:{cell}"
                 + $":head{HeadShape(_sym.Registration.Reader, targetVa)}"
                 + $":x1{GetRegRaw(1).GetType().Name}:result{(ReturnRegisterUsed() switch { true => "used", false => "discarded", null => "unknown" })}");
+            if (cell == "small")
+            {
+                // A small-integer first argument at an unnamed
+                // target: the constant class, the other argument
+                // forms and the target body's own shape (mnemonic
+                // sequence, first inner call name class, descriptor
+                // offsets read through x0/x1) rank whether this is
+                // one helper with a proven role or many unrelated
+                // calls. The target bucket is a hash class only;
+                // no address or name leaves the counter.
+                var bodyShape = UnresolvedBodyShape(targetVa);
+                Counter($"arm64-call:direct:unresolved-small-x0"
+                    + $":value{(constX0.Value == 0 ? "0" : constX0.Value == 1 ? "1"
+                        : constX0.Value is >= 2 and <= 15 ? "2-15"
+                        : constX0.Value is >= 16 and <= 255 ? "16-255"
+                        : constX0.Value < 0 ? "negative" : "256+")}"
+                    + $":x1={ExprForm(GetRegRaw(1))}:x2={ExprForm(GetRegRaw(2))}"
+                    + $":x3={ExprForm(GetRegRaw(3))}"
+                    + $":targetbucket{(targetVa >> 4) % 16}"
+                    + $":body={bodyShape}");
+            }
         }
         Unresolved++;
         var name = _helpers?.ExportNames.GetValueOrDefault(targetVa)
@@ -646,6 +667,54 @@ internal sealed partial class Arm64BlockTranslator
             };
         }
         return args;
+    }
+
+    // Generic body shape of an unnamed call target, counters only:
+    // the mnemonic sequence to the first return (capped), the name
+    // class of the first inner call, and the descriptor offsets
+    // read through the first two argument registers.
+    private string UnresolvedBodyShape(ulong targetVa)
+    {
+        var reader = _sym.Registration.Reader;
+        var bytes = reader.Slice(targetVa, 192);
+        var mnemonics = new List<string>();
+        var innerCall = "none";
+        var offsets = new SortedSet<string>();
+        for (var off = 0; off + 4 <= bytes.Length && mnemonics.Count < 24; off += 4)
+        {
+            var ins = Arm64Instruction.Decode(
+                BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(off, 4)));
+            if (ins.Id == Arm64InstructionId.Invalid) break;
+            if (ins.Mnemonic is Arm64Mnemonic.BTI or Arm64Mnemonic.PACIASP
+                or Arm64Mnemonic.HINT or Arm64Mnemonic.NOP) continue;
+            mnemonics.Add(ins.Mnemonic.ToString().ToLowerInvariant());
+            if (ins.Mnemonic == Arm64Mnemonic.BL && innerCall == "none")
+            {
+                var innerVa = Arm64Lifter.BranchTarget(targetVa + (ulong)off, ins, 0);
+                var innerName = _helpers?.ExportNames.GetValueOrDefault(innerVa)
+                    ?? _symbolNames?.GetValueOrDefault(innerVa);
+                innerCall = innerName is null ? "sub"
+                    : innerName.StartsWith("il2cpp_", StringComparison.Ordinal) ? innerName
+                    : innerName.Length <= 24
+                        && innerName.All(c => char.IsAsciiLetterOrDigit(c) || c == '_')
+                        ? "export:" + innerName
+                    : "export";
+            }
+            if (ins.Mnemonic is Arm64Mnemonic.LDR or Arm64Mnemonic.LDRB
+                    or Arm64Mnemonic.LDRH or Arm64Mnemonic.LDRSW
+                && ins.OperandCount >= 2
+                && ins.GetOperand(1).Kind == Arm64OperandKind.Memory)
+            {
+                var acc = ((Arm64MemoryOperand)ins.GetOperand(1)).Accessor;
+                var baseKey = Arm64Lifter.RawRegKey(acc.BaseRegister);
+                if (baseKey is 0 or 1 && acc.Immediate is >= 0 and <= 0x400)
+                    offsets.Add($"x{baseKey}+{acc.Immediate:X}");
+            }
+            if (ins.Mnemonic == Arm64Mnemonic.RET) break;
+        }
+        return string.Join("+", mnemonics)
+            + $":inner={innerCall}"
+            + $":loads={(offsets.Count == 0 ? "none" : string.Join(",", offsets.Take(6)))}";
     }
 
     private bool? ReturnRegisterUsed()

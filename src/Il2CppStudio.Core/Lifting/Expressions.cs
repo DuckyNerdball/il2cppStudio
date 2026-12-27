@@ -209,10 +209,40 @@ public abstract class Expr
         };
     }
 
+    // Diagnostic only: the first caller outside this file, so an
+    // unbound stack address can be ranked by the consumer that
+    // demanded it. Never called unless shape counters are enabled.
+    private static string StackAddrCaller()
+    {
+        var trace = new System.Diagnostics.StackTrace(2, false);
+        for (var i = 0; i < trace.FrameCount; i++)
+        {
+            if (trace.GetFrame(i) is not { } frame) continue;
+            var info = System.Diagnostics.DiagnosticMethodInfo.Create(frame);
+            if (info is not null && info.DeclaringTypeName != typeof(Expr).FullName)
+                return info.DeclaringTypeName + "." + info.Name;
+        }
+        return "unknown";
+    }
+
     /// <summary>Emits <paramref name="e"/> converted to <paramref name="target"/> (numeric conversions or reinterpretation).</summary>
     /// <param name="numeric">True only for explicit conversions (cvt*): int?float is then a value conversion, not a bit move.</param>
     public static void EmitAs(EmitContext ctx, Expr e, TypeSignature target, bool numeric = false)
     {
+        // An unbound stack address reaching a typed consumer: which
+        // slot category demands the address ranks a binding proof
+        // (by-reference and struct consumers already bind upstream,
+        // so what survives here is the unbound remainder).
+        if (e is StackAddrPlaceholder && Diagnostics.ShapeCounters.Enabled)
+            Diagnostics.ShapeCounters.Hit(
+                $"stackaddr-emit-as:caller={StackAddrCaller()}"
+                + $":target={KindOf(target)}/{target.ElementType}"
+                + $":cat={(target.FullName == "System.IntPtr" ? "intptr"
+                    : target.FullName == "System.UIntPtr" ? "uintptr"
+                    : target is ByReferenceTypeSignature ? "byref"
+                    : target is GenericParameterSignature ? "typeparam"
+                    : target.IsValueType ? "value" : "ref")}");
+
         // Full-coverage struct chunk: the chunk provably is the whole struct value or
         // exactly one field, so a consumer asking for that exact type gets the proven
         // value, not native residue. Any other target type declines to the chunk's
@@ -1229,7 +1259,11 @@ public sealed class BinaryExpr(CilOpCode op, Expr left, Expr right, ValueKind ki
         if (right.Kind == ValueKind.Ref && kind != ValueKind.Ref)
             CountRefPrimitiveConsumer($"binary:{op.Code}", right, left);
         foreach (var operand in new[] { left, right })
-            if (operand is NativeExpr nativeOperand)
+            if (operand is StackAddrPlaceholder)
+                Diagnostics.ShapeCounters.Hit(
+                    $"stackaddr-binary:{op.Code}:kind={kind}"
+                    + $":other={(ReferenceEquals(operand, left) ? right : left).GetType().Name}");
+            else if (operand is NativeExpr nativeOperand)
                 Diagnostics.ShapeCounters.Hit(
                     $"native-consumer:binary:{op.Code}"
                     + $":producer={nativeOperand.Producer ?? "untagged"}:kind={kind}");
@@ -1399,7 +1433,11 @@ public sealed class CompareExpr(Condition cond, Expr left, Expr right) : Expr
                 CountRefPrimitiveConsumer($"compare:{cond}", right, left);
         }
         foreach (var operand in new[] { left, right })
-            if (operand is NativeExpr nativeOperand)
+            if (operand is StackAddrPlaceholder)
+                Diagnostics.ShapeCounters.Hit(
+                    $"stackaddr-compare:{cond}:kind={k}"
+                    + $":other={(ReferenceEquals(operand, left) ? right : left).GetType().Name}");
+            else if (operand is NativeExpr nativeOperand)
                 Diagnostics.ShapeCounters.Hit(
                     $"native-consumer:compare:{cond}"
                     + $":producer={nativeOperand.Producer ?? "untagged"}:kind={k}");

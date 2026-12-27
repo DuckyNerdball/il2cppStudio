@@ -324,6 +324,13 @@ internal sealed partial class Arm64BlockTranslator
             if (x.Kind is ValueKind.I4 or ValueKind.I8 && TryEmitUnpackedSmallStruct(ctx, pt, x))
                 return;
         }
+        CountStackAddrConsumer("call-param", x, pt);
+        if (Expr.KindOf(pt) is ValueKind.Native or ValueKind.I8 or ValueKind.I4
+            && TryEmitBoundStackAddr(ctx, x))
+        {
+            if (Expr.KindOf(pt) == ValueKind.I4) ctx.IL.Add(CilOpCodes.Conv_I4);
+            return;
+        }
         Expr.EmitAs(ctx, x, pt);
         if (x.Kind == ValueKind.Ref && Expr.KindOf(pt) == ValueKind.Ref
             && x.Type is not null && _mem.IsStrictDerivedFrom(_mem.TypeDefOf(pt), _mem.TypeDefOf(x.Type)))
@@ -368,7 +375,13 @@ internal sealed partial class Arm64BlockTranslator
             ctx.IL.Add(CilOpCodes.Ret);
             return;
         }
-        Expr.EmitAs(ctx, retVal, ret);
+        CountStackAddrConsumer("return", retVal, ret);
+        if (k is ValueKind.Native or ValueKind.I8 or ValueKind.I4
+            && TryEmitBoundStackAddr(ctx, retVal))
+        {
+            if (k == ValueKind.I4) ctx.IL.Add(CilOpCodes.Conv_I4);
+        }
+        else Expr.EmitAs(ctx, retVal, ret);
         ctx.IL.Add(CilOpCodes.Ret);
     }
 
@@ -392,7 +405,12 @@ internal sealed partial class Arm64BlockTranslator
     {
         for (var i = 0; i < 4; i++)
         {
-            if (_regs.TryGetValue(i, out var e) && !e.IsMarker) Expr.EmitAs(ctx, e, _f.Int64);
+            if (_regs.TryGetValue(i, out var e) && !e.IsMarker)
+            {
+                CountStackAddrConsumer($"callnative-arg{i}", e, _f.Int64);
+                if (!TryEmitBoundStackAddr(ctx, e))
+                    Expr.EmitAs(ctx, e, _f.Int64);
+            }
             else ctx.IL.Add(CilOpCodes.Ldc_I8, 0L);
         }
     }

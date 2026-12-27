@@ -318,6 +318,25 @@ internal sealed partial class Arm64BlockTranslator
                 }
                 var rhs = ReadShifted(ins, 2);
                 var kind = dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4;
+                // A stack address plus a proven constant is the stack
+                // address at the displaced slot, exactly as the
+                // immediate form already folds; leaving it as binary
+                // arithmetic loses the slot identity every later
+                // binding proof keys on.
+                if (leftVal is StackAddrPlaceholder addSp && rhs is ConstExpr addConst)
+                {
+                    SetReg(Arm64Lifter.RegKey(dst),
+                        new StackAddrPlaceholder(addSp.Key + addConst.Value));
+                    if (m == Arm64Mnemonic.ADDS) SetFlagUnknown();
+                    return;
+                }
+                if (rhs is StackAddrPlaceholder addSpR && leftVal is ConstExpr addConstL)
+                {
+                    SetReg(Arm64Lifter.RegKey(dst),
+                        new StackAddrPlaceholder(addSpR.Key + addConstL.Value));
+                    if (m == Arm64Mnemonic.ADDS) SetFlagUnknown();
+                    return;
+                }
                 var sum = new BinaryExpr(CilOpCodes.Add, leftVal, rhs, kind);
                 SetReg(Arm64Lifter.RegKey(dst), sum);
                 if (m == Arm64Mnemonic.ADDS) SetFlagResult(sum, logical: false);
@@ -342,6 +361,16 @@ internal sealed partial class Arm64BlockTranslator
                 var leftVal = GetReg(lhs);
                 var rightVal = ReadShifted(ins, 2);
                 var kind = dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4;
+                // Stack address minus a proven constant folds to the
+                // displaced slot (see the add form); a non-constant
+                // subtrahend is real arithmetic and stays binary.
+                if (leftVal is StackAddrPlaceholder subSp && rightVal is ConstExpr subConst)
+                {
+                    SetReg(Arm64Lifter.RegKey(dst),
+                        new StackAddrPlaceholder(subSp.Key - subConst.Value));
+                    if (m == Arm64Mnemonic.SUBS) SetFlagUnknown();
+                    return;
+                }
                 var diff = new BinaryExpr(CilOpCodes.Sub, leftVal, rightVal, kind);
                 SetReg(Arm64Lifter.RegKey(dst), diff);
                 if (m == Arm64Mnemonic.SUBS) SetFlagCompare(leftVal, rightVal);

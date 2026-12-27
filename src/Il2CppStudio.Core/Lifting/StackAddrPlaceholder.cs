@@ -1,4 +1,5 @@
 using AsmResolver.PE.DotNet.Cil;
+using Il2CppStudio.Core.Diagnostics;
 
 namespace Il2CppStudio.Core.Lifting;
 
@@ -9,6 +10,7 @@ public sealed class StackAddrPlaceholder(long key) : Expr
     public override ValueKind Kind => ValueKind.Native;
     public override void Emit(EmitContext ctx)
     {
+        Diagnostics.ShapeCounters.Hit("stackaddr-emit-total");
         ctx.Native($"&stack[0x{key:X}]");
         ctx.IL.Add(CilOpCodes.Conv_I);
     }
