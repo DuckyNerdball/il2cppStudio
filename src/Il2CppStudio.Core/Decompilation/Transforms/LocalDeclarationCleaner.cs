@@ -211,7 +211,7 @@ public static class LocalDeclarationCleaner
         return set;
     }
 
-    private static bool IsPureDeadStoreExpr(Expression expr)
+    private static bool IsPureDeadStoreExpr(Expression? expr)
     {
         if (expr is null) return true;
         switch (expr)

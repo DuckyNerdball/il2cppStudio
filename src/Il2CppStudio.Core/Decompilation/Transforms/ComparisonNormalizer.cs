@@ -75,7 +75,7 @@ public static class ComparisonNormalizer
         }
     }
 
-    private static bool IsIntegralCastOfIdentifier(Expression e)
+    private static bool IsIntegralCastOfIdentifier(Expression? e)
     {
         e = Unparenthesize(e);
         return e is CastExpression { Type: PrimitiveType { Keyword: var kw }, Expression: var inner }
@@ -89,7 +89,7 @@ public static class ComparisonNormalizer
     private static Expression? Unparenthesize(Expression? e) =>
         e is ParenthesizedExpression p ? Unparenthesize(p.Expression) : e;
 
-    private static bool IsLiteral(Expression e) => e switch
+    private static bool IsLiteral(Expression? e) => e switch
     {
         PrimitiveExpression => true,
         UnaryOperatorExpression { Operator: UnaryOperatorType.Minus or UnaryOperatorType.Plus, Expression: PrimitiveExpression } => true,

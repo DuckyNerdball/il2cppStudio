@@ -464,17 +464,17 @@ internal static class ErasedCollectionRepairs
         return null;
     }
 
-    private static string? PrimitiveKeyword(AstType type) => type switch
+    private static string? PrimitiveKeyword(AstType? type) => type switch
     {
         PrimitiveType p => p.Keyword,
         SimpleType { Identifier: var id } when IsNarrowOrWide(id) => id,
         _ => null,
     };
 
-    private static bool IsNarrowOrWide(string keyword) => keyword is
+    private static bool IsNarrowOrWide(string? keyword) => keyword is
         "int" or "uint" or "short" or "ushort" or "sbyte" or "byte" or "char" or "long" or "ulong";
 
-    private static bool IsNarrowIntegral(string keyword) => keyword is
+    private static bool IsNarrowIntegral(string? keyword) => keyword is
         "int" or "uint" or "short" or "ushort" or "sbyte" or "byte" or "char";
 
     private static string? NarrowIntegral(IType type) =>

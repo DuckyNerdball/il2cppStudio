@@ -284,7 +284,7 @@ public static partial class CompileFixups
         return !string.IsNullOrEmpty(name) && names.Contains(name);
     }
 
-    private static bool TryEvalConstInt(Expression expr, out long value)
+    private static bool TryEvalConstInt(Expression? expr, out long value)
     {
         value = 0;
         switch (expr)
@@ -364,7 +364,7 @@ public static partial class CompileFixups
         }
     }
 
-    private static bool TryEvalConstFloat(Expression expr, out double value)
+    private static bool TryEvalConstFloat(Expression? expr, out double value)
     {
         value = 0;
         switch (expr)

@@ -88,8 +88,8 @@
     {
       "id": "BN4",
       "file": "src/Il2CppStudio.Core/Decompilation/Transforms/BoolNormalizer.cs",
-      "find": "public static bool IsOne(Expression e) => e is PrimitiveExpression { Value: 1 or 1u or 1L or (byte)1 or true };",
-      "replace": "public static bool IsOne(Expression e) => e is PrimitiveExpression { Value: 1 or 1L or (byte)1 or true };",
+      "find": "public static bool IsOne(Expression? e) => e is PrimitiveExpression { Value: 1 or 1u or 1L or (byte)1 or true };",
+      "replace": "public static bool IsOne(Expression? e) => e is PrimitiveExpression { Value: 1 or 1L or (byte)1 or true };",
       "description": "IsOne: 1u unrecognised"
     },
     {

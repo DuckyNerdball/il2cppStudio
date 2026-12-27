@@ -143,7 +143,7 @@ public static class DispatchLayout
         }
     }
 
-    internal static bool IsTrivialZeroOrNullInit(Expression init) =>
+    internal static bool IsTrivialZeroOrNullInit(Expression? init) =>
         init is null
         || init is DefaultValueExpression or NullReferenceExpression
         || init is PrimitiveExpression
@@ -685,7 +685,7 @@ public static class DispatchLayout
         return -1;
     }
 
-    private static bool IsThisField(Expression e) =>
+    private static bool IsThisField(Expression? e) =>
         e is IdentifierExpression { Identifier: StateMachineInfo.ThisField }
           or MemberReferenceExpression { Target: ThisReferenceExpression, MemberName: StateMachineInfo.ThisField };
 

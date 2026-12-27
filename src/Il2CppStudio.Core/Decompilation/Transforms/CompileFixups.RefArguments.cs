@@ -145,7 +145,7 @@ public static partial class CompileFixups
         _ => false,
     };
 
-    private static bool IsRepeatableTargetPart(Expression e) => UnwrapParens(e) switch
+    private static bool IsRepeatableTargetPart(Expression? e) => UnwrapParens(e) switch
     {
         IdentifierExpression or ThisReferenceExpression or BaseReferenceExpression
             or TypeReferenceExpression or PrimitiveExpression or NullReferenceExpression => true,

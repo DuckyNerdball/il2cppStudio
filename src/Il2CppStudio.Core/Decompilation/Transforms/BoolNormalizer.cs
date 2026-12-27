@@ -44,7 +44,7 @@ public static class BoolNormalizer
     }
 
     /// <summary>The boolean an integer-valued 0/1 expression stands for, or null.</summary>
-    public static Expression? TryBool(Expression e)
+    public static Expression? TryBool(Expression? e)
     {
         switch (e)
         {
@@ -71,7 +71,7 @@ public static class BoolNormalizer
         }
     }
 
-    private static Expression? TryBoolLowBit(Expression e)
+    private static Expression? TryBoolLowBit(Expression? e)
     {
         if (TryBool(e) is { } direct) return direct;
         return e switch
@@ -138,10 +138,10 @@ public static class BoolNormalizer
         }
     }
 
-    public static bool IsZero(Expression e) => e is PrimitiveExpression { Value: 0 or 0u or 0L or (byte)0 or false };
-    public static bool IsOne(Expression e) => e is PrimitiveExpression { Value: 1 or 1u or 1L or (byte)1 or true };
+    public static bool IsZero(Expression? e) => e is PrimitiveExpression { Value: 0 or 0u or 0L or (byte)0 or false };
+    public static bool IsOne(Expression? e) => e is PrimitiveExpression { Value: 1 or 1u or 1L or (byte)1 or true };
 
-    private static bool IsMaskWithLowBitSet(Expression e) => e switch
+    private static bool IsMaskWithLowBitSet(Expression? e) => e switch
     {
         ParenthesizedExpression p => IsMaskWithLowBitSet(p.Expression),
         CastExpression c => IsMaskWithLowBitSet(c.Expression),

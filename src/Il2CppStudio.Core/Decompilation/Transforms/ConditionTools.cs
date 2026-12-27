@@ -9,7 +9,7 @@ public static class ConditionTools
     /// Side-effect-free and non-throwing: locals, literals, and arithmetic/comparison/logic over them. Member access
     /// is excluded (property getters are calls; field access on null throws), as are integer division and modulus.
     /// </summary>
-    public static bool IsPure(Expression e) => e switch
+    public static bool IsPure(Expression? e) => e switch
     {
         IdentifierExpression or PrimitiveExpression or NullReferenceExpression => true,
         ParenthesizedExpression p => IsPure(p.Expression),

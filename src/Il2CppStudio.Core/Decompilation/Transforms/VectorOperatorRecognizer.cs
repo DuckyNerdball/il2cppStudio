@@ -166,7 +166,7 @@ public static class VectorOperatorRecognizer
         return e;
     }
 
-    private static OperandKind Kind(Expression e, string vectorType) => e switch
+    private static OperandKind Kind(Expression? e, string vectorType) => e switch
     {
         ParenthesizedExpression p => Kind(p.Expression, vectorType),
         BinaryOperatorExpression b => (b.Operator, Kind(b.Left, vectorType), Kind(b.Right, vectorType)) switch
@@ -205,7 +205,7 @@ public static class VectorOperatorRecognizer
         }
     }
 
-    private static bool IsSideEffectFreeForSwap(Expression expr) => expr switch
+    private static bool IsSideEffectFreeForSwap(Expression? expr) => expr switch
     {
         ParenthesizedExpression p => IsSideEffectFreeForSwap(p.Expression),
         IdentifierExpression or ThisReferenceExpression or BaseReferenceExpression or PrimitiveExpression => true,

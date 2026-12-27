@@ -113,7 +113,7 @@ public static class CompoundFieldFold
         _ => null,
     };
 
-    private static bool IsField(Expression e, AstNode context)
+    private static bool IsField(Expression? e, AstNode context)
     {
         if (e is MemberReferenceExpression { Target: ThisReferenceExpression }) return true;
         if (e is not IdentifierExpression id) return false;

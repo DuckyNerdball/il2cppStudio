@@ -215,7 +215,7 @@ public static class TempInliner
     // (possibly inside a branch) changes what runs. Only the immutable static
     // members recognized below qualify. Adjacent direct assignment/condition uses
     // bypass this check because the read stays at the same program point.
-    private static bool IsPure(Expression e) => e switch
+    private static bool IsPure(Expression? e) => e switch
     {
         PrimitiveExpression or NullReferenceExpression or ThisReferenceExpression or IdentifierExpression or TypeReferenceExpression => true,
         MemberReferenceExpression m => IsImmutableStaticMember(m),

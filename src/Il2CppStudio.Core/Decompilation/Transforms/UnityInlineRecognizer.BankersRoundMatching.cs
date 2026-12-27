@@ -452,7 +452,7 @@ public static partial class UnityInlineRecognizer
         return false;
     }
 
-    private static bool TryGetDoubleLiteral(Expression e, out double value)
+    private static bool TryGetDoubleLiteral(Expression? e, out double value)
     {
         switch (Unparen(e))
         {
