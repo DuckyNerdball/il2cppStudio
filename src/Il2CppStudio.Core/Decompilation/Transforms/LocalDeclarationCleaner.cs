@@ -187,7 +187,7 @@ public static class LocalDeclarationCleaner
         return any;
     }
 
-    private static BlockStatement GetEntityBody(EntityDeclaration entity) => entity switch
+    private static BlockStatement? GetEntityBody(EntityDeclaration entity) => entity switch
     {
         MethodDeclaration m => m.Body,
         ConstructorDeclaration c => c.Body,

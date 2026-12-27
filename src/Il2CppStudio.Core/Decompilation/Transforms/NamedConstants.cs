@@ -35,7 +35,7 @@ public static class NamedConstants
         if (!flags.HasVectorOps) return;
         foreach (var oce in AstWalk.Collect<ObjectCreateExpression>(tree))
         {
-            if (oce.Type is not SimpleType { Identifier: var typeName } || !Table.TryGetValue(typeName, out var entries)) continue;
+            if (oce.Type is not SimpleType { Identifier: { } typeName } || !Table.TryGetValue(typeName, out var entries)) continue;
             var args = oce.Arguments.Select(Literal).ToList();
             if (args.Any(a => a is null)) continue;
             foreach (var (value, name) in entries)

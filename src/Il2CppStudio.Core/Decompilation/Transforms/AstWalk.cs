@@ -134,22 +134,23 @@ internal static class AstWalk
         return first is ReturnStatement r && (r.Expression is null || r.Expression is NullReferenceExpression or DefaultValueExpression);
     }
 
-    public static List<T> Collect<T>(AstNode root) where T : AstNode
+    public static List<T> Collect<T>(AstNode? root) where T : AstNode
     {
         var list = new List<T>();
-        CollectInto(root, list);
+        if (root is not null) CollectInto(root, list);
         return list;
     }
 
-    public static List<T> Collect<T>(AstNode root, Func<T, bool> predicate) where T : AstNode
+    public static List<T> Collect<T>(AstNode? root, Func<T, bool> predicate) where T : AstNode
     {
         var list = new List<T>();
-        Collect(root, predicate, list);
+        if (root is not null) Collect(root, predicate, list);
         return list;
     }
 
-    public static void CollectInto<T>(AstNode root, List<T> dest) where T : AstNode
+    public static void CollectInto<T>(AstNode? root, List<T> dest) where T : AstNode
     {
+        if (root is null) return;
         var stack = new Stack<AstNode>(32);
         var c = root.LastChild;
         while (c is not null) { stack.Push(c); c = c.PrevSibling; }
@@ -162,8 +163,9 @@ internal static class AstWalk
         }
     }
 
-    public static void Collect<T>(AstNode root, Func<T, bool> predicate, List<T> dest) where T : AstNode
+    public static void Collect<T>(AstNode? root, Func<T, bool> predicate, List<T> dest) where T : AstNode
     {
+        if (root is null) return;
         var stack = new Stack<AstNode>(32);
         var c = root.LastChild;
         while (c is not null) { stack.Push(c); c = c.PrevSibling; }
@@ -176,8 +178,9 @@ internal static class AstWalk
         }
     }
 
-    public static bool HasAny<T>(AstNode root) where T : AstNode
+    public static bool HasAny<T>(AstNode? root) where T : AstNode
     {
+        if (root is null) return false;
         var stack = new Stack<AstNode>(32);
         var c = root.LastChild;
         while (c is not null) { stack.Push(c); c = c.PrevSibling; }
@@ -191,8 +194,9 @@ internal static class AstWalk
         return false;
     }
 
-    public static bool HasAny(AstNode root, Func<AstNode, bool> predicate)
+    public static bool HasAny(AstNode? root, Func<AstNode, bool> predicate)
     {
+        if (root is null) return false;
         var stack = new Stack<AstNode>(32);
         var c = root.LastChild;
         while (c is not null) { stack.Push(c); c = c.PrevSibling; }
@@ -206,8 +210,9 @@ internal static class AstWalk
         return false;
     }
 
-    public static void Visit<T>(AstNode root, Action<T> visitor) where T : AstNode
+    public static void Visit<T>(AstNode? root, Action<T> visitor) where T : AstNode
     {
+        if (root is null) return;
         var stack = new Stack<AstNode>(32);
         var c = root.LastChild;
         while (c is not null) { stack.Push(c); c = c.PrevSibling; }
@@ -221,8 +226,9 @@ internal static class AstWalk
         }
     }
 
-    public static void ForEachNode(AstNode root, Action<AstNode> visitor)
+    public static void ForEachNode(AstNode? root, Action<AstNode> visitor)
     {
+        if (root is null) return;
         var stack = new Stack<AstNode>(32);
         var c = root.LastChild;
         while (c is not null) { stack.Push(c); c = c.PrevSibling; }
@@ -235,9 +241,9 @@ internal static class AstWalk
         }
     }
 
-    public static bool IsAttachedTo(AstNode node, AstNode ancestor)
+    public static bool IsAttachedTo(AstNode? node, AstNode? ancestor)
     {
-        for (AstNode? a = node.Parent; a is not null; a = a.Parent)
+        for (AstNode? a = node?.Parent; a is not null; a = a.Parent)
             if (a == ancestor) return true;
         return false;
     }
@@ -247,8 +253,9 @@ internal static class AstWalk
     /// in document order. C# permits using directives only at compilation-unit and namespace level, so
     /// this descends into namespace declarations only instead of scanning every node in the tree.
     /// </summary>
-    public static IEnumerable<string> UsingNamespaces(AstNode node)
+    public static IEnumerable<string> UsingNamespaces(AstNode? node)
     {
+        if (node is null) yield break;
         var root = node;
         while (root.Parent is not null) root = root.Parent;
         var stack = new Stack<AstNode>(4);

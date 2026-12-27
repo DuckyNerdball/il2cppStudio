@@ -329,7 +329,7 @@ internal static class StructPropertyStoreHoister
         _ => null,
     };
 
-    private static string TypeKey(AstType? type) => type switch
+    private static string? TypeKey(AstType? type) => type switch
     {
         PrimitiveType p => p.Keyword,
         SimpleType s => s.Identifier,

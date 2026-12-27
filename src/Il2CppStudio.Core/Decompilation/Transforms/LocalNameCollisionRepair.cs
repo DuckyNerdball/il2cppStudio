@@ -86,7 +86,7 @@ public static class LocalNameCollisionRepair
             if (parameters.Count > 0)
             {
                 var parameterTypes = new Dictionary<string, string>(StringComparer.Ordinal);
-                foreach (var p in parameters) parameterTypes[p.Name] = p.Type?.ToString() ?? "";
+                foreach (var p in parameters) if (p.Name is { } parameterName) parameterTypes[parameterName] = p.Type?.ToString() ?? "";
 
                 foreach (var declaration in AstWalk.Collect<VariableDeclarationStatement>(body))
                 {
@@ -160,7 +160,8 @@ public static class LocalNameCollisionRepair
             var owner = EnclosingBlock(local, body);
             foreach (var v in local.Variables)
             {
-                if (!scopes.TryGetValue(v.Name, out var owners)) scopes[v.Name] = owners = [];
+                if (v.Name is not { } localName) continue;
+                if (!scopes.TryGetValue(localName, out var owners)) scopes[localName] = owners = [];
                 owners.Add(owner);
             }
         }
@@ -264,7 +265,7 @@ public static class LocalNameCollisionRepair
         }
     }
 
-    private static BlockStatement GetEntityBody(EntityDeclaration entity) => entity switch
+    private static BlockStatement? GetEntityBody(EntityDeclaration entity) => entity switch
     {
         MethodDeclaration m => m.Body,
         ConstructorDeclaration c => c.Body,

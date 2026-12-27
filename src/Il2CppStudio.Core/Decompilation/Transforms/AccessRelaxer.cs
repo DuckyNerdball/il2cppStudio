@@ -210,8 +210,9 @@ public static class AccessRelaxer
         if (target is not (IdentifierExpression or MemberReferenceExpression)) return null;
         var compilation = enclosingDef.ParentModule?.Compilation;
         var ns = mr.GetParent<NamespaceDeclaration>()?.Name ?? enclosingDef.Namespace;
-        IType? ResolveAst(AstType ast)
+        IType? ResolveAst(AstType? ast)
         {
+            if (ast is null) return null;
             if (ast.Annotation<TypeResolveResult>()?.Type is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) } annotated)
                 return annotated;
             return CompileFixups.TypeFromPrinted(ast, compilation, ns);

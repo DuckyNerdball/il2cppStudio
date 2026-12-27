@@ -59,10 +59,10 @@ internal static class CompilePatterns
                     && (enclosingTd.Equals(td) || IsStrictDerivedType(enclosingTd, td))))).Any();
     }
 
-    internal static IType? InferExprType(Expression e)
+    internal static IType? InferExprType(Expression? e)
     {
         var unwrapped = UnwrapParens(e);
-        var direct = (e.Annotation<ResolveResult>() ?? unwrapped.Annotation<ResolveResult>())?.Type
+        var direct = (e?.Annotation<ResolveResult>() ?? unwrapped?.Annotation<ResolveResult>())?.Type
             ?? (unwrapped as CastExpression)?.Type.Annotation<TypeResolveResult>()?.Type
             ?? (unwrapped as DefaultValueExpression)?.Type?.Annotation<TypeResolveResult>()?.Type
             ?? (unwrapped as TypeReferenceExpression)?.Type.Annotation<TypeResolveResult>()?.Type;

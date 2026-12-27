@@ -170,7 +170,7 @@ public static class LocalHoistRepair
         return false;
     }
 
-    private static BlockStatement GetEntityBody(EntityDeclaration entity) => entity switch
+    private static BlockStatement? GetEntityBody(EntityDeclaration entity) => entity switch
     {
         MethodDeclaration m => m.Body,
         ConstructorDeclaration c => c.Body,

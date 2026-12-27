@@ -74,7 +74,7 @@ public static class CoroutineTransform
             foreach (var (n, t) in info.ClosureLocals) known.TryAdd(n, t);
             // A state-machine copy of a parameter is that parameter: declaring it again would shadow the argument the
             // reconstructed method already takes (CS0136).
-            foreach (var p in factory.Parameters) known.Remove(p.Name);
+            foreach (var p in factory.Parameters) if (p.Name is { } paramName) known.Remove(paramName);
             ScopeRepair.Run(newBody, known, parameters);
             if (!newBody.Descendants.OfType<YieldReturnStatement>().Any())
             {

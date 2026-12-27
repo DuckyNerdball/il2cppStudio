@@ -166,7 +166,7 @@ public static class DefiniteAssignment
         return TypeKey(refType.BaseType) is { Length: > 0 } a && a == TypeKey(targetType);
     }
 
-    private static string TypeKey(AstType? type) => type switch
+    private static string? TypeKey(AstType? type) => type switch
     {
         PrimitiveType p => p.Keyword,
         SimpleType s => s.Identifier,

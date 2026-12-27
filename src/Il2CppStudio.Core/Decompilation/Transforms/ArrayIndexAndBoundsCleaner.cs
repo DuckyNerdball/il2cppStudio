@@ -301,7 +301,7 @@ public static class ArrayIndexAndBoundsCleaner
                 continue;
             }
             if (cur is ThrowStatement { Expression: NullReferenceExpression }
-                || cur is GotoStatement gs && traps.ContainsKey(gs.Label))
+                || cur is GotoStatement gs && gs.Label is { } trapLabel && traps.ContainsKey(trapLabel))
             {
                 stmtsToRemove.Add(cur);
                 return true;
@@ -323,7 +323,7 @@ public static class ArrayIndexAndBoundsCleaner
 
     private static bool IsSingleTrapStatement(Statement stmt, Dictionary<string, TrapBlockEntry> traps) =>
         stmt is ThrowStatement { Expression: NullReferenceExpression }
-        || stmt is GotoStatement gs && traps.ContainsKey(gs.Label);
+        || stmt is GotoStatement gs && gs.Label is { } trapLabel && traps.ContainsKey(trapLabel);
 
     private static bool IsTrapStatements(AstNodeCollection<Statement> statements, Dictionary<string, TrapBlockEntry> traps)
     {

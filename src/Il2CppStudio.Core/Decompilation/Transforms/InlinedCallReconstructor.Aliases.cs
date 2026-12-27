@@ -222,14 +222,15 @@ public static partial class InlinedCallReconstructor
         || AstWalk.HasAny(expr, n => n is IdentifierExpression id && id.Identifier == name
             && !(id.Parent is MemberReferenceExpression mr && mr.MemberName == name && mr.Target != id));
 
-    private static bool HasSideEffects(Expression expr) =>
+    private static bool HasSideEffects(Expression? expr) =>
         AstWalk.HasAny(expr, static n =>
             n is InvocationExpression or ObjectCreateExpression or AssignmentExpression or DirectionExpression
             || n is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement })
         || expr is InvocationExpression or ObjectCreateExpression or AssignmentExpression or DirectionExpression
         || expr is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement };
 
-    private static Expression UnwrapLosslessIntCast(Expression e) =>
+    [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(e))]
+    private static Expression? UnwrapLosslessIntCast(Expression? e) =>
         Unparen(e) is CastExpression { Type: PrimitiveType { Keyword: "int" } } ce ? Unparen(ce.Expression) : Unparen(e);
 
     private static Expression? Unparen(Expression? e)
@@ -310,8 +311,8 @@ public static partial class InlinedCallReconstructor
     private static bool TypesMatch(string a, string b, string fallbackShort) =>
         string.Equals(a, b, StringComparison.Ordinal) || string.Equals(a, fallbackShort, StringComparison.Ordinal);
 
-    private static bool ExpressionsStructurallyEqual(Expression a, Expression b) =>
-        string.Equals(Unparen(a).ToString(), Unparen(b).ToString(), StringComparison.Ordinal);
+    private static bool ExpressionsStructurallyEqual(Expression? a, Expression? b) =>
+        string.Equals(Unparen(a)?.ToString(), Unparen(b)?.ToString(), StringComparison.Ordinal);
 
     private static void RestoreBindings(
         MatchBindings target,

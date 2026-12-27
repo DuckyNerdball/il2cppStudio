@@ -1193,9 +1193,9 @@ public static class SharedGenericRecovery
             if (IsAllObject(typeArgs))
             {
                 List<AstType>? args = null;
-                if (scope is not null && scope.TryGetValue(name, out var directArgs) && directArgs.Count == typeArgs.Count)
+                if (name is not null && scope is not null && scope.TryGetValue(name, out var directArgs) && directArgs.Count == typeArgs.Count)
                     args = directArgs;
-                else if (constrainedScope is not null && constrainedScope.TryGetValue(name, out var cArgs)
+                else if (name is not null && constrainedScope is not null && constrainedScope.TryGetValue(name, out var cArgs)
                     && cArgs.Count == typeArgs.Count && HasAnyTypeConstraint(type))
                     args = cArgs;
                 if (args is not null)

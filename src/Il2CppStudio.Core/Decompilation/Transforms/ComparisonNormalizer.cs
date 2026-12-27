@@ -83,7 +83,7 @@ public static class ComparisonNormalizer
             && Unparenthesize(inner) is IdentifierExpression;
     }
 
-    private static bool StructurallyEqual(Expression a, Expression b) => a.ToString() == b.ToString();
+    private static bool StructurallyEqual(Expression? a, Expression? b) => a?.ToString() == b?.ToString();
 
     [return: NotNullIfNotNull(nameof(e))]
     private static Expression? Unparenthesize(Expression? e) =>

@@ -16,8 +16,9 @@ namespace Il2CppStudio.Core.Decompilation.Coroutines;
 /// </summary>
 public static class TempInliner
 {
-    public static bool Run(BlockStatement body)
+    public static bool Run(BlockStatement? body)
     {
+        if (body is null) return false;
         var everChanged = false;
         bool changed;
         do
@@ -100,7 +101,7 @@ public static class TempInliner
     /// program order: nothing observable ran between the declaration and the use, and nothing
     /// observable runs before the use inside its statement either.
     /// </summary>
-    private static bool IsAdjacentUse(VariableDeclarationStatement decl, IdentifierExpression use, Expression initializer)
+    private static bool IsAdjacentUse(VariableDeclarationStatement decl, IdentifierExpression use, Expression? initializer)
     {
         if (decl.Type is ComposedType { HasRefSpecifier: true }) return false;
         if (decl.NextSibling is not Statement next || !IsAncestor(use, next)) return false;
@@ -173,8 +174,9 @@ public static class TempInliner
     };
 
     /// <summary>Initializers that must stay where they are even for an adjacent use.</summary>
-    private static bool InitializerMayMove(Expression initializer)
+    private static bool InitializerMayMove(Expression? initializer)
     {
+        if (initializer is null) return false;
         var stack = new Stack<AstNode>(16);
         stack.Push(initializer);
         while (stack.Count > 0)

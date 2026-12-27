@@ -1,6 +1,7 @@
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Decompilation.Coroutines;
+using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Tests;
@@ -16,6 +17,19 @@ public sealed class CompactnessTransformTests
 {
     private static InvocationExpression Call(string name, params Expression[] args) =>
         new(new IdentifierExpression(name), args);
+
+    [Fact]
+    public void NullRootsAndBodies_AreDeclinedWithoutThrowing()
+    {
+        Assert.False(TempInliner.Run(null));
+        Assert.Empty(AstWalk.Collect<IdentifierExpression>(null));
+        Assert.False(AstWalk.HasAny<IdentifierExpression>(null));
+        Assert.False(AstWalk.HasAny(null, static _ => true));
+        Assert.False(AstWalk.IsAttachedTo(null, new BlockStatement()));
+        Assert.Empty(AstWalk.UsingNamespaces(null));
+        Assert.Null(CompilePatterns.InferExprType(null));
+        Assert.Null(CompilePatterns.InferExprType(new ParenthesizedExpression()));
+    }
 
     [Fact]
     public void AdjacentCallTemp_InlinesIntoReturn_WithDeclaredTypeCast()

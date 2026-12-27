@@ -109,9 +109,9 @@ internal static class NativeEscapeSanitizer
         {
             map = [];
             var conflicts = new HashSet<string>(StringComparer.Ordinal);
-            void Record(string name, string keyword)
+            void Record(string? name, string keyword)
             {
-                if (conflicts.Contains(name)) return;
+                if (name is null || conflicts.Contains(name)) return;
                 if (map.TryGetValue(name, out var existing) && existing != keyword)
                 {
                     map.Remove(name);

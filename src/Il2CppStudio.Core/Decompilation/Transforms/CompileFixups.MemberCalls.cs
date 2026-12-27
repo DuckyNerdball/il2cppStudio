@@ -246,10 +246,11 @@ public static partial class CompileFixups
     private static bool TryCreateINumberBaseLiteral(AstType castType, bool isOne, out Expression literal)
     {
         literal = null!;
-        static bool MatchesINumberBase(string name) =>
-            name == "INumberBase"
-            || name.EndsWith(".INumberBase", StringComparison.Ordinal)
-            || name.EndsWith("::INumberBase", StringComparison.Ordinal);
+        static bool MatchesINumberBase(string? name) =>
+            name is not null
+            && (name == "INumberBase"
+                || name.EndsWith(".INumberBase", StringComparison.Ordinal)
+                || name.EndsWith("::INumberBase", StringComparison.Ordinal));
 
         if (castType is SimpleType { Identifier: var rawId, TypeArguments.Count: 0 }
             && rawId.Contains("INumberBase<", StringComparison.Ordinal))

@@ -103,20 +103,21 @@ public static class ExplicitInterfaceFlattening
     /// </summary>
     private static bool SameType(AstType a, AstType b) => LastIdentifier(a) is { Length: > 2 } x && x == LastIdentifier(b);
 
-    private static string LastIdentifier(AstType type) => Unqualified(type switch
+    private static string? LastIdentifier(AstType? type) => Unqualified(type switch
     {
         SimpleType s => s.Identifier,
         MemberType m => m.MemberName,
         ComposedType c => LastIdentifier(c.BaseType),
-        _ => type.ToString(),
+        _ => type?.ToString(),
     });
 
     /// <summary>
     /// A <see cref="SimpleType"/> holds an unresolved name whole — <c>global::A.B.IWidget</c> is its
     /// <c>Identifier</c> — while the base list may spell the same interface short.
     /// </summary>
-    private static string Unqualified(string name)
+    private static string? Unqualified(string? name)
     {
+        if (name is null) return null;
         var dot = name.LastIndexOf('.');
         if (dot >= 0) name = name[(dot + 1)..];
         var generic = name.IndexOf('<');
