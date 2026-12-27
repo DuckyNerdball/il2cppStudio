@@ -196,6 +196,21 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
         var stub = stubs.GetModule(image);
         var method = stubs.GetMethodDef(methodIndex);
         var va = sym.Map.GetMethodVa(methodIndex);
+        var donorSpec = -1;
+        if (va == 0 && method is not null && !method.IsAbstract
+            && !StubAssemblyBuilder.IsDelegateRuntimeMethod(method)
+            && sym.Map.TryGetGenericDonor(methodIndex, out var donorVa, out var specIdx))
+        {
+            // A generic definition has no code pointer of its own:
+            // the shared instantiation body the address map ranked
+            // as its donor is the definition's body, lifted in
+            // definition form and reparameterised below. A generic
+            // delegate definition stays a declaration: its donor
+            // body is the runtime wrapper, not source logic.
+            va = donorVa;
+            donorSpec = specIdx;
+            Diagnostics.ShapeCounters.Hit("arm64-generic-donor:hit");
+        }
         if (method is null || va == 0 || method.IsAbstract) return new(methodIndex, false, 0, 0, 0, 0, 0, "no native code");
 
         var loc = (ulong ip) => new DiagnosticLocation { Rva = ip - sym.Registration.Reader.ImageBase, MethodName = sym.MethodName(methodIndex) };
@@ -250,6 +265,8 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
             SlotWitnessPropagation.Apply(body, stub.Intrinsics, stub.Module,
                 shape.Parameters, shape.IsStatic);
             body.Instructions.OptimizeMacros();
+            if (donorSpec >= 0)
+                GenericBodyReparameterizer.Apply(body, stub.Module, sym.Registration, stubs, donorSpec, method);
             method.CilMethodBody = body;
             stub.MarkLifted(methodIndex);
 
