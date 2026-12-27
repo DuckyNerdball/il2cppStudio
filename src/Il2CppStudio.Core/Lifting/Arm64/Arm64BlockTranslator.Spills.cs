@@ -18,6 +18,7 @@ internal sealed partial class Arm64BlockTranslator
         IReadOnlyCollection<int>? excludeRegs = null)
     {
         var exit = _exit[block] = [];
+        var exitMarkers = _exitMarkers[block] = [];
         _exitSpDelta[block] = _spDelta;
         // Excluded registers carry proven walk scratch (a descriptor
         // depth or interface-offset count) whose value no successor
@@ -30,6 +31,7 @@ internal sealed partial class Arm64BlockTranslator
             var r = liveOutList[idx];
             if (!_regs.TryGetValue(r, out var e)) continue;
             exit[r] = e;
+            exitMarkers[r] = MarkerIdentityOf(e);
             if (e is MarkerExpr or ArgExpr) _lastRemat[r] = e; else _lastRemat.Remove(r);
             var hasJoinSucc = block.Successors.Any(s => s.Predecessors.Count > 1 && s.LiveIn.Contains(r));
             if (hasJoinSucc && e is BinaryExpr
@@ -310,7 +312,7 @@ internal sealed partial class Arm64BlockTranslator
             if (isGot)
                 _gotLocals.Add(local);
             var gotMarker = e as MarkerExpr ?? (e is LocalExpr srcGot && _gotLocalValues.TryGetValue(srcGot.Local, out var gmVal) ? gmVal : null);
-            if (isGot && gotMarker is not null)
+            if (gotMarker is not null)
             {
                 if (_gotLocalValues.TryGetValue(local, out var existingGm) && !SameValue(existingGm, gotMarker))
                     _gotLocalValues.Remove(local);
@@ -644,6 +646,38 @@ internal sealed partial class Arm64BlockTranslator
 
     private static bool IsRematerializable(Expr e) =>
         e is AddressExpr or StackAddrPlaceholder or MarkerExpr or ConstExpr or FloatExpr or StringExpr or ArgExpr or StructChunkExpr { Source: LocalExpr };
+
+    // Marker identity carried by a value: the marker itself, or a
+    // spill local whose provenance is a proven marker. Anything
+    // else carries none, so a join over it declines.
+    private MarkerExpr? MarkerIdentityOf(Expr e) => e switch
+    {
+        MarkerExpr marker => marker,
+        LocalExpr local => _gotLocalValues.GetValueOrDefault(local.Local),
+        _ => null,
+    };
+
+    // A join keeps marker identity only when every predecessor
+    // carries the same marker; a missing or different identity on
+    // any predecessor poisons the join (null here, and the caller
+    // clears any stale local provenance).
+    internal static MarkerExpr? JoinMarkerDecision(IReadOnlyList<MarkerExpr?> predMarkers)
+    {
+        if (predMarkers.Count == 0 || predMarkers[0] is not { } first) return null;
+        return predMarkers.All(m => m is not null && SameMarkerIdentity(m, first))
+            ? first
+            : null;
+    }
+
+    internal static bool SameMarkerIdentity(MarkerExpr a, MarkerExpr b) =>
+        a.Marker == b.Marker && a.Index == b.Index
+        && a.Usage?.Kind == b.Usage?.Kind && a.Usage?.Index == b.Usage?.Index
+        && (a.ResolvedType?.FullName == b.ResolvedType?.FullName)
+        && ((a.Base is null && b.Base is null)
+            || (a.Base is not null && b.Base is not null && SameValue(a.Base, b.Base)))
+        && ((a.Origin is null && b.Origin is null)
+            || (a.Origin is not null && b.Origin is not null
+                && SameMarkerIdentity(a.Origin, b.Origin)));
 
     private static bool SameValue(Expr a, Expr b) => ReferenceEquals(a, b) || (a, b) switch
     {

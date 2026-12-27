@@ -38,6 +38,12 @@ internal sealed partial class Arm64BlockTranslator
     private readonly Dictionary<int, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillFloatPairs = [];
     private readonly Dictionary<int, (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)> _spillFloat4s = [];
     private readonly Dictionary<Arm64Block, Dictionary<int, Expr>> _exit = [];
+    // Marker identity of each live-out register at block exit, by
+    // predecessor snapshot: a marker spilled through a local keeps
+    // its identity only when every predecessor agrees, and a
+    // disagreeing join poisons the local's provenance instead of
+    // inheriting whichever predecessor spilled last.
+    private readonly Dictionary<Arm64Block, Dictionary<int, MarkerExpr?>> _exitMarkers = [];
     private readonly Dictionary<Arm64Block, (FlagKind Kind, Expr? Left, Expr? Right)> _exitFlags = [];
     // Shared snapshot locals for a flag-consuming successor, and the
     // blocks already entered (a back-edge predecessor cannot snapshot
@@ -233,6 +239,11 @@ internal sealed partial class Arm64BlockTranslator
                 }
             }
             var values = preds.Where(_exit.ContainsKey).Select(p => _exit[p].GetValueOrDefault(r)).Where(v => v is not null).ToList();
+            var predMarkers = allDone && preds.Count > 0
+                && preds.All(p => _exitMarkers.TryGetValue(p, out var em) && em.ContainsKey(r))
+                ? preds.Select(p => _exitMarkers[p][r]).ToList()
+                : null;
+            var agreedMarker = predMarkers is null ? null : JoinMarkerDecision(predMarkers);
             if (values.Count > 0 && values.All(v => v is PackedFloatsExpr))
             {
                 var pairs = values.Cast<PackedFloatsExpr>().ToList();
@@ -270,7 +281,17 @@ internal sealed partial class Arm64BlockTranslator
                 _regs[r] = new BinaryExpr(CilOpCodes.Add, new LocalExpr(singleArrLocal), new ConstExpr(_mem.ArrayDataOffset, ValueKind.I8), ValueKind.I8);
                 continue;
             }
-            if (values.Count > 0 && values[0] is { } first && IsRematerializable(first)
+            if (agreedMarker is not null)
+            {
+                // Every predecessor carries the same marker identity,
+                // whether as the marker itself or through a spill
+                // local: rematerialise the marker so consumers keep
+                // the identity and never read a join local that the
+                // marker predecessor could not store into.
+                _regs[r] = agreedMarker;
+                Counter($"arm64-marker-join:agree:{agreedMarker.Marker}:preds{Math.Min(preds.Count, 8)}");
+            }
+            else if (values.Count > 0 && values[0] is { } first && IsRematerializable(first)
                 && (allDone || !RegisterTracker.IsStorable(first)) && values.All(v => SameValue(v!, first)))
                 _regs[r] = first;
             else if (values.All(v => v is LocalExpr) && values.Cast<LocalExpr>().Select(l => l.Local).Distinct().ToList() is [var singleLocal])
@@ -287,6 +308,19 @@ internal sealed partial class Arm64BlockTranslator
                 _regs[r] = any;
             else if (values.Count == 0 && r is >= 19 and <= 28 && _lastRemat.TryGetValue(r, out var remat))
                 _regs[r] = remat;
+            if (agreedMarker is null && predMarkers is not null
+                && _regs.TryGetValue(r, out var chosenJoin) && chosenJoin is LocalExpr joinChosenLocal
+                && (predMarkers.Any(m => m is not null)
+                    || _gotLocalValues.ContainsKey(joinChosenLocal.Local)))
+            {
+                // Predecessors disagree on marker identity (or none
+                // carries one): the join local holds no proven
+                // marker, whatever an earlier spill recorded.
+                if (_gotLocalValues.Remove(joinChosenLocal.Local))
+                    Counter("arm64-marker-join:poison-local");
+                else if (predMarkers.Any(m => m is not null))
+                    Counter("arm64-marker-join:decline-disagree");
+            }
             if (_regs.TryGetValue(r, out var bound) && bound is LocalExpr bl)
                 (_entryLocals.TryGetValue(block, out var m) ? m : _entryLocals[block] = [])[r] = bl.Local;
         }
