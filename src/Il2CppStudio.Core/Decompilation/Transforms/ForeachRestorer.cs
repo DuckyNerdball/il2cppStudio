@@ -31,7 +31,7 @@ public static class ForeachRestorer
                     || loopBody.Statements.FirstOrDefault() is not VariableDeclarationStatement { Variables.Count: 1 } itemDecl)
                     continue;
                 var itemVar = itemDecl.Variables.Single();
-                Expression curExpr = itemVar.Initializer;
+                Expression? curExpr = itemVar.Initializer;
                 if (curExpr is CastExpression cast) curExpr = cast.Expression;
                 if (curExpr is not MemberReferenceExpression { MemberName: "Current", Target: IdentifierExpression curId }
                     || curId.Identifier != enumVar.Name) continue;

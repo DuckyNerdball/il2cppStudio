@@ -92,10 +92,10 @@ public static class VectorOperatorRecognizer
             var inner = SimplifyZeroTerms(u.Expression.Detach());
             return new UnaryOperatorExpression(u.Operator, NeedsParen(inner) ? new ParenthesizedExpression(inner) : inner);
         }
-        if (expr is BinaryOperatorExpression b)
+        if (expr is BinaryOperatorExpression { Left: { } binLeft, Right: { } binRight } b)
         {
-            var left = SimplifyZeroTerms(b.Left.Detach());
-            var right = SimplifyZeroTerms(b.Right.Detach());
+            var left = SimplifyZeroTerms(binLeft.Detach());
+            var right = SimplifyZeroTerms(binRight.Detach());
             if (b.Operator == BinaryOperatorType.Add)
             {
                 if (IsZeroLiteral(left)) return right;
@@ -199,8 +199,9 @@ public static class VectorOperatorRecognizer
             if (bin.Operator != BinaryOperatorType.Multiply) continue;
             if (Kind(bin.Left, vectorType) != OperandKind.Scalar || Kind(bin.Right, vectorType) != OperandKind.Vector) continue;
             if (!IsSideEffectFreeForSwap(bin.Right)) continue;
-            var left = bin.Left.Detach();
-            var right = bin.Right.Detach();
+            if (bin.Left is not { } swapLeft || bin.Right is not { } swapRight) continue;
+            var left = swapLeft.Detach();
+            var right = swapRight.Detach();
             bin.Left = right;
             bin.Right = left;
         }

@@ -437,7 +437,7 @@ public static partial class CompileFixups
             if (UnwrapParens(mre.Target) is not CastExpression cast) continue;
             AstNodeCollection<AstType>? recvTypeArgs = cast.Type switch
             {
-                SimpleType { Identifier: var rn, TypeArguments.Count: 1 } st when rn.EndsWith("UnityEvent", StringComparison.Ordinal) => st.TypeArguments,
+                SimpleType { Identifier: { } rn, TypeArguments.Count: 1 } st when rn.EndsWith("UnityEvent", StringComparison.Ordinal) => st.TypeArguments,
                 MemberType { MemberName: var rn, TypeArguments.Count: 1 } mt when rn.EndsWith("UnityEvent", StringComparison.Ordinal) => mt.TypeArguments,
                 _ => null,
             };

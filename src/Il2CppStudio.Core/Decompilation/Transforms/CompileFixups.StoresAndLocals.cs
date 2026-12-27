@@ -440,7 +440,7 @@ public static partial class CompileFixups
         {
             if (bin.Operator != BinaryOperatorType.Subtract
                 || UnwrapParens(bin.Left) is not PrimitiveExpression { Value: 0 }
-                || bin.Right.Annotation<ResolveResult>()?.Type is not { Kind: TypeKind.Struct } operandType
+                || bin.Right?.Annotation<ResolveResult>()?.Type is not { Kind: TypeKind.Struct } operandType
                 || operandType.GetDefinition()?.Methods.Any(m => m.Name == "op_UnaryNegation") != true
                 || operandType.GetDefinition()?.Methods.Any(m => m.Name == "op_Subtraction"
                     && m.Parameters.Count == 2

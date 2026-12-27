@@ -180,7 +180,7 @@ public static partial class InlinedCallReconstructor
                 string callerMethodName;
                 string callerSigKey;
                 bool isPropertyGetter;
-                IReadOnlyList<string> callerParamNames;
+                IReadOnlyList<string?> callerParamNames;
                 IReadOnlyList<string> callerParamShortTypes;
                 if (entity is MethodDeclaration md && md.Body is not null)
                 {

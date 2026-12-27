@@ -295,7 +295,7 @@ public sealed partial class RegisterTracker(CilMethodBody body, CorLibTypeFactor
                 CilCode.Stloc => "stloc",
                 CilCode.Box => "box",
                 null => "end",
-                var code => code.ToString().ToLowerInvariant(),
+                { } code => code.ToString().ToLowerInvariant(),
             };
             forms.Add(form);
             if (forms.Count >= 6) break;
@@ -412,7 +412,7 @@ public sealed partial class RegisterTracker(CilMethodBody body, CorLibTypeFactor
                 AsmResolver.PE.DotNet.Cil.CilCode.Ldnull => "ldnull",
                 AsmResolver.PE.DotNet.Cil.CilCode.Ldarg => "ldarg",
                 null => "none",
-                var code => code.ToString().ToLowerInvariant(),
+                { } code => code.ToString().ToLowerInvariant(),
             };
             forms.Add(form);
         }

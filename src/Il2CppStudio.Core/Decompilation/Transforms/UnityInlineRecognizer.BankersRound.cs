@@ -443,10 +443,10 @@ public static partial class UnityInlineRecognizer
                 name = id.Identifier;
                 rhs = r;
                 return true;
-            case VariableDeclarationStatement { Variables.Count: 1 } vd when vd.Variables.Single().Initializer is not null:
+            case VariableDeclarationStatement { Variables.Count: 1 } vd when vd.Variables.Single().Initializer is { } declInit:
                 var v = vd.Variables.Single();
                 name = v.Name;
-                rhs = v.Initializer;
+                rhs = declInit;
                 return true;
             default:
                 name = "";

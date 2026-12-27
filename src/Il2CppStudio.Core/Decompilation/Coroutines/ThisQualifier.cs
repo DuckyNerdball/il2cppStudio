@@ -10,6 +10,7 @@ public static class ThisQualifier
 {
     public static void Simplify(MethodDeclaration method)
     {
+        if (method.Body is null) return;
         var taken = method.Parameters.Select(p => p.Name)
             .Concat(method.Body.Descendants.OfType<VariableInitializer>().Select(v => v.Name))
             .Concat(method.Body.Descendants.OfType<CatchClause>().Select(c => c.VariableName))

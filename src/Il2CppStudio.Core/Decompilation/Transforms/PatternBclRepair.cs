@@ -104,10 +104,10 @@ internal static class PatternBclRepair
                     && vds.Type is not SimpleType { Identifier: "var" } =>
                     new DefaultValueExpression(vds.Type.Clone()),
                 BinaryOperatorExpression boe
-                    when (boe.Left == mr ? boe.Right : boe.Left).Annotation<ResolveResult>()?.Type.Kind == TypeKind.Null =>
+                    when (boe.Left == mr ? boe.Right : boe.Left)?.Annotation<ResolveResult>()?.Type.Kind == TypeKind.Null =>
                     new NullReferenceExpression(),
                 BinaryOperatorExpression boe
-                    when (boe.Left == mr ? boe.Right : boe.Left).Annotation<ResolveResult>()?.Type is { Kind: not (TypeKind.Unknown or TypeKind.Null) } ot =>
+                    when (boe.Left == mr ? boe.Right : boe.Left)?.Annotation<ResolveResult>()?.Type is { Kind: not (TypeKind.Unknown or TypeKind.Null) } ot =>
                     new DefaultValueExpression(astBuilder.ConvertType(ot)),
                 _ => new PrimitiveExpression(0),
             };

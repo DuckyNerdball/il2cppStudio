@@ -309,10 +309,10 @@ public static partial class InlinedCallReconstructor
 
         // Subtract(x, C) in caller <-> Add(ArgExpr, x) in template (e.g. `baldiAnger - 1f` <-> `value + baldiAnger`).
         if (tExpr is BinaryOperatorExpression { Operator: BinaryOperatorType.Add } tAddForSub
-            && cExpr is BinaryOperatorExpression { Operator: BinaryOperatorType.Subtract } cSub
+            && cExpr is BinaryOperatorExpression { Operator: BinaryOperatorType.Subtract, Left: { } cSubLeft } cSub
             && IsNegatableConstant(cSub.Right, out var negatedConst))
         {
-            var syntheticAdd = new BinaryOperatorExpression((Expression)cSub.Left.Clone(), BinaryOperatorType.Add, negatedConst);
+            var syntheticAdd = new BinaryOperatorExpression((Expression)cSubLeft.Clone(), BinaryOperatorType.Add, negatedConst);
             if (MatchBinary(tAddForSub, syntheticAdd, tmpl, caller, aliases, bindings, ref receiver, ref recvThis))
                 return true;
         }

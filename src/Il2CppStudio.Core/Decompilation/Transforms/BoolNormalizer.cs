@@ -94,8 +94,8 @@ public static class BoolNormalizer
     {
         UnaryOperatorExpression { Operator: UnaryOperatorType.Not } u => u.Expression.Clone(),
         ParenthesizedExpression p => Not(p.Expression),
-        BinaryOperatorExpression { Operator: BinaryOperatorType.Equality } b => new BinaryOperatorExpression(b.Left.Clone(), BinaryOperatorType.InEquality, b.Right.Clone()),
-        BinaryOperatorExpression { Operator: BinaryOperatorType.InEquality } b => new BinaryOperatorExpression(b.Left.Clone(), BinaryOperatorType.Equality, b.Right.Clone()),
+        BinaryOperatorExpression { Operator: BinaryOperatorType.Equality, Left: { } eqL, Right: { } eqR } => new BinaryOperatorExpression(eqL.Clone(), BinaryOperatorType.InEquality, eqR.Clone()),
+        BinaryOperatorExpression { Operator: BinaryOperatorType.InEquality, Left: { } neL, Right: { } neR } => new BinaryOperatorExpression(neL.Clone(), BinaryOperatorType.Equality, neR.Clone()),
         BinaryOperatorExpression { Operator: BinaryOperatorType.ConditionalOr } b when b.Left is not null && b.Right is not null && EmptyIfRemover.IsPure(b.Right) =>
             new BinaryOperatorExpression(Not(b.Left), BinaryOperatorType.ConditionalAnd, Not(b.Right)),
         _ => new UnaryOperatorExpression(UnaryOperatorType.Not, e.Clone()),

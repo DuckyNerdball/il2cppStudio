@@ -219,8 +219,10 @@ public static partial class InlinedCallReconstructor
         }
         else
         {
-            prefixCond = Unparen(topBin.Left).Clone();
-            tailCond = Unparen(topBin.Right);
+            if (Unparen(topBin.Left) is not { } prefixLeft || Unparen(topBin.Right) is not { } tailRight)
+                return false;
+            prefixCond = prefixLeft.Clone();
+            tailCond = tailRight;
             if (HasSideEffects(tailCond))
                 return false;
         }

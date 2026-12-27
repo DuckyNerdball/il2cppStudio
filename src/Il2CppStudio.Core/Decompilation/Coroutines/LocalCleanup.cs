@@ -100,7 +100,7 @@ public static class LocalCleanup
     {
         foreach (var a in body.Descendants.OfType<AssignmentExpression>().Where(a => a.Operator == AssignmentOperatorType.Assign).ToList())
         {
-            if (a.Left is not IdentifierExpression target || a.Right is not BinaryOperatorExpression { Left: IdentifierExpression same } bin
+            if (a.Left is not IdentifierExpression target || a.Right is not BinaryOperatorExpression { Left: IdentifierExpression same, Right: { } binRight } bin
                 || same.Identifier != target.Identifier) continue;
             var op = bin.Operator switch
             {
@@ -111,7 +111,7 @@ public static class LocalCleanup
                 _ => (AssignmentOperatorType?)null,
             };
             if (op is null) continue;
-            a.ReplaceWith(new AssignmentExpression(a.Left.Detach(), op.Value, bin.Right.Detach()));
+            a.ReplaceWith(new AssignmentExpression(target.Detach(), op.Value, binRight.Detach()));
         }
     }
 

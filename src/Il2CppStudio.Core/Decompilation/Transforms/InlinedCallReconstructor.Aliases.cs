@@ -197,9 +197,9 @@ public static partial class InlinedCallReconstructor
         return set;
     }
 
-    private static HashSet<string> CollectLocalNames(BlockStatement body, IReadOnlyList<string> paramNames)
+    private static HashSet<string> CollectLocalNames(BlockStatement body, IReadOnlyList<string?> paramNames)
     {
-        var set = new HashSet<string>(paramNames, StringComparer.Ordinal);
+        var set = new HashSet<string>(paramNames.OfType<string>(), StringComparer.Ordinal);
         AstWalk.Visit<VariableInitializer>(body, vi => set.Add(vi.Name));
         return set;
     }
@@ -379,7 +379,7 @@ public static partial class InlinedCallReconstructor
 
     private static string ExtractShortName(AstType t) => t switch
     {
-        SimpleType st => st.Identifier,
+        SimpleType st => st.Identifier ?? t.ToString(),
         MemberType mt => mt.MemberName,
         PrimitiveType pt => pt.Keyword,
         _ => t.ToString(),

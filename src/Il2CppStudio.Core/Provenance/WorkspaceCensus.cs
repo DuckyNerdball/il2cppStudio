@@ -137,7 +137,7 @@ public static class WorkspaceCensus
             && !StubAssemblyBuilder.IsDelegateRuntimeMethod(def))
             Diagnostics.ShapeCounters.Hit(
                 $"delegate-runtime-decline:{method.Name}:base{(def.DeclaringType?.BaseType?.FullName switch { "System.MulticastDelegate" => "multicast", "System.Delegate" => "delegate", "System.Object" => "object", null => "none", _ => "other" })}:methodGeneric{def.GenericParameters.Count}"
-                + $":typeGeneric{def.DeclaringType.GenericParameters.Count}:static{(def.IsStatic ? "yes" : "no")}"
+                + $":typeGeneric{def.DeclaringType?.GenericParameters.Count ?? -1}:static{(def.IsStatic ? "yes" : "no")}"
                 + $":params{def.Signature?.ParameterTypes.Count ?? -1}");
         var extraReasons = new List<string>();
         if (result is not null)

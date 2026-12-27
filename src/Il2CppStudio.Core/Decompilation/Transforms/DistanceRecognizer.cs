@@ -430,7 +430,7 @@ public static class DistanceRecognizer
             var match = true;
             foreach (var t in terms)
             {
-                if (t is not BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply, Left: var l, Right: var r }
+                if (t is not BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply, Left: { } l, Right: { } r }
                     || !Unparen(l).IsMatch(Unparen(r))
                     || Unparen(l) is not BinaryOperatorExpression { Operator: BinaryOperatorType.Subtract, Left: MemberReferenceExpression ma, Right: MemberReferenceExpression mb }
                     || ma.MemberName != mb.MemberName || !comps.Add(ma.MemberName))
@@ -548,7 +548,7 @@ public static class DistanceRecognizer
         var comps = new HashSet<string>(StringComparer.Ordinal);
         foreach (var t in terms)
         {
-            if (t is not BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply, Left: var l, Right: var r }
+            if (t is not BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply, Left: { } l, Right: { } r }
                 || !Unparen(l).IsMatch(Unparen(r))
                 || Unparen(l) is not BinaryOperatorExpression { Operator: BinaryOperatorType.Subtract, Left: MemberReferenceExpression ma, Right: MemberReferenceExpression mb }
                 || ma.MemberName != mb.MemberName

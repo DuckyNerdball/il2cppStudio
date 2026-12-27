@@ -538,8 +538,8 @@ public static class TemplateExtractor
                 BinaryOperatorType.GreaterThanOrEqual => BinaryOperatorType.LessThan,
                 _ => (BinaryOperatorType?)null,
             };
-            if (invOp is not null)
-                return new BinaryOperatorExpression(bin.Left.Detach(), invOp.Value, bin.Right.Detach());
+            if (invOp is not null && bin.Left is { } invLeft && bin.Right is { } invRight)
+                return new BinaryOperatorExpression(invLeft.Detach(), invOp.Value, invRight.Detach());
         }
         return new UnaryOperatorExpression(UnaryOperatorType.Not, expr is BinaryOperatorExpression ? new ParenthesizedExpression(expr) : expr);
     }
@@ -837,7 +837,7 @@ public static class TemplateExtractor
                     }
                 }
             }
-            list.Add(new TemplateParam(idx, p.Name, typeFullName, shortName, isBool, isEnum, enumNames,
+            list.Add(new TemplateParam(idx, p.Name ?? "", typeFullName, shortName, isBool, isEnum, enumNames,
                 pType is { TypeArguments.Count: > 0 } ? pType.ReflectionName : null,
                 isEnum && pType?.DeclaringType is not null));
             idx++;
@@ -847,7 +847,7 @@ public static class TemplateExtractor
 
     private static string ExtractShortName(AstType t) => t switch
     {
-        SimpleType st => st.Identifier,
+        SimpleType st => st.Identifier ?? t.ToString(),
         MemberType mt => mt.MemberName,
         PrimitiveType pt => pt.Keyword,
         _ => t.ToString(),

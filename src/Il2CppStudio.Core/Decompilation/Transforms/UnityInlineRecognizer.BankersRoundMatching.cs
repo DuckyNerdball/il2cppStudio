@@ -84,7 +84,7 @@ public static partial class UnityInlineRecognizer
     }
 
     private static bool TryMatchHalfBranch(
-        IfElseStatement inner, string diffVar, string copyVar, bool isCeiling, out string resVar, out string tieLabel)
+        IfElseStatement inner, string diffVar, string copyVar, bool isCeiling, out string resVar, out string? tieLabel)
     {
         resVar = "";
         tieLabel = "";

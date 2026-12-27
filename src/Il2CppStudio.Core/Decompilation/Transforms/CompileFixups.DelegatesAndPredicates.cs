@@ -130,7 +130,7 @@ public static partial class CompileFixups
 
     internal static bool IsUnsafeTarget(Expression expr) => expr switch
     {
-        TypeReferenceExpression { Type: SimpleType { TypeArguments.Count: 0, Identifier: var id } } => id.EndsWith("Unsafe", StringComparison.Ordinal),
+        TypeReferenceExpression { Type: SimpleType { TypeArguments.Count: 0, Identifier: { } id } } => id.EndsWith("Unsafe", StringComparison.Ordinal),
         TypeReferenceExpression { Type: MemberType { TypeArguments.Count: 0, MemberName: var mn } } => mn.EndsWith("Unsafe", StringComparison.Ordinal),
         IdentifierExpression { TypeArguments.Count: 0, Identifier: var id } => id.EndsWith("Unsafe", StringComparison.Ordinal),
         MemberReferenceExpression { TypeArguments.Count: 0, MemberName: var mn } => mn.EndsWith("Unsafe", StringComparison.Ordinal),

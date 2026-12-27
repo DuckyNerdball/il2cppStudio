@@ -94,7 +94,7 @@ public static class FactoryCallSites
     private static bool TryCollapseAt(
         TypeDeclaration outer,
         MethodDeclaration factory,
-        List<string> parameters,
+        List<string?> parameters,
         BlockStatement block,
         Statement allocStmt,
         string varName,
@@ -185,7 +185,7 @@ public static class FactoryCallSites
 
             break;
         }
-        if (!parameters.All(args.ContainsKey)) return false;
+        if (!parameters.All(p => p is not null && args.ContainsKey(p))) return false;
 
         var factoryIsStatic = factory.Modifiers.HasFlag(Modifiers.Static);
         if (receiver is null && !factoryIsStatic)
@@ -274,7 +274,7 @@ public static class FactoryCallSites
         Expression target = receiver is null or ThisReferenceExpression
             ? new IdentifierExpression(factory.Name, typeArguments)
             : new MemberReferenceExpression(receiver.Clone(), factory.Name, typeArguments);
-        var call = new InvocationExpression(target, parameters.Select(p => args[p].Clone()));
+        var call = new InvocationExpression(target, parameters.OfType<string>().Select(p => args[p].Clone()));
         uses[0].ReplaceWith(call);
         foreach (var s in setup) s.Remove();
         allocStmt.Remove();

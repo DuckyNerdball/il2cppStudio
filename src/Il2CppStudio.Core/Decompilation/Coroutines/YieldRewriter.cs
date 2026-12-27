@@ -208,7 +208,8 @@ public static class YieldRewriter
     {
         foreach (var finalRet in OwnNodes<ReturnStatement>(body).Where(r => ExtractBoolResultId(r.Expression) is not null).ToList())
         {
-            var resId = ExtractBoolResultId(finalRet.Expression)!;
+            if (finalRet.Expression is not { } finalExpr) continue;
+            var resId = ExtractBoolResultId(finalExpr)!;
             var name = resId.Identifier;
             string? returnLabel = null;
             if (finalRet.PrevSibling is LabelStatement retLbl)
@@ -236,10 +237,10 @@ public static class YieldRewriter
                             // The result value on this path is not proven constant, so
                             // return exactly what the shared tail would have returned
                             // instead of inventing a value or dropping the jump.
-                            g.ReplaceWith(new ReturnStatement(finalRet.Expression.Clone()));
+                            g.ReplaceWith(new ReturnStatement(finalExpr.Clone()));
                         }
                     }
-                    else g.ReplaceWith(new ReturnStatement(finalRet.Expression.Clone()));
+                    else g.ReplaceWith(new ReturnStatement(finalExpr.Clone()));
                 }
                 if (FindPrecedingConstAssign(retLbl, name, out var fallAssign, out var fv2))
                 {

@@ -68,10 +68,10 @@ public static partial class UnityInlineRecognizer
         foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree, static b => b.Operator == BinaryOperatorType.Multiply))
         {
             if (bin.Parent is null) continue;
-            if (Unparen(bin.Left) is BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply } inner
+            if (Unparen(bin.Left) is BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply, Left: { } innerLeft } inner
                 && ((IsDeg2Rad(inner.Right) && IsRad2Deg(bin.Right)) || (IsRad2Deg(inner.Right) && IsDeg2Rad(bin.Right))))
             {
-                bin.ReplaceWith(inner.Left.Detach());
+                bin.ReplaceWith(innerLeft.Detach());
             }
         }
     }
@@ -187,8 +187,8 @@ public static partial class UnityInlineRecognizer
             return true;
         if (e is BinaryOperatorExpression { Operator: BinaryOperatorType.Divide, Left: var l, Right: var r })
         {
-            var ls = Unparen(l).ToString().Replace(" ", "");
-            var rs = Unparen(r).ToString().Replace(" ", "");
+            var ls = (Unparen(l)?.ToString() ?? "").Replace(" ", "");
+            var rs = (Unparen(r)?.ToString() ?? "").Replace(" ", "");
             if ((ls.EndsWith(".PI", StringComparison.Ordinal) || ls == "PI") && rs is "180f" or "180" or "180.0")
                 return true;
         }
@@ -389,7 +389,8 @@ public static partial class UnityInlineRecognizer
                     ? rawUses.Where(u => AstWalk.IsAttachedTo(u, block)).ToList()
                     : null;
                 if (attachedUses is null || attachedUses.Count != 1) continue;
-                attachedUses[0].ReplaceWith(v.Initializer.Detach());   // constant static property: reordering the read is unobservable
+                if (v.Initializer is not { } constInit) continue;
+                attachedUses[0].ReplaceWith(constInit.Detach());   // constant static property: reordering the read is unobservable
                 decl.Remove();
             }
         }

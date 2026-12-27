@@ -138,7 +138,7 @@ public static class CilFeatures
         if (method is null) return "?";
         var sig = method.Signature;
         var arity = sig?.GenericParameterCount ?? 0;
-        var name = arity > 0 ? $"{method.Name}`{arity}" : method.Name.ToString();
+        var name = arity > 0 ? $"{method.Name}`{arity}" : method.Name?.ToString() ?? "?";
         return $"{method.DeclaringType?.FullName}::{name}({string.Join(",", sig?.ParameterTypes.Select(p => p.FullName) ?? [])}):{sig?.ReturnType.FullName}";
     }
 
@@ -369,7 +369,7 @@ public static class CilFeatures
     public static string MethodKey(MethodDefinition m)
     {
         var arity = m.GenericParameters.Count;
-        var name = arity > 0 ? $"{m.Name}`{arity}" : m.Name.ToString();
+        var name = arity > 0 ? $"{m.Name}`{arity}" : m.Name?.ToString() ?? "?";
         return $"{m.DeclaringType?.FullName}::{name}({string.Join(",", m.Signature?.ParameterTypes.Select(p => p.FullName) ?? [])}):{m.Signature?.ReturnType.FullName}";
     }
 }

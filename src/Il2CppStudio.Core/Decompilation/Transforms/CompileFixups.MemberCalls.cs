@@ -252,7 +252,7 @@ public static partial class CompileFixups
                 || name.EndsWith(".INumberBase", StringComparison.Ordinal)
                 || name.EndsWith("::INumberBase", StringComparison.Ordinal));
 
-        if (castType is SimpleType { Identifier: var rawId, TypeArguments.Count: 0 }
+        if (castType is SimpleType { Identifier: { } rawId, TypeArguments.Count: 0 }
             && rawId.Contains("INumberBase<", StringComparison.Ordinal))
         {
             var lt = rawId.IndexOf('<');

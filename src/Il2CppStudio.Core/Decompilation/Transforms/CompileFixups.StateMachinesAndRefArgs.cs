@@ -84,7 +84,7 @@ public static partial class CompileFixups
                 var addrInner = UnwrapParens(rawAddr);
                 if (addrInner is MemberReferenceExpression or IndexerExpression
                     && (addrInner is MemberReferenceExpression mrAddr ? mrAddr.Target : ((IndexerExpression)addrInner).Target)
-                        .Annotation<ResolveResult>()?.Type is not PointerType)
+                        ?.Annotation<ResolveResult>()?.Type is not PointerType)
                 {
                     AstNode castAnchor = cast;
                     while (castAnchor.Parent is ParenthesizedExpression) castAnchor = castAnchor.Parent;

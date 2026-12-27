@@ -420,8 +420,8 @@ public static class LocalTypeNarrowing
         if (init.Annotation<LocalResolveResult>()?.Type is { Kind: not TypeKind.Unknown } localAnnotated) return localAnnotated;
         if (init is IndexerExpression access)
         {
-            var targetType = access.Target.Annotation<ResolveResult>()?.Type
-                ?? access.Target.Annotation<LocalResolveResult>()?.Type;
+            var targetType = access.Target?.Annotation<ResolveResult>()?.Type
+                ?? access.Target?.Annotation<LocalResolveResult>()?.Type;
             if (targetType is null && access.Target is IdentifierExpression id)
             {
                 var targetDecl = method.Body?.Descendants.OfType<VariableDeclarationStatement>()

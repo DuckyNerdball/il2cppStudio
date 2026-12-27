@@ -89,15 +89,16 @@ public static partial class CompileFixups
         foreach (var b in AstWalk.Collect<BinaryOperatorExpression>(tree))
         {
             if (b.Operator is not (BinaryOperatorType.Subtract or BinaryOperatorType.Add)) continue;
-            var leftType = UnwrapParens(b.Left).Annotation<ResolveResult>()?.Type;
-            var rightType = UnwrapParens(b.Right).Annotation<ResolveResult>()?.Type;
+            if (b.Left is not { } ptrLeft || b.Right is not { } ptrRight) continue;
+            var leftType = UnwrapParens(ptrLeft).Annotation<ResolveResult>()?.Type;
+            var rightType = UnwrapParens(ptrRight).Annotation<ResolveResult>()?.Type;
             if (!((IsPointerLike(leftType) && IsIntegralType(leftType) == false && IsIntegralType(rightType))
                 || (IsIntegralType(leftType) && IsPointerLike(rightType))))
                 continue;
             Expression ReinterpretLong(Expression e) =>
                 NativeIntrinsicsAst.Reinterpret(new PrimitiveType("long"), UnwrapParens(e).Clone());
-            b.Left.ReplaceWith(ReinterpretLong(b.Left));
-            b.Right.ReplaceWith(ReinterpretLong(b.Right));
+            ptrLeft.ReplaceWith(ReinterpretLong(ptrLeft));
+            ptrRight.ReplaceWith(ReinterpretLong(ptrRight));
         }
 
         static bool IsPointerLike(IType? t) => t is not null
@@ -174,10 +175,10 @@ public static partial class CompileFixups
         foreach (var bin in relational)
         {
             if (bin.Parent is null) continue;
-            if (UnwrapParens(bin.Left) is CastExpression { Type: PrimitiveType { Keyword: "object" } } leftCast)
-                bin.Left.ReplaceWith(leftCast.Expression.Detach());
-            if (UnwrapParens(bin.Right) is CastExpression { Type: PrimitiveType { Keyword: "object" } } rightCast)
-                bin.Right.ReplaceWith(rightCast.Expression.Detach());
+            if (bin.Left is { } binLeft && UnwrapParens(binLeft) is CastExpression { Type: PrimitiveType { Keyword: "object" } } leftCast)
+                binLeft.ReplaceWith(leftCast.Expression.Detach());
+            if (bin.Right is { } binRight && UnwrapParens(binRight) is CastExpression { Type: PrimitiveType { Keyword: "object" } } rightCast)
+                binRight.ReplaceWith(rightCast.Expression.Detach());
         }
         foreach (var (node, typeNode, rawOperand) in sites)
         {

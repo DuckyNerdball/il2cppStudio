@@ -348,7 +348,7 @@ public sealed partial class CallDispatcher
                 // Fixed-slot thunk (`mov rcx, rdx; ...; jmp rax`): receiver is in rdx (arg 1), rcx is clobbered.
                 // Slot-arg thunk: (slot in rcx, receiver in rdx).
                 if (TryResolveVirtSlotTailCallArgs(
-                        helperMap.FixedVirtSlot(target),
+                        helperMap?.FixedVirtSlot(target) ?? -1,
                         ArgumentLocations.ReadHelperArg(regs, 0),
                         ArgumentLocations.ReadHelperArg(regs, 1),
                         out var slot,

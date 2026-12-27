@@ -74,8 +74,8 @@
     {
       "id": "BN2",
       "file": "src/Il2CppStudio.Core/Decompilation/Transforms/BoolNormalizer.cs",
-      "find": "BinaryOperatorExpression { Operator: BinaryOperatorType.Equality } b => new BinaryOperatorExpression(b.Left.Clone(), BinaryOperatorType.InEquality, b.Right.Clone()),",
-      "replace": "BinaryOperatorExpression { Operator: BinaryOperatorType.Equality } b => new BinaryOperatorExpression(b.Left.Clone(), BinaryOperatorType.Equality, b.Right.Clone()),",
+      "find": "BinaryOperatorExpression { Operator: BinaryOperatorType.Equality, Left: { } eqL, Right: { } eqR } => new BinaryOperatorExpression(eqL.Clone(), BinaryOperatorType.InEquality, eqR.Clone()),",
+      "replace": "BinaryOperatorExpression { Operator: BinaryOperatorType.Equality, Left: { } eqL, Right: { } eqR } => new BinaryOperatorExpression(eqL.Clone(), BinaryOperatorType.Equality, eqR.Clone()),",
       "description": "Not(a==b) stays a==b"
     },
     {

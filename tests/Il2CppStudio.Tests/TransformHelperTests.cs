@@ -9,6 +9,7 @@ using ICSharpCode.Decompiler.Metadata;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Decompilation;
+using Il2CppStudio.Core.Decompilation.Coroutines;
 using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Decompilation.Transforms.ExplicitInterfaces;
 using Il2CppStudio.Core.Decompilation.Transforms.Hygiene;
@@ -69,6 +70,52 @@ public sealed class TransformHelperTests
             new IdentifierExpression("b"))));
         Assert.Equal(UnaryOperatorType.Not, notCompare.Operator);
         Assert.IsType<BinaryOperatorExpression>(notCompare.Expression);
+    }
+
+    [Fact]
+    public void MalformedBinaryOperands_AreDeclinedWithoutThrowing()
+    {
+        // A binary node missing an operand cannot be negated or flipped honestly;
+        // the helpers keep it wrapped/unchanged instead of dereferencing null.
+        var missingRight = new BinaryOperatorExpression
+        {
+            Left = new IdentifierExpression("a"),
+            Operator = BinaryOperatorType.Equality,
+        };
+        Assert.IsType<UnaryOperatorExpression>(ConditionTools.Negate(missingRight));
+        Assert.IsType<UnaryOperatorExpression>(BoolNormalizer.Not(missingRight));
+
+        var missingLeaf = new BinaryOperatorExpression
+        {
+            Left = new IdentifierExpression("a"),
+            Operator = BinaryOperatorType.ConditionalAnd,
+        };
+        var leaves = ConditionTools.Leaves(missingLeaf, out _);
+        Assert.Equal(["a"], leaves.Select(l => l.ToString()));
+
+        ThisQualifier.Simplify(new MethodDeclaration());
+
+        var method = new MethodDeclaration
+        {
+            Name = "M",
+            Body = new BlockStatement
+            {
+                new ExpressionStatement(new UnaryOperatorExpression(UnaryOperatorType.Not,
+                    new BinaryOperatorExpression
+                    {
+                        Left = new IdentifierExpression("a"),
+                        Operator = BinaryOperatorType.LessThan,
+                    })),
+                new ExpressionStatement(new BinaryOperatorExpression
+                {
+                    Left = new PrimitiveExpression(1),
+                    Operator = BinaryOperatorType.Equality,
+                }),
+            },
+        };
+        var tree = new SyntaxTree { Members = { new TypeDeclaration { Name = "T", ClassType = ClassType.Class, Members = { method } } } };
+        ComparisonNormalizer.Apply(tree);
+        Assert.Equal(2, tree.Descendants.OfType<ExpressionStatement>().Count());
     }
 
     [Fact]

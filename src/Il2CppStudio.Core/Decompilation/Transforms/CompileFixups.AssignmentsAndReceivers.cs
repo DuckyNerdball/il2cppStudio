@@ -405,9 +405,9 @@ public static partial class CompileFixups
             var hides = chain.Take(declaringIndex).Any(def =>
                 def.GetMembers(m => m.Name == member.Name).Any(m => m is (IField or IProperty) && !m.Equals(member)
                     && m.DeclaringType?.GetDefinition()?.FullName == def.FullName));
-            if (!hides) continue;
+            if (!hides || member.DeclaringType is not { } declaringType) continue;
             var castType = new TypeSystemAstBuilder { AlwaysUseGlobal = true, AddResolveResultAnnotations = true }
-                .ConvertType(member.DeclaringType);
+                .ConvertType(declaringType);
             mr.Target = new CastExpression(castType, castSource.Detach());
         }
     }

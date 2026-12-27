@@ -28,7 +28,8 @@ public static class CoroutineTransform
             var factory = SelectFactory(outer, info, type);
             if (factory is null) { report?.Invoke(type.Name, "factory method not found"); continue; }
 
-            var body = (BlockStatement)info.MoveNext.Body.Clone();
+            if (info.MoveNext.Body is not { } moveNextBody) { report?.Invoke(type.Name, "MoveNext body not found"); continue; }
+            var body = (BlockStatement)moveNextBody.Clone();
             var machineType = type.GetSymbol();
             if (machineType is not null)
             {

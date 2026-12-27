@@ -135,7 +135,8 @@ public static class DefiniteAssignment
             for (var pi = outs.Count - 1; pi >= 0; pi--)
             {
                 var p = outs[pi];
-                var init = new ExpressionStatement(new AssignmentExpression(new IdentifierExpression(p.Name), new DefaultValueExpression(p.Type.Clone())));
+                if (p.Name is not { } outName || p.Type is not { } outType) continue;
+                var init = new ExpressionStatement(new AssignmentExpression(new IdentifierExpression(outName), new DefaultValueExpression(outType.Clone())));
                 if (method.Body.Statements.FirstOrDefault() is { } first) method.Body.Statements.InsertBefore(first, init);
                 else method.Body.Statements.Add(init);
             }

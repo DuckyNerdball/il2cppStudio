@@ -239,7 +239,8 @@ public static class DispatchLayout
             Expression? cond = null;
             foreach (var cl in sec.CaseLabels)
             {
-                var eq = new BinaryOperatorExpression(sw.Expression.Clone(), BinaryOperatorType.Equality, cl.Expression.Detach());
+                if (cl.Expression is not { } caseExpr) continue;
+                var eq = new BinaryOperatorExpression(sw.Expression.Clone(), BinaryOperatorType.Equality, caseExpr.Detach());
                 cond = cond is null ? eq : new BinaryOperatorExpression(cond, BinaryOperatorType.ConditionalOr, eq);
             }
             if (cond is null) continue;

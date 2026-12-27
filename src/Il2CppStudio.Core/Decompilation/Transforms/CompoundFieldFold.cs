@@ -26,8 +26,8 @@ public static class CompoundFieldFold
         {
             if (decl.Parent is not BlockStatement block || !AstWalk.IsAttachedTo(decl, tree)) continue;
             var v = decl.Variables.Single();
-            if (!IsField(v.Initializer, decl)) continue;
-            var field = v.Initializer.ToString();
+            if (v.Initializer is not { } fieldInit || !IsField(fieldInit, decl)) continue;
+            var field = fieldInit.ToString();
             blockUses ??= new Dictionary<BlockStatement, Dictionary<string, List<IdentifierExpression>>>();
             if (!blockUses.TryGetValue(block, out var byName))
                 blockUses[block] = byName = CollectBlockUses(block);
@@ -39,9 +39,10 @@ public static class CompoundFieldFold
             if (!tempOnLeft && !(bin.Right == uses[0] && bin.Operator is BinaryOperatorType.Add or BinaryOperatorType.Multiply)) continue;
             if (bin.Parent is not AssignmentExpression { Operator: AssignmentOperatorType.Assign } assign || assign.Right != bin || assign.Left.ToString() != field) continue;
             var op = ToCompoundOp(bin.Operator);
-            if (op is null || WritesBetween(block, decl, assign, field)) continue;
+            var delta = tempOnLeft ? bin.Right : bin.Left;
+            if (op is null || delta is null || WritesBetween(block, decl, assign, field)) continue;
             if (AstWalk.IsAttachedTo(assign, block))
-                assign.ReplaceWith(new AssignmentExpression(assign.Left.Detach(), op.Value, (tempOnLeft ? bin.Right : bin.Left).Detach()));
+                assign.ReplaceWith(new AssignmentExpression(assign.Left.Detach(), op.Value, delta.Detach()));
             if (AstWalk.IsAttachedTo(decl, block)) decl.Remove();
         }
     }
@@ -60,6 +61,7 @@ public static class CompoundFieldFold
             var fieldText = fieldExpr.ToString();
 
             var deltaExpr = fieldExpr == bin.Left ? bin.Right : bin.Left;
+            if (deltaExpr is null) continue;
             Statement? cursor = decl.NextSibling as Statement;
             while (cursor is VariableDeclarationStatement { Variables.Count: 1 } interDecl
                    && !AstWalk.HasAny(interDecl, n => (n is IdentifierExpression id && id.Identifier == v.Name)

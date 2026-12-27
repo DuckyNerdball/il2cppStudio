@@ -1124,8 +1124,9 @@ public static class SharedGenericRecovery
             else if (bt is SimpleType { TypeArguments.Count: > 0 } st)
             {
                 if (IsAllObject(st.TypeArguments) && own is null) continue;
+                if (st.Identifier is not { } constrainedName) continue;
                 constrainedScope ??= new Dictionary<string, List<AstType>>(StringComparer.Ordinal);
-                constrainedScope[st.Identifier] = new List<AstType>(st.TypeArguments);
+                constrainedScope[constrainedName] = new List<AstType>(st.TypeArguments);
             }
         }
         // Walk the base-class chain for transitive generic bases (e.g. multi-level CRTP hierarchies

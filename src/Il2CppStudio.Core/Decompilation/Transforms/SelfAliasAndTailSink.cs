@@ -138,7 +138,8 @@ public static class SelfAliasAndTailSink
             {
                 if (!AstWalk.IsAttachedTo(decl, body)) continue;
                 var v = decl.Variables.Single();
-                var target = ((DirectionExpression)v.Initializer).Expression;
+                if (v.Initializer is not DirectionExpression direction) continue;
+                var target = direction.Expression;
                 foreach (var u in ids)
                     if (u.Identifier == v.Name && AstWalk.IsAttachedTo(u, body))
                         u.ReplaceWith(target.Clone());

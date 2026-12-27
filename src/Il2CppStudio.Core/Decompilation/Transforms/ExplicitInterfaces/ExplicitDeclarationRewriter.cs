@@ -33,7 +33,7 @@ internal static class ExplicitDeclarationRewriter
                 ParameterDeclaration[] indexParams = isGetter || m.Parameters.Count < 2
                     ? m.Parameters.Select(p => (ParameterDeclaration)p.Clone()).ToArray()
                     : m.Parameters.Take(m.Parameters.Count - 1).Select(p => (ParameterDeclaration)p.Clone()).ToArray();
-                var acc = new Accessor { Body = m.Body.Detach() };
+                var acc = new Accessor { Body = m.Body?.Detach() };
                 if (indexParams.Length == 0 && ((isGetter && m.Parameters.Count != 0) || (!isGetter && m.Parameters.Count != 1)))
                 {
                     // Not an accessor after all: unqualified parameters mean a plain method with a get_/set_ name.
@@ -59,11 +59,9 @@ internal static class ExplicitDeclarationRewriter
                         m.Remove();
                         continue;
                     }
-                    var indexer = new IndexerDeclaration
-                    {
-                        ReturnType = (isGetter ? m.ReturnType : m.Parameters.Last().Type).Clone(),
-                        PrivateImplementationType = qualified,
-                    };
+                    var indexer = new IndexerDeclaration { PrivateImplementationType = qualified };
+                    if ((isGetter ? m.ReturnType : m.Parameters.Last().Type)?.Clone() is { } indexerType)
+                        indexer.ReturnType = indexerType;
                     foreach (var p in indexParams) indexer.Parameters.Add(p);
                     if (isGetter) indexer.Getter = acc; else indexer.Setter = acc;
                     m.ReplaceWith(indexer);
@@ -76,14 +74,16 @@ internal static class ExplicitDeclarationRewriter
                     m.Remove();
                     continue;
                 }
-                m.ReplaceWith(new PropertyDeclaration
+                var property = new PropertyDeclaration
                 {
-                    ReturnType = (isGetter ? m.ReturnType : m.Parameters.Single().Type).Clone(),
                     PrivateImplementationType = qualified,
                     Name = propName,
                     Getter = isGetter ? acc : default,
                     Setter = isGetter ? default : acc,
-                });
+                };
+                if ((isGetter ? m.ReturnType : m.Parameters.Single().Type)?.Clone() is { } propertyType)
+                    property.ReturnType = propertyType;
+                m.ReplaceWith(property);
                 continue;
             }
             member.Modifiers = Modifiers.None;

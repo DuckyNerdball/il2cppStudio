@@ -1005,7 +1005,7 @@ internal static class CompilePatterns
                     .Where(x => names.Contains(x.Name)
                         && x.Initializer is IdentifierExpression initId && names.Contains(initId.Identifier)
                         && !string.Equals(x.Name, initId.Identifier, StringComparison.Ordinal))
-                    .Select(x => ((IdentifierExpression)x.Initializer).Identifier));
+                    .Select(x => x.Initializer).OfType<IdentifierExpression>().Select(i => i.Identifier).OfType<string>());
             var sourceNames = fromAssignments.Concat(fromInitializers)
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
@@ -1151,6 +1151,7 @@ internal static class CompilePatterns
                 }
                 else continue;
             }
+            if (dataName is null) continue;
             var computeHash = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression(receiverName), "ComputeHash"));
             computeHash.Arguments.Add(new IdentifierExpression(dataName));
             capture.ReplaceWith(computeHash);

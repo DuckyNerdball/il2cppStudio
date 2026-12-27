@@ -70,12 +70,14 @@ internal static class PrimaryConstructorMerge
             }
             if (capturedUses.Count > 0 && !RebindCapturedParameters(type, capturedUses)) continue;
 
+            if (splits.Any(s => s.Variable.Initializer is null)) continue;
             var hoisted = new List<Statement>(splits.Count);
             foreach (var (_, v) in splits)
             {
+                if (v.Initializer is not { } splitInit) continue;
                 hoisted.Add(new ExpressionStatement(new AssignmentExpression(
                     new MemberReferenceExpression(new ThisReferenceExpression(), v.Name),
-                    v.Initializer.Detach())));
+                    splitInit.Detach())));
                 v.Initializer = null;
             }
             var original = body.Statements.ToList();
@@ -102,7 +104,8 @@ internal static class PrimaryConstructorMerge
         for (var i = variables.Length - 1; i >= first; i--)
         {
             var v = variables[i];
-            var store = new AssignmentExpression(new MemberReferenceExpression(new ThisReferenceExpression(), v.Name), v.Initializer.Detach());
+            if (v.Initializer is not { } paramInit) continue;
+            var store = new AssignmentExpression(new MemberReferenceExpression(new ThisReferenceExpression(), v.Name), paramInit.Detach());
             ctor.Body.Statements.InsertAfter(null, new ExpressionStatement(store));
         }
     }

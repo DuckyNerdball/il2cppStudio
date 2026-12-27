@@ -36,6 +36,7 @@ public static class ArrayIndexAndBoundsCleaner
                 continue;
 
             var x = shl.Left;
+            if (x is null) continue;
             if (!isLongDivisor)
             {
                 div.ReplaceWith(x.Detach());

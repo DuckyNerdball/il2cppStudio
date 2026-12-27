@@ -564,8 +564,9 @@ public static partial class InlinedCallReconstructor
         return null;
     }
 
-    private static void FlattenLogicChain(Expression e, BinaryOperatorType op, List<Expression> dest)
+    private static void FlattenLogicChain(Expression? e, BinaryOperatorType op, List<Expression> dest)
     {
+        if (e is null) return;
         while (e is ParenthesizedExpression p) e = p.Expression;
         if (e is BinaryOperatorExpression b && b.Operator == op)
         {
@@ -573,7 +574,7 @@ public static partial class InlinedCallReconstructor
             FlattenLogicChain(b.Right, op, dest);
             return;
         }
-        dest.Add(e);
+        if (e is not null) dest.Add(e);
     }
 
 }

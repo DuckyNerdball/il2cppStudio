@@ -154,7 +154,7 @@ public static class LocalNameCollisionRepair
     {
         // Every place a name is introduced before this point, so a repeat can tell whether the earlier one covers it.
         var scopes = new Dictionary<string, List<BlockStatement>>(StringComparer.Ordinal);
-        foreach (var p in parameters) scopes[p.Name] = [body];
+        foreach (var p in parameters) if (p.Name is { } paramName) scopes[paramName] = [body];
         foreach (var local in AstWalk.Collect<VariableDeclarationStatement>(body))
         {
             var owner = EnclosingBlock(local, body);

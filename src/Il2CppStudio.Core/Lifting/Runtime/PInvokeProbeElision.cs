@@ -98,7 +98,7 @@ internal static class PInvokeProbeElision
                 foreach (var other in provisional)
                 {
                     if (other.Site.Import != entry.Site.Import || other.Site.Cell != entry.Site.Cell) continue;
-                    cellAllowed.UnionWith(other.Elided);
+                    if (other.Elided is { } otherElided) cellAllowed.UnionWith(otherElided);
                     if (indexOfVa.TryGetValue(other.Site.CallVa, out var otherCall)) cellAllowed.Add(otherCall);
                 }
                 PInvokeProbeDecline? decline = null;
@@ -109,7 +109,7 @@ internal static class PInvokeProbeElision
                 if (decline is null)
                 {
                     var skip = new HashSet<int>();
-                    foreach (var other in provisional) skip.UnionWith(other.Elided);
+                    foreach (var other in provisional) if (other.Elided is { } skipElided) skip.UnionWith(skipElided);
                     decline = ScanAfterJoin(insns, entry, skip);
                 }
                 if (decline is null) continue;
