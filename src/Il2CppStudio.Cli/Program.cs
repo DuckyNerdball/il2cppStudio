@@ -30,7 +30,11 @@ if (args.Length > 0
         Json: jsonFlag,
         Styled: CliStyle.IsEnabled(jsonFlag),
         NoCache: EnvSwitches.IsOn(EnvSwitches.NoCache),
-        CacheRoot: EnvSwitches.GetValue(EnvSwitches.CacheRoot));
+        CacheRoot: EnvSwitches.GetValue(EnvSwitches.CacheRoot),
+        Switches: EnvSwitches.All
+            .Select(sw => (sw.Name, Value: EnvSwitches.GetValue(sw.Name)))
+            .Where(x => x.Value is not null)
+            .ToDictionary(x => x.Name, x => x.Value!));
     if (DaemonClient.TrySend(req) is { } daemonResp)
     {
         if (daemonResp.Stdout.Length > 0) Console.Out.Write(daemonResp.Stdout);

@@ -2,7 +2,9 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Net.Sockets;
 using System.Text;
+using System.Security.Cryptography;
 using System.Text.Json;
+using Il2CppStudio.Core;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Workspace;
 
@@ -17,13 +19,13 @@ namespace Il2CppStudio.Cli.Daemon;
 /// </summary>
 internal sealed class DaemonServer : IDisposable
 {
+    // Identity is a hash over every load option (see ComputeOptionsIdentity),
+    // the client switch environment, and the target content. A warm workspace
+    // is reused only when all three match exactly; anything unhashable makes
+    // the identity empty and the workspace is never cached.
     private sealed record WorkspaceKey(
         string NormalizedPath,
-        bool SubstituteBcl,
-        bool UseBuildBackup,
-        string? MetadataXorKey,
-        string? SignaturesPath,
-        bool SignaturesClosest,
+        string OptionsIdentity,
         string ContentHash);
 
     private readonly string? _cacheRoot;
@@ -39,6 +41,7 @@ internal sealed class DaemonServer : IDisposable
     private long _lastActivityTicks = Stopwatch.GetTimestamp();
     private int _requestsServed;
     private WorkspaceKey? _warmKey;
+    private string _currentSwitchIdentity = "";
     private Il2CppWorkspace? _warmWorkspace;
     private bool _disposed;
 
@@ -257,6 +260,8 @@ internal sealed class DaemonServer : IDisposable
                 Console.SetOut(outWriter);
                 Console.SetError(errWriter);
 
+                using var switchScope = ApplyClientSwitches(req.Switches, out var switchIdentity);
+                _currentSwitchIdentity = switchIdentity;
                 using var styleScope = CliStyle.Override(req.Styled);
                 using var warmScope = CliHost.EnterWarmWorkspaceProvider(
                     (loadPath, loadOptions, sink) => GetOrLoadWorkspace(loadPath, loadOptions, sink, out cacheHit));
@@ -283,6 +288,7 @@ internal sealed class DaemonServer : IDisposable
             }
             finally
             {
+                _currentSwitchIdentity = "";
                 Console.SetOut(origOut);
                 Console.SetError(origErr);
                 try { Environment.CurrentDirectory = origCwd; } catch { }
@@ -304,19 +310,19 @@ internal sealed class DaemonServer : IDisposable
         var hash = ComputeTargetContentHash(fullPath);
         var key = new WorkspaceKey(
             NormalizedPath: fullPath,
-            SubstituteBcl: options.SubstituteBcl,
-            UseBuildBackup: options.UseBuildBackup,
-            MetadataXorKey: options.MetadataXorKey,
-            SignaturesPath: options.HelperSignatures is null ? null : "sig-supplied",
-            SignaturesClosest: options.HelperSignaturesClosestFallback,
+            OptionsIdentity: ComputeOptionsIdentity(options, _currentSwitchIdentity),
             ContentHash: hash);
-
-        if (_warmWorkspace is not null
-            && _warmKey == key
-            && !options.IsMemoryDump
+        // Memory dumps and manual registration/base overrides stay uncached:
+        // dump bytes can change under the same path without the located-file
+        // hash noticing, and the override surface is a debugging path.
+        var cacheable = !options.IsMemoryDump
             && options.ImageBaseOverride is null
             && options.CodeRegistrationVa is null
-            && options.MetadataRegistrationVa is null)
+            && options.MetadataRegistrationVa is null
+            && hash.Length > 0
+            && key.OptionsIdentity.Length > 0;
+
+        if (cacheable && _warmWorkspace is not null && _warmKey == key)
         {
             cacheHit = true;
             return _warmWorkspace;
@@ -325,17 +331,157 @@ internal sealed class DaemonServer : IDisposable
         cacheHit = false;
         DisposeWarmWorkspace();
         var ws = Il2CppWorkspace.Load(fullPath, sink, options);
-        if (!options.IsMemoryDump
-            && options.ImageBaseOverride is null
-            && options.CodeRegistrationVa is null
-            && options.MetadataRegistrationVa is null
-            && hash.Length > 0)
+        if (cacheable)
         {
             ws.KeepAliveForDaemon = true;
             _warmWorkspace = ws;
             _warmKey = key;
         }
         return ws;
+    }
+
+    /// <summary>
+    /// SHA-256 over every <see cref="WorkspaceOptions"/> field plus the client
+    /// switch identity. Path options contribute their normalized path and, for
+    /// files and directories that exist, a content hash, so replacing a
+    /// keyset/APK/signature-adjacent input at the same path invalidates the
+    /// warm workspace. Secret-bearing values (XOR key, package passcode) are
+    /// hashed, never stored. The helper signature library contributes every
+    /// entry field in order, so two different libraries never collide.
+    /// Returns "" when any input cannot be hashed; callers must not cache then.
+    /// </summary>
+    internal static string ComputeOptionsIdentity(WorkspaceOptions options, string switchIdentity)
+    {
+        try
+        {
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            void Field(string? value)
+            {
+                var bytes = Encoding.UTF8.GetBytes(value ?? "\0null");
+                Span<byte> length = stackalloc byte[8];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(length, bytes.Length);
+                hasher.AppendData(length);
+                hasher.AppendData(bytes);
+            }
+            void Bool(bool value) => Field(value ? "1" : "0");
+            void PathIdentity(string? path)
+            {
+                if (path is null) { Field(null); return; }
+                var full = Path.GetFullPath(path);
+                Field(full);
+                if (File.Exists(full))
+                    Field(SecureCache.ContentKey([full], "daemon-option-file-v1"));
+                else if (Directory.Exists(full))
+                {
+                    var files = Directory.EnumerateFiles(full, "*", SearchOption.AllDirectories)
+                        .OrderBy(f => Path.GetRelativePath(full, f), StringComparer.Ordinal)
+                        .ToList();
+                    foreach (var file in files)
+                        Field(Path.GetRelativePath(full, file));
+                    Field(files.Count == 0
+                        ? "empty-dir"
+                        : SecureCache.ContentKey(files, "daemon-option-dir-v1"));
+                }
+                else
+                    Field("missing");
+            }
+
+            Field("daemon-options-v2");
+            Field(switchIdentity);
+            Bool(options.SubstituteBcl);
+            PathIdentity(options.BclReferenceDirectory);
+            Bool(options.UseBuildBackup);
+            PathIdentity(options.SwitchKeysetPath);
+            Field(options.Ps4PkgPasscode);
+            if (options.AdditionalApkPaths is null) Field(null);
+            else
+            {
+                Field(options.AdditionalApkPaths.Count.ToString());
+                foreach (var apk in options.AdditionalApkPaths) PathIdentity(apk);
+            }
+            PathIdentity(options.NativeLibraryDir);
+            Bool(options.RelaxInlinedAccess);
+            Field(options.MetadataXorKey);
+            PathIdentity(options.ExplicitBinaryPath);
+            PathIdentity(options.ExplicitMetadataPath);
+            Bool(options.IsMemoryDump);
+            Field(options.ImageBaseOverride?.ToString());
+            Field(options.ArchitectureOverride.ToString());
+            Field(options.CodeRegistrationVa?.ToString());
+            Field(options.MetadataRegistrationVa?.ToString());
+            if (options.HelperSignatures is null) Field(null);
+            else
+            {
+                Field(options.HelperSignatures.Entries.Count.ToString());
+                foreach (var entry in options.HelperSignatures.Entries)
+                {
+                    Field(entry.Role.ToString());
+                    Field(entry.UnityVersion);
+                    Field(entry.Architecture);
+                    Field(entry.Pattern);
+                    Field(entry.Source);
+                    Field(entry.RelaxedPattern);
+                }
+            }
+            Bool(options.HelperSignaturesClosestFallback);
+            return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    /// <summary>
+    /// Applies the client's registered switches for one request and returns a
+    /// hash identity over them. Unregistered names are dropped (they change
+    /// nothing by registry contract). Null (older client) inherits the daemon
+    /// environment and identifies as such, so it never shares a warm workspace
+    /// with a switch-carrying request. The previous environment is restored
+    /// on dispose; execution is serialized by the exec gate.
+    /// </summary>
+    private static IDisposable ApplyClientSwitches(
+        Dictionary<string, string>? switches, out string identity)
+    {
+        if (switches is null)
+        {
+            identity = "inherit-daemon-env";
+            return NullScope.Instance;
+        }
+        var applied = switches
+            .Where(kv => EnvSwitches.Find(kv.Key) is not null)
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .ToList();
+        identity = SecureCache.ContentKey(
+            "daemon-switches-v1",
+            applied.SelectMany(kv => new[]
+            {
+                Encoding.UTF8.GetBytes(kv.Key),
+                Encoding.UTF8.GetBytes(kv.Value),
+            }).Select(b => (ReadOnlyMemory<byte>)b).ToArray());
+        var previous = EnvSwitches.All
+            .Select(sw => (sw.Name, Value: Environment.GetEnvironmentVariable(sw.Name)))
+            .ToList();
+        foreach (var (name, _) in previous)
+            Environment.SetEnvironmentVariable(name, null);
+        foreach (var kv in applied)
+            Environment.SetEnvironmentVariable(kv.Key, kv.Value);
+        return new SwitchScope(previous);
+    }
+
+    private sealed class NullScope : IDisposable
+    {
+        public static readonly NullScope Instance = new();
+        public void Dispose() { }
+    }
+
+    private sealed class SwitchScope(List<(string Name, string? Value)> previous) : IDisposable
+    {
+        public void Dispose()
+        {
+            foreach (var (name, value) in previous)
+                Environment.SetEnvironmentVariable(name, value);
+        }
     }
 
     private static string ComputeTargetContentHash(string fullPath)

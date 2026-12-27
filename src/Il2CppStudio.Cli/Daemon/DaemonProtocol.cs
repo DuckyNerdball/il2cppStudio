@@ -13,7 +13,13 @@ internal sealed record DaemonRequest(
     bool Json,
     bool Styled,
     bool NoCache,
-    string? CacheRoot);
+    string? CacheRoot,
+    // Registered IL2CPPSTUDIO_* switches present in the client environment.
+    // The daemon applies exactly these for the request (restoring its own
+    // environment afterwards), so a warm workspace is never reused under
+    // different switch semantics than the client asked for. Null from older
+    // clients means: inherit the daemon environment unchanged.
+    Dictionary<string, string>? Switches = null);
 
 internal sealed record DaemonResponse(
     int ExitCode,
