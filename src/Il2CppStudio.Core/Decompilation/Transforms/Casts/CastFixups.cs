@@ -451,7 +451,7 @@ internal static class CastFixups
             }
 
             if (targetIsScalarOrValue
-                && source is { IsReferenceType: true, Kind: TypeKind.Class or TypeKind.Array or TypeKind.Delegate }
+                && source is { IsReferenceType: true, Kind: TypeKind.Class or TypeKind.Array or TypeKind.Delegate or TypeKind.Interface }
                 && !source.IsKnownType(KnownTypeCode.Object)
                 && source.FullName is not ("System.ValueType" or "System.Enum")
                 && !HasUserConversion(source, target))

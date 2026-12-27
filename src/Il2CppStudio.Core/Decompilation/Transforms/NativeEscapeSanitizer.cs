@@ -32,8 +32,11 @@ internal static class NativeEscapeSanitizer
     /// <c>x</c> is a <c>T</c> value — a local/parameter declared with the same primitive keyword, a
     /// resolved type with the same known type code, a cast to <c>T</c>, or a nested
     /// <c>Reinterpret&lt;T&gt;</c>. The wrapper changes neither bits nor the consumers' conversions.
-    /// Long/native-int interchange stays identity as before. Anything unproven keeps the marker:
-    /// a genuine bit reinterpretation (int bits read as float, say) is residue, not identity.
+    /// Same-width native interchange (<c>long</c>/<c>nint</c>, <c>ulong</c>/<c>nuint</c>) is not
+    /// identity for the consumer — an <c>IntPtr</c> does not implicitly convert to the <c>long</c>
+    /// a native-call shim takes (CS1503) — so that wrapper becomes the explicit cast, which is
+    /// exact for the bits and binds. Anything unproven keeps the marker: a genuine bit
+    /// reinterpretation (int bits read as float, say) is residue, not identity.
     /// </summary>
     internal static void DropIdentityReinterprets(SyntaxTree tree)
     {
@@ -46,9 +49,38 @@ internal static class NativeEscapeSanitizer
             if (target.TypeArguments.First() is not PrimitiveType { Keyword: var kw }) continue;
             if (IsMemberTarget(inv)) continue;
             var arg = inv.Arguments.Single();
-            if (!IsIdentityReinterpret(kw, arg, scopes)) continue;
-            inv.ReplaceWith(arg.Detach());
+            if (IsIdentityReinterpret(kw, arg, scopes))
+                inv.ReplaceWith(arg.Detach());
+            else if (IsNativeInterchangeReinterpret(kw, arg, scopes))
+                inv.ReplaceWith(new CastExpression(new PrimitiveType(kw), arg.Detach()));
         }
+    }
+
+    /// <summary>
+    /// <c>Reinterpret&lt;long&gt;(x)</c> over a proven <c>nint</c>/<c>IntPtr</c> value (or the
+    /// mirror forms): same bits, but the consumer still needs a conversion.
+    /// </summary>
+    private static bool IsNativeInterchangeReinterpret(
+        string kw, Expression arg, Dictionary<AstNode, Dictionary<string, string>> scopes)
+    {
+        var other = kw switch
+        {
+            "long" => "nint",
+            "nint" => "long",
+            "ulong" => "nuint",
+            "nuint" => "ulong",
+            _ => null,
+        };
+        if (other is null) return false;
+        if (DeclaredIntegralKeyword(arg, scopes) == other) return true;
+        var known = other switch
+        {
+            "long" => KnownTypeCode.Int64,
+            "nint" => KnownTypeCode.IntPtr,
+            "ulong" => KnownTypeCode.UInt64,
+            _ => KnownTypeCode.UIntPtr,
+        };
+        return arg.Annotation<ResolveResult>()?.Type?.IsKnownType(known) == true;
     }
 
     private static bool IsIdentityReinterpret(
@@ -58,18 +90,17 @@ internal static class NativeEscapeSanitizer
         var unwrapped = arg;
         while (unwrapped is ParenthesizedExpression paren) unwrapped = paren.Expression;
         if (unwrapped is CastExpression { Type: PrimitiveType { Keyword: var castKw } }
-            && (castKw == kw || (kw is "long" or "nint" && castKw is "long" or "nint")))
+            && castKw == kw)
             return true;
         if (unwrapped is InvocationExpression nested
             && nested.Target is MemberReferenceExpression { MemberName: "Reinterpret" } nestedTarget
             && nestedTarget.TypeArguments.Count == 1
             && nestedTarget.TypeArguments.First() is PrimitiveType { Keyword: var nestedKw }
-            && (nestedKw == kw || (kw is "long" or "nint" && nestedKw is "long" or "nint")))
+            && nestedKw == kw)
             return true;
 
         var declared = DeclaredIntegralKeyword(arg, scopes);
         if (declared == kw) return true;
-        if (kw is "long" or "nint" && declared is "long" or "nint") return true;
 
         var known = kw switch
         {
@@ -91,11 +122,7 @@ internal static class NativeEscapeSanitizer
         };
         if (known is null) return false;
         var resolved = arg.Annotation<ResolveResult>()?.Type;
-        if (resolved?.IsKnownType(known.Value) == true) return true;
-        // long/native-int interchange: same bits, same consumers' conversions.
-        return kw is "long" or "nint"
-            && (resolved?.IsKnownType(KnownTypeCode.Int64) == true
-                || resolved?.IsKnownType(KnownTypeCode.IntPtr) == true);
+        return resolved?.IsKnownType(known.Value) == true;
     }
 
     /// <summary>The declared primitive keyword of an identifier's local/parameter in its innermost
@@ -119,11 +146,18 @@ internal static class NativeEscapeSanitizer
                 }
                 else map[name] = keyword;
             }
+            static string? KeywordOf(AstType? type) => type switch
+            {
+                PrimitiveType { Keyword: var k } => k,
+                SimpleType { Identifier: "IntPtr" } => "nint",
+                SimpleType { Identifier: "UIntPtr" } => "nuint",
+                _ => null,
+            };
             if (scope is MethodDeclaration md)
                 foreach (var p in md.Parameters)
-                    if (p.Type is PrimitiveType { Keyword: var k }) Record(p.Name, k);
+                    if (KeywordOf(p.Type) is { } k) Record(p.Name, k);
             foreach (var vd in scope.Descendants.OfType<VariableDeclarationStatement>())
-                if (vd.Type is PrimitiveType { Keyword: var k })
+                if (KeywordOf(vd.Type) is { } k)
                     foreach (var v in vd.Variables) Record(v.Name, k);
             scopes[scope] = map;
         }
