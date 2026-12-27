@@ -99,7 +99,7 @@ jobs:
             os: ubuntu-26.04
             archive: tar.gz
           - rid: osx-arm64
-            os: macos-26
+            os: macos-15
             archive: tar.gz
 
     steps:

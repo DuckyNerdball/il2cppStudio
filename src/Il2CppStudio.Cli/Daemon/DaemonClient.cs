@@ -50,6 +50,9 @@ internal static class DaemonClient
             }
             else
             {
+                var socketDir = Path.GetDirectoryName(endpoint);
+                if (!string.IsNullOrWhiteSpace(socketDir) && SecureCache.IsSymlink(socketDir))
+                    return null;
                 if (!File.Exists(endpoint) || SecureCache.IsSymlink(endpoint))
                     return null;
                 socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
@@ -153,6 +156,15 @@ internal static class DaemonClient
         {
             var sock = DaemonProtocol.EndpointName(cacheRoot);
             try { if (File.Exists(sock) && !SecureCache.IsSymlink(sock)) File.Delete(sock); } catch { }
+            var socketDir = Path.GetDirectoryName(sock);
+            var daemonDir = DaemonProtocol.DaemonDirectory(cacheRoot);
+            if (!string.IsNullOrWhiteSpace(socketDir)
+                && !string.Equals(Path.GetFullPath(socketDir), Path.GetFullPath(daemonDir), StringComparison.Ordinal)
+                && Directory.Exists(socketDir)
+                && !SecureCache.IsSymlink(socketDir))
+            {
+                try { Directory.Delete(socketDir, recursive: false); } catch { }
+            }
         }
     }
 }

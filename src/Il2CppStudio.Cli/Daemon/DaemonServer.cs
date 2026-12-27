@@ -70,6 +70,16 @@ internal sealed class DaemonServer : IDisposable
         {
             if (!OperatingSystem.IsWindows())
             {
+                var socketDir = Path.GetDirectoryName(_endpoint);
+                if (!string.IsNullOrWhiteSpace(socketDir))
+                {
+                    if (Directory.Exists(socketDir) && SecureCache.IsSymlink(socketDir))
+                        throw new IOException($"Refusing to use symlinked socket directory '{socketDir}'.");
+                    Directory.CreateDirectory(socketDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                    SecureCache.CreatePrivateDirectory(socketDir);
+                    if (SecureCache.IsSymlink(socketDir))
+                        throw new IOException($"Refusing to use symlinked socket directory '{socketDir}'.");
+                }
                 if (File.Exists(_endpoint))
                 {
                     if (SecureCache.IsSymlink(_endpoint))
@@ -396,6 +406,14 @@ internal sealed class DaemonServer : IDisposable
         if (!OperatingSystem.IsWindows())
         {
             try { if (File.Exists(_endpoint) && !SecureCache.IsSymlink(_endpoint)) File.Delete(_endpoint); } catch { }
+            var socketDir = Path.GetDirectoryName(_endpoint);
+            if (!string.IsNullOrWhiteSpace(socketDir)
+                && !string.Equals(Path.GetFullPath(socketDir), Path.GetFullPath(_daemonDir), StringComparison.Ordinal)
+                && Directory.Exists(socketDir)
+                && !SecureCache.IsSymlink(socketDir))
+            {
+                try { Directory.Delete(socketDir, recursive: false); } catch { }
+            }
         }
     }
 

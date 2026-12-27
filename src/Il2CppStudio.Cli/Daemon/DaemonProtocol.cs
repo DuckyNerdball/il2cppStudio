@@ -46,6 +46,8 @@ internal static class DaemonProtocol
     public const string StopCommand = "__stop";
     public const int DefaultIdleSeconds = 600;
     public const int MaxMessageBytes = 64 * 1024 * 1024;
+    // Stay safely under 90 bytes and well below macOS's 104-byte sun_path limit.
+    internal const int MaxUnixSocketPathBytes = 88;
 
     public static readonly HashSet<string> SupportedCommands = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -58,16 +60,27 @@ internal static class DaemonProtocol
     public static string StateFilePath(string? cacheRoot = null) =>
         Path.Combine(DaemonDirectory(cacheRoot), "daemon.json");
 
+    private static string ComputeEndpointHash(string root, string userName)
+    {
+        var seed = Encoding.UTF8.GetBytes($"{root}|{userName}");
+        return Convert.ToHexString(SHA256.HashData(seed)).ToLowerInvariant();
+    }
+
+    internal static string ResolveUnixSocketPath(string cacheRoot, string? userName = null)
+    {
+        var defaultPath = $"{cacheRoot.TrimEnd('/', '\\')}/daemon/daemon.sock";
+        if (Encoding.UTF8.GetByteCount(defaultPath) <= MaxUnixSocketPathBytes)
+            return defaultPath;
+        var hash = ComputeEndpointHash(cacheRoot, userName ?? Environment.UserName);
+        return $"/tmp/il2cpp-{hash[..16]}/d.sock";
+    }
+
     public static string EndpointName(string? cacheRoot = null)
     {
         var root = Path.GetFullPath(string.IsNullOrWhiteSpace(cacheRoot) ? SecureCache.Root : cacheRoot);
         if (OperatingSystem.IsWindows())
-        {
-            var seed = Encoding.UTF8.GetBytes($"{root}|{Environment.UserName}");
-            var hash = Convert.ToHexString(SHA256.HashData(seed)).ToLowerInvariant();
-            return $"il2cppstudio-daemon-{hash[..16]}";
-        }
-        return Path.Combine(DaemonDirectory(cacheRoot), "daemon.sock");
+            return $"il2cppstudio-daemon-{ComputeEndpointHash(root, Environment.UserName)[..16]}";
+        return ResolveUnixSocketPath(root, Environment.UserName);
     }
 
     public static async Task WriteLineJsonAsync(Stream stream, string json, CancellationToken ct)

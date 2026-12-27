@@ -252,4 +252,35 @@ public sealed class CliDxAndDaemonTests
             if (Directory.Exists(cacheRoot)) Directory.Delete(cacheRoot, true);
         }
     }
+
+    [Fact]
+    public void DaemonProtocol_UnixSocketPath_StaysUnderMacOsLimitForLongCacheRoots()
+    {
+        var shortPath = DaemonProtocol.ResolveUnixSocketPath("/tmp/c", "alice");
+        Assert.Equal("/tmp/c/daemon/daemon.sock", shortPath);
+        Assert.True(Encoding.UTF8.GetByteCount(shortPath) <= DaemonProtocol.MaxUnixSocketPathBytes);
+        Assert.True(Encoding.UTF8.GetByteCount(shortPath) < 90);
+
+        const string longMacRoot = "/var/folders/24/8k48jl6d249_n_qfxwsl6xvm0000gn/T/il2cpp-daemon-0123456789abcdef0123456789abcdef";
+        var longPathA = DaemonProtocol.ResolveUnixSocketPath(longMacRoot, "alice");
+        var longPathASame = DaemonProtocol.ResolveUnixSocketPath(longMacRoot, "alice");
+        var longPathOtherUser = DaemonProtocol.ResolveUnixSocketPath(longMacRoot, "bob");
+        var longPathOtherRoot = DaemonProtocol.ResolveUnixSocketPath(longMacRoot + "-2", "alice");
+
+        Assert.StartsWith("/tmp/il2cpp-", longPathA, StringComparison.Ordinal);
+        Assert.EndsWith("/d.sock", longPathA, StringComparison.Ordinal);
+        Assert.True(Encoding.UTF8.GetByteCount(longPathA) < 90);
+        Assert.True(Encoding.UTF8.GetByteCount(longPathA) < 100);
+        Assert.Equal(longPathA, longPathASame);
+        Assert.NotEqual(longPathA, longPathOtherUser);
+        Assert.NotEqual(longPathA, longPathOtherRoot);
+
+        var utf8LongRoot = "/var/folders/" + new string('é', 60);
+        Assert.True(Encoding.UTF8.GetByteCount(utf8LongRoot) > 100);
+        var utf8Path = DaemonProtocol.ResolveUnixSocketPath(utf8LongRoot, "alice");
+        Assert.StartsWith("/tmp/il2cpp-", utf8Path, StringComparison.Ordinal);
+        Assert.EndsWith("/d.sock", utf8Path, StringComparison.Ordinal);
+        Assert.True(Encoding.UTF8.GetByteCount(utf8Path) < 90);
+        Assert.True(Encoding.UTF8.GetByteCount(utf8Path) < 100);
+    }
 }
