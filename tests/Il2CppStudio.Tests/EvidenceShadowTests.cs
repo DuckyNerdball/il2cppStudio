@@ -254,4 +254,42 @@ public sealed class EvidenceShadowTests
         Assert.Equal(1, places.Agreements!["declined:indexed"]);
         Assert.Equal(1, places.Disagreements["declined:value vs bound:value"]);
     }
+
+    [Fact]
+    public void X64CollectorStatesPlaceShapesFromSyntheticBytes()
+    {
+        // mov rax,[rsp+0x20]; mov rax,[rcx+rdx*8+0x20]; mov rax,[rip+0];
+        // lea rax,[rsp+0x20]; ret
+        var instructions = Decode(
+            0x48, 0x8B, 0x44, 0x24, 0x20,
+            0x48, 0x8B, 0x44, 0xD1, 0x20,
+            0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x8D, 0x44, 0x24, 0x20,
+            0xC3);
+        var graph = X64ShadowEvidence.Build(instructions);
+        Assert.Equal(4, graph.Places.Count);
+        // Address-of states the produced address width, not an encoding width.
+        Assert.Equal(PlaceAccessKind.AddressOf, graph.Places[3].Access);
+        Assert.Equal(8, graph.Places[3].WidthBytes);
+
+        Assert.Equal(PlaceBaseKind.Frame, graph.Places[0].BaseKind);
+        Assert.Equal("frame", EvidenceResolver.PlaceShape(graph.Places[0]));
+
+        Assert.Equal(PlaceBaseKind.Value, graph.Places[1].BaseKind);
+        Assert.True(graph.Places[1].HasIndex);
+        Assert.Equal(8, graph.Places[1].IndexScale);
+        Assert.NotNull(graph.Places[1].IndexValueId);
+        Assert.Equal("indexed", EvidenceResolver.PlaceShape(graph.Places[1]));
+
+        Assert.Equal(PlaceBaseKind.InstructionPointer, graph.Places[2].BaseKind);
+        Assert.NotNull(graph.Places[2].AbsoluteAddress);
+        Assert.Equal("instruction-pointer", EvidenceResolver.PlaceShape(graph.Places[2]));
+
+        var decisions = EvidenceResolver.Predict(graph)
+            .Where(d => d.Kind == EvidenceDecisionKind.PlaceBinding).ToList();
+        Assert.Equal("bound:frame", decisions[0].Outcome);
+        Assert.Equal("declined:indexed", decisions[1].Outcome);
+        Assert.Equal("declined:instruction-pointer", decisions[2].Outcome);
+        Assert.Equal("bound:frame", decisions[3].Outcome);
+    }
 }

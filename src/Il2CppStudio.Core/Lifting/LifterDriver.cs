@@ -804,10 +804,11 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     /// own reason code so the count stays exact.
     /// </summary>
     /// <summary>
-    /// Shared-evidence batch 0 shadow: state facts for this body, predict the
-    /// place/call/guard decisions from facts alone, and count disagreements
-    /// against the decisions this lift already made. Observation only — the
-    /// result above is already final, and the shadow cannot change it.
+    /// Shared-evidence shadow (batch 1: places): state facts for this body,
+    /// predict the place/call/guard decisions from facts alone, and count
+    /// disagreements against the decisions this lift already made, places by
+    /// shape. Observation only — the result above is already final, and the
+    /// shadow cannot change it.
     /// </summary>
     private void ObserveEvidenceShadow(Disassembly.DisassembledFunction fn, BlockGraph graph,
         CallDispatcher calls, OperandWriter writer, List<HandlerRegionInput> handlerInputs,
@@ -839,7 +840,8 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             else if (HasMemoryOperand(ins))
             {
                 current.Add(new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, i,
-                    fallbackIps?.Contains(ins.IP) == true ? EvidenceOutcomes.Declined : EvidenceOutcomes.Bound));
+                    EvidenceOutcomes.Place(PlaceShapeOf(ins),
+                        fallbackIps?.Contains(ins.IP) != true)));
             }
         }
 
@@ -857,6 +859,21 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             () => X64ShadowEvidence.Build(fn.Instructions, regions, ledger),
             current,
             ledger is null ? 0 : ledger.Accounted - ledger.Unaccounted);
+    }
+
+    /// <summary>
+    /// The current path's place shape for the batch-1 differ, in the same
+    /// vocabulary the shadow resolver predicts from facts. Shape only; the
+    /// bound/declined half is the fallback-site record above.
+    /// </summary>
+    private static string PlaceShapeOf(Instruction ins)
+    {
+        if (ins.MemoryIndex != Register.None) return EvidenceOutcomes.PlaceIndexed;
+        if (ins.IsIPRelativeMemoryOperand) return EvidenceOutcomes.PlaceInstructionPointer;
+        if (ins.MemoryBase is Register.RSP or Register.RBP or Register.ESP or Register.EBP)
+            return EvidenceOutcomes.PlaceFrame;
+        if (ins.MemoryBase != Register.None) return EvidenceOutcomes.PlaceValue;
+        return EvidenceOutcomes.PlaceAbsolute;
     }
 
     private static bool HasMemoryOperand(Instruction ins)

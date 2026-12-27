@@ -5,7 +5,7 @@ using Il2CppStudio.Core.Provenance;
 namespace Il2CppStudio.Core.Lifting;
 
 /// <summary>
-/// Batch-0 x64 fact production for the shared evidence layer. This decoder
+/// Batch 0-1 x64 fact production for the shared evidence layer. This decoder
 /// states facts only — values, places, calls, guards, regions — and decides
 /// no managed meaning: place binding, call identity and guard elision are
 /// predicted from the facts by <see cref="EvidenceResolver"/> and counted
@@ -167,20 +167,50 @@ public static class X64ShadowEvidence
                     : PlaceAccessKind.Load;
             int? baseValueId = null;
             ulong? absolute = null;
-            if (ins.MemoryBase != Register.None)
+            // Batch 1 place shape: state what the decoder proves about the
+            // base and index; binding that shape to a member, element or
+            // global is the shadow resolver's (declining) prediction, not
+            // a decoder decision.
+            var baseKind = PlaceBaseKind.Unknown;
+            if (ins.IsIPRelativeMemoryOperand)
             {
+                baseKind = PlaceBaseKind.InstructionPointer;
+                absolute = ins.IPRelativeMemoryAddress;
+            }
+            else if (ins.MemoryBase != Register.None)
+            {
+                baseKind = ins.MemoryBase is Register.RSP or Register.RBP
+                    or Register.ESP or Register.EBP
+                    ? PlaceBaseKind.Frame
+                    : PlaceBaseKind.Value;
                 if (registerValues.TryGetValue(ins.MemoryBase, out var valueId)
                     || registerValues.TryGetValue(ins.MemoryBase.GetFullRegister(), out valueId))
                     baseValueId = valueId;
             }
             else if (ins.MemoryIndex == Register.None)
             {
+                baseKind = PlaceBaseKind.Absolute;
                 absolute = ins.MemoryDisplacement64;
             }
+            int? indexValueId = null;
+            if (ins.MemoryIndex != Register.None
+                && (registerValues.TryGetValue(ins.MemoryIndex, out var indexId)
+                    || registerValues.TryGetValue(ins.MemoryIndex.GetFullRegister(), out indexId)))
+                indexValueId = indexId;
+            // An address-of place has no memory width in the encoding; the
+            // width it states is the address width it produces.
+            var width = ins.MemorySize.GetSize();
+            if (width == 0 && access == PlaceAccessKind.AddressOf)
+                width = ins.Op0Kind == OpKind.Register
+                    ? RegisterWidthBytes(ins.Op0Register) : 8;
             graph.AddPlace(provenance, baseValueId, (long)ins.MemoryDisplacement64,
-                ins.MemorySize.GetSize(), access, absolute,
+                width, access, absolute,
                 signExtended: ins.Mnemonic is Mnemonic.Movsx or Mnemonic.Movsxd,
-                zeroExtended: ins.Mnemonic == Mnemonic.Movzx);
+                zeroExtended: ins.Mnemonic == Mnemonic.Movzx,
+                baseKind: baseKind,
+                indexValueId: indexValueId,
+                indexScale: ins.MemoryIndex == Register.None ? 1 : ins.MemoryIndexScale,
+                hasIndex: ins.MemoryIndex != Register.None);
             // One memory operand per x64 instruction in practice; the first
             // stated place is the fact, further operands would double-count.
             break;
