@@ -4,10 +4,22 @@
     <OutputType>WinExe</OutputType>
     <RootNamespace>Il2CppStudio.Gui</RootNamespace>
     <AssemblyName>Il2CppStudio.Gui</AssemblyName>
-    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <PublishAot Condition="'$(PublishAot)' == ''">true</PublishAot>
+    <BuiltInComInteropSupport Condition="'$(PublishAot)' != 'true'">true</BuiltInComInteropSupport>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\il2cppstudio.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(PublishAot)' == 'true'">
+    <OptimizationPreference>Speed</OptimizationPreference>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <StripSymbols>true</StripSymbols>
+    <NativeDebugSymbols Condition="'$(NativeDebugSymbols)' == ''">false</NativeDebugSymbols>
+    <IlcGenerateStackTraceData>true</IlcGenerateStackTraceData>
+    <!-- Default to AVX2 on x64 for higher throughput; pass -p:Il2CppCpuBaseline=generic for pre-AVX2 x64 CPUs or override -p:IlcInstructionSet directly. -->
+    <Il2CppCpuBaseline Condition="'$(Il2CppCpuBaseline)' == ''">avx2</Il2CppCpuBaseline>
+    <IlcInstructionSet Condition="'$(IlcInstructionSet)' == '' and '$(Il2CppCpuBaseline)' != 'generic' and ($(RuntimeIdentifier.EndsWith('-x64')) or ('$(RuntimeIdentifier)' == '' and $(NETCoreSdkRuntimeIdentifier.EndsWith('-x64'))))">$(Il2CppCpuBaseline)</IlcInstructionSet>
   </PropertyGroup>
 
   <ItemGroup>

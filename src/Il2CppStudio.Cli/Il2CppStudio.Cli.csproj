@@ -5,13 +5,20 @@
     <RootNamespace>Il2CppStudio.Cli</RootNamespace>
     <AssemblyName>il2cppstudio</AssemblyName>
     <IsAotCompatible>true</IsAotCompatible>
+    <PublishAot Condition="'$(PublishAot)' == ''">true</PublishAot>
     <ApplicationIcon>..\Il2CppStudio.Gui\Assets\il2cppstudio.ico</ApplicationIcon>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(PublishAot)' == 'true'">
     <OptimizationPreference>Speed</OptimizationPreference>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <StripSymbols>true</StripSymbols>
+    <NativeDebugSymbols Condition="'$(NativeDebugSymbols)' == ''">false</NativeDebugSymbols>
     <IlcGenerateStackTraceData>true</IlcGenerateStackTraceData>
-    <InvariantGlobalization>false</InvariantGlobalization>
+    <!-- Default to AVX2 on x64 for higher throughput; pass -p:Il2CppCpuBaseline=generic for pre-AVX2 x64 CPUs or override -p:IlcInstructionSet directly. -->
+    <Il2CppCpuBaseline Condition="'$(Il2CppCpuBaseline)' == ''">avx2</Il2CppCpuBaseline>
+    <IlcInstructionSet Condition="'$(IlcInstructionSet)' == '' and '$(Il2CppCpuBaseline)' != 'generic' and ($(RuntimeIdentifier.EndsWith('-x64')) or ('$(RuntimeIdentifier)' == '' and $(NETCoreSdkRuntimeIdentifier.EndsWith('-x64'))))">$(Il2CppCpuBaseline)</IlcInstructionSet>
     <!-- Third-party ICSharpCode.Decompiler (netstandard2.0) emits IL2104 and IL3002 on unused UniversalAssemblyResolver.GetCurrentMonoGac; Il2CppStudio uses its own explicit IAssemblyResolver. All IL2xxx/IL3xxx warnings in Il2CppStudio.Core and Il2CppStudio.Cli remain active. -->
     <NoWarn>$(NoWarn);IL2104;IL3002</NoWarn>
   </PropertyGroup>

@@ -135,6 +135,11 @@ jobs:
           dotnet src/Il2CppStudio.Cli/bin/Release/net11.0/il2cppstudio.dll census-gate > census-gate-2.log
           diff census-gate-1.log census-gate-2.log
 
+      - name: Install NativeAOT prerequisites (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang zlib1g-dev binutils
+
       - name: Publish portable CLI (${{ matrix.rid }})
         shell: pwsh
         run: |
@@ -144,9 +149,8 @@ jobs:
           $output = dotnet publish src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj `
             -c Release `
             -r $rid `
-            --self-contained true `
-            -p:PublishSingleFile=true `
-            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:PublishAot=true `
+            -p:NativeDebugSymbols=false `
             -p:DebugType=none `
             -p:DebugSymbols=false `
             -o $stageCli 2>&1
@@ -172,7 +176,8 @@ jobs:
           $output = dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj `
             -c Release `
             -r $rid `
-            --self-contained true `
+            -p:PublishAot=true `
+            -p:NativeDebugSymbols=false `
             -p:DebugType=none `
             -p:DebugSymbols=false `
             -o $stageGui 2>&1
@@ -187,6 +192,8 @@ jobs:
             $warnings | ForEach-Object { Write-Host $_.Line }
             throw "GUI publish gate failed: expected 0 IL2xxx/IL3xxx/NU* warnings."
           }
+          # Strip debug symbol files bundled by native NuGet dependencies (e.g. SkiaSharp/HarfBuzzSharp).
+          Get-ChildItem -Path $stageGui -Filter '*.pdb' -Recurse -File | Remove-Item -Force
           Copy-Item LICENSE, README.md -Destination $stageGui
 
       - name: Package archives (${{ matrix.rid }})
