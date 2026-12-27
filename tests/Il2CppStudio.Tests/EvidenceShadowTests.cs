@@ -6,7 +6,8 @@ using Il2CppStudio.Core.Provenance;
 namespace Il2CppStudio.Tests;
 
 /// <summary>
-/// Shared-evidence batch 0: fact schema, facts-alone shadow predictions with
+/// Shared-evidence batches 0-1: fact schema, shape-aware place shadow
+/// predictions (batch 1) and facts-alone predictions with
 /// proof obligations, the decision differ, and x64 fact production over
 /// synthetic instruction bytes. Shadow mode must never change behaviour, so
 /// these tests pin the vocabulary and the decline discipline, not emission.
@@ -44,7 +45,7 @@ public sealed class EvidenceShadowTests
         graph.AddPlace(new FactProvenance(0, 0x1000), null, 0, 0, PlaceAccessKind.Load);
         var decisions = EvidenceResolver.Predict(graph);
         var decision = Assert.Single(decisions);
-        Assert.Equal(EvidenceOutcomes.Declined, decision.Outcome);
+        Assert.Equal("declined:unknown", decision.Outcome);
         var obligation = Assert.Single(graph.Obligations);
         Assert.False(obligation.IsSatisfied);
         Assert.Contains("width-exact", obligation.LegsMissing);
@@ -83,7 +84,7 @@ public sealed class EvidenceShadowTests
         {
             new EvidenceDecision(EvidenceDecisionKind.CallResolution, 0, EvidenceOutcomes.Resolved),
             new EvidenceDecision(EvidenceDecisionKind.CallResolution, 1, EvidenceOutcomes.Resolved),
-            new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 2, EvidenceOutcomes.Bound),
+            new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 2, "declined:value"),
         };
         var current = new[]
         {
@@ -96,7 +97,7 @@ public sealed class EvidenceShadowTests
         Assert.Equal(1, calls.Agreed);
         Assert.Equal(1, calls.Disagreements["resolved vs unresolved"]);
         var places = counts.Single(c => c.Kind == EvidenceDecisionKind.PlaceBinding);
-        Assert.Equal(1, places.Disagreements["bound vs no-current-decision"]);
+        Assert.Equal(1, places.Disagreements["declined:value vs no-current-decision"]);
         var guards = counts.Single(c => c.Kind == EvidenceDecisionKind.GuardDisposition);
         Assert.Equal(1, guards.Disagreements["no-fact vs elided"]);
     }
@@ -158,7 +159,7 @@ public sealed class EvidenceShadowTests
         var instructions = Decode(0x48, 0x8B, 0x41, 0x20, 0xC3);
         EvidenceShadow.Observe(instructions.Count,
             () => X64ShadowEvidence.Build(instructions),
-            [new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 0, EvidenceOutcomes.Bound)],
+            [new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 0, "bound:value")],
             ledgerAccountedInstructions: instructions.Count);
         var after = EvidenceShadow.Snapshot();
         if (EvidenceShadow.Enabled)
@@ -171,5 +172,86 @@ public sealed class EvidenceShadowTests
         {
             Assert.Equal(before.Methods, after.Methods);
         }
+    }
+
+    [Fact]
+    public void ResolverBindsFramePlaceFromFactsAlone()
+    {
+        var graph = new EvidenceGraph();
+        var frame = graph.AddValue(new FactProvenance(0, 0x1000), 8, ValueDefinitionKind.Parameter);
+        graph.AddPlace(new FactProvenance(0, 0x1000), frame.Id, 0x20, 8,
+            PlaceAccessKind.Load, baseKind: PlaceBaseKind.Frame);
+        var decision = Assert.Single(EvidenceResolver.Predict(graph));
+        Assert.Equal("bound:frame", decision.Outcome);
+        Assert.True(Assert.Single(graph.Obligations).IsSatisfied);
+    }
+
+    [Fact]
+    public void ResolverDeclinesValuePlaceWithoutMemberBinding()
+    {
+        var graph = new EvidenceGraph();
+        var receiver = graph.AddValue(new FactProvenance(0, 0x1000), 8, ValueDefinitionKind.Parameter);
+        graph.AddPlace(new FactProvenance(0, 0x1000), receiver.Id, 0x20, 8,
+            PlaceAccessKind.Load, baseKind: PlaceBaseKind.Value);
+        var decision = Assert.Single(EvidenceResolver.Predict(graph));
+        Assert.Equal("declined:value", decision.Outcome);
+        var obligation = Assert.Single(graph.Obligations);
+        Assert.Contains("base-proven", obligation.LegsPresent);
+        Assert.Contains("member-binding", obligation.LegsMissing);
+    }
+
+    [Fact]
+    public void ResolverDeclinesIndexedAndGlobalPlacesWithNamedLegs()
+    {
+        var graph = new EvidenceGraph();
+        var array = graph.AddValue(new FactProvenance(0, 0x1000), 8, ValueDefinitionKind.Parameter);
+        var index = graph.AddValue(new FactProvenance(0, 0x1000), 8, ValueDefinitionKind.Parameter);
+        graph.AddPlace(new FactProvenance(0, 0x1000), array.Id, 0x20, 8,
+            PlaceAccessKind.Load, baseKind: PlaceBaseKind.Value,
+            indexValueId: index.Id, indexScale: 8, hasIndex: true);
+        graph.AddPlace(new FactProvenance(1, 0x1008), null, 0, 8,
+            PlaceAccessKind.Load, absoluteAddress: 0x3000,
+            baseKind: PlaceBaseKind.InstructionPointer);
+        graph.AddPlace(new FactProvenance(2, 0x1010), null, 0, 8,
+            PlaceAccessKind.Load, absoluteAddress: 0x4000,
+            baseKind: PlaceBaseKind.Absolute);
+        // Indexed with an unproven index declines on that leg too.
+        graph.AddPlace(new FactProvenance(3, 0x1018), array.Id, 0, 4,
+            PlaceAccessKind.Load, baseKind: PlaceBaseKind.Value,
+            indexScale: 4, hasIndex: true);
+
+        var decisions = EvidenceResolver.Predict(graph);
+        Assert.Equal("declined:indexed", decisions[0].Outcome);
+        Assert.Equal("declined:instruction-pointer", decisions[1].Outcome);
+        Assert.Equal("declined:absolute", decisions[2].Outcome);
+        Assert.Equal("declined:indexed", decisions[3].Outcome);
+        Assert.Contains("element-binding", graph.Obligations[0].LegsMissing);
+        Assert.Contains("index-proven", graph.Obligations[0].LegsPresent);
+        Assert.Contains("global-binding", graph.Obligations[1].LegsMissing);
+        Assert.Contains("global-binding", graph.Obligations[2].LegsMissing);
+        Assert.Contains("index-proven", graph.Obligations[3].LegsMissing);
+    }
+
+    [Fact]
+    public void DifferCountsPlaceAgreementsByShapeOutcome()
+    {
+        var shadow = new[]
+        {
+            new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 0, "bound:frame"),
+            new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 1, "declined:value"),
+            new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 2, "declined:indexed"),
+        };
+        var current = new[]
+        {
+            new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 0, "bound:frame"),
+            new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 1, "bound:value"),
+            new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 2, "declined:indexed"),
+        };
+        var places = EvidenceDiffer.Compare(shadow, current)
+            .Single(c => c.Kind == EvidenceDecisionKind.PlaceBinding);
+        Assert.Equal(2, places.Agreed);
+        Assert.Equal(1, places.Agreements!["bound:frame"]);
+        Assert.Equal(1, places.Agreements!["declined:indexed"]);
+        Assert.Equal(1, places.Disagreements["declined:value vs bound:value"]);
     }
 }

@@ -21,7 +21,7 @@ public sealed record EvidenceShadowSnapshot(
     IReadOnlyList<EvidenceDifferCounts> Differ);
 
 /// <summary>
-/// Batch-0 shadow mode: observes each lifted x64 method after the current path
+/// Shadow mode (batch 1: places by shape): observes each lifted x64 method after the current path
 /// has decided, builds the fact graph, predicts from facts alone, and counts
 /// disagreements against the current decisions. It never feeds back into
 /// emission, so census output is identical with the shadow on or off; the
@@ -49,7 +49,8 @@ public static class EvidenceShadow
 
     private static readonly ConcurrentDictionary<(EvidenceDecisionKind Kind, string Pair), long>
         Disagreements = new();
-    private static readonly ConcurrentDictionary<EvidenceDecisionKind, long> Agreements = new();
+    private static readonly ConcurrentDictionary<(EvidenceDecisionKind Kind, string Outcome), long>
+        Agreements = new();
 
     /// <summary>
     /// Observes one method. <paramref name="buildGraph"/> states the facts;
@@ -72,8 +73,9 @@ public static class EvidenceShadow
             var shadow = EvidenceResolver.Predict(graph);
             foreach (var counts in EvidenceDiffer.Compare(shadow, currentDecisions))
             {
-                if (counts.Agreed > 0)
-                    Agreements.AddOrUpdate(counts.Kind, counts.Agreed, (_, n) => n + counts.Agreed);
+                if (counts.Agreements is not null)
+                    foreach (var (outcome, count) in counts.Agreements)
+                        Agreements.AddOrUpdate((counts.Kind, outcome), count, (_, n) => n + count);
                 foreach (var (pair, count) in counts.Disagreements)
                     Disagreements.AddOrUpdate((counts.Kind, pair), count, (_, n) => n + count);
             }
@@ -107,10 +109,13 @@ public static class EvidenceShadow
         var differ = Enum.GetValues<EvidenceDecisionKind>()
             .Select(kind => new EvidenceDifferCounts(
                 kind,
-                Agreements.GetValueOrDefault(kind),
+                Agreements.Where(kv => kv.Key.Kind == kind).Sum(kv => kv.Value),
                 Disagreements
                     .Where(kv => kv.Key.Kind == kind)
-                    .ToDictionary(kv => kv.Key.Pair, kv => kv.Value, StringComparer.Ordinal)))
+                    .ToDictionary(kv => kv.Key.Pair, kv => kv.Value, StringComparer.Ordinal),
+                Agreements
+                    .Where(kv => kv.Key.Kind == kind)
+                    .ToDictionary(kv => kv.Key.Outcome, kv => kv.Value, StringComparer.Ordinal)))
             .ToList();
         return new EvidenceShadowSnapshot(
             Interlocked.Read(ref _methods),
@@ -134,7 +139,7 @@ public static class EvidenceShadow
     {
         if (!Enabled) return;
         var s = Snapshot();
-        Console.Error.WriteLine("=== evidence shadow (batch 0, no behaviour change) ===");
+        Console.Error.WriteLine("=== evidence shadow (batch 1 places, no behaviour change) ===");
         Console.Error.WriteLine(
             $"methods {s.Methods} instructions {s.Instructions} facts {s.Facts} " +
             $"(values {s.Values} places {s.Places} calls {s.Calls} guards {s.Guards} regions {s.Regions}) " +
@@ -146,6 +151,10 @@ public static class EvidenceShadow
         {
             Console.Error.WriteLine(
                 $"{counts.Kind}: agreed {counts.Agreed} disagreed {counts.Disagreed} of {counts.Total}");
+            if (counts.Agreements is not null)
+                foreach (var (outcome, count) in counts.Agreements
+                             .OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.Ordinal))
+                    Console.Error.WriteLine($"  {count,8}  agreed {outcome}");
             foreach (var (pair, count) in counts.Disagreements
                          .OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.Ordinal))
                 Console.Error.WriteLine($"  {count,8}  {pair}");

@@ -1,17 +1,17 @@
 namespace Il2CppStudio.Core.Evidence;
 
 /// <summary>
-/// Shared evidence layer, batch 0 (schema + shadow mode). Architecture decoders
+/// Shared evidence layer, batches 0-1 (schema + shadow mode; batch 1 is places). Architecture decoders
 /// state facts; they never decide managed meaning. Managed meaning is decided
 /// once, in shared code, from facts plus metadata — so a mechanism proven on
 /// one architecture exists on the others for the cost of a decoder and an ABI
 /// table, not a second copy of every identity mechanism.
 ///
-/// Batch 0 changes no behaviour: the x64 lifter emits facts alongside the
+/// Batches 0-1 change no behaviour: the x64 lifter emits facts alongside the
 /// current path, shared shadow resolution predicts the decisions later batches
-/// will own (places, calls, guards), and a differ counts where the prediction
-/// and the current path disagree. Emission, census and the provenance ledger
-/// are untouched. The kill-switch is
+/// will own (places first, then calls and guards), and a differ counts where
+/// the prediction and the current path disagree, by place shape for places.
+/// Emission, census and the provenance ledger are untouched. The kill-switch is
 /// <see cref="EnvSwitches.NoEvidenceShadow"/>.
 ///
 /// Facts are immutable and append-only, and every fact carries provenance
@@ -57,12 +57,33 @@ public enum PlaceAccessKind
 }
 
 /// <summary>
+/// What the decoder can prove about a place's base, before identity binding.
+/// This is shape, not meaning: a frame base plus offset is a complete slot
+/// identity, a value base plus offset still needs a member binding, and an
+/// instruction-pointer or absolute base still needs a global binding.
+/// </summary>
+public enum PlaceBaseKind
+{
+    /// <summary>No base shape proven (or not stated by an older producer).</summary>
+    Unknown,
+    /// <summary>Base is a proven value (object, struct address, descriptor...).</summary>
+    Value,
+    /// <summary>Base is the frame/stack pointer; offset names the slot.</summary>
+    Frame,
+    /// <summary>Base is the instruction pointer; the target address is absolute.</summary>
+    InstructionPointer,
+    /// <summary>No base register; the displacement itself is the address.</summary>
+    Absolute,
+}
+
+/// <summary>
 /// One memory place: base value plus offset and width, unresolved until the
 /// identity layer binds it (field, element, class field, generic-context
 /// entry, statics, frame slot, or unknown-with-reason). A null
 /// <see cref="BaseValueId"/> with <see cref="AbsoluteAddress"/> set is an
 /// absolute place; both null is a place whose base is not proven, which the
-/// binder must decline rather than guess.
+/// binder must decline rather than guess. An indexed place states its index
+/// value and scale; element binding needs both plus the element identity.
 /// </summary>
 public sealed record PlaceFact(
     int Id,
@@ -73,7 +94,11 @@ public sealed record PlaceFact(
     PlaceAccessKind Access,
     ulong? AbsoluteAddress = null,
     bool SignExtended = false,
-    bool ZeroExtended = false);
+    bool ZeroExtended = false,
+    PlaceBaseKind BaseKind = PlaceBaseKind.Unknown,
+    int? IndexValueId = null,
+    int IndexScale = 1,
+    bool HasIndex = false);
 
 /// <summary>What the decoder can prove about a call target, before identity resolution.</summary>
 public enum CallTargetEvidenceKind
@@ -195,10 +220,13 @@ public sealed class EvidenceGraph
 
     public PlaceFact AddPlace(FactProvenance provenance, int? baseValueId, long offset, int widthBytes,
         PlaceAccessKind access, ulong? absoluteAddress = null,
-        bool signExtended = false, bool zeroExtended = false)
+        bool signExtended = false, bool zeroExtended = false,
+        PlaceBaseKind baseKind = PlaceBaseKind.Unknown,
+        int? indexValueId = null, int indexScale = 1, bool hasIndex = false)
     {
         var fact = new PlaceFact(_places.Count, provenance, baseValueId, offset, widthBytes,
-            access, absoluteAddress, signExtended, zeroExtended);
+            access, absoluteAddress, signExtended, zeroExtended,
+            baseKind, indexValueId, indexScale, hasIndex);
         _places.Add(fact);
         return fact;
     }
