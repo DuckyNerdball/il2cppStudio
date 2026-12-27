@@ -319,6 +319,23 @@ internal sealed partial class Arm64BlockTranslator
                 _regs[0] = a0k;
             return;
         }
+        // The generic-context initialisation helpers the guard
+        // proof recognises (the codegen wrapper by exact body
+        // shape, the runtime initialiser by name or fast-path
+        // shape) are the same boilerplate when called directly or
+        // from a guard's cold block: the descriptor argument is
+        // the return value and no managed state changes. Any
+        // other target keeps the residue paths below.
+        if (detectedKind == Arm64HelperKind.Unknown
+            && ClassifyGuardHelper(targetVa) == Arm64HelperKind.ClassInit)
+        {
+            Elided++;
+            var descriptor = GetRegRaw(0);
+            ClobberVolatiles();
+            _regs[0] = descriptor;
+            Counter("arm64-call:direct:classinit-helper");
+            return;
+        }
         if (detectedKind == Arm64HelperKind.MathfRoundToInt)
         {
             var mIdx = FindStaticMethodIndex(_sym.Model, "UnityEngine.Mathf", "RoundToInt", 1);

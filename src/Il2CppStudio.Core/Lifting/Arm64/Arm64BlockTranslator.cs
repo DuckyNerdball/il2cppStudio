@@ -665,7 +665,13 @@ internal sealed partial class Arm64BlockTranslator
             {
                 Counter("arm64-classinit-guard:elided");
                 Elided++;
-                if (guardBaseReg >= 0)
+                // Retyping an unproven base to a descriptor marker
+                // carries the proven identity into spills; a base
+                // that already carries identity (a descriptor load
+                // or address arithmetic over one) keeps it, since
+                // the anonymous marker would lose the owner the
+                // following static-field and type-test loads need.
+                if (guardBaseReg >= 0 && guardBase is NativeExpr or LocalExpr)
                     _regs[guardBaseReg] = new MarkerExpr(MarkerKind.Klass, -1, "descriptor", guardBase);
                 if (guardTestReg >= 0)
                     _regs[guardTestReg] = new MarkerExpr(MarkerKind.InitFlag, -1, "cctor_init");
@@ -782,6 +788,17 @@ internal sealed partial class Arm64BlockTranslator
             tested = GetRegRaw(testReg);
             zeroIsTarget = ins.Mnemonic == Arm64Mnemonic.CBZ;
         }
+        else if (ins.Mnemonic is Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ)
+        {
+            // Only the low bit is the initialised flag; any other
+            // bit is a real value test and never a candidate.
+            if (ins.OperandCount < 2 || ins.GetOperand(0).Kind != Arm64OperandKind.Register
+                || ImmOp(ins, 1) != 0)
+                return false;
+            testReg = Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0));
+            tested = GetRegRaw(testReg);
+            zeroIsTarget = ins.Mnemonic == Arm64Mnemonic.TBZ;
+        }
         else if (ins.Mnemonic == Arm64Mnemonic.B && ins.OperandCount == 2
             && _flagKind == FlagKind.Compare && _flagRight is ConstExpr { Value: 0 })
         {
@@ -825,10 +842,70 @@ internal sealed partial class Arm64BlockTranslator
             ?? _helpers?.ExportNames.GetValueOrDefault(va)
             ?? _symbolNames?.GetValueOrDefault(va);
         if (name is not null
-            && name.Contains("runtime_class_init", StringComparison.OrdinalIgnoreCase))
+            && (name.Contains("runtime_class_init", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("initialize_class", StringComparison.OrdinalIgnoreCase)))
             return Arm64HelperKind.ClassInit;
         return IsClassInitImplShape(_sym.Registration.Reader, impl)
+            || IsInitializeClassWrapperShape(_sym.Registration.Reader.Slice(impl, 64))
             ? Arm64HelperKind.ClassInit : kind;
+    }
+
+    /// <summary>
+    /// The codegen class-initialisation wrapper: preserve the
+    /// descriptor in a callee-saved register, call the runtime
+    /// initialiser with it still in x0, then test the descriptor's
+    /// initialisation-exception handle at +0xD8 and return the
+    /// descriptor on the no-exception edge. Every element is
+    /// required — a wrapper that does anything else with the
+    /// descriptor, tests another offset, or returns another value
+    /// is not this helper and declines.
+    /// </summary>
+    internal static bool IsInitializeClassWrapperShape(ReadOnlySpan<byte> body)
+    {
+        if (body.Length < 32) return false;
+        var words = new uint[8];
+        for (var i = 0; i < words.Length; i++)
+            words[i] = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(
+                body.Slice(i * 4, 4));
+        Arm64Instruction Ins(int off) => Arm64Instruction.Decode(words[off / 4]);
+        static bool IsReg(Arm64Instruction ins, int operand, int key) =>
+            ins.OperandCount > operand
+            && ins.GetOperand(operand).Kind == Arm64OperandKind.Register
+            && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(operand)) == key;
+        // stp x30, x<callee-saved>, [sp, #-16]!
+        var save = Ins(0);
+        if (save.Mnemonic != Arm64Mnemonic.STP || !IsReg(save, 0, 30)
+            || save.OperandCount < 3 || save.GetOperand(1).Kind != Arm64OperandKind.Register)
+            return false;
+        var saved = Arm64Lifter.RegKey((Arm64RegisterOperand)save.GetOperand(1));
+        if (saved is < 19 or > 28) return false;
+        // mov x<saved>, x0 ; bl <initialiser>
+        var move = Ins(4);
+        if (move.Mnemonic != Arm64Mnemonic.MOV || !IsReg(move, 0, saved) || !IsReg(move, 1, 0))
+            return false;
+        if (Ins(8).Mnemonic != Arm64Mnemonic.BL) return false;
+        // ldr x0, [x<saved>, #0xD8] ; cbz/cbnz x0, <cold>
+        var load = Ins(12);
+        if (load.Mnemonic != Arm64Mnemonic.LDR || !IsReg(load, 0, 0)
+            || load.OperandCount < 2 || load.GetOperand(1).Kind != Arm64OperandKind.Memory)
+            return false;
+        var acc = ((Arm64MemoryOperand)load.GetOperand(1)).Accessor;
+        if (acc.HasIndexRegister || acc.Immediate != 0xD8
+            || Arm64Lifter.RawRegKey(acc.BaseRegister) != saved)
+            return false;
+        var test = Ins(16);
+        if (test.Mnemonic is not (Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ) || !IsReg(test, 0, 0))
+            return false;
+        // mov x0, x<saved> ; ldp x30, x<saved>, [sp], #16 ; ret
+        var restoreValue = Ins(20);
+        if (restoreValue.Mnemonic != Arm64Mnemonic.MOV
+            || !IsReg(restoreValue, 0, 0) || !IsReg(restoreValue, 1, saved))
+            return false;
+        var restore = Ins(24);
+        if (restore.Mnemonic != Arm64Mnemonic.LDP || !IsReg(restore, 0, 30)
+            || !IsReg(restore, 1, saved))
+            return false;
+        return Ins(28).Mnemonic == Arm64Mnemonic.RET;
     }
 
     /// <summary>

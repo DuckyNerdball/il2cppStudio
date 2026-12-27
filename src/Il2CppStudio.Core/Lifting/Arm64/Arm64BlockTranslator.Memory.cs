@@ -162,8 +162,24 @@ internal sealed partial class Arm64BlockTranslator
         // zero edge calling the class-initialisation helper with
         // this same base. Record the provenance for that proof.
         if (!isFloat && indexExpr is null && IsInitFlagLoad(disp, size)
-            && baseExpr is NativeExpr or LocalExpr)
-            _initFlagCandidates[residue] = (baseExpr, bk);
+            && baseExpr is NativeExpr or LocalExpr or BinaryExpr)
+            _initFlagCandidates[residue] = (baseExpr,
+                ReferenceEquals(baseExpr, GetRegRaw(0)) ? 0 : bk);
+        // The generic-context class-initialisation test reads the
+        // descriptor bitflags byte through an add-folded base
+        // (descriptor + 0x135, a two-byte load whose low bit is the
+        // initialised flag) because the odd offset is not encodable
+        // as a scaled load displacement. It is a guard candidate on
+        // the same terms as the flag load above: only the branch
+        // shape — zero edge calling the initialisation helper with
+        // the descriptor still in x0 — proves it, and the descriptor
+        // register is proven here by identity with the x0 value.
+        else if (!isFloat && indexExpr is null && size is 1 or 2
+            && baseExpr is BinaryExpr { Op.Code: CilCode.Add, Right: ConstExpr addConst }
+            && disp + addConst.Value == 0x135
+            && baseExpr is BinaryExpr addBase)
+            _initFlagCandidates[residue] = (addBase.Left,
+                ReferenceEquals(addBase.Left, GetRegRaw(0)) ? 0 : -1);
         return residue;
     }
 

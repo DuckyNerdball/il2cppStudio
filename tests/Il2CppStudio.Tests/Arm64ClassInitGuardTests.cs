@@ -98,4 +98,37 @@ public sealed class Arm64ClassInitGuardTests
     {
         Assert.False(Shape(Insns(0xAA0803E0u), baseReg: 8));
     }
+
+    private static byte[] Words(params uint[] words) =>
+        words.SelectMany(w => BitConverter.GetBytes(w)).ToArray();
+
+    [Fact]
+    public void InitializeClassWrapperShapeIsExact()
+    {
+        // stp x30, x19, [sp, #-16]!; mov x19, x0; bl +16;
+        // ldr x0, [x19, #216]; cbnz x0, +16; mov x0, x19;
+        // ldp x30, x19, [sp], #16; ret
+        Assert.True(Arm64BlockTranslator.IsInitializeClassWrapperShape(Words(
+            0xA9BF4FFEu, 0xAA0003F3u, 0x94000004u, 0xF9406E60u,
+            0xB5000080u, 0xAA1303E0u, 0xA8C14FFEu, 0xD65F03C0u)));
+    }
+
+    [Fact]
+    public void InitializeClassWrapperWrongOffsetDeclines()
+    {
+        // Same wrapper but the tested load is at +224, not the
+        // initialisation-exception handle at +216.
+        Assert.False(Arm64BlockTranslator.IsInitializeClassWrapperShape(Words(
+            0xA9BF4FFEu, 0xAA0003F3u, 0x94000004u, 0xF9407260u,
+            0xB5000080u, 0xAA1303E0u, 0xA8C14FFEu, 0xD65F03C0u)));
+    }
+
+    [Fact]
+    public void InitializeClassWrapperWrongReturnDeclines()
+    {
+        // Same wrapper but it returns x20, not the descriptor.
+        Assert.False(Arm64BlockTranslator.IsInitializeClassWrapperShape(Words(
+            0xA9BF4FFEu, 0xAA0003F3u, 0x94000004u, 0xF9406E60u,
+            0xB5000080u, 0xAA1403E0u, 0xA8C14FFEu, 0xD65F03C0u)));
+    }
 }
