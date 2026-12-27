@@ -138,7 +138,8 @@ public static class SelfAliasAndTailSink
             {
                 if (!AstWalk.IsAttachedTo(decl, body)) continue;
                 var v = decl.Variables.Single();
-                var target = ((DirectionExpression)v.Initializer).Expression;
+                if (v.Initializer is not DirectionExpression direction) continue;
+                var target = direction.Expression;
                 foreach (var u in ids)
                     if (u.Identifier == v.Name && AstWalk.IsAttachedTo(u, body))
                         u.ReplaceWith(target.Clone());
@@ -184,7 +185,7 @@ public static class SelfAliasAndTailSink
                 localNames = new HashSet<string>(StringComparer.Ordinal);
                 AstWalk.Visit<VariableInitializer>(body, vi => localNames.Add(vi.Name));
                 if (body.Parent is MethodDeclaration md)
-                    foreach (var p in md.Parameters) localNames.Add(p.Name);
+                    foreach (var p in md.Parameters) if (p.Name is { } name) localNames.Add(name);
             }
             if (idx.IdsByName.TryGetValue(v.Name, out var uses))
             {

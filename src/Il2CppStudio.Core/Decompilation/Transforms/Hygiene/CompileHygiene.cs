@@ -322,7 +322,8 @@ public static class CompileHygiene
             var enclosingNs = GetEnclosingNamespace(st);
             if (enclosingNs == def.Namespace || enclosingNs.EndsWith("." + def.Namespace, StringComparison.Ordinal)) continue;
             if (!TypeSystemCache.For(compilation).HasAmbiguousNamespace(def.Name, def.TypeParameterCount, def.Namespace, nsSet)) continue;
-            var qualified = new MemberType(QualifierFor(def.Namespace), st.Identifier) { IsDoubleColon = false };
+            if (st.Identifier is not { } memberName) continue;
+            var qualified = new MemberType(QualifierFor(def.Namespace), memberName) { IsDoubleColon = false };
             foreach (var arg in st.TypeArguments.ToList()) qualified.TypeArguments.Add(arg.Detach());
             st.ReplaceWith(qualified);
         }

@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
@@ -39,8 +40,8 @@ public static class ComparisonNormalizer
                 BinaryOperatorType.GreaterThanOrEqual => BinaryOperatorType.LessThan,
                 _ => (BinaryOperatorType?)null,
             };
-            if (inv is null) continue;
-            var replaced = new BinaryOperatorExpression(b.Left.Detach(), inv.Value, b.Right.Detach());
+            if (inv is null || b.Left is not { } negLeft || b.Right is not { } negRight) continue;
+            var replaced = new BinaryOperatorExpression(negLeft.Detach(), inv.Value, negRight.Detach());
             u.ReplaceWith(replaced);
             if (IsLiteral(replaced.Left) && !IsLiteral(replaced.Right))
                 binaries.Add(replaced);
@@ -59,9 +60,9 @@ public static class ComparisonNormalizer
                 BinaryOperatorType.InEquality => BinaryOperatorType.InEquality,
                 _ => (BinaryOperatorType?)null,
             };
-            if (flipped is null) continue;
-            var l = b.Left.Detach();
-            var r = b.Right.Detach();
+            if (flipped is null || b.Left is not { } flipLeft || b.Right is not { } flipRight) continue;
+            var l = flipLeft.Detach();
+            var r = flipRight.Detach();
             b.Left = r;
             b.Right = l;
             b.Operator = flipped.Value;
@@ -69,12 +70,12 @@ public static class ComparisonNormalizer
 
         foreach (var sa in selfAnds)
         {
-            if (sa.Parent is null) continue;
-            sa.ReplaceWith(sa.Left.Detach());
+            if (sa.Parent is null || sa.Left is not { } selfLeft) continue;
+            sa.ReplaceWith(selfLeft.Detach());
         }
     }
 
-    private static bool IsIntegralCastOfIdentifier(Expression e)
+    private static bool IsIntegralCastOfIdentifier(Expression? e)
     {
         e = Unparenthesize(e);
         return e is CastExpression { Type: PrimitiveType { Keyword: var kw }, Expression: var inner }
@@ -82,12 +83,13 @@ public static class ComparisonNormalizer
             && Unparenthesize(inner) is IdentifierExpression;
     }
 
-    private static bool StructurallyEqual(Expression a, Expression b) => a.ToString() == b.ToString();
+    private static bool StructurallyEqual(Expression? a, Expression? b) => a?.ToString() == b?.ToString();
 
-    private static Expression Unparenthesize(Expression e) =>
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? Unparenthesize(Expression? e) =>
         e is ParenthesizedExpression p ? Unparenthesize(p.Expression) : e;
 
-    private static bool IsLiteral(Expression e) => e switch
+    private static bool IsLiteral(Expression? e) => e switch
     {
         PrimitiveExpression => true,
         UnaryOperatorExpression { Operator: UnaryOperatorType.Minus or UnaryOperatorType.Plus, Expression: PrimitiveExpression } => true,

@@ -106,20 +106,20 @@ public static class VectorComponentCollapse
         return new ObjectCreateExpression(st, values.Select(v => v.Clone()));
     }
 
-    private static bool FieldOnly(Expression e) => e switch
+    private static bool FieldOnly(Expression? e) => e switch
     {
         IdentifierExpression or ThisReferenceExpression or TypeReferenceExpression => true,
         MemberReferenceExpression m => (m.Annotation<MemberResolveResult>()?.Member is IField || m.Annotation<MemberResolveResult>() is null) && FieldOnly(m.Target),
         _ => false,
     };
 
-    private static bool IsConstant(Expression e) =>
+    private static bool IsConstant(Expression? e) =>
         e is PrimitiveExpression || e is UnaryOperatorExpression { Operator: UnaryOperatorType.Minus, Expression: PrimitiveExpression };
 
-    private static bool IsPureLocalRead(Expression e) =>
+    private static bool IsPureLocalRead(Expression? e) =>
         FieldOnly(e) && HasLocalOrThisRoot(e);
 
-    private static bool IsPureComponentExpr(Expression e) => e switch
+    private static bool IsPureComponentExpr(Expression? e) => e switch
     {
         ParenthesizedExpression p => IsPureComponentExpr(p.Expression),
         UnaryOperatorExpression { Operator: UnaryOperatorType.Minus or UnaryOperatorType.Plus } u => IsPureComponentExpr(u.Expression),
@@ -128,7 +128,7 @@ public static class VectorComponentCollapse
         _ => IsConstant(e) || IsPureLocalRead(e),
     };
 
-    private static bool HasLocalOrThisRoot(Expression e) => e switch
+    private static bool HasLocalOrThisRoot(Expression? e) => e switch
     {
         IdentifierExpression or ThisReferenceExpression => true,
         MemberReferenceExpression m => HasLocalOrThisRoot(m.Target),

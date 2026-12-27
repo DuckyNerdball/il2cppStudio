@@ -12,6 +12,11 @@ namespace Il2CppStudio.Tests;
 
 public sealed class X86InstructionAndHelperTests
 {
+    // ArgumentLocations.Abi is thread-static and workspace loads set it per
+    // platform; pin the ABI these tests assume so pooled threads cannot leak
+    // another platform's ABI into them.
+    public X86InstructionAndHelperTests() => ArgumentLocations.Abi = NativeAbi.Win64;
+
     private static List<Instruction> Decode32(params byte[] code)
     {
         var list = new List<Instruction>();
@@ -63,6 +68,29 @@ public sealed class X86InstructionAndHelperTests
             Translators = new InstructionTranslators(Regs, Ops, Writer, CorLib, Idioms);
             Branch = new BranchTranslator(Regs, Ops, Translators);
         }
+    }
+
+    [Fact]
+    public void PushPop_TracksStackSlotValueOnWin64()
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var h = new MiniX86Harness();
+            var value = new ConstExpr(0x2A, ValueKind.I8);
+            h.Regs.Set(Register.RCX, value);
+            // push rcx; pop rdx
+            Assert.True(h.Translators.Translate(h.Ctx, Decode64One(0x51)));
+            Assert.Same(value, h.Regs.GetSlot(h.Regs.SlotKey(0)));
+            Assert.True(h.Translators.Translate(h.Ctx, Decode64One(0x5A)));
+            Assert.Same(value, h.Regs.Get(Register.RDX));
+            Assert.Equal(0, h.Regs.RspDelta);
+            // push rsp stores the pre-push rsp: untracked, never guessed.
+            Assert.True(h.Translators.Translate(h.Ctx, Decode64One(0x54)));
+            Assert.Null(h.Regs.GetSlot(h.Regs.SlotKey(0)));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
     }
 
     [Fact]
@@ -309,7 +337,7 @@ public sealed class X86InstructionAndHelperTests
         h.Regs.Set(Register.ECX, ecx);
         h.Regs.Set(Register.EDX, edx);
         Assert.True(h.Branch.Observe(Decode64One(0x85, 0xD1))); // test ecx,edx
-        h.Branch.EmitSet(Decode64One(0x0F, 0x97, 0xC0)); // seta al
+        h.Branch.EmitSet(h.Ctx, Decode64One(0x0F, 0x97, 0xC0)); // seta al
         var captured = h.Regs.Get(Register.AL);
         var compare = Assert.IsType<CompareExpr>(captured);
         Assert.Equal(Condition.Ne, compare.Condition);
@@ -322,7 +350,7 @@ public sealed class X86InstructionAndHelperTests
         h2.Regs.Set(Register.ECX, new LocalExpr(h2.Regs.NewLocal(h2.CorLib.Int32)));
         h2.Regs.Set(Register.EDX, new LocalExpr(h2.Regs.NewLocal(h2.CorLib.Int32)));
         Assert.True(h2.Branch.Observe(Decode64One(0x85, 0xD1)));
-        h2.Branch.EmitSet(Decode64One(0x0F, 0x96, 0xC0)); // setbe al
+        h2.Branch.EmitSet(h2.Ctx, Decode64One(0x0F, 0x96, 0xC0)); // setbe al
         var beCompare = Assert.IsType<CompareExpr>(h2.Regs.Get(Register.AL));
         Assert.Equal(Condition.Eq, beCompare.Condition);
     }
@@ -336,7 +364,7 @@ public sealed class X86InstructionAndHelperTests
         var eax = new LocalExpr(h.Regs.NewLocal(h.CorLib.Int32));
         h.Regs.Set(Register.EAX, eax);
         Assert.True(h.Branch.Observe(Decode64One(0x85, 0xC0))); // test eax,eax
-        h.Branch.EmitSet(Decode64One(0x0F, 0x94, 0xC0)); // sete al
+        h.Branch.EmitSet(h.Ctx, Decode64One(0x0F, 0x94, 0xC0)); // sete al
         var captured = h.Regs.Get(Register.AL);
         var compare = Assert.IsType<CompareExpr>(captured);
         Assert.Equal(Condition.Eq, compare.Condition);
@@ -681,6 +709,25 @@ public sealed class X86InstructionAndHelperTests
         var noLockOr = (byte[])clang6000Barrier.Clone();
         noLockOr[39] = 0x90; // strip lock prefix -> must reject
         Assert.False(RuntimeHelperMap.IsSysVBoehmWriteBarrierInstructions(Decode64(noLockOr, baseVa)));
+    }
+
+    [Fact]
+    public void ScalarIdioms_LiftsBitCountInstructions()
+    {
+        var h = new MiniX86Harness();
+        h.Regs.Set(Register.ECX, new NativeExpr("bits", ValueKind.I4));
+        foreach (var (bytes, expected) in new[]
+        {
+            (new byte[] { 0xF3, 0x0F, 0xB8, 0xC1 }, "PopCount"),
+            (new byte[] { 0xF3, 0x0F, 0xBD, 0xC1 }, "LeadingZeroCount"),
+            (new byte[] { 0xF3, 0x0F, 0xBC, 0xC1 }, "TrailingZeroCount"),
+        })
+        {
+            var ins = Decode32(bytes)[0];
+            Assert.True(h.Translators.Translate(h.Ctx, ins));
+            var call = Assert.IsType<BitOperationExpr>(h.Regs.Get(Register.EAX));
+            Assert.Equal(expected, call.Name);
+        }
     }
 
     [Fact]

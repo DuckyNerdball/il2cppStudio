@@ -135,14 +135,15 @@ public static class DefiniteAssignment
             for (var pi = outs.Count - 1; pi >= 0; pi--)
             {
                 var p = outs[pi];
-                var init = new ExpressionStatement(new AssignmentExpression(new IdentifierExpression(p.Name), new DefaultValueExpression(p.Type.Clone())));
+                if (p.Name is not { } outName || p.Type is not { } outType) continue;
+                var init = new ExpressionStatement(new AssignmentExpression(new IdentifierExpression(outName), new DefaultValueExpression(outType.Clone())));
                 if (method.Body.Statements.FirstOrDefault() is { } first) method.Body.Statements.InsertBefore(first, init);
                 else method.Body.Statements.Add(init);
             }
         }
     }
 
-    private static bool IsDummyRefInit(Expression expr) =>
+    private static bool IsDummyRefInit(Expression? expr) =>
         expr is DirectionExpression { FieldDirection: FieldDirection.Ref, Expression: IndexerExpression { Target: ArrayCreateExpression } };
 
     private static DirectionExpression MakeDefaultRefExpr(ComposedType ct)
@@ -166,7 +167,7 @@ public static class DefiniteAssignment
         return TypeKey(refType.BaseType) is { Length: > 0 } a && a == TypeKey(targetType);
     }
 
-    private static string TypeKey(AstType? type) => type switch
+    private static string? TypeKey(AstType? type) => type switch
     {
         PrimitiveType p => p.Keyword,
         SimpleType s => s.Identifier,

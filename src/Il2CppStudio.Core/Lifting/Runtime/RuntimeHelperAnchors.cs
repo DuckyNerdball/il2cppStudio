@@ -24,6 +24,17 @@ public static class RuntimeHelperAnchors
         ["il2cpp_resolve_icall"] = RuntimeHelperKind.ResolveInternalCall,
         // Releases the attribute blob it was handed; nothing in CIL corresponds to it (and no caller can observe the free).
         ["il2cpp_custom_attrs_free"] = RuntimeHelperKind.ScopeCleanup,
+        ["il2cpp_array_new"] = RuntimeHelperKind.ArrayNew,
+        ["il2cpp_string_new"] = RuntimeHelperKind.StringNew,
+        ["il2cpp_string_new_wrapper"] = RuntimeHelperKind.StringNew,
+        ["il2cpp_string_new_len"] = RuntimeHelperKind.StringNewLength,
+        ["il2cpp_string_new_utf16"] = RuntimeHelperKind.StringNewUtf16,
+        ["il2cpp_string_intern"] = RuntimeHelperKind.StringIntern,
+        ["il2cpp_type_get_object"] = RuntimeHelperKind.TypeObject,
+        ["il2cpp_class_from_type"] = RuntimeHelperKind.ClassFromType,
+        ["il2cpp_class_from_il2cpp_type"] = RuntimeHelperKind.ClassFromType,
+        ["il2cpp_monitor_enter"] = RuntimeHelperKind.MonitorEnter,
+        ["il2cpp_monitor_exit"] = RuntimeHelperKind.MonitorExit,
     };
 
     /// <summary>Maps internal implementation VAs (and the export VAs themselves) to helper kinds.</summary>
@@ -59,8 +70,69 @@ public static class RuntimeHelperAnchors
         return va;
     }
 
+    /// <summary>
+    /// ARM64 unconditional-branch thunk target: an optional landing-pad
+    /// hint, then <c>b impl</c> (imm26 scaled by 4). Exported runtime
+    /// helpers on ELF are exactly this shape; anything else (a real
+    /// body, a conditional branch, an adjustor) declines, so the
+    /// anchor identity is never invented from a coincidental word.
+    /// </summary>
+    internal static ulong? Arm64BranchThunkTarget(ReadOnlySpan<byte> code, ulong va)
+    {
+        for (var off = 0; off + 4 <= code.Length && off < 12; off += 4)
+        {
+            var word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(off, 4));
+            // nop / hint / bti landing pads carry no identity.
+            if (word is 0xD503201F or 0xD503233F or 0xD50323BF or 0xD503241F or 0xD503245F
+                or 0xD503247F or 0xD50324BF or 0xD50324DF or 0xD50324FF)
+                continue;
+            if ((word & 0xFC000000) != 0x14000000) return null;
+            var imm = (long)(word & 0x03FFFFFF);
+            if ((imm & 0x02000000) != 0) imm -= 0x04000000;
+            var target = (ulong)((long)(va + (ulong)off) + imm * 4);
+            return target == va ? null : target;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// ARM64 call-wrapper target: the exact export stub
+    /// <c>str x30, [sp, #-16]!; bl impl; ldr x30, [sp], #16; ret</c>
+    /// (optional landing pad first). The stub preserves every argument
+    /// register and returns the callee result untouched, so the callee
+    /// carries the export identity; any extra instruction (an argument
+    /// move, a second call, a result fixup) declines.
+    /// </summary>
+    internal static ulong? Arm64CallWrapperTarget(ReadOnlySpan<byte> code, ulong va)
+    {
+        var off = 0;
+        while (off + 4 <= code.Length && off < 12)
+        {
+            var word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(off, 4));
+            if (word is not (0xD503201F or 0xD503233F or 0xD50323BF or 0xD503241F or 0xD503245F
+                or 0xD503247F or 0xD50324BF or 0xD50324DF or 0xD50324FF))
+                break;
+            off += 4;
+        }
+        if (off + 16 > code.Length) return null;
+        var w0 = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(off, 4));
+        var w1 = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(off + 4, 4));
+        var w2 = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(off + 8, 4));
+        var w3 = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(code.Slice(off + 12, 4));
+        // str x30, [sp, #-16]! / bl impl / ldr x30, [sp], #16 / ret
+        if (w0 != 0xF81F0FFE || (w1 & 0xFC000000) != 0x94000000
+            || w2 != 0xF84107FE || w3 != 0xD65F03C0)
+            return null;
+        var imm = (long)(w1 & 0x03FFFFFF);
+        if ((imm & 0x02000000) != 0) imm -= 0x04000000;
+        var target = (ulong)((long)(va + (ulong)off + 4) + imm * 4);
+        return target == va ? null : target;
+    }
+
     private static ulong? ThunkTarget(VirtualReader reader, ulong va)
     {
+        if (reader.Architecture == CpuArchitecture.Arm64)
+            return Arm64BranchThunkTarget(reader.Slice(va, 12), va);
         var mem = reader.SliceMemory(va, 48);
         if (mem.IsEmpty) return null;
         var is32 = reader.PointerSize == 4;

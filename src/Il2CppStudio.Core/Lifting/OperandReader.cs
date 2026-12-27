@@ -3,6 +3,7 @@ using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
+using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Core.Lifting;
@@ -56,7 +57,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 {
                     var laneWidth = ins.Mnemonic == Mnemonic.Movd ? 4 : 8;
                     if (v is PackedLanesExpr packed)
-                        return packed.TryReadLane0(laneWidth, corlib) ?? new NativeExpr(ins.ToString(), laneWidth == 4 ? ValueKind.I4 : ValueKind.I8);
+                        return packed.TryReadLane0(laneWidth, corlib) ?? new NativeExpr(ins.ToString(), laneWidth == 4 ? ValueKind.I4 : ValueKind.I8) { Producer = "packed-lane" };
                     if (laneWidth == 8 && (v.Kind == ValueKind.Struct || v is StructChunkExpr)
                         && mem.TryProjectPackedDwordLanes(v) is { } dwords)
                         return dwords;
@@ -77,6 +78,9 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                         if (addrTarget is ThisStructExpr) return new ConvExpr(v, corlib.Int32);
                         inner = addrTarget;
                     }
+                    if (inner is StructChunkExpr chunk
+                        && mem.TryReadChunkField(chunk, width) is { } chunkField)
+                        return chunkField;
                     if (inner.Kind == ValueKind.Struct && inner.Type is not null && mem.TypeDefOf(inner.Type) is var std and >= 0)
                     {
                         if (mem.StructField(inner, std, 0, desiredSize: width) is { Type: not null } f0
@@ -94,7 +98,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             case OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate64
                 or OpKind.Immediate8to16 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32to64:
                 return Immediate(ins, operand);
-            default: return new NativeExpr(ins.ToString());
+            default: return new NativeExpr(ins.ToString()) { Producer = "operand" };
         }
     }
 
@@ -113,9 +117,9 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
     public Expr ReadMemory(in Instruction ins)
     {
         var size = Math.Max(1, ins.MemorySize.GetSize());
-        if (ins.IsIPRelativeMemoryOperand) return ReadGlobal(ins.IPRelativeMemoryAddress, ins.MemorySize);
+        if (ins.IsIPRelativeMemoryOperand) return ReadGlobal(ins.IPRelativeMemoryAddress, ins.MemorySize, ins.Mnemonic.ToString());
         if (ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 != 0)
-            return ReadGlobal(ArgumentLocations.PointerSize == 4 ? ins.MemoryDisplacement32 : ins.MemoryDisplacement64, ins.MemorySize);
+            return ReadGlobal(ArgumentLocations.PointerSize == 4 ? ins.MemoryDisplacement32 : ins.MemoryDisplacement64, ins.MemorySize, ins.Mnemonic.ToString());
         var disp = unchecked((long)ins.MemoryDisplacement64);
         if (ArgumentLocations.PointerSize == 4 && disp > int.MaxValue) disp = unchecked((int)ins.MemoryDisplacement32);
         ValueKind? floatMemKind = FloatMemoryKind(ins);
@@ -124,24 +128,198 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         var baseExpr = regs.Get(ins.MemoryBase);
         if (baseExpr is StackAddrPlaceholder p && ins.MemoryIndex == Register.None) return ReadStack(p.Key + disp, size, scalarFloat, floatMemKind);
         var index = ins.MemoryIndex == Register.None ? null : regs.Get(ins.MemoryIndex);
+        if (ins.MemoryBase == Register.None && index is not null)
+            ShapeCounters.Hit(
+                $"base-none-indexed-load:size{size}:scale{ins.MemoryIndexScale}"
+                + $":dispmapped{(sym.Registration.Reader.IsMapped(unchecked((ulong)disp)) ? "yes" : "no")}"
+                + $":index={index.GetType().Name}/{index.Kind}");
         if (index is null && disp == 0 && _gotValues.Contains(baseExpr)) return baseExpr;   // [GOT value] = the metadata item
         if (index is null && disp == 0 && _slotUsage.TryGetValue(baseExpr, out var slotUsage)) return UsageValue(slotUsage);   // lea r,[usage]; mov x,[r]
-        var receiver = mem.SingleReferenceField(baseExpr) ?? baseExpr;
+        var receiver = mem.SingleReferenceField(baseExpr)
+            ?? regs.ProvenanceMarker(baseExpr) as Expr
+            ?? regs.ProvenanceRefView(baseExpr) ?? baseExpr;
         if (size == 8 && index is null
             && (ins.Mnemonic is Mnemonic.Movsd or Mnemonic.Movq or Mnemonic.Movlps or Mnemonic.Movlpd or Mnemonic.Movddup
                 || (ins.Op0Kind == OpKind.Register && ins.Op0Register.IsXMM()))
             && mem.TryLoadFloatPair(receiver, disp) is { } floatPair)
-            return floatPair;
+            // An 8-byte memory load into XMM (movsd/movq) zeroes the
+            // upper lanes; movlps/movlpd preserve them and movddup
+            // duplicates the low pair, so only the former proves zeros.
+            return ins.Mnemonic is Mnemonic.Movsd or Mnemonic.Movq
+                   && ins.Op0Kind == OpKind.Register && ins.Op0Register.IsXMM()
+                ? new PackedFloatsExpr(floatPair.Lane0, floatPair.Lane1, corlib.Single) { UpperZero = true }
+                : floatPair;
         if (index is null && disp == mem.ObjectHeaderSize && regs.TryGetProvenBoxType(receiver, out var boxTd)
             && mem.TryUnboxLoad(receiver, boxTd, disp, size) is { } unboxed)
             return unboxed;
         var fallbackKind = floatMemKind ?? (size == 4 || ArgumentLocations.PointerSize == 4 && size != 8 ? ValueKind.I4 : ValueKind.I8);
-        return mem.Load(receiver, index, ins.MemoryIndexScale, disp, size, floatMemKind)
+        var loaded = mem.Load(receiver, index, ins.MemoryIndexScale, disp, size, floatMemKind);
+        if (loaded is null && regs.NarrowedView(baseExpr) is { } narrowed)
+        {
+            // Producer+consumer constraint meet: the guard proved the base's
+            // runtime type, the displacement/size must name a field of that
+            // type. No field there means the narrowing does not explain this
+            // load and it stays residue.
+            loaded = mem.Load(narrowed, index, ins.MemoryIndexScale, disp, size, floatMemKind);
+            ShapeCounters.Hit($"deref-narrowed:{(loaded is null ? "no-field" : "field")}:disp{(disp is >= 0 and <= 0x80 ? disp.ToString("X") : "other")}:size{size}");
+        }
+        if (loaded is null)
+        {
+            ShapeCounters.Hit($"deref-decline:base={baseExpr.GetType().Name}/{baseExpr.Kind}:receiver={receiver.GetType().Name}"
+                + $":disp{(disp == 0 ? "0" : disp == 8 ? "8" : disp == 16 ? "16" : disp < 0 ? "neg" : "other")}:size{size}:idx{(index is null ? "no" : "yes")}");
+            // Ceiling detail: which descriptor/native shape and exact small
+            // displacement declined, so recovery targets a measured form.
+            var baseDetail = baseExpr switch
+            {
+                MarkerExpr marker => $"marker:{marker.Marker}",
+                NativeExpr native => $"native:{NativeClass(native.Describe())}",
+                LocalExpr local => $"local-prov:{regs.GetLocalProvenance(local.Local).Kind}",
+                _ => baseExpr.GetType().Name,
+            };
+            var dispDetail = disp is >= -0x80 and <= 0x400 ? disp.ToString("X") : disp < 0 ? "neg-large" : "large";
+            ShapeCounters.Hit($"deref-decline-detail:{baseDetail}:disp{dispDetail}:size{size}:idx{(index is null ? "no" : "yes")}"
+                + $":mnemonic={ins.Mnemonic}");
+            // Double-deref shape: the base itself is an unresolved deref, so
+            // the missing proof is the inner load's pointee type, not this
+            // displacement. Producer tag only.
+            if (baseExpr is NativeExpr { Producer: "deref" } derefBase)
+                ShapeCounters.Hit($"deref-double:disp{dispDetail}:size{size}:idx{(index is null ? "no" : "yes")}"
+                    + $":mnemonic={ins.Mnemonic}:inner={derefBase.ProducerDetail ?? "unknown"}");
+            // Deref-conversion provenance: every declining base form (not only
+            // locals) crossed with its special type category, the receiver the
+            // resolver actually saw, and the field-map relation of the
+            // displacement. This separates a runtime-layout offset (array/string
+            // length, header) from a missed metadata field and from an untyped
+            // native base, which need different proofs; categories only.
+            if (ShapeCounters.Enabled)
+            {
+                var provDetail = baseExpr is LocalExpr provLocal
+                    ? $":prov={regs.GetLocalProvenance(provLocal.Local).Kind}"
+                      + $"/{mem.SpecialTypeCategory(regs.GetLocalProvenance(provLocal.Local).CommonRefType)}"
+                      + $":origin={regs.GetSpillOrigin(provLocal.Local)?.GetType().Name ?? "none"}"
+                      + $"/{mem.SpecialTypeCategory(regs.GetSpillOrigin(provLocal.Local)?.Type)}"
+                    : "";
+                ShapeCounters.Hit(
+                    $"deref-provenance:base={baseExpr.GetType().Name}/{baseExpr.Kind}"
+                    + $"/{mem.SpecialTypeCategory(baseExpr.Type)}"
+                    + $":recv={receiver.GetType().Name}/{receiver.Kind}"
+                    + $"/{mem.SpecialTypeCategory(receiver.Type)}"
+                    + $":disp{dispDetail}:size{size}"
+                    + $":idx{(index is null ? "none" : index.GetType().Name + "/" + index.Kind)}"
+                    + $":scale{(index is null ? 0 : ins.MemoryIndexScale)}"
+                    + $":mnemonic={ins.Mnemonic}{provDetail}");
+                ShapeCounters.Hit(
+                    $"deref-fieldmap:recv={mem.SpecialTypeCategory(receiver.Type)}"
+                    + $":disp{dispDetail}:size{size}:idx{(index is null ? "no" : "yes")}"
+                    + $":{mem.FieldMapRelation(receiver.Type, disp, size)}");
+            }
+            if (baseExpr is LocalExpr derefLocal)
+            {
+                var origin = regs.GetSpillOrigin(derefLocal.Local);
+                ShapeCounters.Hit($"deref-decline-origin:{origin?.GetType().Name ?? "none"}"
+                    + $":prov={regs.GetLocalProvenance(derefLocal.Local).Kind}:disp{dispDetail}:size{size}");
+                if (origin is BinaryExpr binary)
+                    ShapeCounters.Hit($"deref-decline-binary:{binary.Op.Code}:{binary.Left.GetType().Name}/{binary.Left.Kind}+{binary.Right.GetType().Name}/{binary.Right.Kind}:disp{dispDetail}:size{size}");
+                // Constraint-provenance ceiling: producer provenance crossed
+                // with the consuming instruction, so a typed-provenance slice
+                // targets the consumer shapes that actually block recovery
+                // (compare vs load vs store) instead of site counts alone.
+                var consumer = ins.Mnemonic switch
+                {
+                    Mnemonic.Cmp or Mnemonic.Test => "compare",
+                    Mnemonic.Mov or Mnemonic.Movsxd or Mnemonic.Movzx => "load",
+                    _ => "other",
+                };
+                ShapeCounters.Hit(
+                    $"deref-consumer:prov={regs.GetLocalProvenance(derefLocal.Local).Kind}"
+                    + $":origin={origin?.GetType().Name ?? "none"}:consumer={consumer}"
+                    + $":disp{(disp == 0 ? "0" : disp is > 0 and <= 0x40 ? "small" : "other")}:size{size}");
+                // Constraint-provenance slice: what type evidence the base
+                // carries (declared local type, spill origin type) crossed with
+                // the consumer, so a producer+consumer proof targets the slice
+                // where both sides already agree on a category.
+                ShapeCounters.Hit(
+                    $"deref-constraint:localtype={mem.TypeCategory(derefLocal.Local.VariableType)}"
+                    + $":origintype={mem.TypeCategory(origin?.Type)}"
+                    + $":prov={regs.GetLocalProvenance(derefLocal.Local).Kind}:consumer={consumer}"
+                    + $":disp{(disp == 0 ? "0" : disp is > 0 and <= 0x80 ? disp.ToString("X") : "other")}:size{size}");
+            }
+        }
+        return loaded
+               ?? TryPointerLoad(baseExpr, index, ins.MemoryIndexScale, disp, size, floatMemKind)
                ?? new NativeExpr($"*({baseExpr.Describe()} + 0x{disp:X})", fallbackKind)
                {
                    AsmText = $"*({baseExpr.DescribeAddress()} + 0x{disp:X})",
+                   Producer = "deref",
+                   ProducerDetail = $"{baseExpr.GetType().Name}/{baseExpr.Kind}"
+                       + $"/{(baseExpr is NativeExpr innerNative ? innerNative.Producer ?? "untagged" : "-")}"
+                       + $":disp{(disp == 0 ? "0" : disp is > 0 and <= 0x80 ? "small" : disp < 0 ? "neg" : "large")}:size{size}",
                };
     }
+
+    /// <summary>
+    /// Pointer-form load: address arithmetic over clean numeric expressions that
+    /// did not resolve to a typed field/element still has exact managed semantics
+    /// as <c>*(T*)(base + index*scale + disp)</c> with T from the access size.
+    /// Native/marker bases (descriptor offsets, globals) decline: their identity
+    /// is the missing proof, and a pointer cast would hide it.
+    /// </summary>
+    private Expr? TryPointerLoad(Expr baseExpr, Expr? index, int scale, long disp, int size, ValueKind? floatKind)
+    {
+        if (EnvSwitches.IsOn(EnvSwitches.NoPointerLoad)) return null;
+        if (ArgumentLocations.PointerSize != 8) return null;
+        if (baseExpr.Kind is not (ValueKind.I8 or ValueKind.Native)
+            || !IsCleanAddress(baseExpr) || index is not null && !IsCleanAddress(index)
+            || index is not null && index.Kind is not (ValueKind.I4 or ValueKind.I8 or ValueKind.Native))
+        {
+            // Constraint-provenance ceiling: which side of the producer /
+            // consumer pair blocks the exact pointer form, by generic shape.
+            ShapeCounters.Hit(
+                $"pointer-load-decline:base={baseExpr.GetType().Name}/{baseExpr.Kind}"
+                + $":basetype={mem.TypeCategory(baseExpr.Type)}:cleanbase{(IsCleanAddress(baseExpr) ? "yes" : "no")}"
+                + $":index={(index is null ? "none" : index.GetType().Name + "/" + index.Kind)}"
+                + $":cleanindex{(index is null || IsCleanAddress(index) ? "yes" : "no")}"
+                + $":disp{(disp == 0 ? "0" : disp is > 0 and <= 0x80 ? disp.ToString("X") : "other")}:size{size}");
+            return null;
+        }
+        var type = floatKind switch
+        {
+            ValueKind.R4 => corlib.Single,
+            ValueKind.R8 => corlib.Double,
+            _ => size switch
+            {
+                1 => corlib.Byte,
+                2 => corlib.UInt16,
+                4 => corlib.Int32,
+                8 => corlib.Int64,
+                _ => null,
+            },
+        };
+        if (type is null) return null;
+        Expr address = baseExpr;
+        if (index is not null)
+        {
+            Expr scaled = scale == 1 ? index
+                : new BinaryExpr(CilOpCodes.Mul, index, new ConstExpr(scale, ValueKind.I8), ValueKind.I8);
+            address = new BinaryExpr(CilOpCodes.Add, address, scaled, ValueKind.I8);
+        }
+        if (disp != 0)
+            address = new BinaryExpr(CilOpCodes.Add, address, new ConstExpr(disp, ValueKind.I8), ValueKind.I8);
+        ShapeCounters.Hit($"pointer-load:size{size}");
+        return new IndirectExpr(new ConvExpr(address, corlib.IntPtr), type);
+    }
+
+    internal static bool IsCleanAddress(Expr expr) => expr switch
+    {
+        NativeExpr or MarkerExpr => false,
+        BinaryExpr b => IsCleanAddress(b.Left) && IsCleanAddress(b.Right),
+        UnaryExpr u => IsCleanAddress(u.Operand),
+        ConvExpr c => IsCleanAddress(c.Operand),
+        AddressExpr a => IsCleanAddress(a.Target),
+        FieldExpr f => IsCleanAddress(f.Instance),
+        ArrayElementExpr ae => IsCleanAddress(ae.Array) && IsCleanAddress(ae.Index),
+        _ => true,
+    };
 
     internal static ValueKind? FloatMemoryKind(in Instruction ins)
     {
@@ -167,11 +345,12 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             var holder = new LocalExpr(local);
             var structSize = mem.ValueSize(local.VariableType);
             if (offset == 0 && size >= structSize) return holder;
-            if (size == 8 && mem.TryLoadFloatPair(new AddressExpr(holder), offset) is { } stackPair) return stackPair;
+            if (size == 8 && mem.TryLoadFloatPair(new AddressExpr(holder), offset) is { } stackPair)
+                return new PackedFloatsExpr(stackPair.Lane0, stackPair.Lane1, corlib.Single) { UpperZero = true };
             if (mem.TypeDefOf(local.VariableType) is var td and >= 0 && mem.StructField(holder, td, offset, desiredSize: size) is { } field
                 && mem.FitsSingleField(td, offset, size, field))
                 return field;
-            return new StructChunkExpr(holder, (int)offset, size);
+            return mem.MakeChunk(holder, local.VariableType, (int)offset, size);
         }
         if (size == 16 && !scalarFloat && TryReadPackedLanes(key, size) is { } packedLanes)
             return packedLanes;
@@ -204,16 +383,112 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             {
                 var td = mem.TypeDefOf(ch.Source.Type);
                 if (td >= 0 && mem.StructField(ch.Source, td, ch.Offset + d) is { } sf) return sf;
-                return new StructChunkExpr(ch.Source, ch.Offset + d, Math.Min(size, ch.Size - d));
+                return mem.MakeChunk(ch.Source, ch.Source.Type, ch.Offset + d, Math.Min(size, ch.Size - d));
             }
             if (regs.GetSlot(key - d) is { Kind: ValueKind.Struct, Type: not null } sv && d < mem.ValueSize(sv.Type))
             {
                 var td = mem.TypeDefOf(sv.Type);
                 if (td >= 0 && mem.StructField(sv, td, d, desiredSize: size) is { } sf) return sf;
-                return new StructChunkExpr(sv, d, Math.Min(size, mem.ValueSize(sv.Type) - d));
+                return mem.MakeChunk(sv, sv.Type, d, Math.Min(size, mem.ValueSize(sv.Type) - d));
             }
         }
-        return new NativeExpr($"stack[0x{key:X}]", floatFallbackKind ?? (size == 4 ? ValueKind.I4 : ValueKind.I8));
+        if (regs.TryRecoverSingleWriteSlot(key, size) is { } recovered
+            && ResolveRecoveredSlot(recovered, size, scalarFloat, floatFallbackKind) is { } resolved)
+            return resolved;
+        if (ShapeCounters.Enabled)
+        {
+            ShapeCounters.Hit($"stack-read-decline:size{size}:key{(key < 0 ? "neg" : key < 0x20 ? "low" : key < 0x100 ? "frame" : "high")}:rspdelta{(regs.RspDelta < 0 ? "neg" : "zero")}");
+            ShapeCounters.Hit($"stack-read-decline-detail:size{size}:key{(key is >= -0x100 and <= 0x200 ? key.ToString("X") : "far")}");
+            ShapeCounters.Hit($"stack-read-history:size{size}:{regs.SlotWriteHistory(key)}:{regs.SlotPredPresence(key)}");
+            ShapeCounters.Hit($"stack-read-block:size{size}:{regs.SlotWriteHistory(key)}:{regs.SlotWriteForm(key)}");
+        }
+        return new NativeExpr($"stack[0x{key:X}]", floatFallbackKind ?? (size == 4 ? ValueKind.I4 : ValueKind.I8)) { Producer = "stack-slot" };
+    }
+
+    /// <summary>
+    /// Resolves a tentative single-write slot recovery against the
+    /// place's field layout: the whole struct local, an exact field at
+    /// the sub-read offset, or a chunk whose bytes are fully proven
+    /// (whole/field coverage or packed scalar tiling). Anything else
+    /// declines and the read stays visible residue.
+    /// </summary>
+    private Expr? ResolveRecoveredSlot(Expr recovered, int size, bool scalarFloat, ValueKind? floatFallbackKind)
+    {
+        if (recovered is not RegisterTracker.RecoveredSlotExpr slot)
+        {
+            // Whole-slot chunk: re-attach the coverage proof so a typed
+            // consumer emits the proven value, not residue.
+            if (recovered is StructChunkExpr chunk)
+            {
+                var remade = mem.MakeChunk(chunk.Source, chunk.Source.Type, chunk.Offset, chunk.Size);
+                return remade.ProvenValue is not null || remade.PackedValue is not null
+                    || remade.Coverage == "fields" ? remade : null;
+            }
+            return recovered;
+        }
+        var place = slot.Place;
+        var (source, sourceOffset) = place switch
+        {
+            StructChunkExpr chunk => (chunk.Source, chunk.Offset),
+            _ => (place, 0),
+        };
+        var offset = sourceOffset + slot.Offset;
+        if (source.Type is not { IsValueType: true } structType) return null;
+        if (slot.Overrides.Count > 0)
+        {
+            // Compose the read from 4-byte lanes: each lane is a field
+            // override stored over the base place, or the base place's
+            // own float field at that offset. A lane neither proves
+            // declines the whole read.
+            if (size is not (4 or 8 or 16) || slot.Offset % 4 != 0) return null;
+            var lanes = new List<Expr>();
+            for (var laneOffset = slot.Offset; laneOffset < slot.Offset + size; laneOffset += 4)
+            {
+                var lane = slot.Overrides
+                    .Where(o => o.Offset == laneOffset && o.Width == 4)
+                    .Select(o => o.Value)
+                    .FirstOrDefault()
+                    ?? slot.Overrides.Where(o => o.Offset == laneOffset && o.Width == 8)
+                        .Select(o => o.Value is PackedFloatsExpr pf ? pf.Lane0 : null)
+                        .FirstOrDefault()
+                    ?? slot.Overrides.Where(o => o.Offset == laneOffset - 4 && o.Width == 8)
+                        .Select(o => o.Value is PackedFloatsExpr pf ? pf.Lane1 : null)
+                        .FirstOrDefault();
+                if (lane is null)
+                {
+                    var tdLane = mem.TypeDefOf(structType);
+                    lane = tdLane >= 0
+                        ? mem.StructField(source, tdLane, sourceOffset + laneOffset, desiredSize: 4)
+                        : null;
+                    if (lane is not { Kind: ValueKind.R4 }) return null;
+                }
+                lanes.Add(lane);
+            }
+            ShapeCounters.Hit($"orphan-slot-compose:size{size}:overrides{slot.Overrides.Count}");
+            return size switch
+            {
+                4 => lanes[0],
+                8 => new PackedFloatsExpr(lanes[0], lanes[1], corlib.Single) { UpperZero = true },
+                _ => new PackedFloat4Expr(lanes[0], lanes[1], lanes[2], lanes[3], corlib.Single),
+            };
+        }
+        if (offset == 0 && size >= mem.ValueSize(structType)
+            && source is LocalExpr { Kind: ValueKind.Struct })
+            return source;
+        if (size == 8 && mem.TryLoadFloatPair(new AddressExpr(source), offset) is { } pair)
+            return new PackedFloatsExpr(pair.Lane0, pair.Lane1, corlib.Single) { UpperZero = true };
+        var td = mem.TypeDefOf(structType);
+        if (td >= 0 && mem.StructField(source, td, offset, desiredSize: size) is { } field
+            && mem.FitsSingleField(td, offset, size, field))
+            return field;
+        var sub = mem.MakeChunk(source, structType, offset, size);
+        if (sub.ProvenValue is not null || sub.PackedValue is not null || sub.Coverage == "fields")
+        {
+            ShapeCounters.Hit($"orphan-slot-place:size{size}:offset{slot.Offset}:coverage={sub.Coverage}");
+            return sub;
+        }
+        ShapeCounters.Hit($"orphan-slot-place-decline:size{size}:offset{slot.Offset}:coverage={sub.Coverage}");
+        return null;
     }
 
     /// <summary>Address computed by <c>lea</c>.</summary>
@@ -224,10 +499,17 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             return ReadAddressGlobal(ins.MemoryDisplacement32, MemorySize.UInt32);
         var disp = unchecked((long)ins.MemoryDisplacement64);
         if (ArgumentLocations.PointerSize == 4 && disp > int.MaxValue) disp = unchecked((int)ins.MemoryDisplacement32);
-        if (ins.MemoryBase is Register.RSP or Register.ESP && ins.MemoryIndex == Register.None) return new StackAddrPlaceholder(regs.SlotKey(disp));
+        if (ins.MemoryBase is Register.RSP or Register.ESP && ins.MemoryIndex == Register.None)
+        {
+            regs.NoteSlotAddressTaken(regs.SlotKey(disp));
+            return new StackAddrPlaceholder(regs.SlotKey(disp));
+        }
         // Frame-pointer-relative addresses (rbp = rsp - N, then lea rcx,[rbp+d]) are stack slots too.
         if (ins.MemoryIndex == Register.None && ins.MemoryBase != Register.None && regs.Get(ins.MemoryBase) is StackAddrPlaceholder frame)
+        {
+            regs.NoteSlotAddressTaken(frame.Key + disp);
             return new StackAddrPlaceholder(frame.Key + disp);
+        }
         Expr sum = ins.MemoryBase == Register.None ? new ConstExpr(0, ValueKind.I8) : regs.Get(ins.MemoryBase);
         var is32 = ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR32();
         if (is32 && sum.Kind == ValueKind.Struct && sum.Type is not null
@@ -239,6 +521,12 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         }
         if (ins.MemoryIndex == Register.None && disp != 0 && mem.ResolveFieldAddress(sum, disp) is { } fieldAddr)
             return fieldAddr;
+        // A descriptor marker spilled through a long local (static-fields/klass
+        // base) still proves the field address at this displacement.
+        if (ins.MemoryIndex == Register.None && disp != 0
+            && regs.ProvenanceMarker(sum) is { } markerBase
+            && mem.ResolveFieldAddress(markerBase, disp) is { } markerFieldAddr)
+            return markerFieldAddr;
         var indexExpr = ins.MemoryIndex == Register.None ? null : regs.Get(ins.MemoryIndex);
         if (indexExpr is not null)
         {
@@ -374,8 +662,16 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         return null;
     }
 
+    /// <summary>Shape class of a native base text, without carrying any identifier from it.</summary>
+    internal static string NativeClass(string text) =>
+        text.StartsWith("global_", StringComparison.Ordinal) ? "global"
+        : text.StartsWith("*(", StringComparison.Ordinal) ? "deref"
+        : text.StartsWith("stack[", StringComparison.Ordinal) ? "stack"
+        : text.Length <= 4 ? "register"
+        : "other";
+
     /// <summary>Runtime metadata global (string literal, TypeInfo, MethodInfo…) or a constant from read-only data.</summary>
-    public Expr ReadGlobal(ulong va, MemorySize size)
+    public Expr ReadGlobal(ulong va, MemorySize size, string access = "read")
     {
         var fullPointer = size.GetSize() == ArgumentLocations.PointerSize;
         if (fullPointer && InternalCallCache is { } icallCache && icallCache.TryGetValue(va, out var icallMethod))
@@ -405,7 +701,34 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             // s_Il2CppMethodInitialized-style guard bytes (set to 1 after the metadata-init helper ran): runtime state.
             return new MarkerExpr(MarkerKind.InitFlag, -1, $"init_flag_{va - reader.ImageBase:X}");
         }
-        return new NativeExpr($"global_{va - reader.ImageBase:X}", size.GetSize() == 4 ? ValueKind.I4 : ValueKind.I8);
+        {
+            // Writable but not file-mapped is BSS: zero in the image, runtime
+            // state at run time, never a recoverable constant.
+            var valueClass = reader.IsWritableData(va) ? "bss" : "unmapped";
+            if (reader.IsMapped(va))
+            {
+                var v = size.GetSize() >= 8 ? reader.ReadU64(va) : reader.ReadU32(va);
+                valueClass = v == 0 ? "zero"
+                    : sym.TryGetUsage(v, out _) ? "usage-ptr"
+                    : reader.IsExecutable(v) ? "code-ptr"
+                    : reader.IsWritableData(v) ? "data-ptr"
+                    : reader.IsMapped(v) ? "rodata-ptr"
+                    : v < 0x100000 ? "small" : "other";
+            }
+            ShapeCounters.Hit($"global-read-decline:size{size.GetSize()}:writable{(reader.IsWritableData(va) ? "yes" : "no")}:value={valueClass}");
+            // Ceiling detail: distinct-global identity (RVA only) and access
+            // form distinguish a few hot runtime cells from a broad pool.
+            ShapeCounters.Hit($"global-read-decline-detail:size{size.GetSize()}:value={valueClass}:access={access}"
+                + $":rva{(va >= reader.ImageBase ? (va - reader.ImageBase).ToString("X") : "below-base")}");
+            // Producer proof obligation: is this cell a metadata-usage slot
+            // the scan dropped (adjacent to recovered slots), or runtime
+            // state far from every slot with no metadata identity to prove?
+            var nearest = sym.NearestUsageDistance(va);
+            ShapeCounters.Hit($"global-relation:size{size.GetSize()}:access={access}:value={valueClass}"
+                + $":nearest-usage={(nearest is null ? "none" : nearest <= 8 ? "slot" : nearest <= 64 ? "near" : nearest <= 4096 ? "page" : "far")}"
+                + $":align{(va % 8 == 0 ? "8" : va % 4 == 0 ? "4" : "other")}");
+        }
+        return new NativeExpr($"global_{va - reader.ImageBase:X}", size.GetSize() == 4 ? ValueKind.I4 : ValueKind.I8) { Producer = "global-read" };
     }
 
     /// <summary>Values read through a GOT slot; dereferencing them (<c>[reg+0]</c>) yields the same metadata item.</summary>
@@ -422,7 +745,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             _slotUsage[slot] = u;
             return slot;
         }
-        var value = ReadGlobal(va, size);
+        var value = ReadGlobal(va, size, "lea");
         if (value is ConstExpr constant && !sym.Registration.Reader.IsExecutable(va))
             constant.DataAddress = va;
         return value;

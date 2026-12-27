@@ -25,6 +25,8 @@ public static class AdjustorThunkMatcher
         var wanted = unmatched.ToHashSet();
         foreach (var va in unmatched)
         {
+            var (cbStart, cbEnd) = sym.Map.GetFunctionBounds(va, 0x2000);
+            if (cbEnd - cbStart > 0x2000) continue;
             var fn = disasm.Disassemble(va, 0x2000);
             if (fn.Truncated || fn.Instructions.Count < 3) continue;
             var (shape, disps) = Shape(fn, is32);
@@ -34,6 +36,8 @@ public static class AdjustorThunkMatcher
         var matches = new ConcurrentBag<InlineCopyMatch>();
         Parallel.ForEach(sym.Map.Symbols.Values.Where(s => IsValueTypeInstance(sym, s)), s =>
         {
+            var (obStart, obEnd) = sym.Map.GetFunctionBounds(s.Va, 0x2000);
+            if (obEnd - obStart > 0x2000) return;
             var fn = disasm.Disassemble(s.Va, 0x2000);
             if (fn.Truncated || fn.Instructions.Count == 0) return;
             // Kept thunk: [sub rsp..] add rcx, 10h; jmp target (or Win32: add dword ptr [esp+4], 8; jmp target)
@@ -61,7 +65,11 @@ public static class AdjustorThunkMatcher
             foreach (var c in cands)
                 if (Shifted(disps, c.Disps, objectHeader)) matches.Add(new InlineCopyMatch(c.Va, s, c.Count));
         });
-        return [.. matches.GroupBy(m => m.Va).Where(g => g.Select(m => m.Original.MethodIndex).Distinct().Count() == 1).Select(g => g.First())];
+        // Ambiguous identity (distinct methods or instantiations) declines rather than guessing.
+        return [.. matches.GroupBy(m => m.Va)
+            .Where(g => g.Select(m => (m.Original.MethodIndex, m.Original.MethodSpecIndex)).Distinct().Count() == 1)
+            .Select(g => g.OrderBy(m => m.Original.Va).First())
+            .OrderBy(m => m.Va)];
     }
 
     private static bool IsValueTypeInstance(NativeSymbolizer sym, NativeSymbol s)

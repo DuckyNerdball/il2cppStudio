@@ -36,6 +36,27 @@ public sealed class StructSlotTable(RegisterTracker regs)
         return false;
     }
 
+    /// <summary>
+    /// A join where the slot binding did not survive the merge but every
+    /// bound predecessor agrees on the slot's type and size. Arms lists
+    /// every lifted predecessor; a null local is an arm that reached the
+    /// join without a binding, whose slot contents the caller must prove
+    /// from that arm's exit record before a phi copy can bind the slot.
+    /// </summary>
+    internal sealed record PhiCandidate(long Key, int Size, TypeSignature Type, bool AnyMutable,
+        IReadOnlyList<(NativeBlock Pred, CilLocalVariable? Local, bool Touched)> Arms);
+
+    private readonly List<PhiCandidate> _pendingPhiCandidates = [];
+
+    internal IReadOnlyList<PhiCandidate> PendingPhiCandidates => _pendingPhiCandidates;
+
+    /// <summary>Binds the slot to a phi-copy local proven at a join.</summary>
+    internal void BindPhi(long key, CilLocalVariable local, int size, bool isMutableLvalue)
+    {
+        _slots[key] = (local, size, isMutableLvalue);
+        _pathTouched.Add(key);
+    }
+
     public void SaveExit(NativeBlock block)
     {
         _exitSlots[block] = new Dictionary<long, (CilLocalVariable Local, int Size, bool IsMutableLvalue)>(_slots);
@@ -46,6 +67,7 @@ public sealed class StructSlotTable(RegisterTracker regs)
     {
         _slots.Clear();
         _pathTouched.Clear();
+        _pendingPhiCandidates.Clear();
         if (isEntry) return;
 
         var liftedPreds = block.Predecessors.Where(_exitSlots.ContainsKey).ToList();
@@ -55,12 +77,46 @@ public sealed class StructSlotTable(RegisterTracker regs)
             if (_exitTouched.TryGetValue(p, out var touched))
                 _pathTouched.UnionWith(touched);
 
-        foreach (var (k, v) in _exitSlots[liftedPreds[0]])
+        foreach (var k in liftedPreds.SelectMany(p => _exitSlots[p].Keys).Distinct())
         {
+            var v = liftedPreds.Select(p => _exitSlots[p].GetValueOrDefault(k))
+                .First(x => x.Local is not null);
             if (liftedPreds.All(p => _exitSlots[p].TryGetValue(k, out var pv)
                 && pv.Local == v.Local && pv.Size == v.Size && pv.IsMutableLvalue == v.IsMutableLvalue))
                 _slots[k] = v;
+            else
+            {
+                // Phi-copy candidate: every bound arm agrees on type and
+                // size, so the only missing proof is each unbound arm's
+                // slot contents (or a copy from each bound arm's local).
+                var bound = liftedPreds
+                    .Where(p => _exitSlots[p].ContainsKey(k))
+                    .Select(p => _exitSlots[p][k]).ToList();
+                if (bound.All(b => b.Size == v.Size
+                        && SignatureComparer.Default.Equals(b.Local.VariableType, v.Local.VariableType)))
+                    _pendingPhiCandidates.Add(new PhiCandidate(k, v.Size, v.Local.VariableType,
+                        bound.Any(b => b.IsMutableLvalue),
+                        liftedPreds.Select(p => (p,
+                            _exitSlots[p].TryGetValue(k, out var pv) ? pv.Local : null,
+                            _exitTouched.TryGetValue(p, out var touched) && touched.Contains(k))).ToList()));
+                if (Diagnostics.ShapeCounters.Enabled)
+                {
+                    var present = liftedPreds.Count(p => _exitSlots[p].ContainsKey(k));
+                    var sameLocal = liftedPreds.Count(p => _exitSlots[p].TryGetValue(k, out var pv)
+                        && pv.Local == v.Local);
+                    var sameType = liftedPreds.Count(p => _exitSlots[p].TryGetValue(k, out var pv)
+                        && SignatureComparer.Default.Equals(pv.Local.VariableType, v.Local.VariableType)
+                        && pv.Size == v.Size);
+                    Diagnostics.ShapeCounters.Hit(
+                        $"struct-slot-merge-decline:preds{Math.Min(block.Predecessors.Count, 8)}"
+                        + $":lifted{Math.Min(liftedPreds.Count, 8)}:present{present}"
+                        + $":samelocal{sameLocal}:sametype{sameType}:size{v.Size}"
+                        + $":mutable{(v.IsMutableLvalue ? "yes" : "no")}"
+                        + $":reachable{(block.IsEntryReachable ? "yes" : "no")}");
+                }
+            }
         }
+        _pendingPhiCandidates.Sort((a, b) => a.Key.CompareTo(b.Key));
     }
 
     /// <summary>Unbinds any struct local covering <paramref name="key"/> (the slot is being rebuilt piecewise).</summary>
@@ -82,6 +138,21 @@ public sealed class StructSlotTable(RegisterTracker regs)
     {
         var local = isMutableLvalue ? GetOrCreateMutableLocal(key, type) : regs.NewLocal(type);
         _slots[key] = (local, size, isMutableLvalue);
+        _pathTouched.Add(key);
+        return local;
+    }
+
+    /// <summary>
+    /// Binds a slot to a fresh copy local that field stores may mutate
+    /// in place: the copy is the slot's place, so a scalar field store
+    /// into the slot updates the bound local and the binding survives
+    /// joins instead of being forgotten. Fresh every time — a reused
+    /// local could alias a sibling path's copy.
+    /// </summary>
+    public CilLocalVariable BindCopy(long key, TypeSignature type, int size)
+    {
+        var local = regs.NewLocal(type);
+        _slots[key] = (local, size, true);
         _pathTouched.Add(key);
         return local;
     }

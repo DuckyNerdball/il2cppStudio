@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
@@ -537,8 +538,8 @@ public static class TemplateExtractor
                 BinaryOperatorType.GreaterThanOrEqual => BinaryOperatorType.LessThan,
                 _ => (BinaryOperatorType?)null,
             };
-            if (invOp is not null)
-                return new BinaryOperatorExpression(bin.Left.Detach(), invOp.Value, bin.Right.Detach());
+            if (invOp is not null && bin.Left is { } invLeft && bin.Right is { } invRight)
+                return new BinaryOperatorExpression(invLeft.Detach(), invOp.Value, invRight.Detach());
         }
         return new UnaryOperatorExpression(UnaryOperatorType.Not, expr is BinaryOperatorExpression ? new ParenthesizedExpression(expr) : expr);
     }
@@ -688,7 +689,7 @@ public static class TemplateExtractor
         public readonly HashSet<string> StaticNames = new(StringComparer.Ordinal);
         public readonly HashSet<string> NonPublicNames = new(StringComparer.Ordinal);
         public readonly HashSet<string> PureReadOnlyMethodNames = new(StringComparer.Ordinal);
-        public readonly Dictionary<string, (List<string> Params, Expression Body)> PureReadOnlyMethods = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, (List<string?> Params, Expression Body)> PureReadOnlyMethods = new(StringComparer.Ordinal);
     }
 
     private static TypeMemberInfo CollectTypeMemberInfo(TypeDeclaration td, ITypeDefinition? typeDef)
@@ -727,7 +728,7 @@ public static class TemplateExtractor
                         typeDef?.FullName ?? GetTypeFullName(td),
                         info,
                         isStatic,
-                        pNames.ToHashSet(StringComparer.Ordinal));
+                        pNames.OfType<string>().ToHashSet(StringComparer.Ordinal));
                     if (qualifiedRetStmt is ReturnStatement { Expression: not null } qRet)
                         info.PureReadOnlyMethods[md.Name] = (pNames, (Expression)qRet.Expression.Clone());
                 }
@@ -753,7 +754,7 @@ public static class TemplateExtractor
         AstWalk.Visit<VariableInitializer>(entity, vi => set.Add(vi.Name));
         AstWalk.Visit<SingleVariableDesignation>(entity, svd => set.Add(svd.Identifier));
         if (entity is MethodDeclaration md)
-            foreach (var p in md.Parameters) set.Add(p.Name);
+            foreach (var p in md.Parameters) if (p.Name is { } name) set.Add(name);
         else if (entity is Accessor)
             set.Add("value");
         return set;
@@ -836,7 +837,7 @@ public static class TemplateExtractor
                     }
                 }
             }
-            list.Add(new TemplateParam(idx, p.Name, typeFullName, shortName, isBool, isEnum, enumNames,
+            list.Add(new TemplateParam(idx, p.Name ?? "", typeFullName, shortName, isBool, isEnum, enumNames,
                 pType is { TypeArguments.Count: > 0 } ? pType.ReflectionName : null,
                 isEnum && pType?.DeclaringType is not null));
             idx++;
@@ -846,7 +847,7 @@ public static class TemplateExtractor
 
     private static string ExtractShortName(AstType t) => t switch
     {
-        SimpleType st => st.Identifier,
+        SimpleType st => st.Identifier ?? t.ToString(),
         MemberType mt => mt.MemberName,
         PrimitiveType pt => pt.Keyword,
         _ => t.ToString(),
@@ -1090,7 +1091,8 @@ public static class TemplateExtractor
         return $"S|{t.DeclaringTypeFullName}|{t.CalleeSignatureKey}|{fixedKey}|{stmtsKey}";
     }
 
-    private static Expression UnparenExpr(Expression e)
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? UnparenExpr(Expression? e)
     {
         while (e is ParenthesizedExpression p) e = p.Expression;
         return e;

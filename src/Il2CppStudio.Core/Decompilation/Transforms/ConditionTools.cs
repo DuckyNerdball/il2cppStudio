@@ -9,7 +9,7 @@ public static class ConditionTools
     /// Side-effect-free and non-throwing: locals, literals, and arithmetic/comparison/logic over them. Member access
     /// is excluded (property getters are calls; field access on null throws), as are integer division and modulus.
     /// </summary>
-    public static bool IsPure(Expression e) => e switch
+    public static bool IsPure(Expression? e) => e switch
     {
         IdentifierExpression or PrimitiveExpression or NullReferenceExpression => true,
         ParenthesizedExpression p => IsPure(p.Expression),
@@ -33,15 +33,16 @@ public static class ConditionTools
         return leaves;
     }
 
-    private static void Collect(Expression e, bool? andFamily, List<Expression> leaves)
+    private static void Collect(Expression? e, bool? andFamily, List<Expression> leaves)
     {
+        if (e is null) return;
         while (e is ParenthesizedExpression p) e = p.Expression;
         if (andFamily is { } and && e is BinaryOperatorExpression b && (and ? IsAndFamily(b.Operator) : IsOrFamily(b.Operator)))
         {
             Collect(b.Left, andFamily, leaves);
             Collect(b.Right, andFamily, leaves);
         }
-        else leaves.Add(e);
+        else if (e is not null) leaves.Add(e);
     }
 
     /// <summary>Logical negation, pushed through !, &amp;/|, &amp;&amp;/|| and ==/!= (comparisons are not flipped: NaN).</summary>
@@ -52,7 +53,7 @@ public static class ConditionTools
         {
             case UnaryOperatorExpression { Operator: UnaryOperatorType.Not } u:
                 return u.Expression.Detach();
-            case BinaryOperatorExpression b when IsAndFamily(b.Operator) || IsOrFamily(b.Operator):
+            case BinaryOperatorExpression { Left: { } negLeft, Right: { } negRight } b when IsAndFamily(b.Operator) || IsOrFamily(b.Operator):
                 var op = b.Operator switch
                 {
                     BinaryOperatorType.ConditionalAnd => BinaryOperatorType.ConditionalOr,
@@ -60,11 +61,11 @@ public static class ConditionTools
                     BinaryOperatorType.BitwiseAnd => BinaryOperatorType.BitwiseOr,
                     _ => BinaryOperatorType.BitwiseAnd,
                 };
-                return new BinaryOperatorExpression(Negate(b.Left.Detach()), op, Negate(b.Right.Detach()));
-            case BinaryOperatorExpression { Operator: BinaryOperatorType.Equality } eq:
-                return new BinaryOperatorExpression(eq.Left.Detach(), BinaryOperatorType.InEquality, eq.Right.Detach());
-            case BinaryOperatorExpression { Operator: BinaryOperatorType.InEquality } ne:
-                return new BinaryOperatorExpression(ne.Left.Detach(), BinaryOperatorType.Equality, ne.Right.Detach());
+                return new BinaryOperatorExpression(Negate(negLeft.Detach()), op, Negate(negRight.Detach()));
+            case BinaryOperatorExpression { Operator: BinaryOperatorType.Equality, Left: { } eqLeft, Right: { } eqRight }:
+                return new BinaryOperatorExpression(eqLeft.Detach(), BinaryOperatorType.InEquality, eqRight.Detach());
+            case BinaryOperatorExpression { Operator: BinaryOperatorType.InEquality, Left: { } neLeft, Right: { } neRight }:
+                return new BinaryOperatorExpression(neLeft.Detach(), BinaryOperatorType.Equality, neRight.Detach());
             default:
                 return new UnaryOperatorExpression(UnaryOperatorType.Not, e.Detach());
         }
@@ -77,7 +78,7 @@ public static class ConditionTools
         {
             if (n is ConditionalExpression) return true;
             if (n is BinaryOperatorExpression b && b.Operator is BinaryOperatorType.ConditionalAnd or BinaryOperatorType.ConditionalOr
-                or BinaryOperatorType.NullCoalescing && !b.Left.Descendants.Contains(node) && b.Left != node) return true;
+                or BinaryOperatorType.NullCoalescing && b.Left is { } shortLeft && !shortLeft.Descendants.Contains(node) && shortLeft != node) return true;
             if (n == root) break;
         }
         return false;

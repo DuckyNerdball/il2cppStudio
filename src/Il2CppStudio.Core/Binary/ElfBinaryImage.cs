@@ -134,9 +134,11 @@ public sealed class ElfBinaryImage : IBinaryImage
         var phoff = (long)Word(Is64Bit ? 0x20 : 0x1C);
         int entSize = BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(Is64Bit ? 0x36 : 0x2A));
         int count = BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(Is64Bit ? 0x38 : 0x2C));
+        var minEntSize = Is64Bit ? 56 : 32;
+        if (count > 0 && (phoff < 0 || entSize < minEntSize || phoff > _data.Length
+                          || (long)count * entSize > _data.Length - phoff))
+            throw new InvalidDataException("ELF program header table is outside the file.");
         var list = new List<RawElfSegment>();
-        if (phoff < 0 || entSize < (Is64Bit ? 56 : 32) || phoff + (long)count * entSize > _data.Length)
-            return list;
         for (var i = 0; i < count; i++)
         {
             var p = phoff + (long)i * entSize;
@@ -147,6 +149,22 @@ public sealed class ElfBinaryImage : IBinaryImage
             ulong filesz = Is64Bit ? Word(p + 32) : Word(p + 16);
             ulong memsz = Is64Bit ? Word(p + 40) : Word(p + 20);
             list.Add(new RawElfSegment(type, flags, off, vaddr, filesz, memsz));
+        }
+        // Segment bounds: fail fast on segments outside the file, unless the
+        // segment is plausible as a memory-mapped dump region (its virtual
+        // span relative to the lowest load address fits inside the dump).
+        var loadSegs = list.Where(s => s.Type is 1 or 0x61000010).ToList();
+        var minLoadVaddr = loadSegs.Count > 0 ? loadSegs.Min(s => s.VAddr) : 0UL;
+        foreach (var s in list)
+        {
+            if (s.Type is not (1 or 2 or 0x61000000 or 0x61000010)) continue;
+            if (s.FileOffset >= 0 && s.FileSize <= (ulong)_data.Length
+                && s.FileOffset <= _data.Length - (long)s.FileSize) continue;
+            var mmapPlausible = s.VAddr >= minLoadVaddr
+                && s.VAddr - minLoadVaddr <= (ulong)_data.Length
+                && s.FileSize <= (ulong)_data.Length - (s.VAddr - minLoadVaddr);
+            if (!mmapPlausible)
+                throw new InvalidDataException("ELF segment extends outside the file.");
         }
         return list;
     }
@@ -204,7 +222,9 @@ public sealed class ElfBinaryImage : IBinaryImage
         int count = BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(Is64Bit ? 0x3C : 0x30));
         int strIdx = BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(Is64Bit ? 0x3E : 0x32));
         var result = new List<BinarySection>();
-        if (shoff <= 0 || count == 0 || shoff + (long)count * entSize > _data.Length || strIdx >= count) return result;
+        var minEntSize = Is64Bit ? 64 : 40;
+        if (shoff <= 0 || count == 0 || entSize < minEntSize || shoff > _data.Length
+            || (long)count * entSize > _data.Length - shoff || strIdx >= count) return result;
         long Field(int i, int off64, int off32) => shoff + (long)i * entSize + (Is64Bit ? off64 : off32);
         var strOff = (long)Word(Field(strIdx, 0x18, 0x10));
         for (var i = 0; i < count; i++)

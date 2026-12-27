@@ -543,6 +543,86 @@ public sealed class PeBinaryImage : IBinaryImage
         }
     }
 
+    private Dictionary<uint, uint>? _handlerDataByBegin;
+
+    /// <summary>
+    /// MSVC C++ exception metadata for the function starting at <paramref name="beginRva"/>,
+    /// or null when the function has no exception handler, its handler data is not a
+    /// classic FuncInfo, or any table fails bounds validation. Attribution only:
+    /// catch funclet ranges and protected states, no managed catch typing.
+    /// </summary>
+    public X64ExceptionInfo? GetExceptionInfo(uint beginRva)
+    {
+        try
+        {
+            _handlerDataByBegin ??= BuildHandlerDataMap();
+            if (!_handlerDataByBegin.TryGetValue(beginRva, out var dataRva) || dataRva == 0)
+            {
+                Diagnostics.ShapeCounters.Hit("eh-stage:no-handler-entry");
+                return null;
+            }
+            // Handler data's first dword is the FuncInfo RVA (classic or
+            // compressed layout); structured-exception scope tables store a
+            // small count there instead and decline inside the parser.
+            var parsed = X64ExceptionInfoParser.TryParseLanguageData(ReadRva, dataRva, beginRva);
+            if (parsed is null && Diagnostics.ShapeCounters.Enabled
+                && ReadRva(dataRva, 4) is { } firstBytes)
+            {
+                var first = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(firstBytes);
+                Diagnostics.ShapeCounters.Hit(
+                    $"eh-stage:parse-decline:{(first < 0x100 ? "scope-table" : "funcinfo-invalid")}");
+                var atFirst = first >= 0x100 ? ReadRva(first, 4) : null;
+                var atClass = atFirst is null ? "unmapped"
+                    : System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(atFirst) is var magic
+                        && (magic & 0x1FFFFFFF) is 0x19930520 or 0x19930521 or 0x19930522 ? "classic"
+                    : atFirst[0] is 0x38 or 0x68 or 0x60 or 0x48 or 0x39 or 0x28 or 0x18 or 0x08 ? "compressed"
+                    : "other";
+                Diagnostics.ShapeCounters.Hit(
+                    $"eh-decline-detail:direct-byte{firstBytes[0]:X2}:at-first={atClass}");
+            }
+            Diagnostics.ShapeCounters.Hit(parsed is null ? "eh-stage:parse-decline" : "eh-stage:parsed");
+            return parsed;
+        }
+        catch (Exception ex)
+        {
+            _sink.Warn(DiagnosticCategory.Binary, DiagnosticCodes.PeParseFailed,
+                $"Exception metadata unreadable: {ex.Message}", new() { File = Path }, ex);
+            return null;
+        }
+    }
+
+    private Dictionary<uint, uint> BuildHandlerDataMap()
+    {
+        var map = new Dictionary<uint, uint>();
+        var dir = _image.Value?.Exceptions;
+        if (dir is null) return map;
+        var functions = 0;
+        var withHandler = 0;
+        foreach (var f in dir.GetFunctions())
+        {
+            functions++;
+            if (f is AsmResolver.PE.Exceptions.X64RuntimeFunction x
+                && x.UnwindInfo is { IsExceptionHandler: true } unwind)
+            {
+                withHandler++;
+                map.TryAdd(x.Begin.Rva, unwind.ExceptionHandlerData?.Rva ?? 0);
+            }
+        }
+        Diagnostics.ShapeCounters.Hit(
+            $"eh-map:functions{(functions > 0 ? "some" : "none")}:handler{(withHandler > 0 ? "some" : "none")}");
+        if (Diagnostics.ShapeCounters.Enabled)
+            Console.Error.WriteLine($"eh-map: {functions} runtime functions, {withHandler} with exception handler");
+        return map;
+    }
+
+    private byte[]? ReadRva(uint rva, int count)
+    {
+        if (count < 0 || !TryRvaToFileOffset(rva, out var offset)) return null;
+        var data = Data;
+        if (offset < 0 || offset + count > data.Length) return null;
+        return data.Slice((int)offset, count).ToArray();
+    }
+
     public void Dispose() => _file?.Dispose();
 
     public IReadOnlyList<(string Name, ulong Rva)> GetSymbols() => [.. GetExports().Where(e => e.Name is not null).Select(e => (e.Name!, (ulong)e.Rva))];

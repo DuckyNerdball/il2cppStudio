@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 concurrency:
@@ -15,6 +15,7 @@ permissions:
   contents: read
 
 env:
+  IL2CPPSTUDIO_REQUIRE_SDK_COMPILER: "1"
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
   DOTNET_NOLOGO: "1"
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
@@ -26,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-2025, ubuntu-26.04, macos-26]  # win-x64, linux-x64, macos-arm64 (pinned for reproducibility)
 
     steps:
       - name: Checkout
@@ -37,6 +38,13 @@ jobs:
         with:
           global-json-file: global.json
 
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj', 'global.json') }}
+          restore-keys: nuget-${{ runner.os }}-
+
       - name: Show .NET info
         run: dotnet --info
 
@@ -46,8 +54,26 @@ jobs:
       - name: Build GUI (Release)
         run: dotnet build src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release
 
+      # Warning ratchet: remaining warnings are nullable-annotation debt in
+      # Core transforms; the count may only shrink. Lower the ceiling as
+      # annotations land. Unique locations are counted so MSBuild summary
+      # repeats do not inflate the total.
       - name: Build Tests (Release)
-        run: dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release
+        shell: pwsh
+        run: |
+          $ceiling = 7
+          $output = dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release 2>&1
+          $exit = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+          if ($exit -ne 0) {
+            throw "Test build failed with exit code $exit"
+          }
+          $warnings = @($output | Select-String -Pattern 'warning (CS|IL)\d+:' |
+            ForEach-Object { $_.Line -replace ' \[.*\]$', '' } | Sort-Object -Unique)
+          Write-Host "Unique warnings: $($warnings.Count) (ceiling $ceiling)"
+          if ($warnings.Count -gt $ceiling) {
+            throw "Warning ratchet failed: $($warnings.Count) warnings exceeds ceiling $ceiling."
+          }
 
       - name: Check CLI AOT / Trim / Single-File analyzers
         shell: pwsh
@@ -68,5 +94,117 @@ jobs:
             throw "Analyzer gate failed: expected 0 IL2xxx/IL3xxx/NU* warnings."
           }
 
+      - name: Check GUI AOT / Trim / Single-File analyzers
+        shell: pwsh
+        run: |
+          $output = dotnet build src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release --no-restore `
+            -p:EnableAotAnalyzer=true `
+            -p:EnableTrimAnalyzer=true `
+            -p:EnableSingleFileAnalyzer=true 2>&1
+          $exit = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+          if ($exit -ne 0) {
+            throw "GUI analyzer build failed with exit code $exit"
+          }
+          $warnings = @($output | Select-String -Pattern 'warning (IL[23]\d{3}|NU\d{4}):')
+          if ($warnings.Count -gt 0) {
+            Write-Host "Found $($warnings.Count) AOT/Trim/NuGet warning(s):"
+            $warnings | ForEach-Object { Write-Host $_.Line }
+            throw "GUI analyzer gate failed: expected 0 IL2xxx/IL3xxx/NU* warnings."
+          }
+
       - name: Run Tests
-        run: dotnet tests/Il2CppStudio.Tests/bin/Release/net11.0/Il2CppStudio.Tests.dll
+        run: dotnet tests/Il2CppStudio.Tests/bin/Release/net11.0/Il2CppStudio.Tests.dll -noColor -xml test-results.xml
+
+      # Skip ratchet: fixture-gated skips hide arch/pipeline/export paths,
+      # so the count may only shrink. Lower the ceiling when fixtures land.
+      # Ceiling includes four fixture-gated WebGL tests whose local test
+      # builds are not in the repository.
+      - name: Skip-count ratchet
+        if: always()
+        shell: pwsh
+        run: |
+          $ceiling = 130
+          [xml]$results = Get-Content test-results.xml
+          $skipped = 0
+          foreach ($assembly in $results.assemblies.assembly) {
+            $skipped += [int]$assembly.skipped
+          }
+          Write-Host "Skipped tests: $skipped (ceiling $ceiling)"
+          if ($skipped -gt $ceiling) {
+            throw "Skip-count ratchet failed: $skipped skipped exceeds ceiling $ceiling."
+          }
+
+      # Census/compile/determinism gate over the checked-in synthetic corpus.
+      # The verb double-runs corpus generation and byte-compares internally;
+      # running it twice and diffing also proves cross-process determinism.
+      - name: Census gate
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet src/Il2CppStudio.Cli/bin/Release/net11.0/il2cppstudio.dll census-gate | tee census-gate-1.log
+          dotnet src/Il2CppStudio.Cli/bin/Release/net11.0/il2cppstudio.dll census-gate > census-gate-2.log
+          diff census-gate-1.log census-gate-2.log
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-${{ matrix.os }}
+          path: test-results.xml
+          if-no-files-found: ignore
+
+  # Coverage floor: Core line/branch coverage may only ratchet upward
+  # from scripts/coverage-floor.json (measured minus 0.5 points).
+  # Collection is scoped to the Core, CLI and vendor assemblies:
+  # unscoped collection also instruments test and UI assemblies, and
+  # the Cobertura writer fails on a control character in a UI type
+  # name, truncating the report. Linux only, matching the platform
+  # the floor was measured on. This is clean-clone coverage; the
+  # fixture-gated skipped count is printed with the result.
+  coverage:
+    name: Coverage floor
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj', 'global.json') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Build Tests (Release)
+        run: dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release
+
+      - name: Install coverage tool
+        run: dotnet tool install dotnet-coverage --version 18.12.0 --tool-path .tools
+
+      - name: Collect coverage
+        run: |
+          .tools/dotnet-coverage collect \
+            -o coverage.cobertura.xml -f cobertura \
+            -if "**/Il2CppStudio.Core.dll" \
+            -if "**/il2cppstudio.dll" \
+            -if "**/WasmDisassembler.dll" \
+            -- dotnet tests/Il2CppStudio.Tests/bin/Release/net11.0/Il2CppStudio.Tests.dll -noColor -xml test-results.xml
+
+      - name: Check coverage floor
+        run: python3 scripts/check_coverage_floor.py coverage.cobertura.xml --test-results test-results.xml
+
+      - name: Upload coverage report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report
+          path: |
+            coverage.cobertura.xml
+            test-results.xml
+          if-no-files-found: ignore

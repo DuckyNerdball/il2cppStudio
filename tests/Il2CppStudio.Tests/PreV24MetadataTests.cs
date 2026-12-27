@@ -9,6 +9,7 @@ using AsmResolver.PE.DotNet.Cil;
 using AsmResolver.PE.DotNet.Metadata.Tables;
 using AsmResolver.PE.DotNet.StrongName;
 using Iced.Intel;
+using Il2CppStudio.Core;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
@@ -23,6 +24,9 @@ using Decoder = Iced.Intel.Decoder;
 
 namespace Il2CppStudio.Tests;
 
+// One test here redirects the registration cache through an environment
+// switch; see EnvironmentSwitchCollection.
+[Collection(EnvironmentSwitchCollection.Name)]
 public sealed class PreV24MetadataTests
 {
     [Theory]
@@ -44,7 +48,7 @@ public sealed class PreV24MetadataTests
 
     [Theory]
     [InlineData(0x0046, 0)]
-    [InlineData(0x0146, 2)]
+    [InlineData(0x0146, -1)]
     public void IcfResolver_UsesBaseSlotOnlyForAnOverride(ushort callerFlags, int expected)
     {
         var metadata = BuildSyntheticMetadata(new MetadataVersion(23), out _, methodRecords: 3);
@@ -68,10 +72,17 @@ public sealed class PreV24MetadataTests
 
         Assert.True(registration.TryGetType(md.TypeDefinitions[1].ParentIndex, out var parentType));
         Assert.Equal(0, names.ResolveTypeDefIndex(parentType));
-        Assert.Equal(2, IcfResolver.Choose(candidates, 1, md, registration, names,
-            context: new IcfCallContext(CallerTypeDef: 1)).MethodIndex);
+        // Both candidates sit on the receiver's chain and only inheritance depth separates them:
+        // that is a preference, not identity, so the choice declines.
+        Assert.Null(IcfResolver.Choose(candidates, 1, md, registration, names,
+            context: new IcfCallContext(CallerTypeDef: 1)));
+        // An override caller identifies the base slot; a new-slot caller identifies nothing.
         Assert.Equal(expected, IcfResolver.Choose(candidates, 1, md, registration, names,
-            context: new IcfCallContext(CallerTypeDef: 1, CallerMethodIndex: 1)).MethodIndex);
+            context: new IcfCallContext(CallerTypeDef: 1, CallerMethodIndex: 1))?.MethodIndex ?? -1);
+        // All-invalid candidates decline instead of falling back to the first entry.
+        var invalid = new NativeSymbol[] { new(address, 999, -1, "invalid-a", null), new(address, -1, 999, "invalid-b", null) };
+        Assert.Null(IcfResolver.Choose(invalid, 1, md, registration, names));
+        Assert.Null(IcfResolver.Choose([invalid[0]], 1, md, registration, names));
     }
 
     [Fact]
@@ -589,11 +600,11 @@ public sealed class PreV24MetadataTests
         int major, bool is64Bit, bool v21PointerFieldOffsets)
     {
         var tmpDir = Path.Combine(Path.GetTempPath(), $"il2cppstudio-prev24-reg-{major}-{Guid.NewGuid():N}");
-        var prevCacheDir = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_REG_CACHE_DIR");
+        var prevCacheDir = EnvSwitches.GetValue(EnvSwitches.RegCacheDir);
         Directory.CreateDirectory(tmpDir);
         try
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_REG_CACHE_DIR", Path.Combine(tmpDir, "cache"));
+            Environment.SetEnvironmentVariable(EnvSwitches.RegCacheDir, Path.Combine(tmpDir, "cache"));
             var version = new MetadataVersion(major);
             var metaPath = Path.Combine(tmpDir, "global-metadata.dat");
             File.WriteAllBytes(metaPath, BuildSyntheticMetadata(version, out _));
@@ -639,7 +650,7 @@ public sealed class PreV24MetadataTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_REG_CACHE_DIR", prevCacheDir);
+            Environment.SetEnvironmentVariable(EnvSwitches.RegCacheDir, prevCacheDir);
             if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
         }
     }

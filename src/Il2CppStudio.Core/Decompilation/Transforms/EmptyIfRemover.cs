@@ -24,8 +24,9 @@ public static class EmptyIfRemover
         }
     }
 
-    public static bool IsPure(Expression e) =>
-        !(e is InvocationExpression or AssignmentExpression or ObjectCreateExpression
+    public static bool IsPure(Expression? e) =>
+        e is not null
+        && !(e is InvocationExpression or AssignmentExpression or ObjectCreateExpression
           || e is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement
                                             or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement })
         && !AstWalk.HasAny(e, static n =>

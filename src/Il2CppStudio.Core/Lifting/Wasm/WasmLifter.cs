@@ -102,6 +102,8 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
             var result = new LiftResult(methodIndex, true, insns.Count, body.Instructions.Count, emit.Unresolved, 0, emit.Elided, null)
             {
                 Notes = notes,
+                AliasNotes = ctx.AliasNotes,
+                Ledger = Provenance.LedgerBuilder.FromCounts(null, insns.Count, emit.Unresolved, 0, emit.Elided),
             };
             sink.Verbose(DiagnosticCategory.Lifting, DiagnosticCodes.LiftCompleted,
                 $"{result.NativeInstructions} wasm -> {result.CilInstructions} CIL, {result.UnresolvedCalls} unresolved calls, " +

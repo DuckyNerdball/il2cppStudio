@@ -464,6 +464,211 @@ public sealed class InlinedTypeTestRecoveryTests
         }
     }
 
+    [Fact]
+    public void InlinedTypeTestRecovery_HierarchyLoadBeforeIndexWidening_Matches()
+    {
+        // Swapped core: hierarchy load ahead of the depth widening.
+        var ins = Assemble(a =>
+        {
+            var fail = a.CreateLabel();
+            a.mov(r9, __qword_ptr[rdx]);
+            MovTypeInfo(a, Register.R8);
+            a.movzx(eax, __byte_ptr[r8 + 0x130]);
+            a.cmp(__byte_ptr[r9 + 0x130], al);
+            a.jb(fail);
+            a.mov(rcx, __qword_ptr[r9 + 0xC8]);
+            a.movzx(edx, al);
+            a.cmp(__qword_ptr[rcx + rdx * 8 - 8], r8);
+            a.jne(fail);
+            a.mov(eax, 1);
+            a.Label(ref fail);
+            a.ret();
+        });
+        var graph = MakeGraph(ins);
+        var jneIdx = FindMnemonic(ins, Mnemonic.Jne);
+        Assert.True(graph.TypeTestBranches.TryGetValue(jneIdx, out var ttb));
+        Assert.Equal(Register.RDX, ttb.Object);
+        Assert.False(ttb.BranchOnSuccess);
+
+        // Negative: hierarchy load clobbers the depth register before the
+        // widening reads it, so the index is not the target depth.
+        Assert.Empty(MakeGraph(Assemble(a =>
+        {
+            var fail = a.CreateLabel();
+            a.mov(r9, __qword_ptr[rdx]);
+            MovTypeInfo(a, Register.R8);
+            a.movzx(eax, __byte_ptr[r8 + 0x130]);
+            a.cmp(__byte_ptr[r9 + 0x130], al);
+            a.jb(fail);
+            a.mov(rax, __qword_ptr[r9 + 0xC8]);
+            a.movzx(edx, al);
+            a.cmp(__qword_ptr[rax + rdx * 8 - 8], r8);
+            a.jne(fail);
+            a.Label(ref fail);
+            a.ret();
+        })).TypeTestBranches);
+    }
+
+    [Fact]
+    public void InlinedTypeTestRecovery_DuplicatedCmovTails_ResultAndNegatives()
+    {
+        // Positive: jne-fail where both successors carry the same
+        // flag/cmov tail, differing only in the flag constant.
+        var ins = Assemble(a =>
+        {
+            var fail = a.CreateLabel();
+            a.mov(r9, __qword_ptr[rdx]);
+            MovTypeInfo(a, Register.R8);
+            a.movzx(ecx, __byte_ptr[r8 + 0x130]);
+            a.cmp(__byte_ptr[r9 + 0x130], cl);
+            a.jb(fail);
+            a.mov(rax, __qword_ptr[r9 + 0xC8]);
+            a.movzx(ecx, cl);
+            a.cmp(__qword_ptr[rax + rcx * 8 - 8], r8);
+            a.jne(fail);
+            a.xor(eax, eax);
+            a.mov(cl, 1);
+            a.test(cl, cl);
+            a.cmovne(rax, rdx);
+            a.ret();
+            a.Label(ref fail);
+            a.xor(eax, eax);
+            a.xor(cl, cl);
+            a.test(cl, cl);
+            a.cmovne(rax, rdx);
+            a.ret();
+        });
+        var graph = MakeGraph(ins);
+        var cmovIdx = FindMnemonic(ins, Mnemonic.Cmovne);
+        Assert.True(graph.TypeTestResults.TryGetValue(cmovIdx, out var result));
+        Assert.Equal(Register.RAX, result.Destination);
+        Assert.Equal(Register.RDX, result.Object);
+        Assert.Empty(graph.TypeTestBranches);
+        // Core, branch, and the fail tail are elided; only the result cmov
+        // and the returns remain.
+        Assert.Contains(FindMnemonic(ins, Mnemonic.Jne), graph.Elided);
+        Assert.Contains(ins.Count - 2, graph.Elided);
+
+        // Negative: fail tail sets the flag too (both paths would return
+        // the object) — not an isinst result, branch form only.
+        var bothSet = MakeGraph(Assemble(a =>
+        {
+            var fail = a.CreateLabel();
+            a.mov(r9, __qword_ptr[rdx]);
+            MovTypeInfo(a, Register.R8);
+            a.movzx(ecx, __byte_ptr[r8 + 0x130]);
+            a.cmp(__byte_ptr[r9 + 0x130], cl);
+            a.jb(fail);
+            a.mov(rax, __qword_ptr[r9 + 0xC8]);
+            a.movzx(ecx, cl);
+            a.cmp(__qword_ptr[rax + rcx * 8 - 8], r8);
+            a.jne(fail);
+            a.xor(eax, eax);
+            a.mov(cl, 1);
+            a.test(cl, cl);
+            a.cmovne(rax, rdx);
+            a.ret();
+            a.Label(ref fail);
+            a.xor(eax, eax);
+            a.mov(cl, 1);
+            a.test(cl, cl);
+            a.cmovne(rax, rdx);
+            a.ret();
+        }));
+        Assert.Empty(bothSet.TypeTestResults);
+        Assert.NotEmpty(bothSet.TypeTestBranches);
+
+        // Negative: fail tail cmov source is a different register.
+        var wrongSource = MakeGraph(Assemble(a =>
+        {
+            var fail = a.CreateLabel();
+            a.mov(r9, __qword_ptr[rdx]);
+            MovTypeInfo(a, Register.R8);
+            a.movzx(ecx, __byte_ptr[r8 + 0x130]);
+            a.cmp(__byte_ptr[r9 + 0x130], cl);
+            a.jb(fail);
+            a.mov(rax, __qword_ptr[r9 + 0xC8]);
+            a.movzx(ecx, cl);
+            a.cmp(__qword_ptr[rax + rcx * 8 - 8], r8);
+            a.jne(fail);
+            a.xor(eax, eax);
+            a.mov(cl, 1);
+            a.test(cl, cl);
+            a.cmovne(rax, rdx);
+            a.ret();
+            a.Label(ref fail);
+            a.xor(eax, eax);
+            a.xor(cl, cl);
+            a.test(cl, cl);
+            a.cmovne(rax, rbx);
+            a.ret();
+        }));
+        Assert.Empty(wrongSource.TypeTestResults);
+    }
+
+    [Fact]
+    public void InlinedTypeTestRecovery_JoinedCmovTail_ResultAndNegative()
+    {
+        // Positive: success sets the flag and jumps to the shared tail;
+        // fail clears it and falls into the same tail.
+        var ins = Assemble(a =>
+        {
+            var fail = a.CreateLabel();
+            var join = a.CreateLabel();
+            a.mov(r9, __qword_ptr[rdx]);
+            MovTypeInfo(a, Register.R8);
+            a.movzx(ecx, __byte_ptr[r8 + 0x130]);
+            a.cmp(__byte_ptr[r9 + 0x130], cl);
+            a.jb(fail);
+            a.mov(rax, __qword_ptr[r9 + 0xC8]);
+            a.movzx(ecx, cl);
+            a.cmp(__qword_ptr[rax + rcx * 8 - 8], r8);
+            a.jne(fail);
+            a.mov(cl, 1);
+            a.jmp(join);
+            a.Label(ref fail);
+            a.xor(cl, cl);
+            a.Label(ref join);
+            a.xor(eax, eax);
+            a.test(cl, cl);
+            a.cmovne(rax, rdx);
+            a.ret();
+        });
+        var graph = MakeGraph(ins);
+        var cmovIdx = FindMnemonic(ins, Mnemonic.Cmovne);
+        Assert.True(graph.TypeTestResults.TryGetValue(cmovIdx, out var result));
+        Assert.Equal(Register.RAX, result.Destination);
+        Assert.Equal(Register.RDX, result.Object);
+        Assert.Empty(graph.TypeTestBranches);
+
+        // Negative: fail path also sets the flag.
+        var bothSet = MakeGraph(Assemble(a =>
+        {
+            var fail = a.CreateLabel();
+            var join = a.CreateLabel();
+            a.mov(r9, __qword_ptr[rdx]);
+            MovTypeInfo(a, Register.R8);
+            a.movzx(ecx, __byte_ptr[r8 + 0x130]);
+            a.cmp(__byte_ptr[r9 + 0x130], cl);
+            a.jb(fail);
+            a.mov(rax, __qword_ptr[r9 + 0xC8]);
+            a.movzx(ecx, cl);
+            a.cmp(__qword_ptr[rax + rcx * 8 - 8], r8);
+            a.jne(fail);
+            a.mov(cl, 1);
+            a.jmp(join);
+            a.Label(ref fail);
+            a.mov(cl, 1);
+            a.Label(ref join);
+            a.xor(eax, eax);
+            a.test(cl, cl);
+            a.cmovne(rax, rdx);
+            a.ret();
+        }));
+        Assert.Empty(bothSet.TypeTestResults);
+        Assert.NotEmpty(bothSet.TypeTestBranches);
+    }
+
     private sealed class TestImage : IBinaryImage
     {
         public string Path => "empty.dll";

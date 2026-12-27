@@ -136,7 +136,7 @@ internal static class CallBindingRepair
             }
         } while (changed);
 
-        static bool Exposes(ReturnStatement statement, string parameter, HashSet<(IMethod Method, int Index)> returned)
+        static bool Exposes(ReturnStatement statement, string? parameter, HashSet<(IMethod Method, int Index)> returned)
         {
             if (statement.Expression is not DirectionExpression { FieldDirection: FieldDirection.Ref } direction)
                 return false;

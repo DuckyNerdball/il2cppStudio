@@ -16,13 +16,34 @@ public sealed class LiftingBodyProvider(IMethodLifter driver, IDiagnosticSink si
 
     public IReadOnlyDictionary<int, LiftResult> Results => _results;
 
+    /// <summary>Parallel lifting degree cap (0 = processor count). Chunked
+    /// whole-game census caps this to bound peak memory per worker.</summary>
+    public int MaxDegreeOfParallelism { get; set; }
+
+    /// <summary>
+    /// Drops cached lift results for the given methods (stub bodies remain in
+    /// their modules). Chunked whole-game census uses this to bound peak
+    /// memory to one chunk; a later request for an evicted method re-lifts it.
+    /// </summary>
+    public int EvictResults(IEnumerable<int> methodIndices)
+    {
+        var evicted = 0;
+        foreach (var index in methodIndices)
+            if (_results.TryRemove(index, out _)) evicted++;
+        return evicted;
+    }
+
     /// <summary>Receives conversion notes and lift failures (per assembly, outside the C# output).</summary>
     public DecompilationErrorLog? ErrorLog { get; set; }
 
     /// <summary>method index → (assembly, member, RVA) for log entries.</summary>
     public Func<int, (string Assembly, string Member, ulong Rva)>? Describe { get; set; }
 
-    /// <summary>Human-readable reason a method body is a <c>throw null</c> stub, or null when it was lifted.</summary>
+    /// <summary>Known-alias canonicalisation notes for a lifted method's emitted calls.</summary>
+    public IReadOnlyList<string> AliasNotes(int methodIndex) =>
+        _results.TryGetValue(methodIndex, out var r) ? r.AliasNotes : [];
+
+    /// <summary>Human-readable reason a method body is a typed-gap stub, or null when it was lifted.</summary>
     public string? FallbackReason(int methodIndex)
     {
         if (!_results.TryGetValue(methodIndex, out var r))
@@ -43,10 +64,16 @@ public sealed class LiftingBodyProvider(IMethodLifter driver, IDiagnosticSink si
         var (asm, member, rva) = Describe(m);
         var rvaText = rva == 0 ? null : $"0x{rva:X8}";
         if (!r.Success && r.Error is not ("no native code" or "no image"))
-            ErrorLog.Add(asm, "LiftFailure", member, rvaText, r.Error ?? "unknown error", "Body replaced by `throw null;` with an explanatory comment.");
+            ErrorLog.Add(asm, "LiftFailure", member, rvaText, r.Error ?? "unknown error", "Body replaced by a typed gap marker with an explanatory comment.");
         foreach (var note in r.Notes)
-            ErrorLog.Add(asm, note.StartsWith("unsupported") ? "UnsupportedInstruction" : "TypeConversion", member, rvaText, note,
-                note.StartsWith("unsupported") ? "Destination register set to NativeIntrinsics.Asm(\"<instruction>\")." : "Value reinterpreted with NativeIntrinsics.Reinterpret<T>.");
+            ErrorLog.Add(asm,
+                note.StartsWith("unsupported") ? "UnsupportedInstruction"
+                : note.StartsWith("probe-not-elided:") ? "ProbeNotElided" : "TypeConversion",
+                member, rvaText, note,
+                note.StartsWith("unsupported") ? "Destination register set to NativeIntrinsics.Asm(\"<instruction>\")."
+                : note.StartsWith("probe-not-elided:")
+                    ? "Cache probe left as visible residue; the reason code names the unproven obligation."
+                    : "Value reinterpreted with NativeIntrinsics.Reinterpret<T>.");
         if (r.UnresolvedCalls > 0)
             ErrorLog.Add(asm, "UnresolvedCall", member, rvaText, $"{r.UnresolvedCalls} call(s) to functions without a metadata method or known helper.",
                 "Emitted as NativeIntrinsics.CallNative(\"sub_RVA\", …); see diagnostics (IS8001/IS8002) for targets.");
@@ -60,9 +87,9 @@ public sealed class LiftingBodyProvider(IMethodLifter driver, IDiagnosticSink si
         var todo = methodIndices.Distinct().Where(m => !_results.ContainsKey(m)).Order().ToArray();
         if (todo.Length == 0) return 0;
         var lifted = 0;
-        if (driver.SupportsParallelLifting && todo.Length > 1)
+        if (driver.SupportsParallelLifting && todo.Length > 1 && MaxDegreeOfParallelism != 1)
         {
-            var options = new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount, CancellationToken = ct };
+            var options = new ParallelOptions { MaxDegreeOfParallelism = MaxDegreeOfParallelism > 0 ? MaxDegreeOfParallelism : Environment.ProcessorCount, CancellationToken = ct };
             Parallel.ForEach(todo, options, m =>
             {
                 ct.ThrowIfCancellationRequested();
@@ -81,6 +108,8 @@ public sealed class LiftingBodyProvider(IMethodLifter driver, IDiagnosticSink si
                 {
                     ct.ThrowIfCancellationRequested();
                     if (_results.ContainsKey(m)) continue;
+                    if (EnvSwitches.IsOn(EnvSwitches.LiftTrace))
+                        Console.Error.WriteLine($"lift {m} {Describe?.Invoke(m).Member}");
                     var r = driver.Lift(m);
                     _results[m] = r;
                     Log(m, r);
@@ -113,7 +142,8 @@ public static class LifterWorkspaceExtensions
             _ when ws.Binary?.Architecture == Binary.CpuArchitecture.Arm64 => new Arm64.Arm64Lifter(ws.Symbolizer, ws.Stubs, ws.Sink, ws.RuntimeHelpers, BuildSymbolNames(ws)),
             _ when ws.Binary?.Architecture == Binary.CpuArchitecture.Arm && ws.TextDisassembler is Disassembly.Arm32Disassembler arm32
                 => new Arm32.Arm32Lifter(ws.Symbolizer, ws.Stubs, arm32, ws.Sink, ws.RuntimeHelpers),
-            _ when ws.Disassembler is not null => new LifterDriver(ws.Symbolizer, ws.Stubs, ws.Disassembler, ws.Sink, ws.RuntimeHelpers, ws.Abi),
+            _ when ws.Disassembler is not null => new LifterDriver(ws.Symbolizer, ws.Stubs, ws.Disassembler, ws.Sink, ws.RuntimeHelpers, ws.Abi,
+                ws.Binary is Binary.PeBinaryImage pe ? pe.GetExceptionInfo : null),
             _ => null,
         };
         if (lifter is null) return null;

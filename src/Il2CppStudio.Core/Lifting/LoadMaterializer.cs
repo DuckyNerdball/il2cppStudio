@@ -23,7 +23,7 @@ public sealed class LoadMaterializer(BlockGraph graph, RegisterTracker regs, Bra
                 var single = pf.Type!;
                 var l0 = MaterializeScalar(ctx, pf.Lane0, single);
                 var l1 = MaterializeScalar(ctx, pf.Lane1, single);
-                var matPair = new PackedFloatsExpr(l0, l1, single, pf.WholeSource);
+                var matPair = new PackedFloatsExpr(l0, l1, single, pf.WholeSource) { UpperZero = pf.UpperZero };
                 regs.ReplaceAll(e, matPair);
                 branch?.ReplaceExpr(e, matPair);
                 continue;
@@ -143,6 +143,7 @@ public sealed class LoadMaterializer(BlockGraph graph, RegisterTracker regs, Bra
         CompareExpr c => ReadsMemory(c.Left) || ReadsMemory(c.Right),
         ArrayLengthExpr a => ReadsMemory(a.Array),     // length itself is immutable
         StringLengthExpr s => ReadsMemory(s.String),
+        StringCharExpr s => ReadsMemory(s.String) || ReadsMemory(s.Index),
         _ => false,
     };
 

@@ -1,6 +1,8 @@
+using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
+using Il2CppStudio.Core.Diagnostics;
 
 namespace Il2CppStudio.Core.Lifting;
 
@@ -48,12 +50,35 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             case Mnemonic.Add: return Binary(ctx, ins, CilOpCodes.Add);
             case Mnemonic.Sub: return Binary(ctx, ins, CilOpCodes.Sub);
             case Mnemonic.Imul or Mnemonic.Mul when ins.OpCount == 1:
+            {
+                // One-operand multiply: EDX:EAX (32-bit) or RDX:RAX (64-bit)
+                // receives the full product. The 64-bit high half is exact
+                // Math.BigMul, never a truncated 32-bit form; 8/16-bit forms
+                // decline to residue rather than guess the accumulator split.
+                var mulWidth = ins.Op0Kind == OpKind.Register
+                    ? ins.Op0Register.GetSize() : ins.MemorySize.GetSize();
+                if (mulWidth is not (4 or 8))
+                {
+                    ShapeCounters.Hit($"mulhi-decline:width{mulWidth * 8}");
+                    return false;
+                }
                 var mulRhs = ops.Read(ins, 0);
+                ShapeCounters.Hit(
+                    $"mulhi:width{mulWidth * 8}:{(m == Mnemonic.Imul ? "signed" : "unsigned")}"
+                    + $":const{(mulRhs is ConstExpr || regs.Get(mulWidth == 8 ? Register.RAX : Register.EAX) is ConstExpr ? "yes" : "no")}");
+                if (mulWidth == 8)
+                {
+                    var lhs64 = regs.Get(Register.RAX);
+                    regs.Set(Register.RAX, new BinaryExpr(CilOpCodes.Mul, lhs64, mulRhs, ValueKind.I8));
+                    regs.Set(Register.RDX, new MulHiExpr(lhs64, mulRhs, signed: m == Mnemonic.Imul, m == Mnemonic.Imul ? f.Int64 : f.UInt64));
+                    return true;
+                }
                 var mulLhs = regs.Get(Register.EAX);
                 regs.Set(Register.EAX, new BinaryExpr(CilOpCodes.Mul, mulLhs, mulRhs, ValueKind.I4));
                 var wideProd = new BinaryExpr(CilOpCodes.Mul, new ConvExpr(mulLhs, f.Int64), new ConvExpr(mulRhs, f.Int64), ValueKind.I8);
                 regs.Set(Register.EDX, new ConvExpr(new BinaryExpr(m == Mnemonic.Imul ? CilOpCodes.Shr : CilOpCodes.Shr_Un, wideProd, new ConstExpr(32, ValueKind.I4), ValueKind.I8), f.Int32));
                 return true;
+            }
             case Mnemonic.Imul when ins.OpCount == 2: return Binary(ctx, ins, CilOpCodes.Mul);
             case Mnemonic.Imul when ins.OpCount == 3:
                 Write(ctx, ins, LastResult = new BinaryExpr(CilOpCodes.Mul, ops.Read(ins, 1), ops.Read(ins, 2), IntKind(ins))); return true;
@@ -67,6 +92,25 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
                 return Rotate(ctx, ins);
             case Mnemonic.Shrd or Mnemonic.Shld when ins.OpCount == 3:
                 return DoubleShift(ctx, ins, left: m == Mnemonic.Shld);
+            case Mnemonic.Cmpxchg when ins.HasLockPrefix && ins.Op0Kind == OpKind.Memory && ins.Op1Kind == OpKind.Register:
+                return CompareExchange(ctx, ins);
+            case Mnemonic.Bt when ins.OpCount == 2:
+            {
+                // CF = selected bit; recorded as a result value for jb/jae/setb.
+                var width = (ins.Op0Kind == OpKind.Register ? ins.Op0Register.GetSize() : ins.MemorySize.GetSize()) * 8;
+                if (width is not (32 or 64)) return false;
+                var kind = width == 64 ? ValueKind.I8 : ValueKind.I4;
+                var bit = ops.Read(ins, 1);
+                Expr bitIdx = bit is ConstExpr bc
+                    ? new ConstExpr(bc.Value & (width - 1), ValueKind.I4)
+                    : new BinaryExpr(CilOpCodes.And, bit, new ConstExpr(width - 1, ValueKind.I4), ValueKind.I4);
+                var bitValue = new BinaryExpr(CilOpCodes.And,
+                    new BinaryExpr(CilOpCodes.Shr_Un, ops.Read(ins, 0), bitIdx, kind),
+                    new ConstExpr(1, kind), kind);
+                // CF outcome recorded as (bit > 0) for jb/jae/setb mapping.
+                LastResult = new CompareExpr(Condition.Gt, bitValue, new ConstExpr(0, kind));
+                return true;
+            }
             case Mnemonic.Btr or Mnemonic.Bts or Mnemonic.Btc when ins.OpCount == 2:
                 return BitTestModify(ctx, ins, setBit: m == Mnemonic.Bts, toggleBit: m == Mnemonic.Btc);
             case Mnemonic.Inc or Mnemonic.Dec:
@@ -163,20 +207,36 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
         {
             case Mnemonic.Push:
             {
-                var pushed = ArgumentLocations.Abi == NativeAbi.Win32 ? ops.Read(ins, 0) : null;
+                // A push is a stack store like any other: tracking its value
+                // in the canonical slot lets a later stack-argument read or
+                // pop recover it instead of declining as never written.
+                // Pushing rsp itself stores the pre-push rsp, which no
+                // expression here names, so that form stays untracked.
+                var pushed = ins.Op0Kind == OpKind.Register
+                        && ins.Op0Register is Register.RSP or Register.ESP
+                    ? null : ops.Read(ins, 0);
                 regs.RspDelta += ArgumentLocations.PointerSize;
                 if (pushed is not null)
                 {
                     var key = regs.SlotKey(0);
                     writer.ForgetSlot(key);
-                    regs.SetSlot(key, pushed);
+                    regs.SetSlot(key, pushed, ArgumentLocations.PointerSize);
+                    regs.NoteStoreForm(key, "push");
+                }
+                else
+                {
+                    // The untracked push overwrites whatever the slot held.
+                    writer.ForgetSlot(regs.SlotKey(0));
+                    regs.ClearSlot(regs.SlotKey(0), "push-rsp");
+                    regs.NoteStoreForm(null, "push-rsp");
                 }
                 return true;
             }
             case Mnemonic.Pop:
                 if (ins.Op0Kind == OpKind.Register)
                 {
-                    if (ArgumentLocations.Abi == NativeAbi.Win32 && !IsCalleeSaved32(ins.Op0Register)
+                    if (ins.Op0Register is not (Register.RSP or Register.ESP)
+                        && !IsCalleeSaved32(ins.Op0Register)
                         && regs.GetSlot(regs.SlotKey(0)) is { } popped)
                         regs.Set(ins.Op0Register, popped);
                     else
@@ -420,6 +480,196 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
                 : new BinaryExpr(CilOpCodes.And, dst,
                     mask is ConstExpr mc ? new ConstExpr(~mc.Value, kind) : new UnaryExpr(CilOpCodes.Not, mask), kind);
         Write(ctx, ins, updated);
+        return true;
+    }
+
+    /// <summary>
+    /// Inline <c>lock cmpxchg [addr], src</c> with the comparand in RAX: the inlined
+    /// <c>Interlocked.CompareExchange(ref location, value, comparand)</c>. Two proven
+    /// forms: (1) the address resolves to a typed lvalue (field/static/array
+    /// element/local) whose type width matches the operand size and both value and
+    /// comparand are passable as that type; (2) pointer form — the address is
+    /// proven address arithmetic over non-native expressions and value/comparand
+    /// prove the exchanged kind (reference/long/int), emitted as
+    /// <c>CompareExchange(ref *(T*)addr, value, comparand)</c>, the exact native
+    /// semantics with the unsafe pointer visible. Native/marker operands decline
+    /// to visible residue. The result (original value) lands in RAX and ZF is
+    /// recorded as the equality comparison for the following cmov/branch.
+    /// </summary>
+    private bool CompareExchange(EmitContext ctx, in Instruction ins)
+    {
+        var size = ins.MemorySize.GetSize();
+        if (size is not (4 or 8)) return false;
+        var addressExpr = ops.AddressOf(ins);
+        if (addressExpr is MarkerExpr { Marker: MarkerKind.StaticFields } staticBase)
+            addressExpr = ops.TryFieldAddress(staticBase, unchecked((long)ins.MemoryDisplacement64));
+        if (addressExpr is not AddressExpr { Target: LocalExpr or ArgExpr or FieldExpr or StaticFieldExpr or ArrayElementExpr } address)
+        {
+            var baseExpr = regs.Get(ins.MemoryBase);
+            var disp = unchecked((long)ins.MemoryDisplacement64);
+            if (baseExpr is LocalExpr baseLocal)
+            {
+                var prov = regs.GetLocalProvenance(baseLocal.Local);
+                var origin = regs.GetSpillOrigin(baseLocal.Local);
+                ShapeCounters.Hit($"cas-decline:base-provenance:{prov.Kind}:origin={origin?.GetType().Name ?? "none"}/{origin?.Kind.ToString() ?? "-"}");
+            }
+            ShapeCounters.Hit($"cas-decline:address:{addressExpr?.GetType().Name ?? "null"}"
+                + (addressExpr is AddressExpr ae ? $":{ae.Target.GetType().Name}" : "")
+                + $":base={baseExpr.GetType().Name}/{baseExpr.Kind}/{baseExpr.Type?.ElementType.ToString() ?? "notype"}"
+                + $":disp{(disp == 0 ? "0" : disp is > 0 and <= 64 ? "small" : disp > 64 ? "large" : "neg")}"
+                + $":idx{(ins.MemoryIndex == Register.None ? "no" : $"scale{ins.MemoryIndexScale}")}:size{size}");
+            return CompareExchangePointer(ctx, ins, addressExpr, size);
+        }
+        var type = address.Target.Type;
+        if (type is ByReferenceTypeSignature byRef) type = byRef.BaseType;
+        if (type is null or GenericParameterSignature)
+        {
+            ShapeCounters.Hit($"cas-decline:type:{(type is null ? "null" : "generic-param")}");
+            return false;
+        }
+        var kind = Expr.KindOf(type);
+        var widthOk = kind switch
+        {
+            ValueKind.Ref => size == 8,
+            ValueKind.I4 or ValueKind.R4 => size == 4,
+            ValueKind.I8 or ValueKind.R8 => size == 8,
+            _ => false,
+        };
+        if (!widthOk)
+        {
+            ShapeCounters.Hit($"cas-decline:width:{kind}:{size}");
+            return false;
+        }
+        var value = ops.Read(ins, 1);
+        var comparand = regs.Get(size == 4 ? Register.EAX : Register.RAX);
+        if (kind == ValueKind.Ref)
+        {
+            // Per-arm provenance: a long spill proven reference-or-null on every
+            // arm passes as the reference it holds, via its typed view.
+            value = regs.ProvenanceRefView(value) ?? value;
+            comparand = regs.ProvenanceRefView(comparand) ?? comparand;
+        }
+        bool Passable(Expr e) => kind == ValueKind.Ref
+            ? e is ConstExpr { Value: 0 } || e is not (MarkerExpr or NativeExpr) && e.Kind == ValueKind.Ref
+            : e is not (MarkerExpr or NativeExpr) && e.Kind == kind;
+        if (!Passable(value) || !Passable(comparand))
+        {
+            ShapeCounters.Hit($"cas-decline:passable:{kind}:value={value.GetType().Name}/{value.Kind}:comparand={comparand.GetType().Name}/{comparand.Kind}");
+            return false;
+        }
+        ShapeCounters.Hit($"cas-recovered:{kind}");
+        return EmitCompareExchange(ctx, () => address.Emit(ctx), type, kind, value, comparand);
+    }
+
+    /// <summary>
+    /// Pointer-form compare-exchange: address arithmetic that did not resolve to a
+    /// typed lvalue (a long spill holding the address, base+index+displacement over
+    /// a native structure) still has exact managed semantics when value and
+    /// comparand prove the exchanged kind. Declines when any operand is native or
+    /// a marker, or the kind has no Interlocked overload.
+    /// </summary>
+    private bool CompareExchangePointer(EmitContext ctx, in Instruction ins, Expr? addressExpr, int size)
+    {
+        if (EnvSwitches.IsOn(EnvSwitches.NoPointerCas)) return false;
+        if (addressExpr is null or MarkerExpr or NativeExpr)
+        {
+            ShapeCounters.Hit($"cas-decline:pointer-address:{addressExpr?.GetType().Name ?? "null"}");
+            return false;
+        }
+        if (ContainsNative(addressExpr))
+        {
+            ShapeCounters.Hit("cas-decline:pointer-address-contains-native");
+            return false;
+        }
+        var value = ops.Read(ins, 1);
+        var comparand = regs.Get(size == 4 ? Register.EAX : Register.RAX);
+        value = regs.ProvenanceRefView(value) ?? value;
+        comparand = regs.ProvenanceRefView(comparand) ?? comparand;
+        bool Clean(Expr e) => e is not (MarkerExpr or NativeExpr) && !ContainsNative(e);
+        if (!Clean(value) || !Clean(comparand))
+        {
+            ShapeCounters.Hit($"cas-decline:pointer-operand:value={value.GetType().Name}/{value.Kind}:comparand={comparand.GetType().Name}/{comparand.Kind}");
+            if (comparand is NativeExpr nativeComparand)
+                ShapeCounters.Hit($"cas-decline:comparand-native-shape:{(nativeComparand.Text.StartsWith("*(", StringComparison.Ordinal) ? "deref" : nativeComparand.Text.StartsWith("global_", StringComparison.Ordinal) ? "global" : nativeComparand.Text.Length <= 4 ? "register" : "other")}");
+            return false;
+        }
+
+        var f = ctx.Module.CorLibTypeFactory;
+        TypeSignature? type;
+        ValueKind kind;
+        if (size == 8 && IsRefOperand(value) && IsRefOperand(comparand))
+        {
+            kind = ValueKind.Ref;
+            type = value.Type is { } vt && Expr.KindOf(vt) == ValueKind.Ref ? vt : f.Object;
+        }
+        else if (size == 8 && value.Kind == ValueKind.I8 && comparand.Kind == ValueKind.I8)
+        {
+            kind = ValueKind.I8;
+            type = f.Int64;
+        }
+        else if (size == 4 && value.Kind == ValueKind.I4 && comparand.Kind == ValueKind.I4)
+        {
+            kind = ValueKind.I4;
+            type = f.Int32;
+        }
+        else
+        {
+            ShapeCounters.Hit($"cas-decline:pointer-kind:size{size}:value={value.Kind}:comparand={comparand.Kind}");
+            return false;
+        }
+        ShapeCounters.Hit($"cas-recovered-pointer:{kind}");
+        return EmitCompareExchange(ctx, () =>
+        {
+            addressExpr.Emit(ctx);
+            if (addressExpr.Kind is ValueKind.I8 or ValueKind.I4)
+                ctx.IL.Add(CilOpCodes.Conv_I);
+        }, type, kind, value, comparand);
+
+        static bool IsRefOperand(Expr e) =>
+            e is ConstExpr { Value: 0 } || e.Kind == ValueKind.Ref;
+    }
+
+    private static bool ContainsNative(Expr expr) => expr switch
+    {
+        NativeExpr or MarkerExpr => true,
+        BinaryExpr b => ContainsNative(b.Left) || ContainsNative(b.Right),
+        UnaryExpr u => ContainsNative(u.Operand),
+        ConvExpr c => ContainsNative(c.Operand),
+        AddressExpr a => ContainsNative(a.Target),
+        FieldExpr fld => ContainsNative(fld.Instance),
+        ArrayElementExpr ae => ContainsNative(ae.Array) || ContainsNative(ae.Index),
+        _ => false,
+    };
+
+    private bool EmitCompareExchange(EmitContext ctx, Action emitAddress, TypeSignature type,
+        ValueKind kind, Expr value, Expr comparand)
+    {
+        var interlocked = new TypeReference(ctx.Module, ctx.Module.CorLibTypeFactory.CorLibScope,
+            "System.Threading", "Interlocked");
+        IMethodDescriptor method;
+        if (kind == ValueKind.Ref)
+        {
+            var parameter = new GenericParameterSignature(GenericParameterType.Method, 0);
+            var signature = MethodSignature.CreateStatic(parameter, 1,
+                [new ByReferenceTypeSignature(parameter), parameter, parameter]);
+            method = new MethodSpecification(new MemberReference(interlocked, "CompareExchange", signature),
+                new GenericInstanceMethodSignature([type]));
+        }
+        else
+        {
+            var signature = MethodSignature.CreateStatic(type,
+                [new ByReferenceTypeSignature(type), type, type]);
+            method = new MemberReference(interlocked, "CompareExchange", signature);
+        }
+        emitAddress();
+        Expr.EmitAs(ctx, value, type);
+        Expr.EmitAs(ctx, comparand, type);
+        ctx.IL.Add(CilOpCodes.Call, method);
+        var resultLocal = regs.NewLocal(type);
+        ctx.IL.Add(CilOpCodes.Stloc, resultLocal);
+        var result = new LocalExpr(resultLocal);
+        regs.Set(Register.RAX, result);
+        LastResult = new CompareExpr(Condition.Ne, result, comparand);
         return true;
     }
 

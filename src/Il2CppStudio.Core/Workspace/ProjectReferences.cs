@@ -24,6 +24,8 @@ public static class ProjectReferences
         BclReferenceProvider sharedBcl,
         ConcurrentDictionary<string, Lazy<string?>> materialized)
     {
+        var profile = EnvSwitches.IsOn(EnvSwitches.ProfileExport);
+        var swTotal = System.Diagnostics.Stopwatch.StartNew();
         var fullRefDir = Path.GetFullPath(referencesDir);
         var uniqueDeps = new Dictionary<string, AssemblyModel>(StringComparer.OrdinalIgnoreCase);
         foreach (var asm in assemblies)
@@ -48,16 +50,20 @@ public static class ProjectReferences
                 tasks.Add(GetOrCreateBclLazy(pristine, fullRefDir, materialized, ws.Model, sharedBcl));
                 continue;
             }
-            var target = Path.GetFullPath(Path.Combine(fullRefDir, dep.ImageName));
+            var target = SafePath.ContainedPath(fullRefDir, dep.ImageName);
             tasks.Add(materialized.GetOrAdd(target, _ => new Lazy<string?>(
                 () => WriteStubReference(ws, dep, fullRefDir, target),
                 LazyThreadSafetyMode.ExecutionAndPublication)));
         }
 
+        var depsMs = swTotal.ElapsedMilliseconds;
         if (tasks.Count > 1)
             Parallel.ForEach(tasks, static lazy => _ = lazy.Value);
         else if (tasks.Count == 1)
             _ = tasks[0].Value;
+        if (profile)
+            Console.Error.WriteLine(
+                $"  ProjectRefs WarmAll: deps {depsMs}ms, materialize {swTotal.ElapsedMilliseconds - depsMs}ms, {uniqueDeps.Count} unique deps, {tasks.Count} tasks");
     }
 
     public static IReadOnlyList<string> Materialize(
@@ -97,7 +103,7 @@ public static class ProjectReferences
                         SkipPublicizingFor(ws.Model, Path.GetFileNameWithoutExtension(pristine), bcl)));
                 continue;
             }
-            var target = Path.GetFullPath(Path.Combine(fullRefDir, dep.ImageName));
+            var target = SafePath.ContainedPath(fullRefDir, dep.ImageName);
             if (materialized is not null)
             {
                 var lazy = materialized.GetOrAdd(target, _ => new Lazy<string?>(
@@ -299,7 +305,101 @@ public static class ProjectReferences
     /// table (merged plugin images can reference none while their code still calls into third-party libraries), so the
     /// stub's own assembly references are the authoritative set — missing them leaves the project with CS0246 usings.
     /// </summary>
+    // DependenciesOf re-parses stub modules with AsmResolver; export calls it per assembly
+    // (WarmAll + per-assembly project write), so memoize per workspace. Callers only
+    // enumerate the result; a copy is returned so the cached list cannot be mutated.
+    private static readonly ConditionalWeakTable<Il2CppWorkspace, ConcurrentDictionary<string, List<AssemblyModel>>> DependenciesCache = new();
+
     internal static List<AssemblyModel> DependenciesOf(Il2CppWorkspace ws, AssemblyModel asm)
+    {
+        var cache = DependenciesCache.GetOrCreateValue(ws);
+        if (cache.TryGetValue(asm.Name, out var cached)) return [.. cached];
+        // The stub-signature sweep is a pure function of the binary, the
+        // metadata and this build, so it is also cached content-addressed
+        // across runs; a validated hit skips re-parsing every dependency stub.
+        var diskKey = DependenciesDiskKey(ws, asm);
+        if (diskKey is not null && TryReadDependenciesDiskCache(diskKey, ws, out var diskResult))
+        {
+            cache[asm.Name] = diskResult;
+            return [.. diskResult];
+        }
+        var result = DependenciesOfUncached(ws, asm);
+        cache[asm.Name] = result;
+        if (diskKey is not null) TryWriteDependenciesDiskCache(diskKey, result);
+        return [.. result];
+    }
+
+    private static readonly ConditionalWeakTable<Il2CppWorkspace, string> WorkspaceContentKeys = new();
+
+    private static string? DependenciesDiskKey(Il2CppWorkspace ws, AssemblyModel asm)
+    {
+        if (EnvSwitches.IsOn(EnvSwitches.NoCache) || ws.Binary is null)
+            return null;
+        try
+        {
+            var contentKey = WorkspaceContentKeys.GetValue(ws,
+                static w => Registration.RegistrationCache.ComputeKey(w.Binary!, w.Metadata));
+            Span<byte> mvid = stackalloc byte[16];
+            typeof(ProjectReferences).Assembly.ManifestModule.ModuleVersionId.TryWriteBytes(mvid);
+            return SecureCache.ContentKey("project-deps-v1",
+                System.Text.Encoding.UTF8.GetBytes(contentKey),
+                System.Text.Encoding.UTF8.GetBytes(asm.Name),
+                mvid.ToArray());
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string DependenciesDiskPath(string key) =>
+        Path.Combine(SecureCache.Root, "project-deps-cache", SafePath.SanitizeSegment(key) + ".txt");
+
+    private static bool TryReadDependenciesDiskCache(string key, Il2CppWorkspace ws, out List<AssemblyModel> result)
+    {
+        result = [];
+        var path = DependenciesDiskPath(key);
+        if (!File.Exists(path) || SecureCache.IsSymlink(path)) return false;
+        try
+        {
+            var lines = File.ReadAllLines(path);
+            if (lines.Length < 2 || lines[0] != key) return false;
+            var byName = new Dictionary<string, AssemblyModel>(StringComparer.Ordinal);
+            foreach (var a in ws.Model.Assemblies) byName.TryAdd(a.Name, a);
+            var list = new List<AssemblyModel>(lines.Length - 1);
+            foreach (var name in lines.Skip(1))
+            {
+                if (!byName.TryGetValue(name, out var dep)) return false;
+                list.Add(dep);
+            }
+            result = list;
+            return true;
+        }
+        catch
+        {
+            result = [];
+            return false;
+        }
+    }
+
+    private static void TryWriteDependenciesDiskCache(string key, List<AssemblyModel> result)
+    {
+        var path = DependenciesDiskPath(key);
+        var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            SecureCache.CreatePrivateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllLines(tmp, new[] { key }.Concat(result.Select(a => a.Name)));
+            SecureCache.RestrictFile(tmp);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* best-effort temp cleanup */ }
+        }
+    }
+
+    private static List<AssemblyModel> DependenciesOfUncached(Il2CppWorkspace ws, AssemblyModel asm)
     {
         var closure = new List<AssemblyModel>(AssemblyClosure.Of(ws.Model, asm));
         var known = closure.Select(a => a.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -344,20 +444,30 @@ public static class ProjectReferences
             var duplicateHomes = DuplicateTypeHomesFor(ws.Model);
             var preferredHomes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             CollectReferencedTypes(module, directNames, referencedTypes, duplicateHomes, asm.Name, preferredHomes);
-            foreach (var dep in directDeps)
+            // Per-dependency signature-scope collection is independent; run it
+            // in parallel and apply results in the original dependency order
+            // (scope names sorted) so the closure order stays deterministic.
+            var depScopes = new HashSet<string>?[directDeps.Count];
+            Parallel.For(0, directDeps.Count, i =>
             {
+                var dep = directDeps[i];
                 var depImage = ws.Stubs.FindImage(dep.ImageName);
-                if (depImage < 0) continue;
+                if (depImage < 0) return;
                 var depBytes = ws.Decompiler.GetStubImage(depImage);
-                if (depBytes is null) continue;
+                if (depBytes is null) return;
                 var scopeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 try
                 {
                     var depModule = AsmResolver.DotNet.ModuleDefinition.FromBytes(depBytes);
                     CollectSignatureScopes(depModule, scopeNames, referencedTypes);
                 }
-                catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException) { continue; }
-                foreach (var scopeName in scopeNames)
+                catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException) { return; }
+                depScopes[i] = scopeNames;
+            });
+            foreach (var scopeNames in depScopes)
+            {
+                if (scopeNames is null) continue;
+                foreach (var scopeName in scopeNames.OrderBy(n => n, StringComparer.OrdinalIgnoreCase))
                 {
                     if (!known.Add(scopeName)) continue;
                     if (bySimpleName.TryGetValue(scopeName, out var dep2) && dep2.Name != asm.Name)
@@ -418,7 +528,7 @@ public static class ProjectReferences
         if (image >= 0 && ws.Decompiler.GetStubImage(image) is { } bytes)
         {
             var key = ws.Stubs.GetVerifiedAssemblyPublicKey(image);
-            WriteAtomic(target, referencesDir, ReferencePublicizer.Publicize(bytes,
+            WriteAtomic(target, referencesDir, PublicizeCached(bytes,
                 SkipPublicizingFor(ws.Model, dep.Name), key, isIl2CppStub: true));
             return target;
         }
@@ -442,10 +552,51 @@ public static class ProjectReferences
         if (File.Exists(target)) return target;
         try
         {
-            WriteAtomic(target, referencesDir, ReferencePublicizer.Publicize(File.ReadAllBytes(pristine), skipTypeFullNames));
+            WriteAtomic(target, referencesDir, PublicizeCached(File.ReadAllBytes(pristine), skipTypeFullNames, null, isIl2CppStub: false));
             return target;
         }
         catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException) { return pristine; }
+    }
+
+    /// <summary>
+    /// Content-addressed cache for publicized references: the publicizer is a
+    /// pure function of (input bytes, skip set, public key, stub flag, this
+    /// build), so a warm export reuses the exact bytes a cold export produced
+    /// instead of re-parsing and re-writing every BCL/stub reference. Keyed by
+    /// SHA-256 over all inputs plus the Core MVID; IL2CPPSTUDIO_NO_CACHE=1
+    /// disables it together with the decompile cache (cold measurement).
+    /// </summary>
+    private static byte[] PublicizeCached(byte[] bytes, ISet<string>? skipTypeFullNames, byte[]? publicKey, bool isIl2CppStub)
+    {
+        if (EnvSwitches.IsOn(EnvSwitches.NoCache))
+            return ReferencePublicizer.Publicize(bytes, skipTypeFullNames, publicKey, isIl2CppStub);
+        try
+        {
+            var skipTag = skipTypeFullNames is null
+                ? ""
+                : string.Join("\n", skipTypeFullNames.OrderBy(n => n, StringComparer.Ordinal));
+            var mvid = typeof(ProjectReferences).Assembly.ManifestModule.ModuleVersionId.ToByteArray();
+            var key = SecureCache.ContentKey(
+                $"reference-publicize-v1\0{(isIl2CppStub ? "stub" : "bcl")}\0{skipTag}",
+                bytes, publicKey ?? [], mvid);
+            var dir = Path.Combine(SecureCache.Root, "reference-cache");
+            var path = Path.Combine(dir, key + ".dll");
+            if (File.Exists(path) && !SecureCache.IsSymlink(path))
+                return File.ReadAllBytes(path);
+            var publicized = ReferencePublicizer.Publicize(bytes, skipTypeFullNames, publicKey, isIl2CppStub);
+            Directory.CreateDirectory(dir);
+            if (!SecureCache.IsSymlink(dir))
+            {
+                var tmp = Path.Combine(dir, key + "." + Guid.NewGuid().ToString("N") + ".tmp");
+                File.WriteAllBytes(tmp, publicized);
+                File.Move(tmp, path, overwrite: true);
+            }
+            return publicized;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ReferencePublicizer.Publicize(bytes, skipTypeFullNames, publicKey, isIl2CppStub);
+        }
     }
 
     // Full names (AsmResolver '/' nested separator) defined by more than one assembly, mapped to their home
@@ -606,6 +757,15 @@ public static class ProjectReferences
 
     private static void WriteAtomic(string target, string referencesDir, byte[] content)
     {
+        // Warm re-export into the same directory: identical reference bytes
+        // are already in place, so skip the rewrite entirely.
+        try
+        {
+            if (File.Exists(target) && new FileInfo(target).Length == content.Length
+                && File.ReadAllBytes(target).AsSpan().SequenceEqual(content))
+                return;
+        }
+        catch (IOException) { /* fall through to the atomic write */ }
         Directory.CreateDirectory(referencesDir);
         var tmp = Path.Combine(referencesDir, $"{Path.GetFileName(target)}.{Guid.NewGuid():N}.tmp");
         try

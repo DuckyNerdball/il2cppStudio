@@ -58,10 +58,10 @@ internal static class PrimaryConstructorMerge
                 // The same name may be a parameter or local of this member, which then means that value, not the header.
                 var shadowed = new HashSet<string>(member switch
                 {
-                    MethodDeclaration m => m.Parameters.Select(p => p.Name),
-                    ConstructorDeclaration c => c.Parameters.Select(p => p.Name),
-                    OperatorDeclaration o => o.Parameters.Select(p => p.Name),
-                    IndexerDeclaration i => i.Parameters.Select(p => p.Name),
+                    MethodDeclaration m => m.Parameters.Select(p => p.Name).OfType<string>(),
+                    ConstructorDeclaration c => c.Parameters.Select(p => p.Name).OfType<string>(),
+                    OperatorDeclaration o => o.Parameters.Select(p => p.Name).OfType<string>(),
+                    IndexerDeclaration i => i.Parameters.Select(p => p.Name).OfType<string>(),
                     _ => Enumerable.Empty<string>(),
                 }, StringComparer.Ordinal);
                 foreach (var v in AstWalk.Collect<VariableInitializer>(member)) shadowed.Add(v.Name);
@@ -70,12 +70,14 @@ internal static class PrimaryConstructorMerge
             }
             if (capturedUses.Count > 0 && !RebindCapturedParameters(type, capturedUses)) continue;
 
+            if (splits.Any(s => s.Variable.Initializer is null)) continue;
             var hoisted = new List<Statement>(splits.Count);
             foreach (var (_, v) in splits)
             {
+                if (v.Initializer is not { } splitInit) continue;
                 hoisted.Add(new ExpressionStatement(new AssignmentExpression(
                     new MemberReferenceExpression(new ThisReferenceExpression(), v.Name),
-                    v.Initializer.Detach())));
+                    splitInit.Detach())));
                 v.Initializer = null;
             }
             var original = body.Statements.ToList();
@@ -102,7 +104,8 @@ internal static class PrimaryConstructorMerge
         for (var i = variables.Length - 1; i >= first; i--)
         {
             var v = variables[i];
-            var store = new AssignmentExpression(new MemberReferenceExpression(new ThisReferenceExpression(), v.Name), v.Initializer.Detach());
+            if (v.Initializer is not { } paramInit) continue;
+            var store = new AssignmentExpression(new MemberReferenceExpression(new ThisReferenceExpression(), v.Name), paramInit.Detach());
             ctor.Body.Statements.InsertAfter(null, new ExpressionStatement(store));
         }
     }

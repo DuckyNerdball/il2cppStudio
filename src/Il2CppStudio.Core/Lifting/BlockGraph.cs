@@ -31,6 +31,17 @@ public sealed class NativeBlock
 public sealed record X64JumpTable(Register IndexRegister, ulong[] Targets, ulong DefaultTargetVa);
 
 /// <summary>
+/// A proven interface dispatch entry at a join: the fast-path stub computes
+/// <c>klass + vtable + (interface offset + slot) * entry size</c> while the
+/// slow path returns the same entry from the interface lookup helper, so the
+/// entry register holds the vtable entry for <paramref name="Slot"/> of
+/// interface type <paramref name="InterfaceType"/> on the receiver in
+/// <paramref name="ReceiverRegister"/> on both arms. Without this, provenance
+/// is lost at the join and a tail jump through the entry declines.
+/// </summary>
+public sealed record InterfaceEntryJoin(Register EntryRegister, Register ReceiverRegister, int InterfaceType, int Slot);
+
+/// <summary>
 /// Control-flow graph of one native function: leaders, blocks, IL2CPP runtime plumbing detection and
 /// backward register liveness (used to decide which registers must be spilled to locals at block ends).
 /// </summary>
@@ -43,16 +54,21 @@ public sealed class BlockGraph
     public Dictionary<int, TypeTestBranch> TypeTestBranches { get; } = [];
     public Dictionary<int, TypeTestResult> TypeTestResults { get; } = [];
     public Dictionary<int, Register> TypeTestCaptures { get; } = [];
+    /// <summary>Proven interface dispatch entries keyed by the join instruction index.</summary>
+    public Dictionary<int, InterfaceEntryJoin> InterfaceEntryJoins { get; } = [];
     public int ElidedGuards { get; private set; }
     internal bool HasUnresolvedIndirectBranch { get; private set; }
+    internal IReadOnlyList<Register> ReturnRegs => _returnRegs;
     private readonly Dictionary<ulong, int> _indexOfVa = [];
     private readonly Dictionary<ulong, NativeBlock> _blockAt = [];
     private readonly HashSet<int> _elidedColdStarts = [];
     private readonly Func<ulong, Runtime.RuntimeHelperKind> _helperKind;
+    private readonly Func<ulong, bool>? _isInterfaceLookup;
     private readonly Func<ulong, bool> _isManagedCall;
     private readonly bool _elideColdGuards;
     private readonly Register[] _returnRegs;
     private readonly Func<Instruction, Register[]> _callReads;
+    private readonly IReadOnlyCollection<ulong>? _extraLeaderVas;
 
     public BlockGraph(IReadOnlyList<Instruction> instructions, Il2CppRegistration reg, Func<ulong, Runtime.RuntimeHelperKind>? helperKind = null,
         Register returnReg = Register.RAX, Func<Instruction, Register[]>? callReads = null, Register[]? returnRegs = null,
@@ -60,7 +76,9 @@ public sealed class BlockGraph
         IReadOnlySet<int>? preElided = null, int preElidedGuards = 0,
         Func<ulong, MetadataUsage?>? tryGetUsage = null,
         ulong typeHierarchyOffset = InlinedTypeTestRecovery.DefaultTypeHierarchyOffset,
-        ulong typeHierarchyDepthOffset = InlinedTypeTestRecovery.DefaultTypeHierarchyDepthOffset)
+        ulong typeHierarchyDepthOffset = InlinedTypeTestRecovery.DefaultTypeHierarchyDepthOffset,
+        IReadOnlyCollection<ulong>? extraLeaderVas = null,
+        Func<ulong, bool>? isInterfaceLookup = null)
     {
         Instructions = instructions;
         _helperKind = helperKind ?? (_ => Runtime.RuntimeHelperKind.Unknown);
@@ -68,6 +86,8 @@ public sealed class BlockGraph
         _elideColdGuards = elideColdGuards;
         _returnRegs = returnRegs ?? (returnReg == Register.None ? [] : [returnReg]);
         _callReads = callReads ?? (_ => CallArgs);
+        _extraLeaderVas = extraLeaderVas;
+        _isInterfaceLookup = isInterfaceLookup;
         for (var i = 0; i < instructions.Count; i++) _indexOfVa[instructions[i].IP] = i;
         if (preElided is { Count: > 0 })
         {
@@ -75,8 +95,10 @@ public sealed class BlockGraph
             ElidedGuards += preElidedGuards;
         }
         FindMetadataInitGuards(reg);
+        CountInitFlagStores(reg);
+        if (Diagnostics.ShapeCounters.Enabled) CountGlobalConsumerShapes(reg);
         ElideInlineClassInitGuards();
-        FindInterfaceOffsetLoops(reg.Ptr);
+        FindInterfaceOffsetLoops(reg, tryGetUsage);
         FindJumpTables(reg);
         if (tryGetUsage is not null && InlinedTypeTestRecovery.Recover(this, tryGetUsage, typeHierarchyOffset, typeHierarchyDepthOffset) is > 0 and var typeTests)
             ElidedGuards += typeTests;
@@ -114,8 +136,50 @@ public sealed class BlockGraph
                 s.Predecessors.Add(b);
         if (_elideColdGuards)
             PruneUnreachableColdBlocks(skipAlignmentNops: !HasUnresolvedIndirectBranch);
+        if (Diagnostics.ShapeCounters.Enabled) CountOrphanLayoutForms();
         ComputeLiveness();
     }
+
+    /// <summary>
+    /// Orphan-block predecessor evidence: for a reachable non-trap block
+    /// with no recorded predecessor, what the layout-previous block ends
+    /// with. A fallthrough-capable terminator (conditional branch, call,
+    /// plain instruction) whose successor list omits the orphan means the
+    /// predecessor edge was dropped by construction; a return/jump/trap
+    /// terminator means entry really is from elsewhere (handler, indirect
+    /// target) and no layout predecessor proof exists. Counts only.
+    /// </summary>
+    private void CountOrphanLayoutForms()
+    {
+        for (var i = 1; i < Blocks.Count; i++)
+        {
+            var block = Blocks[i];
+            if (block.Predecessors.Count != 0 || !block.IsEntryReachable || block.IsTrap || block.IsPadding)
+                continue;
+            var prev = Blocks[i - 1];
+            var last = prev.End > prev.Start ? Instructions[prev.End - 1] : default;
+            var form = prev.IsTrap ? "prev-trap"
+                : prev.IsPadding ? "prev-padding"
+                : last.FlowControl switch
+                {
+                    FlowControl.ConditionalBranch => "prev-conditional",
+                    FlowControl.UnconditionalBranch => "prev-jump",
+                    FlowControl.IndirectBranch => "prev-indirect-jump",
+                    FlowControl.Return => "prev-return",
+                    FlowControl.Call or FlowControl.IndirectCall => "prev-call",
+                    FlowControl.Interrupt => "prev-interrupt",
+                    _ => "prev-fallthrough",
+                };
+            var adjacent = prev.End == block.Start;
+            Diagnostics.ShapeCounters.Hit(
+                $"orphan-layout:{form}:adjacent{(adjacent ? "yes" : "no")}"
+                + $":prevsucc{Math.Min(prev.Successors.Count, 4)}"
+                + $":succ{Math.Min(block.Successors.Count, 4)}");
+        }
+    }
+
+    /// <summary>Registers a call instruction actually reads as arguments (signature-aware).</summary>
+    internal Register[] CallReads(in Instruction ins) => _callReads(ins);
 
     private Runtime.RuntimeHelperKind CallKind(in Instruction ins) =>
         ins.FlowControl == FlowControl.Call && ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 ? _helperKind(ins.NearBranchTarget) : Runtime.RuntimeHelperKind.Unknown;
@@ -145,29 +209,52 @@ public sealed class BlockGraph
 
     private static bool IsMemoryFenceOrNop(in Instruction ins) =>
         ins.Mnemonic == Mnemonic.Nop
+        // `lock or [rsp], 0` and the register form `lock or [rsp], reg` are the same
+        // compiler memory-fence idiom: an atomic read-modify-write of the dead
+        // top-of-stack scratch slot. The value ORed in is unobservable either way —
+        // the slot is outgoing-argument scratch at this point — so the register
+        // form needs no zero proof for the register. A non-locked OR, or any other
+        // displacement, is a real store and declines.
         || (ins.Mnemonic == Mnemonic.Or && ins.HasLockPrefix && ins.Op0Kind == OpKind.Memory
             && ins.MemoryBase == Register.RSP && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0
-            && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 && ins.GetImmediate(1) == 0);
+            && (ins.Op1Kind == OpKind.Register
+                || ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 && ins.GetImmediate(1) == 0));
 
     private const RflagsBits ArithmeticFlags = RflagsBits.OF | RflagsBits.SF | RflagsBits.ZF
         | RflagsBits.AF | RflagsBits.CF | RflagsBits.PF;
 
-    private static bool CanSkipBetweenCmpAndBranch(in Instruction ins) =>
+    /// <summary>
+    /// Instructions the compiler may interleave between a guard compare and its branch.
+    /// They execute on both paths and are kept verbatim when the guard is elided, so the
+    /// obligations are only: arithmetic flags (the compare result) are preserved, control
+    /// falls through, and the flag cell itself is not touched (its value is the guard's
+    /// own state; reading it here would observe the elided store). SSE arithmetic and
+    /// shuffles satisfy this exactly like the SSE moves already allowed.
+    /// </summary>
+    private static bool CanSkipBetweenCmpAndBranch(in Instruction ins, ulong flag) =>
         (ins.RflagsModified & ArithmeticFlags) == 0
         && ins.FlowControl == FlowControl.Next
+        && DirectGlobalAddr(ins) != flag
         && ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd
             or Mnemonic.Lea or Mnemonic.Nop or Mnemonic.Push
-            or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movss or Mnemonic.Movsd;
+            or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movss or Mnemonic.Movsd
+            or Mnemonic.Movdqa or Mnemonic.Movdqu or Mnemonic.Movq or Mnemonic.Movd
+            or Mnemonic.Unpcklps or Mnemonic.Unpckhps or Mnemonic.Shufps or Mnemonic.Pxor
+            or Mnemonic.Cvtdq2ps or Mnemonic.Cvtps2pd or Mnemonic.Cvtpd2ps
+            or Mnemonic.Cvtss2sd or Mnemonic.Cvtsd2ss
+            or Mnemonic.Addss or Mnemonic.Addsd or Mnemonic.Subss or Mnemonic.Subsd
+            or Mnemonic.Mulss or Mnemonic.Mulsd or Mnemonic.Divss or Mnemonic.Divsd
+            or Mnemonic.Minss or Mnemonic.Maxss or Mnemonic.Minsd or Mnemonic.Maxsd;
 
-    private int FindBranchAfterCmp(int cmpIndex)
+    private int FindBranchAfterCmp(int cmpIndex, ulong flag)
     {
-        var limit = Math.Min(Instructions.Count, cmpIndex + 9);
+        var limit = Math.Min(Instructions.Count, cmpIndex + 17);
         for (var b = cmpIndex + 1; b < limit; b++)
         {
             var ins = Instructions[b];
             if (ins.FlowControl == FlowControl.ConditionalBranch)
                 return ins.Mnemonic is Mnemonic.Jne or Mnemonic.Je ? b : -1;
-            if (!CanSkipBetweenCmpAndBranch(ins))
+            if (!CanSkipBetweenCmpAndBranch(ins, flag))
                 return -1;
         }
         return -1;
@@ -178,11 +265,39 @@ public sealed class BlockGraph
         for (var i = 0; i + 1 < Instructions.Count; i++)
         {
             var c = Instructions[i];
+            // Load-test spelling of the same guard: movzx reg, byte [flag] /
+            // test reg, reg / jne skip / lea usage / call init / mov byte
+            // [flag], 1. The flag cell, the tested register and the branch
+            // target must all agree, and the branch-target proof below still
+            // requires only usage/init pairs between branch and flag store.
+            if (c.Mnemonic == Mnemonic.Movzx && c.MemorySize == MemorySize.UInt8
+                && c.Op0Kind == OpKind.Register && c.Op1Kind == OpKind.Memory
+                && DirectGlobalAddr(c) is var loadFlag and not 0
+                && Instructions[i + 1] is { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } test
+                && test.Op0Register.GetFullRegister() == c.Op0Register.GetFullRegister()
+                && test.Op1Register.GetFullRegister() == c.Op0Register.GetFullRegister())
+            {
+                var loadBrIndex = FindBranchAfterCmp(i + 1, loadFlag);
+                Diagnostics.ShapeCounters.Hit(
+                    $"init-guard-loadtest:branch{(loadBrIndex >= 0 ? Instructions[loadBrIndex].Mnemonic.ToString() : "none")}");
+                if (loadBrIndex >= 0 && TryElideMetadataGuardToBranchTarget(reg, i, loadBrIndex, loadFlag))
+                {
+                    Elided.Add(i + 1);
+                    ElidedGuards++;
+                }
+                continue;
+            }
+            if (c.Mnemonic == Mnemonic.Movzx && c.MemorySize == MemorySize.UInt8
+                && c.Op0Kind == OpKind.Register && c.Op1Kind == OpKind.Memory
+                && DirectGlobalAddr(c) != 0)
+                Diagnostics.ShapeCounters.Hit(
+                    $"init-guard-loadtest-decline:next={Instructions[i + 1].Mnemonic}"
+                    + $":next2={(i + 2 < Instructions.Count ? Instructions[i + 2].Mnemonic.ToString() : "end")}");
             if (c.Mnemonic != Mnemonic.Cmp || c.MemorySize != MemorySize.UInt8 || c.Op0Kind != OpKind.Memory)
                 continue;
             var flag = DirectGlobalAddr(c);
             if (flag == 0) continue;
-            var brIndex = FindBranchAfterCmp(i);
+            var brIndex = FindBranchAfterCmp(i, flag);
             if (brIndex < 0) continue;
             if (c.Op1Kind == OpKind.Register && c.Op1Register.IsGPR8())
             {
@@ -233,6 +348,204 @@ public sealed class BlockGraph
                 break;
             }
         }
+    }
+
+    /// <summary>
+    /// Ceiling instrument for init-flag stores the guard elision did not claim:
+    /// a byte store of 1 to a direct global, classified by whether a compare/test
+    /// of the same cell, a conditional branch, a metadata-usage lea and an init
+    /// call appear in the preceding window. Generic shapes only; a store is
+    /// elidable only when the guard proof (same flag tested, init helper called)
+    /// is complete, so this sizes which proof element is missing.
+    /// </summary>
+    private void CountInitFlagStores(Il2CppRegistration reg)
+    {
+        if (!Diagnostics.ShapeCounters.Enabled) return;
+        for (var i = 0; i < Instructions.Count; i++)
+        {
+            if (Elided.Contains(i)) continue;
+            var s = Instructions[i];
+            if (s.Mnemonic != Mnemonic.Mov || s.Op0Kind != OpKind.Memory
+                || s.MemorySize != MemorySize.UInt8 || s.Op1Kind != OpKind.Immediate8 || s.Immediate8 != 1)
+                continue;
+            var flag = DirectGlobalAddr(s);
+            if (flag == 0) continue;
+            var test = "none";
+            var branch = "none";
+            var branchIndex = -1;
+            var loadForm = "none";
+            var initCall = false;
+            var usageLea = false;
+            var managedCall = false;
+            for (var j = i - 1; j >= 0 && j >= i - 256; j--)
+            {
+                var x = Instructions[j];
+                if (DirectGlobalAddr(x) == flag && x.Op0Kind == OpKind.Memory
+                    && x.Mnemonic is Mnemonic.Cmp or Mnemonic.Test)
+                    test = x.Mnemonic == Mnemonic.Cmp
+                        ? x.Op1Kind == OpKind.Register ? "cmp-reg" : "cmp-imm" : "test";
+                if (DirectGlobalAddr(x) == flag && x.Op1Kind == OpKind.Memory
+                    && x.Mnemonic is Mnemonic.Movzx or Mnemonic.Mov)
+                    loadForm = x.Mnemonic.ToString();
+                if (branch == "none" && x.FlowControl == FlowControl.ConditionalBranch)
+                {
+                    branch = x.Mnemonic.ToString();
+                    branchIndex = j;
+                }
+                if (x.FlowControl == FlowControl.Call)
+                {
+                    if (CallKind(x) == Runtime.RuntimeHelperKind.MetadataInit) initCall = true;
+                    else if (x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+                             && _isManagedCall(x.NearBranchTarget)) managedCall = true;
+                }
+                if (x.Mnemonic == Mnemonic.Lea && reg.MetadataUsages.ContainsKey(DirectGlobalAddr(x)))
+                    usageLea = true;
+            }
+            var targetRelation = "none";
+            if (branchIndex >= 0 && _indexOfVa.TryGetValue(Instructions[branchIndex].NearBranchTarget, out var target))
+                targetRelation = target == i + 1 ? "store+1" : target > i + 1 ? "after-store" : target == i ? "at-store" : "before-store";
+            Diagnostics.ShapeCounters.Hit(
+                $"init-flag-store:test={test}:load={loadForm}:branch={branch}:target={targetRelation}"
+                + $":dist{(branchIndex < 0 ? "none" : i - branchIndex <= 16 ? "near" : i - branchIndex <= 64 ? "mid" : "far")}"
+                + $":initcall{(initCall ? "yes" : "no")}"
+                + $":usagelea{(usageLea ? "yes" : "no")}:managedcall{(managedCall ? "yes" : "no")}");
+        }
+    }
+
+    /// <summary>
+    /// Consumer shapes of declined global cells (writable, not a recovered
+    /// metadata-usage slot): what the surrounding code does with the cell.
+    /// A guard compare feeding a branch and an init call is boilerplate with
+    /// a proof path; a value flowing into arithmetic or a call argument is
+    /// runtime state with no managed identity and declines. Generic
+    /// categories only; no cell address leaves this method.
+    /// </summary>
+    private void CountGlobalConsumerShapes(Il2CppRegistration reg)
+    {
+        var cells = new Dictionary<ulong, HashSet<int>>();
+        for (var i = 0; i < Instructions.Count; i++)
+        {
+            if (Elided.Contains(i)) continue;
+            var ins = Instructions[i];
+            var va = DirectGlobalAddr(ins);
+            if (va == 0 || reg.MetadataUsages.ContainsKey(va)) continue;
+            var reader = reg.Reader;
+            if (!reader.IsWritableData(va) || reader.IsMapped(va)) continue;
+            var size = ins.MemorySize.GetSize();
+            if (size is not (4 or 8)) continue;
+            if (!cells.TryGetValue(va, out var sizes)) cells[va] = sizes = [];
+            sizes.Add(size);
+
+            var other = ins.OpCount < 2 ? "none"
+                : ins.GetOpKind(0) == OpKind.Memory && ins.GetOpKind(1) == OpKind.Register ? "store-reg"
+                : ins.GetOpKind(1) is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32
+                    or OpKind.Immediate32to64 or OpKind.Immediate64
+                    ? ins.GetImmediate(1) == 0 ? "imm0" : "imm"
+                : ins.GetOpKind(0) == OpKind.Register ? "load-reg"
+                : "other";
+            var next = i + 1 < Instructions.Count ? Instructions[i + 1].Mnemonic.ToString() : "end";
+            var windowCall = "none";
+            var windowBranch = "none";
+            for (var j = i + 1; j < Instructions.Count && j <= i + 8; j++)
+            {
+                var x = Instructions[j];
+                if (windowBranch == "none" && x.FlowControl == FlowControl.ConditionalBranch)
+                    windowBranch = x.Mnemonic.ToString();
+                if (windowCall == "none" && x.FlowControl == FlowControl.Call)
+                    windowCall = x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+                        ? _isManagedCall(x.NearBranchTarget) ? "managed" : CallKind(x).ToString()
+                        : "indirect";
+                if (x.FlowControl is FlowControl.Return or FlowControl.UnconditionalBranch) break;
+            }
+            Diagnostics.ShapeCounters.Hit(
+                $"global-consumer:{ins.Mnemonic}:size{size}:other={other}:next={next}"
+                + $":call={windowCall}:branch={windowBranch}");
+            // Whole-program pairing aggregation: a store writes the cell
+            // (memory destination), anything else reads it. Method identity
+            // is the entry address, internal to the aggregation only.
+            var isStore = ins.Op0Kind == OpKind.Memory
+                && ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movups or Mnemonic.Movaps
+                    or Mnemonic.Xchg or Mnemonic.Inc or Mnemonic.Dec or Mnemonic.Add
+                    or Mnemonic.Sub or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor;
+            if (Instructions.Count > 0)
+                GlobalCellPairing.Record(va, Instructions[0].IP, isStore, size, other,
+                    isStore ? StoredValueShape(reg, i, ins, other) : "",
+                    isStore ? "" : $"next{next}:call{windowCall}:branch{windowBranch}");
+        }
+        if (cells.Count > 0)
+        {
+            var sizeSet = string.Join("+", cells.Values.SelectMany(s => s).Distinct().Order());
+            Diagnostics.ShapeCounters.Hit(
+                $"global-method:cells{Math.Min(cells.Count, 4)}:sizes{sizeSet}");
+        }
+    }
+
+    /// <summary>
+    /// Generic shape of the value a declined-global store writes, traced
+    /// back through register moves within a short window: a constant, a
+    /// metadata-usage address or load, a field/slot load, a call result, an
+    /// entry argument register, or an unnamed definition. Pairing this with
+    /// each reader's use is the stored-value typing step; the shape alone
+    /// proves no cell identity.
+    /// </summary>
+    private string StoredValueShape(Il2CppRegistration reg, int storeIndex, in Instruction store, string other)
+    {
+        if (other is "imm0" or "imm") return other == "imm0" ? "const-zero" : "const";
+        if (store.OpCount < 2 || store.GetOpKind(1) != OpKind.Register)
+            return $"store-{store.Mnemonic}";
+        var wanted = store.Op1Register.GetFullRegister();
+        for (var depth = 0; depth < 4; depth++)
+        {
+            var found = false;
+            for (var j = storeIndex - 1; j >= 0 && j >= storeIndex - 32; j--)
+            {
+                if (Elided.Contains(j)) continue;
+                var x = Instructions[j];
+                if (x.FlowControl == FlowControl.Call)
+                {
+                    if (wanted == Register.RAX)
+                        return _isManagedCall(x.NearBranchTarget)
+                            ? "call-result:managed" : $"call-result:{CallKind(x)}";
+                    continue;
+                }
+                if (x.Op0Kind != OpKind.Register
+                    || x.Op0Register.GetFullRegister() != wanted) continue;
+                found = true;
+                switch (x.Mnemonic)
+                {
+                    case Mnemonic.Xor when x.Op1Kind == OpKind.Register
+                        && x.Op1Register.GetFullRegister() == wanted:
+                        return "const-zero";
+                    case Mnemonic.Mov when x.GetOpKind(1) is OpKind.Immediate8
+                        or OpKind.Immediate8to32 or OpKind.Immediate32
+                        or OpKind.Immediate32to64 or OpKind.Immediate64:
+                        return x.GetImmediate(1) == 0 ? "const-zero" : "const";
+                    case Mnemonic.Lea when x.IsIPRelativeMemoryOperand:
+                        return reg.MetadataUsages.TryGetValue(x.IPRelativeMemoryAddress, out var leaUsage)
+                            ? $"lea-usage:{leaUsage.Kind}" : "lea-global";
+                    case Mnemonic.Lea:
+                        return x.MemoryBase is Register.RSP or Register.RBP
+                            ? "lea-slot" : "lea-field";
+                    case Mnemonic.Mov when x.Op1Kind == OpKind.Register:
+                        wanted = x.Op1Register.GetFullRegister();
+                        storeIndex = j;
+                        break;
+                    case Mnemonic.Mov when x.Op1Kind == OpKind.Memory && x.IsIPRelativeMemoryOperand:
+                        return reg.MetadataUsages.TryGetValue(x.IPRelativeMemoryAddress, out var loadUsage)
+                            ? $"load-usage:{loadUsage.Kind}" : "load-global";
+                    case Mnemonic.Mov when x.Op1Kind == OpKind.Memory:
+                        return x.MemoryBase is Register.RSP or Register.RBP
+                            ? "load-slot" : "load-field";
+                    default:
+                        return $"def:{x.Mnemonic}";
+                }
+                break;
+            }
+            if (!found)
+                return wanted is Register.RCX or Register.RDX or Register.R8 or Register.R9
+                    ? "entry-arg-reg" : "entry-other-reg";
+        }
+        return "reg-chain";
     }
 
     private bool TryElideColdMetadataGuard(int guardIndex, int brIndex, int coldStart, ulong flag)
@@ -295,30 +608,150 @@ public sealed class BlockGraph
             return false;
         var store = Instructions[end - 1];
         if (store.Mnemonic != Mnemonic.Mov || store.Op0Kind != OpKind.Memory || store.MemorySize != MemorySize.UInt8
-            || DirectGlobalAddr(store) != flag || store.Op1Kind != OpKind.Immediate8 || store.Immediate8 != 1)
+            || DirectGlobalAddr(store) != flag)
+            return false;
+        // The flag store writes 1 either as an immediate or through a byte
+        // register the guard itself set to 1 (interleaved between compare
+        // and branch, where it is kept, or inside the arm, where it is
+        // elided with the store). A register form declines unless that
+        // definition is the nearest write, no call clobbers it on the way
+        // to the store, and nothing reads it after the join before a
+        // rewrite — otherwise the value stored is not proven to be 1, or
+        // eliding its definition would be observable.
+        var flagDef = -1;
+        if (store.Op1Kind == OpKind.Register)
+        {
+            if (!TryProveFlagRegisterOne(store.Op1Register.GetFullRegister(), start, end, out flagDef))
+                return false;
+            Diagnostics.ShapeCounters.Hit("init-guard:register-flag-store");
+        }
+        else if (store.Op1Kind != OpKind.Immediate8 || store.Immediate8 != 1)
             return false;
 
         var pairs = 0;
+        var keep = new List<int>();
         var i = brIndex + 1;
         while (i < end - 1)
         {
-            if (IsMemoryFenceOrNop(Instructions[i]))
+            if (i == flagDef || IsMemoryFenceOrNop(Instructions[i]))
             {
                 i++;
                 continue;
             }
             var load = Instructions[i];
+            // A load of the just-initialized usage cell into a register is
+            // the value the guarded path exists to produce: keep the load
+            // unconditional (the cell is initialized on every path once the
+            // guard is elided) and elide only guard, init pairs and store.
+            if (load.Mnemonic == Mnemonic.Mov && load.Op0Kind == OpKind.Register
+                && load.Op1Kind == OpKind.Memory && load.IsIPRelativeMemoryOperand
+                && reg.MetadataUsages.ContainsKey(DirectGlobalAddr(load)))
+            {
+                keep.Add(i);
+                i++;
+                continue;
+            }
             if (i + 1 >= end - 1 || load.Mnemonic != Mnemonic.Lea || load.Op0Kind != OpKind.Register
                 || load.Op0Register != ArgumentLocations.FirstIntRegister || !reg.MetadataUsages.ContainsKey(DirectGlobalAddr(load))
                 || CallKind(Instructions[i + 1]) != Runtime.RuntimeHelperKind.MetadataInit)
+            {
+                Diagnostics.ShapeCounters.Hit(
+                    $"init-guard-decline:at={load.Mnemonic}:next={(i + 1 < end - 1 ? Instructions[i + 1].Mnemonic.ToString() : "store")}"
+                    + $":pairs{pairs}:span{end - brIndex}");
+                var ga = DirectGlobalAddr(load);
+                Diagnostics.ShapeCounters.Hit(
+                    $"init-guard-decline-detail:at={load.Mnemonic}:op0={load.Op0Kind}:op1={load.Op1Kind}"
+                    + $":size{load.MemorySize}:global={(ga == 0 ? "none" : ga == flag ? "flag" : reg.MetadataUsages.ContainsKey(ga) ? "usage" : "other")}"
+                    + $":iprel{(load.IsIPRelativeMemoryOperand ? "yes" : "no")}");
                 return false;
+            }
             pairs++;
             i += 2;
         }
         if (pairs == 0) return false;
         Elided.Add(start);
         Elided.Add(brIndex);
-        for (var k = brIndex + 1; k < end; k++) Elided.Add(k);
+        for (var k = brIndex + 1; k < end; k++)
+            if (!keep.Contains(k)) Elided.Add(k);
+        return true;
+    }
+
+    /// <summary>
+    /// Proves a byte-register flag store writes 1: the nearest write to the
+    /// register at or after the guard compare is <c>mov reg, 1</c>, no call
+    /// between that definition and the store clobbers a volatile register,
+    /// and (when the definition sits inside the elided arm) no later
+    /// instruction reads the register before rewriting it. Anything else
+    /// declines and the store stays visible residue.
+    /// </summary>
+    private bool TryProveFlagRegisterOne(Register full, int start, int end, out int defIndex)
+    {
+        defIndex = -1;
+        var volatileReg = full is Register.RAX or Register.RCX or Register.RDX
+            or Register.R8 or Register.R9 or Register.R10 or Register.R11;
+        for (var j = end - 2; j >= start; j--)
+        {
+            var x = Instructions[j];
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                if (volatileReg) return false;
+                continue;
+            }
+            if (x.Op0Kind != OpKind.Register || x.Op0Register.GetFullRegister() != full)
+                continue;
+            if (x.Mnemonic != Mnemonic.Mov || x.GetOpKind(1) is not (OpKind.Immediate8
+                    or OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate64)
+                || x.GetImmediate(1) != 1)
+                return false;
+            defIndex = j;
+            break;
+        }
+        if (defIndex < 0) return false;
+        // A definition before the branch is kept verbatim, so its value
+        // remains observable exactly as written; only an arm definition
+        // needs the after-join liveness check.
+        var branchIndex = -1;
+        for (var j = start; j < end; j++)
+            if (Instructions[j].FlowControl == FlowControl.ConditionalBranch) { branchIndex = j; break; }
+        if (defIndex < branchIndex) return true;
+        for (var j = end; j < Instructions.Count; j++)
+        {
+            var x = Instructions[j];
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                // A call reads the argument registers and clobbers the
+                // volatile ones; either way the elided definition would
+                // have been observable through it.
+                if (volatileReg) return false;
+                continue;
+            }
+            var reads = false;
+            var writes = false;
+            for (var op = 0; op < x.OpCount; op++)
+            {
+                if (x.GetOpKind(op) == OpKind.Register
+                    && x.GetOpRegister(op).GetFullRegister() == full)
+                {
+                    if (op == 0 && x.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx
+                        or Mnemonic.Movsxd or Mnemonic.Lea or Mnemonic.Pop)
+                        writes = true;
+                    else
+                        reads = true;
+                }
+                else if (x.GetOpKind(op) == OpKind.Memory
+                    && (x.MemoryBase.GetFullRegister() == full
+                        || x.MemoryIndex.GetFullRegister() == full))
+                    reads = true;
+            }
+            if (reads) return false;
+            if (writes) return true;
+            if (x.FlowControl == FlowControl.Return) return true;
+            // A branch before any rewrite can reach a read this linear
+            // scan would order after a fallthrough rewrite: decline.
+            if (x.FlowControl is FlowControl.ConditionalBranch
+                or FlowControl.UnconditionalBranch or FlowControl.IndirectBranch)
+                return false;
+        }
         return true;
     }
 
@@ -432,29 +865,199 @@ public sealed class BlockGraph
     /// Elides inlined <c>InterfaceFuncInvoker</c> interface-offset table loops (<c>movzx reg, word ptr [klass+12Eh] … jb</c>)
     /// that precede <c>GetInterfaceInvokeDataFromVTableSlowPath</c>, plus their out-of-line fast-path index stubs.
     /// </summary>
-    private void FindInterfaceOffsetLoops(int ptrSize)
+    private void FindInterfaceOffsetLoops(Il2CppRegistration reg, Func<ulong, MetadataUsage?>? tryGetUsage)
     {
-        var ifaceCountOff = ptrSize == 4 ? 0xB6 : 0x12E;
+        var ifaceCountOff = reg.Ptr == 4 ? 0xB6 : 0x12E;
         for (var i = 0; i < Instructions.Count; i++)
         {
             var ins = Instructions[i];
-            if (ins.Mnemonic != Mnemonic.Movzx || ins.Op1Kind != OpKind.Memory || (long)ins.MemoryDisplacement64 != ifaceCountOff) continue;
+            // Older 64-bit klass layouts place interfaces_count four bytes earlier;
+            // that offset is accepted only when the loop also loads the
+            // interface-offset table ([klass+0xB0]) from the same klass register.
+            var countDisp = (long)ins.MemoryDisplacement64;
+            if (ins.Mnemonic != Mnemonic.Movzx || ins.Op1Kind != OpKind.Memory
+                || countDisp != ifaceCountOff && !(reg.Ptr == 8 && countDisp == 0x12A)) continue;
+            if (reg.Ptr == 8 && countDisp == 0x12A
+                && !Instructions.Skip(i).Take(20).Any(x => x.Mnemonic == Mnemonic.Mov
+                    && x.Op1Kind == OpKind.Memory && !x.IsIPRelativeMemoryOperand
+                    && x.MemoryIndex == Register.None && (long)x.MemoryDisplacement64 == 0xB0
+                    && Normalize(x.MemoryBase) == Normalize(ins.MemoryBase)))
+                continue;
             for (var j = i + 1; j < Math.Min(Instructions.Count, i + 20); j++)
             {
                 if (Instructions[j].Mnemonic != Mnemonic.Jb) continue;
+                var fastStart = -1;
                 for (var k = i; k <= j; k++)
                 {
                     if (Instructions[k].Mnemonic == Mnemonic.Je && _indexOfVa.TryGetValue(Instructions[k].NearBranchTarget, out var fast))
+                    {
+                        fastStart = fast;
                         for (var f = fast; f < Math.Min(Instructions.Count, fast + 10); f++)
                         {
                             Elided.Add(f);
                             if (Instructions[f].FlowControl == FlowControl.UnconditionalBranch) break;
                         }
+                    }
                     Elided.Add(k);
                 }
                 ElidedGuards++;
+                if (reg.Ptr == 8 && tryGetUsage is not null && fastStart >= 0)
+                    TryProveInterfaceEntryJoin(reg, tryGetUsage, i, j, fastStart);
                 break;
             }
+        }
+    }
+
+    /// <summary>
+    /// Proves the dispatch entry at the join after an interface offset loop.
+    /// Every leg must agree, otherwise nothing is recorded and the transfer
+    /// declines as before: the loop compares the interface klass global
+    /// against the receiver klass's interface table; the fast stub forms
+    /// <c>klass + vtable offset + slot * 16 + interface offset * 16</c>; the
+    /// slow path calls the identified interface lookup helper with the same
+    /// receiver, interface and slot and falls through to the stub's join.
+    /// </summary>
+    private void TryProveInterfaceEntryJoin(Il2CppRegistration reg, Func<ulong, MetadataUsage?> tryGetUsage,
+        int loopStart, int loopEnd, int fastStart)
+    {
+        Diagnostics.ShapeCounters.Hit("iface-entry-join:attempt");
+        var countLoad = Instructions[loopStart];
+        var klassReg = Normalize(countLoad.MemoryBase);
+        if (!klassReg.IsGPR64()) return;
+
+        // Loop body: mov Rifaces, [Rklass+0xB0]; cmp Riface, [Rifaces+Ridx*8]; je stub.
+        var ifacesReg = Register.None;
+        var ifaceReg = Register.None;
+        var indexReg = Register.None;
+        for (var k = loopStart; k <= loopEnd; k++)
+        {
+            var x = Instructions[k];
+            if (x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                && Normalize(x.MemoryBase) == klassReg && (long)x.MemoryDisplacement64 == 0xB0 && x.MemoryIndex == Register.None)
+                ifacesReg = Normalize(x.Op0Register);
+            if (x is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                && x.MemoryIndexScale == 8 && (long)x.MemoryDisplacement64 == 0)
+            {
+                ifaceReg = Normalize(x.Op0Register);
+                indexReg = Normalize(x.MemoryIndex);
+                if (Normalize(x.MemoryBase) != ifacesReg) return;
+            }
+        }
+        if (ifacesReg == Register.None || ifaceReg == Register.None || indexReg == Register.None) return;
+
+        // Before the loop: mov Riface, [rip+global] naming a TypeInfo usage.
+        var ifaceType = -1;
+        for (var k = loopStart - 1; k >= Math.Max(0, loopStart - 8); k--)
+        {
+            var x = Instructions[k];
+            if (x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                && Normalize(x.Op0Register) == ifaceReg && x.IsIPRelativeMemoryOperand)
+            {
+                if (tryGetUsage(x.IPRelativeMemoryAddress) is not { Kind: MetadataUsageKind.TypeInfo } usage)
+                    return;
+                // Resolve the interface definition when registration data is
+                // available; an unresolved type declines at emission.
+                if (reg.TryGetType(usage.Index, out var type))
+                {
+                    if (type.Type is not (Il2CppTypeEnum.Class or Il2CppTypeEnum.ValueType)) return;
+                    ifaceType = reg.TypeDefIndexOf(type);
+                }
+                else ifaceType = -2;
+                break;
+            }
+            if (x.Op0Kind == OpKind.Register && Normalize(x.Op0Register) == ifaceReg) return;
+        }
+        if (ifaceType == -1) return;
+
+        // Fast stub: add Ridx,Ridx; movsxd Rentry,[Rifaces+Ridx*8+8]; shl Rentry,4;
+        // add Rentry, vtableOffset + slot*16; add Rentry,Rklass; jmp join.
+        var stub = new List<Instruction>();
+        var joinIndex = -1;
+        for (var f = fastStart; f < Math.Min(Instructions.Count, fastStart + 10); f++)
+        {
+            var x = Instructions[f];
+            if (x.Mnemonic == Mnemonic.Nop) continue;
+            if (x.FlowControl == FlowControl.UnconditionalBranch && x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
+            {
+                if (!_indexOfVa.TryGetValue(x.NearBranchTarget, out joinIndex)) return;
+                break;
+            }
+            stub.Add(x);
+        }
+        if (joinIndex < 0 || stub.Count != 5) return;
+        var entryReg = Normalize(stub[1].Op0Register);
+        var stubIndexReg = Normalize(stub[0].Op0Register);
+        // The stub index and the loop compare index are copies of the same
+        // loop counter (movzx Rstub, Rcounter; mov Rcmp, Rstub, or the
+        // reverse copy order); without that link the stub offset does not
+        // provably belong to the matched interface.
+        var indexLinked = stubIndexReg == indexReg;
+        for (var k = loopStart; k <= loopEnd && !indexLinked; k++)
+        {
+            var x = Instructions[k];
+            if (x is not { Mnemonic: Mnemonic.Mov or Mnemonic.Movzx, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register })
+                continue;
+            var dst = Normalize(x.Op0Register);
+            var src = Normalize(x.Op1Register);
+            if (dst == indexReg && src == stubIndexReg) indexLinked = true;
+            if (dst == stubIndexReg)
+                for (var m = loopStart; m <= loopEnd; m++)
+                {
+                    var y = Instructions[m];
+                    if (y is { Mnemonic: Mnemonic.Mov or Mnemonic.Movzx, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                        && Normalize(y.Op0Register) == indexReg && Normalize(y.Op1Register) == src)
+                        indexLinked = true;
+                }
+        }
+        if (!indexLinked
+            || stub[0] is not { Mnemonic: Mnemonic.Add, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+            || Normalize(stub[0].Op1Register) != stubIndexReg
+            || stub[1] is not { Mnemonic: Mnemonic.Movsxd, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+            || Normalize(stub[1].MemoryBase) != ifacesReg || Normalize(stub[1].MemoryIndex) != stubIndexReg
+            || stub[1].MemoryIndexScale != 8 || (long)stub[1].MemoryDisplacement64 != 8
+            || stub[2] is not { Mnemonic: Mnemonic.Shl, Op0Kind: OpKind.Register }
+            || Normalize(stub[2].Op0Register) != entryReg || stub[2].GetImmediate(1) != 4
+            || stub[3] is not { Mnemonic: Mnemonic.Add, Op0Kind: OpKind.Register }
+            || Normalize(stub[3].Op0Register) != entryReg
+            || stub[3].Op1Kind is not (OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate8to64 or OpKind.Immediate32to64)
+            || stub[4] is not { Mnemonic: Mnemonic.Add, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+            || Normalize(stub[4].Op0Register) != entryReg || Normalize(stub[4].Op1Register) != klassReg)
+            return;
+        var stubDisp = unchecked((long)stub[3].GetImmediate(1));
+        var slot = (stubDisp - 0x138) % 16 == 0 ? (stubDisp - 0x138) / 16
+            : (stubDisp - 0x130) % 16 == 0 ? (stubDisp - 0x130) / 16 : -1;
+        if (slot is < 0 or > ushort.MaxValue) return;
+
+        // Slow path after the loop: mov r8d,slot (xor for 0); mov rdx,Riface;
+        // mov rcx,Rreceiver; call interface-lookup; fall through to the join.
+        var receiverReg = Register.None;
+        var slowSlot = -1L;
+        var sawIfaceArg = false;
+        for (var k = loopEnd + 1; k < Math.Min(Instructions.Count, loopEnd + 8); k++)
+        {
+            var x = Instructions[k];
+            if (x.FlowControl == FlowControl.Call)
+            {
+                if (k + 1 != joinIndex || receiverReg == Register.None || !sawIfaceArg || slowSlot != slot
+                    || x.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)
+                    || _helperKind(x.NearBranchTarget) != Runtime.RuntimeHelperKind.InterfaceLookup
+                    && _isInterfaceLookup?.Invoke(x.NearBranchTarget) != true)
+                    return;
+                Diagnostics.ShapeCounters.Hit("iface-entry-join:proven");
+                InterfaceEntryJoins[joinIndex] = new InterfaceEntryJoin(entryReg, receiverReg, ifaceType, (int)slot);
+                return;
+            }
+            if (x.FlowControl != FlowControl.Next) return;
+            if (x is { Mnemonic: Mnemonic.Mov, Op0Register: Register.R8D, Op1Kind: OpKind.Immediate8to32 or OpKind.Immediate32 })
+                slowSlot = unchecked((long)x.GetImmediate(1));
+            else if (x is { Mnemonic: Mnemonic.Xor, Op0Register: Register.R8D, Op1Register: Register.R8D })
+                slowSlot = 0;
+            else if (x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                     && Normalize(x.Op0Register) == Register.RDX && Normalize(x.Op1Register) == ifaceReg)
+                sawIfaceArg = true;
+            else if (x is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                     && Normalize(x.Op0Register) == Register.RCX)
+                receiverReg = Normalize(x.Op1Register);
         }
     }
 
@@ -517,6 +1120,30 @@ public sealed class BlockGraph
             }
             if (loadIdx < 0 || !indexReg.IsGPR64()) continue;
 
+            // Two-level table: movsxd Ridx, Rorig; movzx Ridx, byte [Rbase+Ridx+byteDisp];
+            // mov Rtarget, [Rbase+Ridx*4+tableDisp]. The switch index is the
+            // original register, preserved across the remap; each case reads
+            // its entry through the byte table.
+            var byteIdx = -1;
+            var extendIdx = -1;
+            var byteDisp = 0L;
+            var switchIndexReg = indexReg;
+            if (loadIdx >= 2
+                && Instructions[loadIdx - 1] is { Mnemonic: Mnemonic.Movzx, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory } byteLoad
+                && Normalize(byteLoad.Op0Register) == indexReg && Normalize(byteLoad.MemoryBase) == baseReg
+                && Normalize(byteLoad.MemoryIndex) == indexReg && byteLoad.MemoryIndexScale == 1
+                && byteLoad.MemorySize.GetSize() == 1
+                && Instructions[loadIdx - 2] is { Mnemonic: Mnemonic.Movsxd or Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } extend
+                && Normalize(extend.Op0Register) == indexReg
+                && Normalize(extend.Op1Register) is var origReg
+                && origReg != indexReg && origReg != baseReg && origReg != targetReg && origReg.IsGPR64())
+            {
+                byteIdx = loadIdx - 1;
+                extendIdx = loadIdx - 2;
+                byteDisp = unchecked((long)byteLoad.MemoryDisplacement64);
+                switchIndexReg = origReg;
+            }
+
             var leaIdx = -1;
             var baseVa = 0UL;
             for (var j = loadIdx - 1; j >= 0 && loadIdx - j <= 12; j--)
@@ -535,10 +1162,34 @@ public sealed class BlockGraph
                 if (x.Op0Kind == OpKind.Register && Normalize(x.Op0Register) == baseReg && x.FlowControl == FlowControl.Next)
                     break;
             }
+            var hoistedLea = false;
+            if (leaIdx < 0)
+            {
+                // Hoisted base: a callee-saved register loaded once with the
+                // image base and reused by later tables. Proven only when
+                // every path to the load passes through that lea with no
+                // redefinition of the base register in between.
+                if (baseReg is not (Register.RBX or Register.RBP or Register.RSI or Register.RDI
+                        or >= Register.R12 and <= Register.R15))
+                    continue;
+                for (var j = loadIdx - 1; j >= 0 && leaIdx < 0; j--)
+                {
+                    var x = Instructions[j];
+                    if (x.Mnemonic == Mnemonic.Lea && x.Op0Kind == OpKind.Register
+                        && Normalize(x.Op0Register) == baseReg && x.IsIPRelativeMemoryOperand
+                        && BaseLeaDominatesLoad(j, loadIdx, baseReg, i))
+                    {
+                        leaIdx = j;
+                        baseVa = x.IPRelativeMemoryAddress;
+                        hoistedLea = true;
+                    }
+                }
+            }
             if (leaIdx < 0 || baseVa == 0) continue;
 
             var defaultVa = 0UL;
             var count = 0;
+            var guardIdx = -1;
             for (var j = loadIdx - 1; j >= 0 && loadIdx - j <= 16; j--)
             {
                 if (Elided.Contains(j) || j == leaIdx) continue;
@@ -548,12 +1199,29 @@ public sealed class BlockGraph
                 if (x.Mnemonic is Mnemonic.Ja or Mnemonic.Jae && j > 0 && Instructions[j - 1].Mnemonic == Mnemonic.Cmp
                     && Instructions[j - 1].Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate8to64)
                 {
+                    // The bound must compare the switch index itself or the
+                    // register the table index is extended/copied from;
+                    // an unrelated compare bounds nothing here.
+                    var cmpReg = Instructions[j - 1].Op0Kind == OpKind.Register
+                        ? Normalize(Instructions[j - 1].Op0Register) : Register.None;
+                    var related = cmpReg == indexReg || cmpReg == switchIndexReg;
+                    for (var k = j + 1; !related && k < loadIdx; k++)
+                    {
+                        var y = Instructions[k];
+                        related = y.Mnemonic is Mnemonic.Movsxd or Mnemonic.Mov or Mnemonic.Lea
+                            && y.Op0Kind == OpKind.Register && Normalize(y.Op0Register) == indexReg
+                            && (y.Op1Kind == OpKind.Register && Normalize(y.Op1Register) == cmpReg
+                                || y.Op1Kind == OpKind.Memory && Normalize(y.MemoryBase) == cmpReg
+                                    && y.MemoryIndex == Register.None);
+                    }
+                    if (!related && (hoistedLea || byteIdx >= 0)) continue;
                     var bound = unchecked((long)Instructions[j - 1].GetImmediate(1));
                     var c = x.Mnemonic == Mnemonic.Ja ? bound + 1 : bound;
                     if (c is >= 2 and <= 512)
                     {
                         count = (int)c;
                         defaultVa = x.NearBranchTarget;
+                        guardIdx = j;
                     }
                     break;
                 }
@@ -561,11 +1229,20 @@ public sealed class BlockGraph
             if (count == 0) continue;
 
             var tableVa = unchecked((ulong)((long)baseVa + tableDisp));
+            var byteTableVa = unchecked((ulong)((long)baseVa + byteDisp));
             var targets = new ulong[count];
             var ok = true;
             for (var k = 0; k < count; k++)
             {
-                var entryAddr = tableVa + (ulong)(k * 4);
+                var entryIndex = k;
+                if (byteIdx >= 0)
+                {
+                    var byteAddr = byteTableVa + (ulong)k;
+                    var slice = reg.Reader.Slice(byteAddr, 1);
+                    if (slice.Length == 0) { ok = false; break; }
+                    entryIndex = slice[0];
+                }
+                var entryAddr = tableVa + (ulong)(entryIndex * 4);
                 if (!reg.Reader.IsMapped(entryAddr)) { ok = false; break; }
                 var targetVa = signExtendEntries
                     ? unchecked((ulong)((long)baseVa + reg.Reader.ReadI32(entryAddr)))
@@ -574,10 +1251,28 @@ public sealed class BlockGraph
                 targets[k] = targetVa;
             }
             if (!ok) continue;
+            if (hoistedLea || byteIdx >= 0)
+            {
+                // New-proof tables additionally require the bound guard to
+                // dominate the load (no bypass path with an unbounded
+                // index), no case entering the elided setup, and the
+                // target register/flags dead at every case.
+                if (guardIdx < 0 || !GuardDominatesLoad(guardIdx, loadIdx, i)
+                    || targets.Any(va => _indexOfVa[va] >= guardIdx && _indexOfVa[va] <= i)
+                    || !HoistedJumpTableRecovery.TemporariesAreDead(Instructions, _indexOfVa, targets,
+                        targetReg, Instructions[addIdx].RflagsModified, _callReads,
+                        ins => CallKind(ins), _returnRegs, new InstructionInfoFactory()))
+                    continue;
+            }
 
-            JumpTables[i] = new X64JumpTable(indexReg, targets, defaultVa);
+            JumpTables[i] = new X64JumpTable(switchIndexReg, targets, defaultVa);
             Elided.Add(loadIdx);
             Elided.Add(addIdx);
+            if (byteIdx >= 0)
+            {
+                Elided.Add(byteIdx);
+                Elided.Add(extendIdx);
+            }
             var baseUsedBetween = false;
             for (var k = leaIdx + 1; k < loadIdx; k++)
             {
@@ -610,7 +1305,9 @@ public sealed class BlockGraph
                     }
                 }
             }
-            if (!baseUsedElsewhere) Elided.Add(leaIdx);
+            // A hoisted base may serve later tables or a loop back-edge the
+            // forward scan cannot see; keep its lea visible.
+            if (!baseUsedElsewhere && !hoistedLea) Elided.Add(leaIdx);
         }
         if (JumpTables.Count == 0 && singleIndirectJump >= 0
             && HoistedJumpTableRecovery.Match(Instructions, _indexOfVa, Elided, reg.Reader, singleIndirectJump,
@@ -620,6 +1317,82 @@ public sealed class BlockGraph
             Elided.Add(singleIndirectJump - 2);
             Elided.Add(singleIndirectJump - 1);
         }
+    }
+
+    /// <summary>
+    /// Whether every path from function entry to <paramref name="loadIdx"/>
+    /// passes through the lea at <paramref name="leaIdx"/> without writing
+    /// <paramref name="baseReg"/> afterwards, so the base register provably
+    /// still holds the lea value at the table load. Any other indirect
+    /// branch (whose targets are unknown) or an internal call edge declines.
+    /// </summary>
+    private bool BaseLeaDominatesLoad(int leaIdx, int loadIdx, Register baseReg, int jmpIdx) =>
+        DominatesLoad(leaIdx, loadIdx, jmpIdx, baseReg);
+
+    /// <summary>Whether every path to the load passes through the bound guard branch.</summary>
+    private bool GuardDominatesLoad(int guardIdx, int loadIdx, int jmpIdx) =>
+        DominatesLoad(guardIdx, loadIdx, jmpIdx, Register.None);
+
+    private bool DominatesLoad(int stopIdx, int loadIdx, int jmpIdx, Register protectedReg)
+    {
+        for (var k = 0; k < Instructions.Count; k++)
+        {
+            if (k == jmpIdx || JumpTables.ContainsKey(k)) continue;
+            if (Instructions[k].FlowControl == FlowControl.IndirectBranch) return false;
+        }
+        var predecessors = new Dictionary<int, List<int>>();
+        for (var k = 0; k < Instructions.Count; k++)
+        {
+            var x = Instructions[k];
+            if (x.FlowControl is not (FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+                    or FlowControl.Call)
+                || x.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)
+                || !_indexOfVa.TryGetValue(x.NearBranchTarget, out var destination))
+                continue;
+            if (!predecessors.TryGetValue(destination, out var list))
+                predecessors[destination] = list = [];
+            list.Add(k);
+        }
+        var info = new InstructionInfoFactory();
+        var visited = new HashSet<int>();
+        var work = new Stack<int>();
+        work.Push(loadIdx);
+        while (work.TryPop(out var index))
+        {
+            if (index == stopIdx) continue;
+            if (index == 0) return false;   // function entry reaches here without the stop instruction
+            if (!visited.Add(index)) continue;
+            if (visited.Count > 8192) return false;
+            var ins = Instructions[index];
+            if (index != loadIdx && protectedReg != Register.None)
+            {
+                foreach (var use in info.GetInfo(ins).GetUsedRegisters())
+                    if (Normalize(use.Register) == protectedReg
+                        && use.Access is OpAccess.Write or OpAccess.ReadWrite
+                            or OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                        return false;
+            }
+            var hasPredecessor = false;
+            if (index > 0)
+            {
+                var previous = Instructions[index - 1];
+                if (previous.NextIP == ins.IP && previous.FlowControl is FlowControl.Next
+                        or FlowControl.ConditionalBranch or FlowControl.Call or FlowControl.IndirectCall)
+                {
+                    work.Push(index - 1);
+                    hasPredecessor = true;
+                }
+            }
+            if (predecessors.TryGetValue(index, out var explicitPredecessors))
+                foreach (var predecessor in explicitPredecessors)
+                {
+                    if (Instructions[predecessor].FlowControl == FlowControl.Call) return false;
+                    work.Push(predecessor);
+                    hasPredecessor = true;
+                }
+            if (!hasPredecessor) return false;
+        }
+        return true;
     }
 
     private void TryFindWin32JumpTable(Il2CppRegistration reg, int jmpIdx, in Instruction ins)
@@ -710,6 +1483,13 @@ public sealed class BlockGraph
         }
 
         var leaders = new SortedSet<int> { 0 };
+        // Protected-range boundaries of a proven catch region split blocks
+        // so the try region aligns with whole blocks; the split is a plain
+        // fallthrough edge and changes no semantics by itself.
+        if (_extraLeaderVas is not null)
+            foreach (var leaderVa in _extraLeaderVas)
+                if (_indexOfVa.TryGetValue(leaderVa, out var leaderIndex))
+                    leaders.Add(leaderIndex);
         for (var i = 0; i < Instructions.Count; i++)
         {
             if (Elided.Contains(i)) continue;
@@ -746,17 +1526,18 @@ public sealed class BlockGraph
         }
 
         var hasUnresolvedIndirectBranch = false;
-        foreach (var b in Blocks)
+        for (var bi = 0; bi < Blocks.Count; bi++)
         {
+            var b = Blocks[bi];
             var last = LastLive(b);
-            if (last < 0) { AddFallthrough(b); continue; }
+            if (last < 0) { AddFallthrough(bi, b); continue; }
             var ins = Instructions[last];
             if (IsNoReturnCall(ins)) continue;   // never falls through
             switch (ins.FlowControl)
             {
                 case FlowControl.ConditionalBranch:
                     if (_blockAt.TryGetValue(ins.NearBranchTarget, out var t)) b.Successors.Add(t);
-                    AddFallthrough(b);
+                    AddFallthrough(bi, b);
                     break;
                 case FlowControl.UnconditionalBranch:
                     if (_blockAt.TryGetValue(ins.NearBranchTarget, out var u)) b.Successors.Add(u);
@@ -773,16 +1554,15 @@ public sealed class BlockGraph
                 case FlowControl.Return or FlowControl.Interrupt:
                     break;
                 default:
-                    AddFallthrough(b);
+                    AddFallthrough(bi, b);
                     break;
             }
         }
         return hasUnresolvedIndirectBranch;
     }
 
-    private void AddFallthrough(NativeBlock b)
+    private void AddFallthrough(int idx, NativeBlock b)
     {
-        var idx = Blocks.IndexOf(b);
         if (idx + 1 < Blocks.Count) b.Successors.Add(Blocks[idx + 1]);
     }
 

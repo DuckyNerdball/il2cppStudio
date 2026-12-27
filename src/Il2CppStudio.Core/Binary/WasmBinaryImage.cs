@@ -353,14 +353,32 @@ public sealed class WasmBinaryImage : IBinaryImage
     public bool TryFileOffsetToRva(long fileOffset, out ulong rva) => SectionMath.TryOffsetToRva(_sections, fileOffset, out rva);
     public void Dispose() { }
 
+    private int _sectionEnd;
+
+    private void Require(int p, long needed)
+    {
+        if (p < 0 || needed < 0 || p > _sectionEnd || needed > _sectionEnd - p)
+            throw new InvalidDataException("WebAssembly section content extends outside its section.");
+    }
+
+    private uint ReadCount(ref int p, int minEntryBytes = 1)
+    {
+        var count = Leb.U32(_data, ref p);
+        Require(p, (long)count * minEntryBytes);
+        return count;
+    }
+
     private void Parse()
     {
         var p = 8;
         while (p < _data.Length)
         {
             var id = _data[p++];
-            var size = (int)Leb.U32(_data, ref p);
-            var end = p + size;
+            var size = Leb.U32(_data, ref p);
+            if (size > (uint)(_data.Length - p))
+                throw new InvalidDataException("WebAssembly section extends outside the file.");
+            var end = p + (int)size;
+            _sectionEnd = end;
             switch (id)
             {
                 case 1: ParseTypes(p); break;
@@ -380,7 +398,7 @@ public sealed class WasmBinaryImage : IBinaryImage
 
     private void ParseTags(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++)
         {
             p++;                                                               // attribute byte (0 = exception)
@@ -390,28 +408,30 @@ public sealed class WasmBinaryImage : IBinaryImage
 
     private void ParseTypes(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++)
         {
             var form = _data[p++];
             if (form != 0x60) { _types.Add(default); continue; }   // only func types are legal in the type section
-            var pc = (int)Leb.U32(_data, ref p);
-            var ps = _data.AsSpan(p, pc).ToArray(); p += pc;
-            var rc = (int)Leb.U32(_data, ref p);
-            var rs = _data.AsSpan(p, rc).ToArray(); p += rc;
+            var pc = Leb.U32(_data, ref p);
+            Require(p, pc);
+            var ps = _data.AsSpan(p, (int)pc).ToArray(); p += (int)pc;
+            var rc = Leb.U32(_data, ref p);
+            Require(p, rc);
+            var rs = _data.AsSpan(p, (int)rc).ToArray(); p += (int)rc;
             _types.Add(new WasmFuncType(ps, rs));
         }
     }
 
     private void ParseFunctions(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++) _definedFunctionTypes.Add(Leb.U32(_data, ref p));
     }
 
     private void ParseGlobals(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++)
         {
             var type = _data[p++];
@@ -440,13 +460,17 @@ public sealed class WasmBinaryImage : IBinaryImage
                 break;
             default: v = 0; break;
         }
-        while (_data[p++] != 0x0B) { }
+        while (true)
+        {
+            Require(p, 1);
+            if (_data[p++] == 0x0B) break;
+        }
         return v;
     }
 
     private void ParseImports(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++)
         {
             var module = ReadName(ref p);
@@ -469,19 +493,21 @@ public sealed class WasmBinaryImage : IBinaryImage
 
     private string ReadName(ref int p)
     {
-        var len = (int)Leb.U32(_data, ref p);
-        var s = Encoding.UTF8.GetString(_data, p, len);
-        p += len;
+        var len = Leb.U32(_data, ref p);
+        Require(p, len);
+        var s = Encoding.UTF8.GetString(_data, p, (int)len);
+        p += (int)len;
         return s;
     }
 
     private void ParseExports(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++)
         {
-            var len = (int)Leb.U32(_data, ref p);
-            var name = Encoding.UTF8.GetString(_data, p, len); p += len;
+            var len = Leb.U32(_data, ref p);
+            Require(p, len);
+            var name = Encoding.UTF8.GetString(_data, p, (int)len); p += (int)len;
             var kind = _data[p++];
             var index = Leb.U32(_data, ref p);
             if (kind == 0) _exports.Add((name, index));   // function index (not a table slot)
@@ -490,7 +516,7 @@ public sealed class WasmBinaryImage : IBinaryImage
 
     private void ParseElements(int p)
     {
-        var n = Leb.U32(_data, ref p);
+        var n = ReadCount(ref p);
         for (var i = 0; i < n; i++)
         {
             var flags = Leb.U32(_data, ref p);
@@ -517,7 +543,7 @@ public sealed class WasmBinaryImage : IBinaryImage
                 }
             }
 
-            var count = Leb.U32(_data, ref p);
+            var count = ReadCount(ref p);
             if (!hasExprs)
             {
                 for (uint k = 0; k < count; k++)
@@ -583,13 +609,17 @@ public sealed class WasmBinaryImage : IBinaryImage
             var flags = Leb.U32(_data, ref p);
             if (flags == 2) Leb.U32(_data, ref p);                                     // memory index
             var offset = flags == 1 ? -1 : ConstExpr(ref p);                            // 1 = passive (no address)
-            var size = (int)Leb.U32(_data, ref p);
-            if (offset >= 0) segments.Add((offset, p, size));
-            p += size;
+            var size = Leb.U32(_data, ref p);
+            Require(p, size);
+            if (offset >= 0) segments.Add((offset, p, (int)size));
+            p += (int)size;
         }
         if (segments.Count == 0) return;
         var lo = segments.Min(s => s.Offset) & ~7L;
         var hi = segments.Max(s => s.Offset + s.Size);
+        // A sparse segment pair must not force a multi-gigabyte linear-memory allocation.
+        if (lo < 0 || hi < lo || hi - lo > IO.BoundedStream.MaxEntryBytes)
+            throw new InvalidDataException("WebAssembly data segments span an unreasonable linear-memory range.");
         _memory = new byte[hi - lo];
         foreach (var s in segments) Buffer.BlockCopy(_data, s.FileOffset, _memory, (int)(s.Offset - lo), s.Size);
         _memoryBase = lo;
@@ -616,6 +646,7 @@ public sealed class WasmBinaryImage : IBinaryImage
     /// <summary><c>i32.const N; end</c>, <c>i64.const</c>, or immutable <c>global.get</c>; other initializers yield 0.</summary>
     private long ConstExpr(ref int p)
     {
+        Require(p, 1);
         var op = _data[p++];
         long v = op switch
         {
@@ -623,11 +654,15 @@ public sealed class WasmBinaryImage : IBinaryImage
             0x23 when Leb.U32(_data, ref p) is var gi && (int)gi < _globals.Count && !_globals[(int)gi].Mutable => _globals[(int)gi].Init,
             _ => 0,
         };
-        while (_data[p++] != 0x0B) { }
+        while (true)
+        {
+            Require(p, 1);
+            if (_data[p++] == 0x0B) break;
+        }
         return v;
     }
 
-    private void SkipName(ref int p) { var len = (int)Leb.U32(_data, ref p); p += len; }
+    private void SkipName(ref int p) { var len = Leb.U32(_data, ref p); Require(p, len); p += (int)len; }
     private void Limits(ref int p) { var f = _data[p++]; Leb.U32(_data, ref p); if ((f & 1) != 0) Leb.U32(_data, ref p); }
 
     /// <summary>

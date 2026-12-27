@@ -16,6 +16,11 @@ namespace Il2CppStudio.Tests;
 /// </summary>
 public sealed class LifterStateTests
 {
+    // These rules are Win64-only (deferred joins and home slots gate on the ABI), and the ABI is
+    // thread-static: a reused test thread that previously lifted ARM64/ARM32/Wasm would otherwise
+    // leak SysV/Win32/Wasm32 into tests that do not set it themselves.
+    public LifterStateTests() => ArgumentLocations.Abi = NativeAbi.Win64;
+
     private static (RegisterTracker Regs, ArgExpr Arg, ArgExpr OtherArg) NewTracker()
     {
         var module = new ModuleDefinition("LifterState", KnownCorLibs.SystemRuntime_v8_0_0_0);
@@ -169,7 +174,7 @@ public sealed class LifterStateTests
         var originalAssembly = new AssemblyReference("Storage", new Version(1, 0));
         var otherAssembly = new AssemblyReference("OtherStorage", new Version(1, 0));
         TypeSignature Payload(AssemblyReference scope) =>
-            new TypeReference(module, scope, "Sample", "Payload").ToTypeSignature(isValueType: true);
+            new TypeReference(module, scope, "Widget", "Payload").ToTypeSignature(isValueType: true);
 
         var original = slots.GetOrCreate(-16, Payload(originalAssembly), 8, isMutableLvalue: true);
         slots.EnterBlock(NewBlock(), isEntry: false);
@@ -607,7 +612,9 @@ public sealed class LifterStateTests
 
         regs.EnterBlock(join, isEntry: false);
         Assert.IsType<LocalExpr>(regs.Get(Iced.Intel.Register.R13));
-        Assert.Contains(il, i => i.OpCode.Code == CilCode.Newobj);
+        // The pending allocation materializes uninitialized; no constructor is recreated.
+        Assert.Contains(il, i => i.Operand?.ToString()?.Contains("GetUninitializedObject") == true);
+        Assert.DoesNotContain(il, i => i.OpCode.Code == CilCode.Newobj);
     }
 
     [Fact]
@@ -872,5 +879,726 @@ public sealed class LifterStateTests
         {
             ArgumentLocations.Abi = prevAbi;
         }
+    }
+
+    [Fact]
+    public void GuardNarrowing_SuccessEdgeGivesTypedView_JoinDeclines()
+    {
+        var (regs, arg, _) = NewTracker();
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var guard = NewBlock();
+        var success = NewBlock();
+        success.Predecessors.Add(guard);
+        regs.EnterBlock(guard, isEntry: true);
+        regs.RecordNarrowedType(success, arg, module.CorLibTypeFactory.String);
+        // Not yet on the success edge: no view in the guard block itself.
+        Assert.Null(regs.NarrowedView(arg));
+        regs.EnterBlock(success, isEntry: false);
+        var view = Assert.IsType<IsInstExpr>(regs.NarrowedView(arg));
+        Assert.Equal("System.String", view.Type.FullName);
+
+        // A join with an unguarded predecessor drops the narrowing.
+        var (regs2, arg2, _) = NewTracker();
+        var guard2 = NewBlock();
+        var join = NewBlock();
+        join.Predecessors.Add(guard2);
+        join.Predecessors.Add(NewBlock());
+        regs2.EnterBlock(guard2, isEntry: true);
+        regs2.RecordNarrowedType(join, arg2, module.CorLibTypeFactory.String);
+        regs2.EnterBlock(join, isEntry: false);
+        Assert.Null(regs2.NarrowedView(arg2));
+    }
+
+    [Fact]
+    public void GuardNarrowing_JoinMeetRequiresEveryPredecessorProof()
+    {
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+
+        // Both arms carry the narrowing to the join: the meet survives.
+        var (regs, arg, _) = NewTracker();
+        var guard = NewBlock();
+        var armA = NewBlock();
+        armA.Predecessors.Add(guard);
+        var armB = NewBlock();
+        armB.Predecessors.Add(guard);
+        var join = NewBlock();
+        join.Predecessors.Add(armA);
+        join.Predecessors.Add(armB);
+        regs.EnterBlock(guard, isEntry: true);
+        regs.RecordNarrowedType(armA, arg, corlib.String);
+        regs.RecordNarrowedType(armB, arg, corlib.String);
+        regs.EnterBlock(armA, isEntry: false);
+        regs.EnterBlock(armB, isEntry: false);
+        regs.EnterBlock(join, isEntry: false);
+        Assert.NotNull(regs.NarrowedView(arg));
+
+        // One arm is the guard's success edge straight into the join and
+        // the other arm carries the same narrowing in its exit snapshot.
+        var (regs2, arg2, _) = NewTracker();
+        var guard2 = NewBlock();
+        var arm2 = NewBlock();
+        arm2.Predecessors.Add(guard2);
+        var join2 = NewBlock();
+        join2.Predecessors.Add(guard2);
+        join2.Predecessors.Add(arm2);
+        regs2.EnterBlock(guard2, isEntry: true);
+        regs2.RecordNarrowedType(join2, arg2, corlib.String);
+        regs2.RecordNarrowedType(arm2, arg2, corlib.String);
+        regs2.EnterBlock(arm2, isEntry: false);
+        regs2.EnterBlock(join2, isEntry: false);
+        Assert.NotNull(regs2.NarrowedView(arg2));
+
+        // A predecessor that has not been lifted yet proves nothing: the
+        // meet declines even though the lifted arm carries the narrowing.
+        var (regs3, arg3, _) = NewTracker();
+        var guard3 = NewBlock();
+        var arm3 = NewBlock();
+        arm3.Predecessors.Add(guard3);
+        var join3 = NewBlock();
+        join3.Predecessors.Add(arm3);
+        join3.Predecessors.Add(NewBlock());
+        regs3.EnterBlock(guard3, isEntry: true);
+        regs3.RecordNarrowedType(arm3, arg3, corlib.String);
+        regs3.EnterBlock(arm3, isEntry: false);
+        regs3.EnterBlock(join3, isEntry: false);
+        Assert.Null(regs3.NarrowedView(arg3));
+    }
+
+    [Fact]
+    public void GuardNarrowing_EdgeDominanceSurvivesUnliftedBackEdge()
+    {
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+
+        // Every entry path to the join traverses the guard success edge;
+        // the loop back edge inside the guarded region is unlifted when
+        // the join is entered, so the snapshot meet declines but the
+        // dominance proof carries the argument narrowing.
+        var (regs, arg, _) = NewTracker();
+        var entry = NewBlock();
+        var guard = NewBlock();
+        var arm = NewBlock();
+        var exit = NewBlock();
+        var join = NewBlock();
+        var backedge = NewBlock();
+        entry.Successors.Add(guard);
+        guard.Successors.Add(arm);
+        guard.Successors.Add(exit);
+        arm.Successors.Add(join);
+        join.Successors.Add(backedge);
+        backedge.Successors.Add(join);
+        guard.Predecessors.Add(entry);
+        arm.Predecessors.Add(guard);
+        exit.Predecessors.Add(guard);
+        join.Predecessors.Add(arm);
+        join.Predecessors.Add(backedge);
+        backedge.Predecessors.Add(join);
+        regs.EnterBlock(entry, isEntry: true);
+        regs.EnterBlock(guard, isEntry: false);
+        regs.RecordNarrowedType(arm, arg, corlib.String);
+        regs.EnterBlock(arm, isEntry: false);
+        regs.EnterBlock(join, isEntry: false);
+        Assert.NotNull(regs.NarrowedView(arg));
+
+        // A bypass path from the entry straight to the join breaks edge
+        // dominance: the narrowing declines.
+        var (regs2, arg2, _) = NewTracker();
+        var entry2 = NewBlock();
+        var guard2 = NewBlock();
+        var arm2 = NewBlock();
+        var join2 = NewBlock();
+        entry2.Successors.Add(guard2);
+        entry2.Successors.Add(join2);
+        guard2.Successors.Add(arm2);
+        arm2.Successors.Add(join2);
+        guard2.Predecessors.Add(entry2);
+        arm2.Predecessors.Add(guard2);
+        join2.Predecessors.Add(arm2);
+        join2.Predecessors.Add(entry2);
+        regs2.EnterBlock(entry2, isEntry: true);
+        regs2.EnterBlock(guard2, isEntry: false);
+        regs2.RecordNarrowedType(arm2, arg2, corlib.String);
+        regs2.EnterBlock(arm2, isEntry: false);
+        regs2.EnterBlock(join2, isEntry: false);
+        Assert.Null(regs2.NarrowedView(arg2));
+
+        // A local identity under the same dominating edge declines: the
+        // local may be stored a different value inside the region, and
+        // dominance alone does not prove otherwise.
+        var (regs3, _, _) = NewTracker();
+        var local = new LocalExpr(regs3.NewLocal(corlib.Object));
+        var entry3 = NewBlock();
+        var guard3 = NewBlock();
+        var arm3 = NewBlock();
+        var join3 = NewBlock();
+        var backedge3 = NewBlock();
+        entry3.Successors.Add(guard3);
+        guard3.Successors.Add(arm3);
+        arm3.Successors.Add(join3);
+        join3.Successors.Add(backedge3);
+        backedge3.Successors.Add(join3);
+        guard3.Predecessors.Add(entry3);
+        arm3.Predecessors.Add(guard3);
+        join3.Predecessors.Add(arm3);
+        join3.Predecessors.Add(backedge3);
+        backedge3.Predecessors.Add(join3);
+        regs3.EnterBlock(entry3, isEntry: true);
+        regs3.EnterBlock(guard3, isEntry: false);
+        regs3.RecordNarrowedType(arm3, local, corlib.String);
+        regs3.EnterBlock(arm3, isEntry: false);
+        regs3.EnterBlock(join3, isEntry: false);
+        Assert.Null(regs3.NarrowedView(local));
+    }
+
+    [Fact]
+    public void GuardNarrowing_LocalDominanceTentativeValidatesNoStore()
+    {
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            // Loop join inside the guarded region: the back edge is unlifted
+            // at join entry, so the local narrowing is tentative and only
+            // the post-lift no-store validation proves it.
+            var (regs, _, _) = NewTracker();
+            regs.AllowDeferredJoins = true;
+            var local = new LocalExpr(regs.NewLocal(corlib.Object));
+            var entry = NewBlock(); var guard = NewBlock(); var arm = NewBlock();
+            var exit = NewBlock(); var join = NewBlock(); var backedge = NewBlock();
+            entry.Successors.Add(guard);
+            guard.Successors.Add(arm); guard.Successors.Add(exit);
+            arm.Successors.Add(join);
+            join.Successors.Add(backedge);
+            backedge.Successors.Add(join);
+            guard.Predecessors.Add(entry);
+            arm.Predecessors.Add(guard); exit.Predecessors.Add(guard);
+            join.Predecessors.Add(arm); join.Predecessors.Add(backedge);
+            backedge.Predecessors.Add(join);
+            regs.EnterBlock(entry, isEntry: true);
+            regs.EnterBlock(guard, isEntry: false);
+            regs.RecordNarrowedType(arm, local, corlib.String);
+            regs.EnterBlock(arm, isEntry: false);
+            regs.EnterBlock(join, isEntry: false);
+            Assert.NotNull(regs.NarrowedView(local));
+            // Store analysis over the guarded region proves the narrowing
+            // without predecessor snapshots: the only success-to-join path
+            // not passing the join is the arm, which stores nothing.
+            Assert.True(regs.ValidateDeferredJoins());
+            regs.EnterBlock(backedge, isEntry: false);
+            var after = NewBlock();
+            after.Predecessors.Add(backedge);
+            regs.EnterBlock(after, isEntry: false);
+            Assert.True(regs.ValidateDeferredJoins());
+
+            // A phi store into the local anywhere in the body breaks the
+            // no-store proof: validation rejects and names the site.
+            var (regs2, _, _) = NewTracker();
+            regs2.AllowDeferredJoins = true;
+            var local2 = new LocalExpr(regs2.NewLocal(corlib.Object));
+            var entry2 = NewBlock(); var guard2 = NewBlock(); var arm2 = NewBlock();
+            var join2 = NewBlock(); var backedge2 = NewBlock();
+            entry2.Successors.Add(guard2);
+            guard2.Successors.Add(arm2); guard2.Successors.Add(NewBlock());
+            arm2.Successors.Add(join2);
+            join2.Successors.Add(backedge2);
+            backedge2.Successors.Add(join2);
+            guard2.Predecessors.Add(entry2);
+            arm2.Predecessors.Add(guard2);
+            join2.Predecessors.Add(arm2); join2.Predecessors.Add(backedge2);
+            backedge2.Predecessors.Add(join2);
+            regs2.EnterBlock(entry2, isEntry: true);
+            regs2.EnterBlock(guard2, isEntry: false);
+            regs2.RecordNarrowedType(arm2, local2, corlib.String);
+            regs2.EnterBlock(arm2, isEntry: false);
+            regs2.EnterBlock(join2, isEntry: false);
+            Assert.NotNull(regs2.NarrowedView(local2));
+            regs2.EnterBlock(backedge2, isEntry: false);
+            var after2 = NewBlock();
+            after2.Predecessors.Add(backedge2);
+            regs2.EnterBlock(after2, isEntry: false);
+            regs2.NotePhiStore(local2.Local);
+            var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+            Assert.False(regs2.ValidateDeferredJoins(rejected: rejected));
+            Assert.Single(rejected);
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
+    [Fact]
+    public void TailFrame_StackArgumentSitsOneSlotHigherThanAtACall()
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var (regs, _, _) = NewTracker();
+            var value = new ConstExpr(7, ValueKind.I4);
+            // Written where a tail jump's target reads position 4: the
+            // return address still occupies [rsp], so [rsp+0x28], one slot
+            // above the [rsp+0x20] a call instruction would use.
+            regs.SetSlot(0x28, value);
+            Assert.IsType<NativeExpr>(ArgumentLocations.Read(regs, 4, isFloat: false));
+            regs.RspDelta = -8;
+            Assert.Same(value, ArgumentLocations.Read(regs, 4, isFloat: false));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
+    [Fact]
+    public void GuardNarrowing_LocalDominanceValidatesByStoreAnalysis()
+    {
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            // The back-edge predecessor is unlifted when the join is
+            // entered, so the snapshot meet declines. Edge dominance plus
+            // a no-killing-store proof over the region still proves it;
+            // predecessor snapshots are not required at validation.
+            (RegisterTracker Regs, LocalExpr Local, NativeBlock Backedge) Setup(bool killInArm = false)
+            {
+                var (regs, otherArg, _) = NewTracker();
+                regs.AllowDeferredJoins = true;
+                var local = new LocalExpr(regs.NewLocal(corlib.Object));
+                var entry = NewBlock(); var guard = NewBlock(); var arm = NewBlock();
+                var exit = NewBlock(); var join = NewBlock(); var backedge = NewBlock();
+                entry.Successors.Add(guard);
+                guard.Successors.Add(arm); guard.Successors.Add(exit);
+                arm.Successors.Add(join);
+                join.Successors.Add(backedge);
+                backedge.Successors.Add(join);
+                guard.Predecessors.Add(entry);
+                arm.Predecessors.Add(guard); exit.Predecessors.Add(guard);
+                join.Predecessors.Add(arm); join.Predecessors.Add(backedge);
+                backedge.Predecessors.Add(join);
+                regs.EnterBlock(entry, isEntry: true);
+                regs.EnterBlock(guard, isEntry: false);
+                regs.RecordNarrowedType(arm, local, corlib.String);
+                regs.EnterBlock(arm, isEntry: false);
+                if (killInArm)
+                {
+                    // Overwriting the local's stack slot inside the region
+                    // reseats it without a spill store.
+                    regs.SetSlot(0x8, local);
+                    regs.SetSlot(0x8, otherArg);
+                }
+                regs.EnterBlock(join, isEntry: false);
+                Assert.NotNull(regs.NarrowedView(local));
+                return (regs, local, backedge);
+            }
+
+            var (regs, _, backedge) = Setup();
+            regs.EnterBlock(backedge, isEntry: false);
+            var after = NewBlock();
+            after.Predecessors.Add(backedge);
+            regs.EnterBlock(after, isEntry: false);
+            Assert.True(regs.ValidateDeferredJoins());
+
+            var (regs2, _, backedge2) = Setup(killInArm: true);
+            regs2.EnterBlock(backedge2, isEntry: false);
+            var after2 = NewBlock();
+            after2.Predecessors.Add(backedge2);
+            regs2.EnterBlock(after2, isEntry: false);
+            var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+            Assert.False(regs2.ValidateDeferredJoins(rejected: rejected));
+            Assert.Single(rejected);
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
+    [Fact]
+    public void GuardNarrowing_FieldReloadClearsAtCall_ValueIdentitySurvives()
+    {
+        var (regs, arg, _) = NewTracker();
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var field = new FieldDefinition("Value", FieldAttributes.Public, new FieldSignature(corlib.Object));
+        var reload = new FieldExpr(arg, field, corlib.Object);
+        var guard = NewBlock();
+        var success = NewBlock();
+        success.Predecessors.Add(guard);
+        regs.EnterBlock(guard, isEntry: true);
+        regs.RecordNarrowedType(success, reload, corlib.String);
+        regs.RecordNarrowedType(success, arg, corlib.String);
+        regs.EnterBlock(success, isEntry: false);
+        Assert.NotNull(regs.NarrowedView(reload));
+        Assert.NotNull(regs.NarrowedView(arg));
+        regs.ClobberVolatiles([]);
+        // The field may have been mutated by the call; the argument value cannot.
+        Assert.Null(regs.NarrowedView(reload));
+        Assert.NotNull(regs.NarrowedView(arg));
+    }
+
+    [Fact]
+    public void GuardNarrowing_InheritsThroughSinglePredecessorChain()
+    {
+        var (regs, arg, _) = NewTracker();
+        var module = new ModuleDefinition("Narrowing", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var guard = NewBlock();
+        var success = NewBlock();
+        success.Predecessors.Add(guard);
+        var next = NewBlock();
+        next.Predecessors.Add(success);
+        regs.EnterBlock(guard, isEntry: true);
+        regs.RecordNarrowedType(success, arg, module.CorLibTypeFactory.String);
+        regs.EnterBlock(success, isEntry: false);
+        Assert.NotNull(regs.NarrowedView(arg));
+        regs.EnterBlock(next, isEntry: false);
+        Assert.NotNull(regs.NarrowedView(arg));
+    }
+
+    private static MemoryResolver NewResolver(ModuleDefinition module)
+        => new(null!, null!, null!, null!, null!, module, [], pointerSize: 8);
+
+    private static BinaryExpr Bin(CilOpCode op, Expr left, Expr right)
+        => new(op, left, right, ValueKind.I8);
+
+    [Fact]
+    public void AffineElement_StrengthReducedEntryIndexResolves()
+    {
+        var (regs, _, _) = NewTracker();
+        var module = new ModuleDefinition("Affine", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var mem = NewResolver(module);
+        var entry = new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.Int32));
+        // (i + 2) + (i + 2) * 2 = 3i + 6; scale 8 -> stride 24, field at 16.
+        var shifted = Bin(CilOpCodes.Add, entry, new ConstExpr(2, ValueKind.I8));
+        var index = Bin(CilOpCodes.Add, shifted,
+            Bin(CilOpCodes.Mul, shifted, new ConstExpr(2, ValueKind.I8)));
+        Assert.True(mem.TryAffineElement(index, scale: 8, disp: 0, elemSize: 24, size: 8,
+            out var elemIndex, out var fieldOffset));
+        Assert.Same(entry.Local, Assert.IsType<LocalExpr>(elemIndex).Local);
+        Assert.Equal(16, fieldOffset);
+    }
+
+    [Fact]
+    public void AffineElement_DeclinesWrongStrideSecondAtomAndNarrowing()
+    {
+        var (regs, _, other) = NewTracker();
+        var module = new ModuleDefinition("Affine", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var mem = NewResolver(module);
+        var entry = new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.Int32));
+        var triple = Bin(CilOpCodes.Mul, entry, new ConstExpr(3, ValueKind.I8));
+        // Stride mismatch: 3 * 8 != 20.
+        Assert.False(mem.TryAffineElement(triple, 8, 0, 20, 4, out _, out _));
+        // Field offset outside the element.
+        Assert.False(mem.TryAffineElement(triple, 8, 64, 24, 4, out _, out _));
+        // Two distinct atoms.
+        var twoAtoms = Bin(CilOpCodes.Add,
+            Bin(CilOpCodes.Mul, entry, new ConstExpr(2, ValueKind.I8)), other);
+        Assert.False(mem.TryAffineElement(twoAtoms, 8, 32, 24, 4, out _, out _));
+        // Narrowing conversion truncates the affine value.
+        var narrowed = new ConvExpr(triple, module.CorLibTypeFactory.Int32);
+        Assert.False(mem.TryAffineElement(narrowed, 8, 32, 24, 4, out _, out _));
+    }
+
+    [Fact]
+    public void AffineElement_ConstantByteOffsetResolvesElement()
+    {
+        var module = new ModuleDefinition("Affine", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var mem = NewResolver(module);
+        Assert.True(mem.TryAffineElement(new ConstExpr(32, ValueKind.I4), scale: 1, disp: 4,
+            elemSize: 8, size: 4, out var elemIndex, out var fieldOffset));
+        Assert.Equal(0, Assert.IsType<ConstExpr>(elemIndex).Value);
+        Assert.Equal(4, fieldOffset);
+    }
+
+    // A predecessor-less (handler) block reading a frame slot whose only
+    // tracked write stored a reference local recovers that local,
+    // tentatively: post-lift validation proves no overlapping write,
+    // clear, address-taken use or aliasing store changed the slot and
+    // the local was stored exactly once (short-form store included).
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    public void SingleWriteSlotRecovery_ValidatesOnlyWithoutOverlapOrAddressTaken(
+        bool overlappingWrite, bool addressTaken, bool valid)
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var module = new ModuleDefinition("OrphanSlot", KnownCorLibs.SystemRuntime_v8_0_0_0);
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, module.CorLibTypeFactory) { AllowDeferredJoins = true };
+            var local = regs.NewLocal(module.CorLibTypeFactory.Object);
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Ldnull));
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Stloc_S, local));
+
+            var writeBlock = new NativeBlock { Va = 0x4000 };
+            writeBlock.Successors.Add(new NativeBlock { Va = 0x4010 });
+            regs.EnterBlock(writeBlock, isEntry: true);
+            regs.SetSlot(-32, new LocalExpr(local), width: 8);
+            // Inner plumbing clear from the slot's own store is not an overwrite.
+            regs.ClearSlot(-31, "wide-inner");
+
+            var handler = new NativeBlock { Va = 0x4020 };
+            regs.EnterBlock(handler, isEntry: false);
+            var recovered = Assert.IsType<LocalExpr>(regs.TryRecoverSingleWriteSlot(-32, size: 8));
+            Assert.Same(local, recovered.Local);
+
+            if (overlappingWrite)
+                regs.SetSlot(-32, new ConstExpr(0, ValueKind.I8), width: 8);
+            if (addressTaken)
+                regs.NoteSlotAddressTaken(-32);
+
+            var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+            Assert.Equal(valid, regs.ValidateDeferredJoins(rejected: rejected));
+            Assert.Equal(!valid,
+                rejected.Contains(new(handler.Va, Register.None, -32)));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
+    // A chunk-bound copy local is the slot's place: field stores may
+    // mutate it, and each bind is a fresh local so sibling paths
+    // cannot alias one another's copy.
+    [Fact]
+    public void BindCopy_IsFreshMutablePlace()
+    {
+        var module = new ModuleDefinition("BindCopy", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var regs = new RegisterTracker(new CilMethodBody(), module.CorLibTypeFactory);
+        var slots = new StructSlotTable(regs);
+        var payload = new TypeReference(module,
+            new AssemblyReference("Storage", new Version(1, 0)), "Widget", "Payload")
+            .ToTypeSignature(isValueType: true);
+
+        var first = slots.BindCopy(-48, payload, 16);
+        Assert.True(slots.TryFind(-36, out var found, out var offset, out var mutable));
+        Assert.Same(first, found);
+        Assert.Equal(12, offset);
+        Assert.True(mutable);
+        Assert.NotSame(first, slots.BindCopy(-48, payload, 16));
+    }
+
+    // Phi-copy struct-slot binding: a slot bound to a fresh copy local on
+    // each arm (or bound on one arm with proven contents on the other)
+    // binds at the join to one phi local, with a copy spliced at each
+    // arm's exit. Unproven contents, conflicting types, a live address
+    // of an arm's copy or an unlifted predecessor all decline.
+    [Theory]
+    [InlineData("both-bound", true)]
+    [InlineData("bound-and-whole-value", true)]
+    [InlineData("bound-and-zero", true)]
+    [InlineData("bound-and-absent", false)]
+    [InlineData("bound-and-piecewise", false)]
+    [InlineData("conflicting-types", false)]
+    [InlineData("live-address", false)]
+    [InlineData("unlifted-pred", false)]
+    public void PhiCopyStructSlot_BindsOnlyWithEveryArmProven(string shape, bool bound)
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var module = new ModuleDefinition("PhiCopy", KnownCorLibs.SystemRuntime_v8_0_0_0);
+            var regs = new RegisterTracker(new CilMethodBody(), module.CorLibTypeFactory) { RspDelta = 0x60 };
+            var slots = new StructSlotTable(regs);
+            regs.Slots = slots;
+            TypeSignature Payload(string name) => new TypeReference(module,
+                new AssemblyReference("Storage", new Version(1, 0)), "Widget", name)
+                .ToTypeSignature(isValueType: true);
+            var payload = Payload("Payload");
+
+            var armA = NewBlock();
+            var armB = NewBlock();
+            var join = NewBlock();
+            armA.Successors.Add(join);
+            armB.Successors.Add(join);
+            join.Predecessors.AddRange([armA, armB]);
+            if (shape == "unlifted-pred") join.Predecessors.Add(NewBlock());
+
+            regs.EnterBlock(armA, isEntry: true);
+            var copyA = slots.BindCopy(-48, payload, 16);
+            regs.SetSlotLocal(-48, copyA);
+            if (shape == "live-address")
+            {
+                // A live address of arm A's copy local: a post-join write
+                // through it would miss the phi place.
+                armA.LiveOut.Add(Register.RAX);
+                join.LiveIn.Add(Register.RAX);
+                regs.Set(Register.RAX, new AddressExpr(new LocalExpr(copyA)));
+            }
+            var (ctxA, ilA) = NewEmitContext(out _);
+            regs.SpillLiveOut(ctxA, armA);
+
+            regs.EnterBlock(armB, isEntry: false);
+            CilLocalVariable? copyB = null;
+            switch (shape)
+            {
+                case "both-bound":
+                case "live-address":
+                case "unlifted-pred":
+                    copyB = slots.BindCopy(-48, payload, 16);
+                    regs.SetSlotLocal(-48, copyB);
+                    break;
+                case "conflicting-types":
+                    copyB = slots.BindCopy(-48, Payload("Other"), 16);
+                    regs.SetSlotLocal(-48, copyB);
+                    break;
+                case "bound-and-whole-value":
+                    regs.SetSlot(-48, new LocalExpr(regs.NewLocal(payload)), width: 16);
+                    break;
+                case "bound-and-zero":
+                    regs.SetSlot(-48, new ConstExpr(0, ValueKind.I8), width: 16);
+                    break;
+                case "bound-and-piecewise":
+                    regs.SetSlot(-48, new ConstExpr(1, ValueKind.I4), width: 4);
+                    regs.SetSlot(-44, new ConstExpr(2, ValueKind.I4), width: 4);
+                    break;
+            }
+            var (ctxB, ilB) = NewEmitContext(out _);
+            regs.SpillLiveOut(ctxB, armB);
+
+            regs.EnterBlock(join, isEntry: false);
+
+            Assert.Equal(bound, slots.TryFind(-48, out var phi, out var offset, out var mutable));
+            if (!bound) return;
+            Assert.Equal(0, offset);
+            Assert.True(mutable);
+            Assert.NotSame(copyA, phi);
+            Assert.NotSame(copyB, phi);
+            Assert.Same(phi, Assert.IsType<LocalExpr>(regs.GetSlot(-48)).Local);
+            // Each arm's exit copies its proven contents into the phi local.
+            Assert.Contains(ilA, i => i.OpCode.Code == CilCode.Ldloc && ReferenceEquals(i.Operand, copyA));
+            Assert.Contains(ilA, i => i.OpCode.Code == CilCode.Stloc && ReferenceEquals(i.Operand, phi));
+            if (shape == "bound-and-zero")
+                Assert.Contains(ilB, i => i.OpCode.Code == CilCode.Initobj);
+            else
+                Assert.Contains(ilB, i => i.OpCode.Code == CilCode.Stloc && ReferenceEquals(i.Operand, phi));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
+    // Place-typed extension: a 16-byte struct slot written once as a
+    // chunk and bound to a struct local recovers at field width in a
+    // later block whose merge dropped the slot. The bound local is the
+    // witness, so re-seating the chunk's source local afterwards does
+    // not invalidate it; mutating the bound local, an overlapping
+    // write, or taking the slot's address does.
+    [Theory]
+    [InlineData("clean", true)]
+    [InlineData("bound-mutated", false)]
+    [InlineData("overlap-write", false)]
+    [InlineData("address-taken", false)]
+    [InlineData("struct-field-clear", false)]
+    public void ChunkSlotRecovery_ValidatesOnlyWithoutMutationOrOverlap(string mutation, bool valid)
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var module = new ModuleDefinition("ChunkSlot", KnownCorLibs.SystemRuntime_v8_0_0_0);
+            var payload = new TypeReference(module,
+                new AssemblyReference("Storage", new Version(1, 0)), "Widget", "Payload")
+                .ToTypeSignature(isValueType: true);
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, module.CorLibTypeFactory) { AllowDeferredJoins = true };
+            var source = regs.NewLocal(payload);
+            var bound = regs.NewLocal(payload);
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Ldloca, source));
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Initobj, payload.ToTypeDefOrRef()));
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Ldloc, source));
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Stloc, bound));
+
+            var writeBlock = new NativeBlock { Va = 0x4000 };
+            writeBlock.Successors.Add(new NativeBlock { Va = 0x4010 });
+            regs.EnterBlock(writeBlock, isEntry: true);
+            regs.SetSlot(-48, new StructChunkExpr(new LocalExpr(source), 0, 16), width: 16);
+            for (var off = 0; off < 16; off++) regs.ClearSlot(-48 + off, "chunk-bind");
+            regs.NoteChunkBind(-48, bound, 16);
+            // The source local is re-seated after the bind copy; the
+            // bound place still holds the slot's bytes.
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Ldloca, source));
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Initobj, payload.ToTypeDefOrRef()));
+
+            var handler = new NativeBlock { Va = 0x4020 };
+            regs.EnterBlock(handler, isEntry: false);
+            var recovered = Assert.IsType<RegisterTracker.RecoveredSlotExpr>(
+                regs.TryRecoverSingleWriteSlot(-44, size: 4));
+            Assert.Equal(4, recovered.Offset);
+            Assert.Same(bound, Assert.IsType<LocalExpr>(recovered.Place).Local);
+
+            switch (mutation)
+            {
+                case "bound-mutated":
+                    body.Instructions.Add(new CilInstruction(CilOpCodes.Ldloca, bound));
+                    body.Instructions.Add(new CilInstruction(CilOpCodes.Ldc_R4, 1f));
+                    body.Instructions.Add(new CilInstruction(CilOpCodes.Stfld,
+                        new MemberReference(payload.ToTypeDefOrRef(), "Field",
+                            new FieldSignature(module.CorLibTypeFactory.Single))));
+                    break;
+                case "overlap-write":
+                    regs.SetSlot(-44, new ConstExpr(0, ValueKind.I4), width: 4);
+                    break;
+                case "address-taken":
+                    regs.NoteSlotAddressTaken(-48);
+                    break;
+                case "struct-field-clear":
+                    regs.ClearSlot(-44, "struct-field");
+                    break;
+            }
+
+            var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+            Assert.Equal(valid, regs.ValidateDeferredJoins(rejected: rejected));
+            Assert.Equal(!valid, rejected.Contains(new(handler.Va, Register.None, -44)));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
+    // An unbound chunk recovers whole only while its source local is
+    // stored once and never mutated through its address; reads the
+    // proof cannot name (never-written, home slot, sub-read of a
+    // reference slot) decline outright.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void UnboundChunkSlotRecovery_RequiresUnmutatedSource(bool mutated, bool valid)
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var module = new ModuleDefinition("ChunkSlot", KnownCorLibs.SystemRuntime_v8_0_0_0);
+            var payload = new TypeReference(module,
+                new AssemblyReference("Storage", new Version(1, 0)), "Widget", "Payload")
+                .ToTypeSignature(isValueType: true);
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, module.CorLibTypeFactory) { AllowDeferredJoins = true };
+            var source = regs.NewLocal(payload);
+            // One whole-value store seats the source local.
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Ldloc, source));
+            body.Instructions.Add(new CilInstruction(CilOpCodes.Stloc, source));
+            if (mutated)
+            {
+                body.Instructions.Add(new CilInstruction(CilOpCodes.Ldloca, source));
+                body.Instructions.Add(new CilInstruction(CilOpCodes.Ldc_R4, 1f));
+                body.Instructions.Add(new CilInstruction(CilOpCodes.Stfld,
+                    new MemberReference(payload.ToTypeDefOrRef(), "Field",
+                        new FieldSignature(module.CorLibTypeFactory.Single))));
+            }
+
+            var writeBlock = new NativeBlock { Va = 0x4000 };
+            writeBlock.Successors.Add(new NativeBlock { Va = 0x4010 });
+            regs.EnterBlock(writeBlock, isEntry: true);
+            regs.SetSlot(-48, new StructChunkExpr(new LocalExpr(source), 0, 16), width: 16);
+            regs.SetSlot(-32, new LocalExpr(regs.NewLocal(module.CorLibTypeFactory.Object)), width: 8);
+
+            var handler = new NativeBlock { Va = 0x4020 };
+            regs.EnterBlock(handler, isEntry: false);
+            Assert.IsType<StructChunkExpr>(regs.TryRecoverSingleWriteSlot(-48, size: 16));
+            Assert.Null(regs.TryRecoverSingleWriteSlot(-64, size: 4));
+            Assert.Null(regs.TryRecoverSingleWriteSlot(8, size: 8));
+            Assert.Null(regs.TryRecoverSingleWriteSlot(-28, size: 4));
+
+            var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+            Assert.Equal(valid, regs.ValidateDeferredJoins(rejected: rejected));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
     }
 }

@@ -9,7 +9,7 @@ namespace Il2CppStudio.Core.Decompilation.Coroutines;
 public static class StateEvaluator
 {
     /// <summary>True when the expression depends only on the state (field or aliases) and constants.</summary>
-    public static bool IsStateOnly(Expression e, ISet<string> aliases) => e switch
+    public static bool IsStateOnly(Expression? e, ISet<string> aliases) => e switch
     {
         IdentifierExpression id => aliases.Contains(id.Identifier) || id.Identifier == StateMachineInfo.StateField,
         MemberReferenceExpression { Target: ThisReferenceExpression, MemberName: StateMachineInfo.StateField } => true,
@@ -22,7 +22,7 @@ public static class StateEvaluator
     };
 
     /// <summary>Value of the expression for <paramref name="state"/>; null when it cannot be decided.</summary>
-    public static long? Eval(Expression e, long state, ISet<string> aliases)
+    public static long? Eval(Expression? e, long state, ISet<string> aliases)
     {
         switch (e)
         {

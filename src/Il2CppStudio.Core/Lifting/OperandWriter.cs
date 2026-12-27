@@ -11,6 +11,14 @@ namespace Il2CppStudio.Core.Lifting;
 public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, MemoryResolver mem)
 {
     public int Fallbacks { get; private set; }
+
+    /// <summary>
+    /// Native instruction addresses whose store target was not proven and which
+    /// were emitted as statement markers. The provenance ledger books these as
+    /// unresolved with a named reason; without this list they would be counted
+    /// as reconstructed merely for having been visited.
+    /// </summary>
+    public List<ulong> FallbackSites { get; } = [];
     public Action<Expr, Expr>? OnExprMaterialized { get; set; }
     internal ArrayStoreCursorRecovery? ArrayCursors { get; set; }
 
@@ -71,7 +79,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                     ClearEarlierOverlaps(dstKey);
                     for (var inner = 0; inner < size; inner++)
                     {
-                        regs.ClearSlot(dstKey + inner);
+                        regs.ClearSlot(dstKey + inner, "struct-copy");
                         slots.Forget(dstKey + inner);
                     }
                 }
@@ -89,7 +97,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 WriteAt(ctx, ins, 0, size, lanes.Parts[0].Value);
                 return;
             }
-            WriteAt(ctx, ins, 0, size, new NativeExpr(lanes.Describe(), size <= 4 ? ValueKind.I4 : ValueKind.I8));
+            WriteAt(ctx, ins, 0, size, new NativeExpr(lanes.Describe(), size <= 4 ? ValueKind.I4 : ValueKind.I8) { Producer = "packed-lane" });
             return;
         }
         WriteAt(ctx, ins, 0, size, value is PackedFloatsExpr p && size == 4 ? p.Lane0 : value);
@@ -113,9 +121,10 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
         long? key = TryStackSlotKey(ins, extra);
         if (key is { } k)
         {
+            regs.NoteStoreForm(k, extra == 0 ? "slot" : "slot-lane");
             ClearEarlierOverlaps(k, value);
             if (size != ArgumentLocations.PointerSize && RegisterTracker.IsPointerSlotValue(value))
-                value = new NativeExpr($"{size}-byte store of {value.Describe()}", size <= 4 ? ValueKind.I4 : ValueKind.I8);
+                value = new NativeExpr($"{size}-byte store of {value.Describe()}", size <= 4 ? ValueKind.I4 : ValueKind.I8) { Producer = "store" };
             if (value is not StructChunkExpr
                 && slots.TryFind(k, out var existingLocal, out var fieldOffset, out var isMutableLvalue)
                 && isMutableLvalue
@@ -127,7 +136,8 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                     MaterializeReferencesTo(ctx, existingLocal, 0, structSize, ref value);
                     ctx.IL.Add(CilOpCodes.Ldloca, existingLocal);
                     ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(existingLocal.VariableType));
-                    for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner);
+                    for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner, "struct-init");
+                    regs.NoteStoreForm(k, "struct-init");
                     return;
                 }
                 if (structSize > 0 && fieldOffset >= 0 && fieldOffset + size <= structSize && size < structSize
@@ -140,7 +150,8 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                     MaterializeReferencesTo(ctx, existingLocal, (int)fieldOffset, size, ref value);
                     if (mem.Store(ctx, new AddressExpr(new LocalExpr(existingLocal)), null, 1, fieldOffset, size, value))
                     {
-                        for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner);
+                        for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner, "struct-field");
+                        regs.NoteStoreForm(k, "struct-field");
                         return;
                     }
                 }
@@ -154,7 +165,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             for (var inner = k + 1; inner < k + size; inner++)
             {
                 if (IsAlignedSameLocalChunk(value, regs.GetSlot(inner), inner - k)) continue;
-                regs.ClearSlot(inner);
+                regs.ClearSlot(inner, "wide-inner");
                 slots.Forget(inner);
             }
             // Snapshot scalar expressions that reference a register spill local before saving to a stack slot:
@@ -189,13 +200,18 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                     {
                         var sameExisting = slots.TryFind(dstBase, out var existingDst, out var existingOff)
                             && existingOff == 0 && existingDst == srcLocal.Local;
-                        if (!sameExisting)
+                        if (sameExisting)
                         {
-                            for (var off = 0; off < structSize; off++) regs.ClearSlot(dstBase + off);
-                            var dstLocal = slots.GetOrCreate(dstBase, srcLocal.Local.VariableType, structSize);
+                            regs.NoteChunkBind(dstBase, srcLocal.Local, structSize);
+                        }
+                        else
+                        {
+                            for (var off = 0; off < structSize; off++) regs.ClearSlot(dstBase + off, "chunk-bind");
+                            var dstLocal = slots.BindCopy(dstBase, srcLocal.Local.VariableType, structSize);
                             srcLocal.Emit(ctx);
                             ctx.IL.Add(CilOpCodes.Stloc, dstLocal);
                             regs.SetSlotLocal(dstBase, dstLocal);
+                            regs.NoteChunkBind(dstBase, dstLocal, structSize);
                         }
                     }
                 }
@@ -205,8 +221,22 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
         if (!ins.IsIPRelativeMemoryOperand)
         {
             var index = ins.MemoryIndex == Register.None ? null : regs.Get(ins.MemoryIndex);
-            if (mem.Store(ctx, regs.Get(ins.MemoryBase), index, ins.MemoryIndexScale, disp, size, value)) return;
+            var baseExpr = regs.Get(ins.MemoryBase);
+            if (mem.Store(ctx, baseExpr, index, ins.MemoryIndexScale, disp, size, value)) return;
+            // Guard-narrowed base: the store must name a field of the proven
+            // runtime type, exactly as the load side requires.
+            if (regs.NarrowedView(baseExpr) is { } narrowed
+                && mem.Store(ctx, narrowed, index, ins.MemoryIndexScale, disp, size, value))
+            {
+                Diagnostics.ShapeCounters.Hit($"store-narrowed:field:disp{(disp is >= 0 and <= 0x80 ? disp.ToString("X") : "other")}:size{size}");
+                return;
+            }
         }
+        regs.NoteStoreForm(null, ins.MemoryIndex == Register.None ? "untracked-base" : "untracked-indexed");
+        // A native store through a non-reference base could alias a
+        // frame slot; a reference base is a heap object and cannot.
+        if (!ins.IsIPRelativeMemoryOperand && regs.Get(ins.MemoryBase).Kind != ValueKind.Ref)
+            regs.NoteAliasingNativeStore();
         EmitNativeStore(ctx, ins, value);
     }
 
@@ -229,14 +259,32 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 || regs.GetSlot(earlier) is LocalExpr { Kind: ValueKind.Struct } local
                     && mem.ValueSize(local.Type!) > delta)
             {
-                regs.ClearSlot(earlier);
+                regs.ClearSlot(earlier, "overlap-earlier");
             }
         }
     }
 
     private void EmitNativeStore(EmitContext ctx, in Instruction ins, Expr value)
     {
+        // Store-decline ceiling by generic shape: base expression/provenance,
+        // displacement bucket, access size, and stored value kind.
+        var baseExpr = ins.MemoryBase == Register.None ? null : regs.Get(ins.MemoryBase);
+        var disp = unchecked((long)ins.MemoryDisplacement64);
+        Diagnostics.ShapeCounters.Hit(
+            $"store-decline:base={baseExpr?.GetType().Name ?? "none"}/{baseExpr?.Kind}"
+            + $":prov={(baseExpr is LocalExpr local ? regs.GetLocalProvenance(local.Local).Kind.ToString() : "-")}"
+            + $":disp{(disp == 0 ? "0" : disp is > 0 and <= 0x40 ? "small" : disp < 0 ? "neg" : "other")}"
+            + $":size{Math.Max(1, ins.MemorySize.GetSize())}:value={value.GetType().Name}/{value.Kind}"
+            + $":idx{(ins.MemoryIndex == Register.None ? "no" : "yes")}"
+            + $":iprel{(ins.IsIPRelativeMemoryOperand ? "yes" : "no")}");
+        Diagnostics.ShapeCounters.Hit(
+            $"store-decline-type:base={(mem is null ? "untyped" : mem.TypeCategory(baseExpr?.Type))}"
+            + $":disp{(disp == 0 ? "0" : disp is > 0 and <= 0x80 ? disp.ToString("X") : "other")}"
+            + $":size{Math.Max(1, ins.MemorySize.GetSize())}"
+            + $":value={(value is ConstExpr { Value: 0 } ? "zero" : value is ConstExpr ? "const" : value.GetType().Name)}"
+            + $":iprel{(ins.IsIPRelativeMemoryOperand ? "yes" : "no")}");
         Fallbacks++;
+        FallbackSites.Add(ins.IP);
         ctx.IL.Add(CilOpCodes.Ldstr, $"{ins} ; value = {value.Describe()}");
         ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.Stmt);
     }
@@ -261,7 +309,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 var single = pf.Type!;
                 var l0 = ReferencesLocal(pf.Lane0, target, mutOffset, mutSize) ? MaterializeScalar(ctx, pf.Lane0, single) : pf.Lane0;
                 var l1 = ReferencesLocal(pf.Lane1, target, mutOffset, mutSize) ? MaterializeScalar(ctx, pf.Lane1, single) : pf.Lane1;
-                var mat = new PackedFloatsExpr(l0, l1, single, pf.WholeSource);
+                var mat = new PackedFloatsExpr(l0, l1, single, pf.WholeSource) { UpperZero = pf.UpperZero };
                 regs.ReplaceAll(e, mat);
                 OnExprMaterialized?.Invoke(e, mat);
                 if (ReferenceEquals(storedValue, e)) storedValue = mat;

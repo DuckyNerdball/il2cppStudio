@@ -2,6 +2,7 @@ using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
 using Il2CppStudio.Core.Binary;
+using Il2CppStudio.Core.Diagnostics;
 
 namespace Il2CppStudio.Core.Lifting;
 
@@ -10,7 +11,7 @@ namespace Il2CppStudio.Core.Lifting;
 /// <list type="bullet">
 /// <item><c>cdq/cqo</c> → RDX = sign(EAX); <c>sub eax,edx; sar eax,1</c> → <c>x / 2</c> (signed division by two).</item>
 /// <item><c>cvtps2pd/cvtpd2ps</c> → float↔double conversion of lane 0.</item>
-/// <item><c>sqrtss/sqrtsd</c> → <c>Math.Sqrt</c>; <c>maxss/minss</c> → <c>Math.Max/Min</c>;
+/// <item><c>sqrtss/sqrtsd</c> → <c>Math.Sqrt</c>; <c>maxss/minss</c> → NaN-exact ternary (not <c>Math.Max/Min</c>);
 /// <c>andps x, [0x7FFFFFFF mask]</c> → <c>Math.Abs</c>.</item>
 /// </list>
 /// </summary>
@@ -65,15 +66,84 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 regs.Set(reg, result);
                 return true;
             }
+            case Mnemonic.Popcnt or Mnemonic.Lzcnt or Mnemonic.Tzcnt
+                when ins.Op0Kind == OpKind.Register && ins.Op0Register.GetSize() is 4 or 8:
+            {
+                // Exact bit-count semantics, zero input included: the managed
+                // API returns the operand width for leading/trailing counts
+                // of zero, matching the instruction definition.
+                var wide = ins.Op0Register.GetSize() == 8;
+                var operandType = wide ? f.UInt64 : f.UInt32;
+                var bitName = ins.Mnemonic switch
+                {
+                    Mnemonic.Popcnt => "PopCount",
+                    Mnemonic.Lzcnt => "LeadingZeroCount",
+                    _ => "TrailingZeroCount",
+                };
+                writer.Write(ctx, ins,
+                    new BitOperationExpr(bitName, operandType, f.Int32, ops.Read(ins, 1)));
+                return true;
+            }
             case Mnemonic.Idiv or Mnemonic.Div:
                 return TryDivide(ins);
             case Mnemonic.Unpcklps when ins.Op0Kind == OpKind.Register:
-                writer.Write(ctx, ins, new PackedFloatsExpr(Lane0(ops.Read(ins, 0)), Lane0(ops.Read(ins, 1)), f.Single)); return true;
-            case Mnemonic.Movss when ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
-                                     && regs.Get(ins.Op0Register) is PackedFloat4Expr held:
-                // Register-to-register movss only writes lane 0: a 16-byte value with one field replaced keeps the rest.
-                regs.Set(ins.Op0Register, new PackedFloat4Expr(ops.Read(ins, 1), held.Lane1, held.Lane2, held.Lane3, f.Single));
+            {
+                // Low lanes interleave; the upper lanes are the
+                // destination's own, kept when its place proves them.
+                var dest = ops.Read(ins, 0);
+                var merged = MergeUpperLanes(Lane0(dest), Lane0(ops.Read(ins, 1)), dest);
+                Diagnostics.ShapeCounters.Hit(
+                    $"unpcklps-merge:dest={dest.GetType().Name}/{dest.Kind}:result={merged.GetType().Name}");
+                writer.Write(ctx, ins, merged);
                 return true;
+            }
+            case Mnemonic.Unpckhps when ins.Op0Kind == OpKind.Register:
+            {
+                var dest = ops.Read(ins, 0);
+                var src = ops.Read(ins, 1);
+                var l0 = SelectLane(dest, 2);
+                var l1 = SelectLane(src, 2);
+                if (l0 is null || l1 is null) return false;
+                var l2 = SelectLane(dest, 3);
+                var l3 = SelectLane(src, 3);
+                Diagnostics.ShapeCounters.Hit(
+                    $"unpckhps-merge:dest={dest.GetType().Name}/{dest.Kind}:src={src.GetType().Name}/{src.Kind}");
+                writer.Write(ctx, ins, l2 is not null && l3 is not null
+                    ? new PackedFloat4Expr(l0, l1, l2, l3, f.Single)
+                    : new PackedFloatsExpr(l0, l1, f.Single));
+                return true;
+            }
+            case Mnemonic.Movss when ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register:
+            {
+                // Register-to-register movss only writes lane 0: a packed
+                // or struct value with one field replaced keeps the
+                // rest. The upper lanes are the held place's fields at
+                // +4/+8/+12 when the layout proves them; a scalar held
+                // value proves no upper lane and declines to the plain
+                // move, so a later shuffle rotate stays honest residue
+                // instead of inventing lanes.
+                var held = regs.Get(ins.Op0Register);
+                if (held is PackedFloat4Expr packed4)
+                {
+                    regs.Set(ins.Op0Register,
+                        new PackedFloat4Expr(Lane0(ops.Read(ins, 1)), packed4.Lane1, packed4.Lane2, packed4.Lane3, f.Single));
+                    return true;
+                }
+                var lane1 = SelectLane(held, 1);
+                if (lane1 is null) return false;
+                var lane0 = ins.Op0Register == ins.Op1Register ? Lane0(held) : Lane0(ops.Read(ins, 1));
+                var lane2 = SelectLane(held, 2);
+                var lane3 = SelectLane(held, 3);
+                Diagnostics.ShapeCounters.Hit(
+                    $"movss-merge:held={held.GetType().Name}/{held.Kind}:lanes{(lane2 is not null && lane3 is not null ? 4 : 2)}"
+                    + (held is PackedFloatsExpr pf
+                        ? $":upperzero{(pf.UpperZero ? "yes" : "no")}:lane0={pf.Lane0.GetType().Name}:lane1={pf.Lane1.GetType().Name}"
+                        : ""));
+                regs.Set(ins.Op0Register, lane2 is not null && lane3 is not null
+                    ? new PackedFloat4Expr(lane0, lane1, lane2, lane3, f.Single)
+                    : new PackedFloatsExpr(lane0, lane1, f.Single));
+                return true;
+            }
             case Mnemonic.Shufps or Mnemonic.Vshufps when ins.OpCount >= 3:
             {
                 var imm = (int)ins.GetImmediate(ins.OpCount - 1);
@@ -101,6 +171,10 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 }
                 var l0 = SelectLane(a, imm & 3, allowNativeFallback: true);
                 var l1 = SelectLane(a, (imm >> 2) & 3, allowNativeFallback: true);
+                if (l0 is NativeExpr || l1 is NativeExpr)
+                    Diagnostics.ShapeCounters.Hit(
+                        $"shufps-lane-decline:imm{imm:X2}:a={a.GetType().Name}/{a.Kind}:b={b.GetType().Name}/{b.Kind}"
+                        + $":same{(ReferenceEquals(a, b) ? "yes" : "no")}");
                 if (l0 is not null && l1 is not null)
                 {
                     writer.Write(ctx, ins, new PackedFloatsExpr(l0, l1, f.Single));
@@ -176,7 +250,7 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                         return true;
                     }
                     case NativeExpr ne when shift is > 0 and < 16:
-                        regs.Set(ins.Op0Register, new NativeExpr($"({ne.Text} >> {shift * 8})", ValueKind.I4));
+                        regs.Set(ins.Op0Register, new NativeExpr($"({ne.Text} >> {shift * 8})", ValueKind.I4) { Producer = "native-shift" });
                         return true;
                     default:
                         return false;
@@ -207,9 +281,35 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 regs.Set(ins.Op0Register, f4);
                 return true;
             case Mnemonic.Movlhps when ins.Op0Kind == OpKind.Register:
+            {
+                // Low lanes preserved, upper lanes are the source's low
+                // pair. An unproven destination lane 1 stays residue in
+                // the pair rather than claiming the old register image.
+                var dest = ops.Read(ins, 0);
+                var src = ops.Read(ins, 1);
+                var d1 = SelectLane(dest, 1);
+                Diagnostics.ShapeCounters.Hit(
+                    $"movlhps-merge:dest={dest.GetType().Name}/{dest.Kind}:lane1{(d1 is null ? "decline" : "proven")}");
+                writer.Write(ctx, ins, d1 is not null
+                    ? new PackedFloat4Expr(Lane0(dest), d1, Lane0(src),
+                        SelectLane(src, 1) ?? new NativeExpr($"{src.Describe()}[1]", ValueKind.R4) { Producer = "lane" },
+                        f.Single)
+                    : new PackedFloatsExpr(Lane0(dest),
+                        new NativeExpr($"{dest.Describe()}[1]", ValueKind.R4) { Producer = "lane" }, f.Single));
                 return true;
-            case Mnemonic.Movhlps when ins.Op0Kind == OpKind.Register && ops.Read(ins, 1) is VectorConstExpr vc && vc.Lanes.Count >= 4:
-                writer.Write(ctx, ins, new PackedFloatsExpr(vc.Lane(2), vc.Lane(3), f.Single)); return true;
+            }
+            case Mnemonic.Movhlps when ins.Op0Kind == OpKind.Register:
+            {
+                var dest = ops.Read(ins, 0);
+                var src = ops.Read(ins, 1);
+                var l0 = SelectLane(src, 2);
+                var l1 = SelectLane(src, 3);
+                if (l0 is null || l1 is null) return false;
+                Diagnostics.ShapeCounters.Hit(
+                    $"movhlps-merge:dest={dest.GetType().Name}/{dest.Kind}:src={src.GetType().Name}/{src.Kind}");
+                writer.Write(ctx, ins, MergeUpperLanes(l0, l1, dest));
+                return true;
+            }
             case Mnemonic.Addps or Mnemonic.Subps or Mnemonic.Mulps or Mnemonic.Divps or Mnemonic.Vaddps or Mnemonic.Vsubps or Mnemonic.Vmulps or Mnemonic.Vdivps:
             {
                 var bop = ins.Mnemonic is Mnemonic.Addps or Mnemonic.Vaddps ? CilOpCodes.Add
@@ -257,6 +357,34 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 writer.Write(ctx, ins, new ConvExpr(ops.Read(ins, 1), f.Double)); return true;
             case Mnemonic.Cvtpd2ps:
                 writer.Write(ctx, ins, new ConvExpr(ops.Read(ins, 1), f.Single)); return true;
+            case Mnemonic.Sqrtpd:
+            {
+                // Packed double sqrt: lane-wise Math.Sqrt over the two double lanes;
+                // a scalar source is lane 0 only.
+                var src = ops.Read(ins, 1);
+                if (src is PackedFloatsExpr pf)
+                    writer.Write(ctx, ins, new PackedFloatsExpr(
+                        new MathCallExpr("Sqrt", f.Double, pf.Lane0),
+                        new MathCallExpr("Sqrt", f.Double, pf.Lane1), f.Double));
+                else if (src.Kind == ValueKind.R8)
+                    writer.Write(ctx, ins, new MathCallExpr("Sqrt", f.Double, src));
+                else
+                    return false;
+                return true;
+            }
+            case Mnemonic.Cvtdq2pd:
+            {
+                // Packed int32 -> double conversion of the low two lanes.
+                var src = ops.Read(ins, 1);
+                if (src is PackedIntsExpr pi)
+                    writer.Write(ctx, ins, new PackedFloatsExpr(
+                        new ConvExpr(pi.Lo, f.Double), new ConvExpr(pi.Hi, f.Double), f.Double));
+                else if (src.Kind == ValueKind.I4)
+                    writer.Write(ctx, ins, new ConvExpr(src, f.Double));
+                else
+                    return false;
+                return true;
+            }
             case Mnemonic.Sqrtsd:
                 writer.Write(ctx, ins, new MathCallExpr("Sqrt", f.Double, ops.Read(ins, 1))); return true;
             case Mnemonic.Sqrtss:
@@ -338,9 +466,34 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 return false;
             }
             case Mnemonic.Maxss or Mnemonic.Minss or Mnemonic.Maxsd or Mnemonic.Minsd:
+            {
+                // Bare maxss/minss is not Math.Max/Min: on NaN or an equal
+                // signed-zero pair the hardware returns the second operand,
+                // while Math.Max/Min propagate NaN. The exact form is the
+                // ternary a > b ? a : b (max) / a < b ? a : b (min), whose
+                // comparison is false on NaN and on equality, selecting the
+                // second operand in both cases. Operands materialize first
+                // so each evaluates exactly once, and packed upper lanes of
+                // the destination survive (only lane 0 is written).
                 var t = ins.Mnemonic is Mnemonic.Maxss or Mnemonic.Minss ? f.Single : f.Double;
-                var name = ins.Mnemonic is Mnemonic.Maxss or Mnemonic.Maxsd ? "Max" : "Min";
-                writer.Write(ctx, ins, new MathCallExpr(name, t, ops.Read(ins, 0), ops.Read(ins, 1))); return true;
+                var isMax = ins.Mnemonic is Mnemonic.Maxss or Mnemonic.Maxsd;
+                var dst = ops.Read(ins, 0);
+                var a = MaterializeScalar(ctx, Lane0(dst), t);
+                var b = MaterializeScalar(ctx, Lane0(ops.Read(ins, 1)), t);
+                Expr lane0 = new CondSelectExpr(
+                    new CompareExpr(isMax ? Condition.Gt : Condition.Lt, a, b), a, b, t);
+                Expr result = dst switch
+                {
+                    PackedFloat4Expr pf4 when t == f.Single =>
+                        new PackedFloat4Expr(lane0, pf4.Lane1, pf4.Lane2, pf4.Lane3, f.Single),
+                    PackedFloatsExpr pf when t == f.Single =>
+                        new PackedFloatsExpr(lane0, pf.Lane1, f.Single),
+                    _ => lane0,
+                };
+                Diagnostics.ShapeCounters.Hit($"minmax-nan-exact:{(isMax ? "max" : "min")}");
+                writer.Write(ctx, ins, result);
+                return true;
+            }
             case Mnemonic.Andps or Mnemonic.Andpd when TryMatchAbsMaskOperand(ins, out var isDoubleAbs, out var valOp):
             {
                 var src = ops.Read(ins, valOp);
@@ -371,6 +524,17 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
             default:
                 return false;
         }
+    }
+
+    /// <summary>Materializes a non-trivial scalar operand into a local so a
+    /// multi-use form (the min/max ternary) evaluates it exactly once.</summary>
+    private Expr MaterializeScalar(EmitContext ctx, Expr e, TypeSignature type)
+    {
+        if (e is LocalExpr or ArgExpr or ConstExpr or FloatExpr) return e;
+        var tmp = regs.NewLocal(type);
+        Expr.EmitAs(ctx, e, type);
+        ctx.IL.Add(CilOpCodes.Stloc, tmp);
+        return new LocalExpr(tmp);
     }
 
     /// <summary>
@@ -437,7 +601,19 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
         return true;
     }
 
-    private static Expr Lane0(Expr e) => e is PackedFloatsExpr p ? p.Lane0 : e is VectorConstExpr vc && vc.Lanes.Count > 0 ? vc.Lane(0) : e;
+    private static Expr Lane0(Expr e) => e is PackedFloatsExpr p ? p.Lane0
+        : e is PackedFloat4Expr p4 ? p4.Lane0
+        : e is VectorConstExpr vc && vc.Lanes.Count > 0 ? vc.Lane(0) : e;
+
+    /// <summary>Low pair plus the held register's proven upper lanes, when its place names them.</summary>
+    private Expr MergeUpperLanes(Expr lane0, Expr lane1, Expr held)
+    {
+        var lane2 = SelectLane(held, 2);
+        var lane3 = SelectLane(held, 3);
+        return lane2 is not null && lane3 is not null
+            ? new PackedFloat4Expr(lane0, lane1, lane2, lane3, f.Single)
+            : new PackedFloatsExpr(lane0, lane1, f.Single);
+    }
 
     private Expr? SelectLane(Expr e, int lane, bool allowNativeFallback = false)
     {
@@ -449,22 +625,70 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
         0 => e is StructChunkExpr ch0 && ch0.Size >= 4 ? ResolveFieldAt(ch0.Source, ch0.Offset, 4) ?? Lane0(e)
             : StructFieldAt(e, 0) ?? Lane0(e),
         1 => StructFieldAt(e, 4)
-            ?? (e is FieldExpr fe1 && mem.FindFieldOffset(fe1) is >= 0 and var fOff1 ? mem.Load(fe1.Instance, null, 1, fOff1 + 4, 4) : null)
+            ?? LaneField(e, 1)
             ?? Split2(e).Item2,
         2 or 3 => e switch
         {
+            PackedFloatsExpr { UpperZero: true } => new FloatExpr(0, single: true),
             VectorConstExpr vc when lane < vc.Lanes.Count => vc.Lane(lane),
             StructChunkExpr ch when lane * 4 + 4 <= ch.Size => ResolveFieldAt(ch.Source, ch.Offset + lane * 4, 4),
             { Kind: ValueKind.Struct, Type: not null } when lane * 4 + 4 <= mem.ValueSize(e.Type) => ResolveFieldAt(e, lane * 4, 4),
-            FieldExpr fe when mem.FindFieldOffset(fe) is >= 0 and var fOff => mem.Load(fe.Instance, null, 1, fOff + lane * 4, 4),
+            FieldExpr => LaneField(e, lane),
             _ => null,
         },
         _ => null,
         };
         if (resolved is not null) return resolved;
         if (allowNativeFallback && !e.IsMarker)
-            return lane == 0 ? e : new NativeExpr($"{e.Describe()}[{lane}]", ValueKind.R4);
+        {
+            Diagnostics.ShapeCounters.Hit(
+                $"lane-decline:lane{lane}:expr={e.GetType().Name}/{e.Kind}:type={mem.TypeCategory(e.Type)}");
+            var origin = e is LocalExpr local ? regs.GetSpillOrigin(local.Local) : null;
+            Diagnostics.ShapeCounters.Hit(
+                $"lane-decline-origin:lane{lane}:expr={e.GetType().Name}"
+                + $":origin={origin?.GetType().Name ?? "none"}/{origin?.Kind}:origintype={mem.TypeCategory(origin?.Type)}");
+            return lane == 0 ? e : new NativeExpr($"{e.Describe()}[{lane}]", ValueKind.R4) { Producer = "lane" };
+        }
         return null;
+    }
+
+
+    /// <summary>
+    /// Lane bytes of a float field are the containing value's field at the
+    /// lane offset, when that field exists and is itself a float: for a
+    /// struct instance the field is resolved on the struct value directly
+    /// (a reference-style load cannot address it), for a reference instance
+    /// through the ordinary field load. A non-float or missing next field
+    /// declines; its bits are never reinterpreted by assumption.
+    /// </summary>
+    private Expr? LaneField(Expr e, int lane)
+    {
+        if (e is not FieldExpr fe) return null;
+        var fieldOffset = mem.FindFieldOffset(fe);
+        if (fieldOffset < 0)
+        {
+            Diagnostics.ShapeCounters.Hit(
+                $"lane-field-decline:lane{lane}:reason=field-offset"
+                + $":instance={fe.Instance.GetType().Name}/{fe.Instance.Kind}");
+            return null;
+        }
+        var instance = fe.Instance is AddressExpr address ? address.Target : fe.Instance;
+        var resolved = instance is { Kind: ValueKind.Struct, Type: not null }
+            ? ResolveFieldAt(instance, fieldOffset + lane * 4, 4)
+            : mem.Load(fe.Instance, null, 1, fieldOffset + lane * 4, 4);
+        if (resolved is not { Kind: ValueKind.R4 })
+        {
+            // Generic decline shape only; keep this cheap and allocation
+            // light so instrumentation cannot perturb lift budgets.
+            Diagnostics.ShapeCounters.Hit(
+                $"lane-field-decline:lane{lane}:reason=resolved-form"
+                + $":instance={fe.Instance.GetType().Name}/{fe.Instance.Kind}"
+                + $":resolved={resolved?.GetType().Name ?? "null"}/{resolved?.Kind}"
+                + $":offsetmod{fieldOffset % 16}");
+            return null;
+        }
+        Diagnostics.ShapeCounters.Hit($"lane-field-recovered:lane{lane}");
+        return resolved;
     }
 
     private int ResolveFieldOffset(Expr source) =>

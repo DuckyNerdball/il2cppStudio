@@ -187,7 +187,7 @@ public static class LocalDeclarationCleaner
         return any;
     }
 
-    private static BlockStatement GetEntityBody(EntityDeclaration entity) => entity switch
+    private static BlockStatement? GetEntityBody(EntityDeclaration entity) => entity switch
     {
         MethodDeclaration m => m.Body,
         ConstructorDeclaration c => c.Body,
@@ -201,17 +201,23 @@ public static class LocalDeclarationCleaner
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
         if (entity is MethodDeclaration m)
-            foreach (var p in m.Parameters) set.Add(p.Name);
+        {
+            foreach (var p in m.Parameters) if (p.Name is { } name) set.Add(name);
+        }
         else if (entity is ConstructorDeclaration c)
-            foreach (var p in c.Parameters) set.Add(p.Name);
+        {
+            foreach (var p in c.Parameters) if (p.Name is { } name) set.Add(name);
+        }
         else if (entity is OperatorDeclaration o)
-            foreach (var p in o.Parameters) set.Add(p.Name);
+        {
+            foreach (var p in o.Parameters) if (p.Name is { } name) set.Add(name);
+        }
         else if (entity is Accessor a && a.Parent is PropertyDeclaration pd && pd.Setter == a)
             set.Add("value");
         return set;
     }
 
-    private static bool IsPureDeadStoreExpr(Expression expr)
+    private static bool IsPureDeadStoreExpr(Expression? expr)
     {
         if (expr is null) return true;
         switch (expr)
@@ -403,7 +409,7 @@ public static class LocalDeclarationCleaner
         return true;
     }
 
-    private static bool IsSafeDeadInitializer(Expression init)
+    private static bool IsSafeDeadInitializer(Expression? init)
     {
         if (init is null) return true;
         if (init is DefaultValueExpression or NullReferenceExpression or PrimitiveExpression or ThisReferenceExpression or IdentifierExpression)

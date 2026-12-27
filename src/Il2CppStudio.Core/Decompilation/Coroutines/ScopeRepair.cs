@@ -67,8 +67,8 @@ internal static class ScopeRepair
         return false;
     }
 
-    private static bool IsDeclaredInScope(AstNode use, BlockStatement scopeRoot, string name) =>
-        scopeRoot.Descendants.OfType<VariableDeclarationStatement>()
+    private static bool IsDeclaredInScope(AstNode use, BlockStatement? scopeRoot, string name) =>
+        scopeRoot is not null && scopeRoot.Descendants.OfType<VariableDeclarationStatement>()
             .Any(d => d.Variables.Any(v => v.Name == name) && InScope(use, d));
 
     private static void SeparateConflictingDeclarations(BlockStatement body, IReadOnlyDictionary<string, AstType> known,

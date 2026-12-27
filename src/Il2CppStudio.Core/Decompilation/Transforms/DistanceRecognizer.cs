@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.CSharp.Syntax.PatternMatching;
 
@@ -28,7 +29,7 @@ public static class DistanceRecognizer
             var helpers = new List<Statement>();
             var postDeclarations = new HashSet<string>(StringComparer.Ordinal);
             VariableDeclarationStatement? dDecl = null;
-            Expression squareSource = rawArg;
+            Expression? squareSource = rawArg;
             if (rawArg is IdentifierExpression dRef)
             {
                 if (Decl(body, dRef.Identifier) is not { } foundDecl || Uses(body, dRef.Identifier) != 2) continue;
@@ -271,7 +272,7 @@ public static class DistanceRecognizer
         return true;
     }
 
-    private static bool IsSafeInBranchAfterSqrt(Statement branch, string name, ref bool reusedAfter)
+    private static bool IsSafeInBranchAfterSqrt(Statement? branch, string name, ref bool reusedAfter)
     {
         if (branch is null) return true;
         if (branch is BlockStatement block)
@@ -401,7 +402,7 @@ public static class DistanceRecognizer
         {
             if (cmp.Parent is null) continue;
             BinaryOperatorType op;
-            Expression sum;
+            Expression? sum;
             if (IsV3Epsilon(cmp.Left) && cmp.Operator is BinaryOperatorType.GreaterThan or BinaryOperatorType.LessThanOrEqual)
             {
                 op = cmp.Operator == BinaryOperatorType.GreaterThan ? BinaryOperatorType.Equality : BinaryOperatorType.InEquality;
@@ -414,8 +415,8 @@ public static class DistanceRecognizer
             }
             else continue;
 
-            var terms = new List<Expression>();
-            void SplitAdd(Expression x)
+            var terms = new List<Expression?>();
+            void SplitAdd(Expression? x)
             {
                 x = Unparen(x);
                 if (x is BinaryOperatorExpression { Operator: BinaryOperatorType.Add } add) { SplitAdd(add.Left); SplitAdd(add.Right); }
@@ -429,7 +430,7 @@ public static class DistanceRecognizer
             var match = true;
             foreach (var t in terms)
             {
-                if (t is not BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply, Left: var l, Right: var r }
+                if (t is not BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply, Left: { } l, Right: { } r }
                     || !Unparen(l).IsMatch(Unparen(r))
                     || Unparen(l) is not BinaryOperatorExpression { Operator: BinaryOperatorType.Subtract, Left: MemberReferenceExpression ma, Right: MemberReferenceExpression mb }
                     || ma.MemberName != mb.MemberName || !comps.Add(ma.MemberName))
@@ -459,7 +460,7 @@ public static class DistanceRecognizer
         }
     }
 
-    private static bool IsV3Epsilon(Expression e) =>
+    private static bool IsV3Epsilon(Expression? e) =>
         Unparen(e) is PrimitiveExpression { Value: float f } && MathF.Abs(f - 1e-10f) < 1e-12f;
 
     /// <summary>The statement giving <paramref name="l"/> its value right before <paramref name="sub"/> (declaration or plain assignment, same block).</summary>
@@ -502,7 +503,8 @@ public static class DistanceRecognizer
         return count;
     }
 
-    private static Expression Unparen(Expression e) => e is ParenthesizedExpression p ? Unparen(p.Expression) : e;
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? Unparen(Expression? e) => e is ParenthesizedExpression p ? Unparen(p.Expression) : e;
 
     private static VariableDeclarationStatement? Decl(BlockStatement body, string name) =>
         body.Descendants.OfType<VariableDeclarationStatement>().FirstOrDefault(d => d.Variables.Count == 1 && d.Variables.Single().Name == name);
@@ -512,10 +514,10 @@ public static class DistanceRecognizer
         body.Descendants.OfType<IdentifierExpression>().Count(i => i.Identifier == name) + (Decl(body, name) is null ? 0 : 1);
 
     /// <summary>"y*y + x*x + z*z" (optionally cast to double) → [y, x, z].</summary>
-    private static List<string>? Squares(Expression e)
+    private static List<string>? Squares(Expression? e)
     {
         var result = new List<string>();
-        void Walk(Expression x)
+        void Walk(Expression? x)
         {
             x = Unparen(x);
             if (x is CastExpression c) { Walk(c.Expression); return; }
@@ -529,10 +531,10 @@ public static class DistanceRecognizer
     }
 
     /// <summary>"(a.y - b.y)*(a.y - b.y) + (a.x - b.x)*(a.x - b.x) + (a.z - b.z)*(a.z - b.z)" → [(a.y, b.y), ...].</summary>
-    private static List<(MemberReferenceExpression A, MemberReferenceExpression B)>? InlineDiffSquares(Expression e)
+    private static List<(MemberReferenceExpression A, MemberReferenceExpression B)>? InlineDiffSquares(Expression? e)
     {
-        var terms = new List<Expression>();
-        void Walk(Expression x)
+        var terms = new List<Expression?>();
+        void Walk(Expression? x)
         {
             x = Unparen(x);
             if (x is CastExpression c) { Walk(c.Expression); return; }
@@ -546,7 +548,7 @@ public static class DistanceRecognizer
         var comps = new HashSet<string>(StringComparer.Ordinal);
         foreach (var t in terms)
         {
-            if (t is not BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply, Left: var l, Right: var r }
+            if (t is not BinaryOperatorExpression { Operator: BinaryOperatorType.Multiply, Left: { } l, Right: { } r }
                 || !Unparen(l).IsMatch(Unparen(r))
                 || Unparen(l) is not BinaryOperatorExpression { Operator: BinaryOperatorType.Subtract, Left: MemberReferenceExpression ma, Right: MemberReferenceExpression mb }
                 || ma.MemberName != mb.MemberName

@@ -7,6 +7,7 @@ using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Lifting.Runtime;
+using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Registration;
 using Il2CppStudio.Core.Workspace;
 
@@ -14,6 +15,11 @@ namespace Il2CppStudio.Tests;
 
 public sealed class SharedIrPassesTests
 {
+    // ArgumentLocations.Abi is thread-static and workspace loads set it per
+    // platform; pin the ABI these tests assume so pooled threads cannot leak
+    // another platform's ABI into them.
+    public SharedIrPassesTests() => ArgumentLocations.Abi = NativeAbi.Win64;
+
     private static ModuleDefinition CreateScratchModule(out TypeReference vec2, out TypeReference vec3, out TypeReference quat)
     {
         var mod = new ModuleDefinition("TestMod", KnownCorLibs.SystemRuntime_v8_0_0_0);
@@ -270,6 +276,40 @@ public sealed class SharedIrPassesTests
         Assert.False(CallDispatcher.TryConstSlot(withFloat, out _));
     }
 
+    [Fact]
+    public void InterfaceTailArgument_RequiresExactTypeOrUnambiguousLiteral()
+    {
+        var module = CreateScratchModule(out _, out _, out _);
+        var factory = module.CorLibTypeFactory;
+        var intLocal = new LocalExpr(new CilLocalVariable(factory.Int32));
+        var longLocal = new LocalExpr(new CilLocalVariable(factory.Int64));
+        var stringLocal = new LocalExpr(new CilLocalVariable(factory.String));
+
+        Assert.True(CallDispatcher.InterfaceTailArgumentMatches(intLocal, factory.Int32));
+        Assert.True(CallDispatcher.InterfaceTailArgumentMatches(stringLocal, factory.String));
+        // A wider scalar in the shifted location is not the parameter value:
+        // dispatch must decline rather than truncate it into the member call.
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(longLocal, factory.Int32));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(intLocal, factory.String));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(null, factory.Int32));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(new NativeExpr("native"), factory.Int32));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(
+            new MarkerExpr(MarkerKind.TypeInfo, 0, "type"), factory.Object));
+    }
+
+    [Fact]
+    public void InterfaceTailArgument_AcceptsOnlyUnambiguousLiterals()
+    {
+        var module = CreateScratchModule(out _, out _, out _);
+        var factory = module.CorLibTypeFactory;
+
+        Assert.True(CallDispatcher.InterfaceTailArgumentMatches(new ConstExpr(0, ValueKind.I8), factory.String));
+        Assert.True(CallDispatcher.InterfaceTailArgumentMatches(new ConstExpr(1, ValueKind.I4), factory.Boolean));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(new ConstExpr(2, ValueKind.I4), factory.Boolean));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(new ConstExpr(1, ValueKind.I8), factory.String));
+        Assert.False(CallDispatcher.InterfaceTailArgumentMatches(new ConstExpr(0, ValueKind.I4), factory.Int32));
+    }
+
     [Theory]
     [InlineData("08", "08", true)]
     [InlineData("00", "08", false)]
@@ -444,6 +484,8 @@ public sealed class SharedIrPassesTests
     [InlineData("4C8BCA" + "0FB7D1" + "4803D2" + "498BC9" + "498B01" + "4C8B84D038010000" + "488B94D040010000" + "49FFE0", 0x130, false, -1)]
     // direct ret instead of the indirect tail jump
     [InlineData("4C8BCA" + "0FB7D1" + "4803D2" + "498BC9" + "498B01" + "4C8B84D038010000" + "488B94D040010000" + "C3", 0x138, false, -1)]
+    // int3 alignment padding and a following function inside the window
+    [InlineData("4C8BCA" + "0FB7D1" + "4803D2" + "498BC9" + "498B01" + "4C8B84D038010000" + "488B94D040010000" + "49FFE0" + "CCCCCC" + "488B02C3", 0x138, true, -1)]
     public void Win64VirtSlotTailCall_RequiresSlotArgThunkShape(string hex, int vtableOffset, bool expected, int expectedSlot)
     {
         var code = Convert.FromHexString(hex);
@@ -466,6 +508,8 @@ public sealed class SharedIrPassesTests
     [InlineData("488BCA" + "488B12" + "488B8218020000" + "488B9224020000" + "48FFE0", 0x138, false, -1)]
     // ret instead of jmp rax
     [InlineData("488BCA" + "488B12" + "488B8218020000" + "488B9220020000" + "C3", 0x138, false, -1)]
+    // int3 padding after the tail jump
+    [InlineData("488BCA" + "488B12" + "488B8218020000" + "488B9220020000" + "48FFE0" + "CCCC", 0x138, true, 14)]
     public void Win64FixedSlotTailCall_RequiresExactThunkAndReportsSlot(string hex, int vtableOffset, bool expected, int expectedSlot)
     {
         var code = Convert.FromHexString(hex);
@@ -670,15 +714,60 @@ public sealed class SharedIrPassesTests
     [InlineData("live-result", false)]
     [InlineData("live-flags", false)]
     [InlineData("non-runtime-data", false)]
+    // Tail flag reload into the update register, consumed only by the next guard test.
+    [InlineData("tail-reload-guard", true)]
+    // Same reload from a different cell than the guard flag: not proven plumbing.
+    [InlineData("tail-reload-wrong-flag", false)]
+    // Reload destination consumed as a real value at the join.
+    [InlineData("tail-reload-real-use", false)]
+    // Bit register live into the join but read only by a guard test there.
+    [InlineData("live-bit-guard-only", true)]
+    // Bit register live into the join and consumed as a real value.
+    [InlineData("live-bit-real-use", false)]
+    // Guard store farther before the compare, interleaved address recomputes.
+    [InlineData("guard-store-far", true)]
+    // Same distance but the store base is overwritten before the guard.
+    [InlineData("guard-store-far-clobbered", false)]
+    // A call between guard store and flag compare may rewrite the field
+    // through an alias: the store is no longer proven barriered, declines.
+    [InlineData("guard-store-call", false)]
+    [InlineData("guard-store-call-volatile", false)]
+    // Guard store in the predecessor block, guard block holds only cmp/je.
+    [InlineData("guard-store-predecessor", true)]
     public void BlockGraph_ElidesOnlyOwnedInlineCardMarking(string variant, bool elides)
     {
         const ulong imageBase = 0x1000;
+        var tailReload = variant.StartsWith("tail-reload", StringComparison.Ordinal);
         var code = Convert.FromHexString(
             (variant == "non-image-base" ? "488D3DFAFFFFFF" : "488D3DF9FFFFFF")
-            + "48894310833DEE00000000743E4C8D431049C1E80C4181E0FFFF1F00418BD048C1EA064183E0"
+            // Guard je skips the setup (and the tail reload, when present) to the join.
+            + (variant == "guard-store-call-volatile" ? "48894110" : "48894310") + (variant switch
+            {
+                "guard-store-far" => "488D4B10488D4B10488D4B10" + "833DE200000000",
+                "guard-store-far-clobbered" => "488BD90F1F4400000F1F4400006690" + "833DDF00000000",
+                "guard-store-call" or "guard-store-call-volatile" => "E800000000" + "833DE900000000",
+                "guard-store-predecessor" => "EB00" + "833DEC00000000",
+                _ => "833DEE00000000",
+            }) + (tailReload ? "7444" : "743E")
+            + (variant == "guard-store-call-volatile" ? "4C8D4110" : "4C8D4310")
+            + "49C1E80C4181E0FFFF1F00418BD048C1EA064183E0"
             + (variant == "wrong-bit-mask" ? "1F" : "3F")
             + "0F0D8CD70002000090488B84D700020000488BC84C0FABC1F0480FB18CD70002000075E5"
-            + (variant switch { "live-result" => "488BC2C3", "live-flags" => "0F94C033C0C3", _ => "33C0C3" }));
+            + (variant switch
+            {
+                "live-result" => "488BC2C3",
+                "live-flags" => "0F94C033C0C3",
+                // mov ecx,[flag]; test ecx,ecx; je done; done: xor eax,eax; ret
+                "tail-reload-guard" => "8B0DA800000085C9740033C0C3",
+                "tail-reload-wrong-flag" => "8B0DA900000085C9740033C0C3",
+                // mov ecx,[flag]; mov eax,ecx; ret
+                "tail-reload-real-use" => "8B0DA800000089C8C3",
+                // test r8d,r8d; je done; done: xor eax,eax; ret
+                "live-bit-guard-only" => "4585C0740033C0C3",
+                // mov eax,r8d; ret
+                "live-bit-real-use" => "448BC0C3",
+                _ => "33C0C3",
+            }));
         var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
         var instructions = new List<Instruction>();
         while (decoder.IP < imageBase + (ulong)code.Length)
@@ -697,7 +786,82 @@ public sealed class SharedIrPassesTests
             Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
             Assert.DoesNotContain(1, graph.Elided);
             Assert.Equal(elides, graph.Elided.Contains(instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Cmpxchg)));
-            if (elides) Assert.Single(graph.Blocks);
+            if (variant == "exact") Assert.Single(graph.Blocks);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData(true, true)]   // void return: flag reload in RAX is dead at ret
+    [InlineData(false, false)] // RAX return: the reload value is observable, declines
+    public void BlockGraph_TailFlagReloadIntoRax_RequiresVoidReturn(bool voidReturn, bool elides)
+    {
+        const ulong imageBase = 0x1000;
+        // lea rdi,[imageBase]; mov [rbx+10h],rax; cmp [flag],0; je join; setup;
+        // retry loop; mov eax,[flag]; join: test eax,eax; je done; done: ret
+        var code = Convert.FromHexString(
+            "488D3DF9FFFFFF" + "48894310" + "833DEE00000000" + "7444"
+            + "4C8D431049C1E80C4181E0FFFF1F00418BD048C1EA064183E03F"
+            + "0F0D8CD70002000090488B84D700020000488BC84C0FABC1F0480FB18CD70002000075E5"
+            + "8B05A8000000" + "85C07400" + "C3");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+        using var img = new TestCodeBinaryImage(imageBase, code, withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg,
+                returnReg: voidReturn ? Register.None : Register.RAX);
+            Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData(true, true)]   // off = (idx + 4) * 8 proven by its definition chain
+    [InlineData(false, false)] // off = (idx + 5) * 8: not the element address, declines
+    public void BlockGraph_ArrayElementBarrier_ByteOffsetGuardStore(bool exactOffset, bool elides)
+    {
+        const ulong imageBase = 0x1000;
+        // lea rdi,[imageBase]; movsxd r15,ebp; add r15,4 (or 5); shl r15,3;
+        // mov [r15+rbx],r14; cmp [flag],0; je join;
+        // movsxd r8,ebp; add r8,4; lea r8,[rbx+r8*8]; shr/and/mov/shr/and;
+        // prefetchw; retry loop; join: xor eax,eax; ret
+        var code = Convert.FromHexString(
+            "488D3DF9FFFFFF" + "4C63FD" + (exactOffset ? "4983C704" : "4983C705") + "49C1E703"
+            + "4D89341F" + "833DE300000000" + "7445"
+            + "4C63C5" + "4983C004" + "4E8D04C3" + "49C1E80C4181E0FFFF1F00418BD048C1EA064183E03F"
+            + "0F0D8CD70002000090488B84D700020000488BC84C0FABC1F0480FB18CD70002000075E5"
+            + "33C0C3");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            instructions.Add(ins);
+        }
+        using var img = new TestCodeBinaryImage(imageBase, code, withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg);
+            Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
+            Assert.DoesNotContain(instructions.FindIndex(ins => ins.Mnemonic == Mnemonic.Movsxd), graph.Elided);
         }
         finally
         {
@@ -1436,6 +1600,90 @@ public sealed class SharedIrPassesTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BlockGraph_ByteIndexJumpTable_RemapsCasesOrDeclines(bool validEntry)
+    {
+        // cmp ecx,2; ja default; lea r8,[imageBase]; movsxd rax,ecx;
+        // movzx eax,byte [r8+rax+0x40]; mov edx,[r8+rax*4+0x48];
+        // add rdx,r8; jmp rdx; case0: ret; case1: nop; ret; default: ret;
+        // byte table [1,0,1] at +0x40, offset table [case0,case1] at +0x48.
+        const ulong imageBase = 0x1000;
+        var code = Convert.FromHexString(
+            "83F902771D4C8D05F4FFFFFF4863C1410FB6440040418B5480484C01C2FFE2C390C3C3"
+            + "000000000000000000000000000000000000000000000000000000000001000100000000001F00000020000000");
+        if (!validEntry) code[0x40] = 9;   // entry beyond the offset table
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + 35) instructions.Add(decoder.Decode());
+        using var image = new TestCodeBinaryImage(imageBase, code);
+        var registration = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(image));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, registration, returnReg: Register.None);
+            if (!validEntry)
+            {
+                Assert.Empty(graph.JumpTables);
+                return;
+            }
+            var table = Assert.Single(graph.JumpTables).Value;
+            Assert.Equal(Register.RCX, table.IndexRegister);
+            Assert.Equal(new[] { imageBase + 32, imageBase + 31, imageBase + 32 }, table.Targets);
+            Assert.Equal(imageBase + 34, table.DefaultTargetVa);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    public void BlockGraph_InterfaceEntryJoin_RequiresStubAndSlowSlotAgreement(int slowSlot, bool expected)
+    {
+        // Interface offset loop with fast stub (slot 1) and slow lookup call
+        // joining at the entry loads before a tail jump through the entry.
+        const ulong imageBase = 0x1000;
+        var code = Convert.FromHexString(
+            "4C8B1B31C94C8B1500010000450FB7832E010000664139C8731E4D8B8BB0000000"
+            + "0FB7D189D04801C04D3B14C1742766FFC1664139C872E941B8010000004C89D24889D9"
+            + "E8240000004C8B004889D9488B500841FFE04801D2496344D10848C1E0044805480100004C01D8EBDCC3");
+        code[0x3A] = (byte)slowSlot;
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), imageBase);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < imageBase + (ulong)code.Length) instructions.Add(decoder.Decode());
+        using var image = new TestCodeBinaryImage(imageBase, code);
+        var registration = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(image));
+        var previousAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, registration,
+                helperKind: va => va == imageBase + 0x6D
+                    ? RuntimeHelperKind.InterfaceLookup : RuntimeHelperKind.Unknown,
+                tryGetUsage: va => va == imageBase + 0x10C
+                    ? new MetadataUsage(va, MetadataUsageKind.TypeInfo, 3) : null);
+            if (!expected)
+            {
+                Assert.Empty(graph.InterfaceEntryJoins);
+                return;
+            }
+            var join = Assert.Single(graph.InterfaceEntryJoins);
+            Assert.Equal(imageBase + 0x49, instructions[join.Key].IP);
+            Assert.Equal(Register.RAX, join.Value.EntryRegister);
+            Assert.Equal(Register.RBX, join.Value.ReceiverRegister);
+            Assert.Equal(1, join.Value.Slot);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = previousAbi;
+        }
+    }
+
     [Fact]
     public void LiftedBodyRepair_AnchorsEveryDanglingLabelInstance()
     {
@@ -1472,22 +1720,21 @@ public sealed class SharedIrPassesTests
     }
 
     [Fact]
-    public void Arm64Fixture_DecompilesVectorAndBranchMethodsCleanly_WhenPresent()
+    public void Arm64Fixture_DecompilesVectorAndBranchMethodsCleanly()
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        if (root is null) Assert.Skip("Repository root not found.");
-        var arm64Dir = Path.Combine(root, "testdata", "template il2cpp 6000.3 win arm64");
-        if (!Directory.Exists(arm64Dir)) Assert.Skip($"ARM64 fixture not found at '{arm64Dir}'.");
-
+        using var build = SyntheticWorkspaceFixture.WriteFolder(
+            SyntheticWorkspaceFixture.BinaryKind.PeArm64, new MetadataVersion(31));
         var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
-        using var ws = Il2CppWorkspace.Load(arm64Dir, sink, new WorkspaceOptions { SubstituteBcl = true, UseBuildBackup = false });
+        using var ws = Il2CppWorkspace.Load(build.Root, sink, new WorkspaceOptions { SubstituteBcl = true, UseBuildBackup = false });
         WorkspaceSetup.Attach(ws);
 
-        var cameraType = ws.FindTypes("CameraScript").Single();
-        var lateUpdate = cameraType.Methods.First(m => m.Name == "LateUpdate");
-        var cs = ws.Render(cameraType, lateUpdate, CodeView.CSharp);
-        Assert.Contains("LateUpdate", cs);
+        var player = Assert.Single(ws.FindTypes("Game.Player"));
+        var run = player.Methods.First(m => m.Name == "Run");
+        var cs = ws.Render(player, run, CodeView.CSharp);
+        Assert.Contains("lane = hp;", cs);
+        Assert.Contains(SyntheticWorkspaceFixture.Literal, cs);
         Assert.DoesNotContain("Unsupported", cs);
+        Assert.DoesNotContain("NativeIntrinsics", cs);
         Assert.False(sink.HasErrors);
     }
 
@@ -1997,6 +2244,57 @@ public sealed class SharedIrPassesTests
         }
     }
 
+    [Theory]
+    [InlineData("arm-def", true)]       // mov r8b, 1 inside the arm, then mov [flag], r8b
+    [InlineData("interleaved-def", true)] // mov r12b, 1 between cmp and jne, kept verbatim
+    [InlineData("clobbered-def", false)]  // volatile def before the init call proves nothing
+    [InlineData("live-after", false)]     // arm def read after the join must not be elided
+    [InlineData("wrong-value", false)]    // mov r8b, 2 is not the flag value
+    public void BlockGraph_MetadataInitGuard_RegisterFlagStore(string shape, bool elides)
+    {
+        const ulong baseVa = 0x1000;
+        const ulong flagVa = 0x2000;
+        const ulong usageVa = 0x2100;
+        const ulong initHelperVa = 0x1080;
+
+        var instructions = Assemble64(baseVa, a =>
+        {
+            var skip = a.CreateLabel();
+            a.cmp(AssemblerRegisters.__byte_ptr[flagVa], AssemblerRegisters.bl);
+            if (shape == "interleaved-def") a.mov(AssemblerRegisters.r12b, 1);
+            a.jne(skip);
+            if (shape == "clobbered-def") a.mov(AssemblerRegisters.r8b, 1);
+            a.lea(AssemblerRegisters.rcx, AssemblerRegisters.__qword_ptr[usageVa]);
+            a.call(initHelperVa);
+            if (shape is "arm-def" or "live-after") a.mov(AssemblerRegisters.r8b, 1);
+            if (shape == "wrong-value") a.mov(AssemblerRegisters.r8b, 2);
+            a.mov(AssemblerRegisters.__byte_ptr[flagVa],
+                shape == "interleaved-def" ? AssemblerRegisters.r12b : AssemblerRegisters.r8b);
+            a.Label(ref skip);
+            if (shape == "live-after") a.movzx(AssemblerRegisters.eax, AssemblerRegisters.r8b);
+            a.ret();
+        });
+
+        using var img = new TestCodeBinaryImage(baseVa, new byte[0x200], withWritableData: true);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(img));
+        var metaUsages = new Dictionary<ulong, MetadataUsage> { [usageVa] = new(0, MetadataUsageKind.TypeInfo, 0) };
+        typeof(Il2CppRegistration).GetProperty(nameof(Il2CppRegistration.MetadataUsages))!.SetValue(reg, metaUsages);
+
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win64;
+        try
+        {
+            var graph = new BlockGraph(instructions, reg, va => va == initHelperVa ? RuntimeHelperKind.MetadataInit : RuntimeHelperKind.Unknown, elideColdGuards: false);
+            Assert.Equal(elides ? 1 : 0, graph.ElidedGuards);
+            if (shape == "interleaved-def")
+                Assert.DoesNotContain(1, graph.Elided); // mov r12b, 1 preserved
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
     [Fact]
     public void RuntimeHelperMap_IncomingArgumentProof_TracksReadsUntilClobberOrReturn()
     {
@@ -2139,7 +2437,7 @@ public sealed class SharedIrPassesTests
     [InlineData("sub-negative-ok", true)]
     [InlineData("sub-negative-wrong-store", false)]
     [InlineData("sub-positive", false)]
-    [InlineData("sub-zero", false)]
+    [InlineData("sub-zero", true)] // exact affine form: bit address equals store address
     [InlineData("add-negative", false)]
     [InlineData("sub-negative-mismatch", false)]
     public void BlockGraph_InlineWriteBarrier_SignedAddressAdjustment(string shape, bool elides)
@@ -2773,18 +3071,18 @@ public sealed class SharedIrPassesTests
     }
 
     [Fact]
-    public void ElfRelocator_PltImportSymbols_ResolvesX64PltFromFixture_WhenPresent()
+    public void ElfRelocator_PltImportSymbols_ResolvesX64PltFromSyntheticFixture()
     {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        if (root is null) Assert.Skip("Repository root not found.");
-        var soPath = Path.Combine(root, "testdata", "template", "6000700f1", "linux", "64", "GameAssembly.so");
-        if (!File.Exists(soPath)) Assert.Skip($"Linux64 fixture not found at '{soPath}'.");
-
+        using var build = SyntheticWorkspaceFixture.WriteFolder(
+            SyntheticWorkspaceFixture.BinaryKind.ElfX64, new MetadataVersion(31));
         var sink = new DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
-        using var elf = ElfBinaryImage.Load(soPath, sink);
-        var pltNames = elf.GetSymbols().Select(s => s.Name).ToHashSet(StringComparer.Ordinal);
-        Assert.Contains("sinf", pltNames);
-        Assert.Contains("cosf", pltNames);
-        Assert.Contains("fmodf", pltNames);
+        using var elf = ElfBinaryImage.Load(build.BinaryPath, sink);
+        var plt = elf.GetSymbols()
+            .Where(s => s.Name is "sinf" or "cosf" or "fmodf")
+            .OrderBy(s => s.Rva)
+            .ToList();
+        Assert.Equal(
+            [("sinf", 0x1810UL), ("cosf", 0x1820UL), ("fmodf", 0x1830UL)],
+            plt.Select(s => (s.Name, s.Rva)));
     }
 }

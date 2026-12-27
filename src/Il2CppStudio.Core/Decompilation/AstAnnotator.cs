@@ -5,13 +5,15 @@ using ICSharpCode.Decompiler.TypeSystem;
 namespace Il2CppStudio.Core.Decompilation;
 
 /// <summary>
-/// Adds dnSpy-style annotations to a decompiled syntax tree, using the ORIGINAL IL2CPP metadata tokens:
+/// Adds dnSpy-style annotations to a decompiled syntax tree, using the ORIGINAL IL2CPP metadata tokens.
+/// They print as leading comments here and are relocated by the output scrubber to trailing
+/// comments on the declaration line they annotate, e.g.
 /// <code>
-/// // Token: 0x02000004 RID: 4
-/// // Token: 0x0600000B RID: 11 RVA: 0x0023FA00 File Offset: 0x0023E000
-/// // Token: 0x04000002 RID: 2 Offset: 0x20
+/// public class Widget // Token: 0x02000004 RID: 4
+/// public void Run() // Token: 0x0600000B RID: 11 RVA: 0x0023FA00 File Offset: 0x0023E000
+/// public int Count; // Token: 0x04000002 RID: 2 Offset: 0x20
 /// </code>
-/// and an explanation inside every <c>throw null;</c> fallback body.
+/// and an explanation inside every typed-gap / <c>throw null;</c> fallback body.
 /// </summary>
 public sealed class AstAnnotator(AnnotationContext ctx, EntityMapper map)
 {
@@ -28,6 +30,18 @@ public sealed class AstAnnotator(AnnotationContext ctx, EntityMapper map)
                 _ => null,
             };
             if (line is not null && ctx.ShowTokens) node.AddLeadingTrivia(new Comment(" " + line, CommentType.SingleLine));
+            if (symbol is IMethod am && map.Method(am) is { } amm && ctx.AliasNotes(amm) is { Count: > 0 } aliasNotes
+                && node.GetChild(Slots.Body) is { } aliasBody)
+            {
+                foreach (var note in aliasNotes)
+                {
+                    var comment = new Comment($" Il2CppStudio: {note}.", CommentType.SingleLine);
+                    if (aliasBody.Statements.FirstOrDefault() is { } firstStmt)
+                        firstStmt.AddLeadingTrivia(comment);
+                    else
+                        aliasBody.AddLeadingTrivia(comment);
+                }
+            }
         }
     }
 
@@ -37,9 +51,11 @@ public sealed class AstAnnotator(AnnotationContext ctx, EntityMapper map)
     {
         var (rva, offset) = ctx.MethodLocation(m);
         if (ctx.FallbackReason(m) is { } reason && node.GetChild(Slots.Body) is {} body
-            && body.Statements.FirstOrDefault() is ThrowStatement first)
+            && body.Statements.FirstOrDefault() is { } first
+            && (first is ThrowStatement
+                || first.ToString().Contains("NativeIntrinsics.Stmt", StringComparison.Ordinal)))
         {
-            first.AddLeadingTrivia(new Comment($" Il2CppStudio Decompilation Fallback: throw null; emitted because {reason}" +
+            first.AddLeadingTrivia(new Comment($" Il2CppStudio Decompilation Fallback: typed gap marker; emitted because {reason}" +
                 (rva != 0 ? $" (RVA 0x{rva:X8}, file offset 0x{offset:X8})." : "."), CommentType.SingleLine));
         }
         return Token(m.Token) + (rva != 0 ? $" RVA: 0x{rva:X8} File Offset: 0x{offset:X8}" : "");

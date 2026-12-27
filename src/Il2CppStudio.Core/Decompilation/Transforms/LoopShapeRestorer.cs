@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp.Resolver;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
@@ -108,10 +109,12 @@ public static class LoopShapeRestorer
             BinaryOperatorType.Equality => BinaryOperatorType.Equality, BinaryOperatorType.InEquality => BinaryOperatorType.InEquality,
             _ => (BinaryOperatorType?)null,
         };
-        return mirror == cb.Operator && Strip(gb.Left).ToString() == Strip(cb.Right).ToString() && Strip(gb.Right).ToString() == Strip(cb.Left).ToString();
+        return mirror == cb.Operator && gb.Left is { } guardLeft && gb.Right is { } guardRight && cb.Left is { } condLeft && cb.Right is { } condRight
+            && Strip(guardLeft).ToString() == Strip(condRight).ToString() && Strip(guardRight).ToString() == Strip(condLeft).ToString();
     }
 
-    private static Expression Strip(Expression e) => e is ParenthesizedExpression p ? Strip(p.Expression) : e;
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? Strip(Expression? e) => e is ParenthesizedExpression p ? Strip(p.Expression) : e;
 
     /// <summary>
     /// <c>for (int num = …)</c> → <c>for (int i = …)</c> (then <c>j</c>, <c>k</c> for nested loops) when the generated

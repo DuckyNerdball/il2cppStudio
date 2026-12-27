@@ -92,6 +92,36 @@ public enum RuntimeHelperKind
     Array2DElementLoad,
     /// <summary>Bounds-checked Win64 2D reference-array setter <c>arr[i, j] = value</c> (rcx=arr, rdx=i, r8=j, r9=value).</summary>
     Array2DElementStore,
+    /// <summary>Allocates a managed string from a NUL-terminated UTF-8 buffer; result is a typed <c>string</c>.</summary>
+    StringNew,
+    /// <summary>Allocates a managed string from a UTF-8 buffer and explicit length; result is a typed <c>string</c>.</summary>
+    StringNewLength,
+    /// <summary>Allocates a managed string from a UTF-16 buffer and explicit length; result is a typed <c>string</c>.</summary>
+    StringNewUtf16,
+    /// <summary>Interns a managed string (<c>string.Intern</c>); argument and result are typed <c>string</c>.</summary>
+    StringIntern,
+    /// <summary>Returns the reflection <c>System.Type</c> object for a runtime type descriptor.</summary>
+    TypeObject,
+    /// <summary>Returns the class descriptor for a runtime type descriptor; result is a klass marker when the type is known.</summary>
+    ClassFromType,
+    /// <summary>Acquires a monitor on a managed object (<c>Monitor.Enter</c>).</summary>
+    MonitorEnter,
+    /// <summary>Releases a monitor on a managed object (<c>Monitor.Exit</c>).</summary>
+    MonitorExit,
+    /// <summary>Bounded struct copy by byte size: <c>memcpy(dst, src, size)</c> for size at most 15,
+    /// dispatched through a size jump table; returns <c>dst</c>. Emitted as a struct assignment only
+    /// when both sides prove the same struct type of exactly that size.</summary>
+    StructCopy,
+    /// <summary>Full memory barrier (<c>lock or dword [rsp],0; ret</c> body) → <c>Interlocked.MemoryBarrier()</c>.</summary>
+    MemoryBarrier,
+    /// <summary>Checked subtract thunk <c>sub ecx,edx; mov eax,ecx; ret</c> — 32-bit subtract of the first two args.</summary>
+    CheckedSubtract,
+    /// <summary>Checked subtract thunk <c>sub rcx,rdx; mov rax,rcx; ret</c> — 64-bit subtract of the first two args.</summary>
+    CheckedSubtract64,
+    /// <summary>Integer <c>Interlocked</c> accessor thunk (exact locked body; operation and width
+    /// are recorded per address in the map). Emitted as the matching <c>Interlocked</c> call only
+    /// when the address argument proves a by-reference integer of that width.</summary>
+    InterlockedInteger,
 }
 
 /// <summary>Classification of one helper address with the evidence used (logged for verification).</summary>

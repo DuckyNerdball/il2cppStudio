@@ -129,16 +129,61 @@ internal static class InfoCommands
         var path = new Argument<string>("folder-path");
         var unclassified = new Option<int>("--unclassified") { Description = "Also list the N most-called unclassified targets with raw statistics.", DefaultValueFactory = _ => 0 };
         var binOv = BinaryOverrideOptions.Create();
-        var cmd = new Command("helpers", "Identify IL2CPP runtime helpers (write barrier, object_new, casts, raise…) and show the evidence.") { path, unclassified };
+        var signatures = new Option<string?>("--signatures") { Description = "User-generated helper signature library (generate-signatures output)." };
+        var signaturesClosest = new Option<bool>("--signatures-closest") { Description = "Explicit closest-Unity-version signature fallback (stated, never silent)." };
+        var cmd = new Command("helpers", "Identify IL2CPP runtime helpers (write barrier, object_new, casts, raise…) and show the evidence.") { path, unclassified, signatures, signaturesClosest };
         binOv.AddTo(cmd);
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
             if (!binOv.TryParse(pr, out var isDump, out var imgBase, out var arch, out var codeReg, out var metaReg, out var parseErr))
             { Console.Error.WriteLine(parseErr); return 2; }
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: true,
-                isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg);
+                isMemoryDump: isDump, imageBaseOverride: imgBase, archOverride: arch, codeRegVa: codeReg, metaRegVa: metaReg,
+                signaturesPath: pr.GetValue(signatures), signaturesClosest: pr.GetValue(signaturesClosest));
             var map = ws.RuntimeHelpers;
-            if (map is null) { Console.Error.WriteLine("No native code available."); return 2; }
+            if (map is null)
+            {
+                // Native code exists; the x64 helper-discovery stack does not apply to this
+                // architecture. Report what identification surface does exist instead of
+                // claiming there is no native code.
+                if (ws.Binary is null) { Console.Error.WriteLine("No native code available."); return 2; }
+                var binArch = ws.Binary.Architecture;
+                var symbols = ws.Binary.GetSymbols();
+                if (pr.GetValue(json))
+                {
+                    CliHost.WriteJson(symbols.Select(s => new CliHelperEntry($"0x{s.Rva:X}", Core.Lifting.Runtime.RuntimeHelperKind.Unknown, 0, s.Name)).ToList(),
+                        CliHost.JsonContext.ListCliHelperEntry);
+                    return 0;
+                }
+                Console.WriteLine($"Architecture: {binArch}. x64 helper discovery is not applicable; " +
+                    (binArch == CpuArchitecture.Arm64
+                        ? "the ARM64 lifter classifies helpers by body shape and symbol name " +
+                          "(NoReturn, WriteBarrier, ClassInit, ObjectNew, ArrayCheck, Unbox, MathfRoundToInt, Vector3Distance)."
+                        : "helper classification for this architecture is body-shape based in its lifter."));
+                Console.WriteLine($"Named symbols (exports + PLT imports): {symbols.Count:N0}");
+                foreach (var s in symbols.OrderBy(s => s.Name, StringComparer.Ordinal))
+                    Console.WriteLine($"sub_{s.Rva:X8}  {s.Name}");
+                if (ws.Arm64TraitCensus() is { } trait)
+                {
+                    Console.WriteLine();
+                    Console.WriteLine($"Trait census ({Core.Lifting.Arm64.Arm64TraitCensus.RuleSetVersion}, census-only, no emission change): " +
+                        $"{trait.Candidates.Count(c => !c.Ambiguous)} candidate(s) in {trait.CandidateKinds} kind(s), " +
+                        $"{trait.Candidates.Count(c => c.Ambiguous)} ambiguous (declined), " +
+                        $"{trait.CandidateSites:N0}/{trait.TotalSites:N0} call sites candidate-covered; " +
+                        $"anchor cross-check {trait.AnchorChecked} checked, {trait.WrongRole} wrong-role.");
+                    foreach (var c in trait.Candidates)
+                        Console.WriteLine($"sub_{c.Va - ws.Binary.ImageBase:X8}  {c.Kind,-16} {c.Sites,6} sites  " +
+                            $"{(c.AnchorConflict ? "anchor-conflict: " : c.Ambiguous ? "ambiguous: " : c.Singleton ? "singleton: " : "family: ")}{c.Evidence}");
+                    var candidateVas = trait.Candidates.Select(c => c.Va).ToHashSet();
+                    Console.WriteLine("Top non-candidate targets (trait raw counts):");
+                    foreach (var (va, s) in trait.Stats.Where(kv => !candidateVas.Contains(kv.Key))
+                                 .OrderByDescending(kv => kv.Value.Sites).Take(15))
+                        Console.WriteLine($"sub_{va - ws.Binary.ImageBase:X8}  {s.Sites,6} sites  store {s.StoreBefore} x0glob {s.X0FromGlobalLoad} " +
+                            $"x0addr {s.X0GlobalAddress} x0load {s.X0FromLoad} x1glob {s.X1FromGlobalLoad} x1set {s.X1SetBefore} guard {s.GuardBranch} trap {s.FollowedByTrap} " +
+                            $"resUsed {s.ResultUsedAfter} resDisc {s.ResultDiscarded} fp {s.FpArgBefore}");
+                }
+                return 0;
+            }
             var rows = map.Helpers.OrderBy(h => h.Kind).ThenByDescending(h => h.CallSites).ToList();
             if (pr.GetValue(json))
             {
@@ -147,16 +192,28 @@ internal static class InfoCommands
                 return 0;
             }
             foreach (var h in rows) Console.WriteLine($"sub_{h.Va - ws.Binary!.ImageBase:X8}  {h.Kind,-16} {h.CallSites,6} sites  {h.Evidence}");
+            var discovery = map.Discovery.Values;
+            var identifiedSites = discovery.Where(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.Identified).Sum(d => (long)d.CallSites);
+            var totalSites = discovery.Sum(d => (long)d.CallSites);
+            Console.WriteLine($"Discovery: {discovery.Count(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.Identified)} identified, " +
+                $"{discovery.Count(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.Ambiguous)} ambiguous, " +
+                $"{discovery.Count(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.InsufficientEvidence)} insufficient-evidence; " +
+                $"{identifiedSites:N0}/{totalSites:N0} call sites role-identified ({(totalSites == 0 ? 0 : 100.0 * identifiedSites / totalSites):F1}%)");
+            if (pr.GetValue(signatures) is not null)
+                Console.WriteLine($"Signatures: {map.SignatureIdentified} identified, {map.SignatureAmbiguous} ambiguous (declined), {map.SignatureNoMatch} no match");
             if (pr.GetValue(unclassified) is var n and > 0)
             {
-                Console.WriteLine($"\n{"target",-13} {"sites",6} {"wbar",6} {"int3",6} {"rcxSet",6} {"rdxTI",6} {"leaUse",6} {"raxUse",6}  top next call");
+                Console.WriteLine($"\n{"target",-13} {"sites",6} {"wbar",6} {"int3",6} {"rcxSet",6} {"rdxTI",6} {"leaUse",6} {"raxUse",6} {"deref",6} {"rdx0",6} {"r8c",6} {"leaStk",6} {"gNull",6} {"gBnd",6} {"alloc",6} {"icall",6} {"slotA",6}  top next call");
                 foreach (var (va, s) in map.Stats.Where(k => map.KindOf(k.Key) == Core.Lifting.Runtime.RuntimeHelperKind.Unknown).OrderByDescending(k => k.Value.Sites).Take(n))
                 {
                     var next = s.NextCalls.OrderByDescending(x => x.Value).FirstOrDefault();
-                    Console.WriteLine($"sub_{va - ws.Binary!.ImageBase:X8} {s.Sites,6} {s.WriteBarrierShape,6} {s.FollowedByInt3,6} {s.RcxSetJustBefore,6} {s.RdxFromTypeInfo,6} {s.RcxLeaUsage,6} {s.RaxUsedAfter,6}  " +
-                        (next.Key == 0 ? "-" : $"sub_{next.Key - ws.Binary.ImageBase:X} x{next.Value}"));
+                    Console.WriteLine($"sub_{va - ws.Binary!.ImageBase:X8} {s.Sites,6} {s.WriteBarrierShape,6} {s.FollowedByInt3,6} {s.RcxSetJustBefore,6} {s.RdxFromTypeInfo,6} {s.RcxLeaUsage,6} {s.RaxUsedAfter,6} {s.ResultDerefAfter,6} {s.RdxConstZero,6} {s.R8Const,6} {s.RcxLeaStackWindow,6} {s.GuardNullThrow,6} {s.GuardBoundsThrow,6} {s.AllocatorPattern,6} {s.IcallResolverPattern,6} {s.SlotAddressArg,6}  " +
+                        (next.Key == 0 ? "-" : $"sub_{next.Key - ws.Binary.ImageBase:X} x{next.Value}") +
+                        $"  {map.DiscoveryOf(va)?.Describe() ?? "no discovery record"}");
                 }
             }
+            ShapeCounters.DumpToStderr();
+            Core.Evidence.EvidenceShadow.DumpToStderr();
             return 0;
         }));
         return cmd;

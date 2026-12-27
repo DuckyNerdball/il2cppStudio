@@ -145,13 +145,13 @@ public static class LocalHoistRepair
         switch (entity)
         {
             case MethodDeclaration m:
-                foreach (var p in m.Parameters) names.Add(p.Name);
+                foreach (var p in m.Parameters) if (p.Name is { } name) names.Add(name);
                 break;
             case ConstructorDeclaration c:
-                foreach (var p in c.Parameters) names.Add(p.Name);
+                foreach (var p in c.Parameters) if (p.Name is { } name) names.Add(name);
                 break;
             case OperatorDeclaration o:
-                foreach (var p in o.Parameters) names.Add(p.Name);
+                foreach (var p in o.Parameters) if (p.Name is { } name) names.Add(name);
                 break;
         }
         return names;
@@ -170,7 +170,7 @@ public static class LocalHoistRepair
         return false;
     }
 
-    private static BlockStatement GetEntityBody(EntityDeclaration entity) => entity switch
+    private static BlockStatement? GetEntityBody(EntityDeclaration entity) => entity switch
     {
         MethodDeclaration m => m.Body,
         ConstructorDeclaration c => c.Body,

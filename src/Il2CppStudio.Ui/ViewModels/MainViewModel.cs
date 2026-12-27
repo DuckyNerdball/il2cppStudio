@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Il2CppStudio.Core;
 using Il2CppStudio.Core.Analysis;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
@@ -101,6 +102,37 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private RuntimeLogFilter _selectedLogFilter = RuntimeLogFilter.All;
     [ObservableProperty] private bool _captureFirstChanceExceptions;
 
+    /// <summary>
+    /// Features the GUI does not implement, each with the exact CLI command that performs it
+    /// (current game folder substituted when one is loaded). Shown in the UI instead of a
+    /// dead end; see <see cref="CliCommandCatalog"/>.
+    /// </summary>
+    public IReadOnlyList<string> CliOnlyFeatureCommands =>
+        CliCommandCatalog.MissingFromGui.Select(e =>
+            $"{e.Title}: {CliCommandCatalog.Format(e, CliPlaceholders())}").ToList();
+
+    private Dictionary<string, string> CliPlaceholders() => new()
+    {
+        ["game"] = _ws?.Files.Root ?? "<game-folder>",
+        ["out"] = "<output-dir>",
+        ["export"] = "<export-dir>",
+        ["census"] = "<export-dir>/census.json",
+        ["assembly"] = "<assembly>",
+        ["type"] = ContextTarget?.Text ?? "<type>",
+        ["method"] = "<method>",
+    };
+
+    /// <summary>Shows the exact CLI command for a feature the GUI does not implement.</summary>
+    [RelayCommand]
+    private void ShowCliCommand(string featureId)
+    {
+        var entry = CliCommandCatalog.Find(featureId);
+        if (entry is null) return;
+        var command = CliCommandCatalog.Format(entry, CliPlaceholders());
+        Status = $"{entry.Title} is not in the GUI yet. Run: {command}";
+        InspectionText = $"{entry.Title}\n\nExact CLI command:\n{command}\n";
+    }
+
     private TreeNodeViewModel? ContextTarget => ContextNode ?? SelectedNode;
     public bool ContextHasMenu => ContextTarget?.HasMenu ?? false;
     public bool ContextHasCode => ContextTarget?.HasCode ?? false;
@@ -114,7 +146,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _sink = new DiagnosticCollector(_logger);
         _runtimeLog = new RuntimeDiagnosticsLog();
         _runtimeLog.InstallGlobalHooks();
-        if (Environment.GetEnvironmentVariable("IL2CPPSTUDIO_PERF_LOG") == "1")
+        if (EnvSwitches.IsOn(EnvSwitches.PerfLog))
             _runtimeLog.StartFileLogging();
         _perfMonitor = new PerformanceMonitorService(_runtimeLog);
         _perfLogFolder = _perfMonitor.LogDirectory;
@@ -428,8 +460,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             {
                 keysetPath = await Ui.PickKeysetFileAsync("Select Nintendo Switch keyset (prod.keys / dev.keys)");
                 if (keysetPath is null) return;
-                settings.SwitchKeysetPath = keysetPath;
-                settings.Save();
+                // Never persist a materialized temp copy of key material; it is deleted after load.
+                if (!PickedTempFile.IsPickedCopy(keysetPath))
+                {
+                    settings.SwitchKeysetPath = keysetPath;
+                    settings.Save();
+                }
             }
         }
         else if (Ps4PkgExtractor.IsPkgPath(path) && Ps4PkgExtractor.NeedsUserKey(path))
@@ -437,7 +473,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             ps4Passcode = await Ui.PromptTextAsync(
                 "PS4 Package Key Required",
                 "This PS4 .pkg is encrypted with a non-default key. Enter a 64-character hex EKPFS key or 32-character passcode:",
-                "64-hex EKPFS or 32-char passcode");
+                "64-hex EKPFS or 32-char passcode", maskInput: true);
             if (string.IsNullOrWhiteSpace(ps4Passcode)) return;
         }
 
@@ -465,9 +501,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 break;
         }
 
-        await LoadFolderAsync(path, keysetPath, ps4Passcode,
-            explicitBinaryPath: explicitBinaryPath,
-            explicitMetadataPath: explicitMetadataPath);
+        try
+        {
+            await LoadFolderAsync(path, keysetPath, ps4Passcode,
+                explicitBinaryPath: explicitBinaryPath,
+                explicitMetadataPath: explicitMetadataPath);
+        }
+        finally
+        {
+            // Key-material temp copies live only for the load that needed them.
+            PickedTempFile.TryDeletePickedCopy(keysetPath);
+        }
     }
 
     public Task LoadFolderAsync(string folder) => LoadFolderAsync(folder, null, null);
@@ -567,15 +611,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         var input = await Ui.PromptTextAsync(
             "Set Metadata XOR Key",
             "Optional hex XOR key (e.g. 5A or DEADBEEF) for custom encrypted global-metadata.dat. Leave blank to auto-detect:",
-            MetadataXorKey ?? "5A or DEADBEEF (optional)");
+            "5A or DEADBEEF (optional)", maskInput: true);
         if (input is null) return;
         var trimmed = input.Trim();
         if (trimmed.Length == 0)
         {
             MetadataXorKey = null;
-            var s = UserSettings.Load();
-            s.MetadataXorKey = null;
-            s.Save();
             Status = "Cleared custom metadata XOR key (auto-detection active).";
             return;
         }
@@ -585,10 +626,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
         MetadataXorKey = trimmed;
-        var settings = UserSettings.Load();
-        settings.MetadataXorKey = trimmed;
-        settings.Save();
-        Status = $"Saved metadata XOR key ({trimmed}).";
+        // Session-only: never echoed, never persisted to plaintext settings.
+        Status = "Metadata XOR key set for this session.";
     }
 
     private async Task RunDirectoryExportAsync(string title, string zipBaseName, Func<string, Task<string?>> exportToDir)
@@ -636,7 +675,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             progress: new Progress<string>(m => Ui?.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts), activity: "Exporting");
         if (summary is null) return null;
         ShowArtifacts(summary.Artifacts);
-        return $"Exported {summary.Assemblies.Count} assemblies to {dir} in {summary.Elapsed.TotalSeconds:F1}s.";
+        return $"Exported {summary.Assemblies.Count} assemblies to {dir} in {summary.Elapsed.TotalSeconds:F1}s. " +
+            $"Census: {summary.CensusEmptySilent:N0} empty-silent, {summary.CensusPartial:N0} partial, " +
+            $"{summary.CensusMarkerOnly:N0} marker-only, {summary.CensusStub:N0} stub, {summary.CensusIntrinsics:N0} intrinsics (census.json).";
     });
 
     [RelayCommand]
@@ -665,7 +706,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     AssemblyClosure.Filter(set), new Progress<string>(m => Ui?.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts), activity: "Exporting");
                 if (summary is null) return null;
                 ShowArtifacts(summary.Artifacts);
-                return $"Exported {summary.Assemblies.Count} assemblies ({string.Join(", ", set.Select(a => a.Name).Take(6))}{(set.Count > 6 ? ", …" : "")}) to {dir} in {summary.Elapsed.TotalSeconds:F1}s.";
+                return $"Exported {summary.Assemblies.Count} assemblies ({string.Join(", ", set.Select(a => a.Name).Take(6))}{(set.Count > 6 ? ", …" : "")}) to {dir} in {summary.Elapsed.TotalSeconds:F1}s. " +
+                    $"Census: {summary.CensusEmptySilent:N0} empty-silent, {summary.CensusPartial:N0} partial, {summary.CensusIntrinsics:N0} intrinsics (census.json).";
             });
     }
 

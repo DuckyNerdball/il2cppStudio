@@ -39,7 +39,7 @@ internal static class ExplicitCallQualifier
             var locals = new HashSet<string>(StringComparer.Ordinal);
             foreach (var entity in type.Members.OfType<EntityDeclaration>())
             {
-                AstWalk.Visit<ParameterDeclaration>(entity, parameter => locals.Add(parameter.Name));
+                AstWalk.Visit<ParameterDeclaration>(entity, parameter => { if (parameter.Name is { } name) locals.Add(name); });
                 AstWalk.Visit<VariableInitializer>(entity, v => locals.Add(v.Name));
             }
 

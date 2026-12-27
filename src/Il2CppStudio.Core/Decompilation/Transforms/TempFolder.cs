@@ -83,7 +83,8 @@ public static class TempFolder
         foreach (var d in decls)
         {
             var v = d.Variables.Single();
-            uses[v.Name].ReplaceWith(v.Initializer.Detach());
+            if (v.Initializer is { } tempInit && uses.TryGetValue(v.Name, out var tempUse))
+                tempUse.ReplaceWith(tempInit.Detach());
         }
     }
 }

@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
@@ -35,6 +36,7 @@ public static class ArrayIndexAndBoundsCleaner
                 continue;
 
             var x = shl.Left;
+            if (x is null) continue;
             if (!isLongDivisor)
             {
                 div.ReplaceWith(x.Detach());
@@ -85,7 +87,7 @@ public static class ArrayIndexAndBoundsCleaner
         return cur as CastExpression;
     }
 
-    private static bool TryGetPowerOfTwoDivisor(Expression expr, out int shift, out bool isLong)
+    private static bool TryGetPowerOfTwoDivisor(Expression? expr, out int shift, out bool isLong)
     {
         shift = 0;
         if (!TryGetIntLiteral(expr, out var val, out isLong)) return false;
@@ -94,7 +96,7 @@ public static class ArrayIndexAndBoundsCleaner
         return true;
     }
 
-    private static bool TryGetIntLiteral(Expression expr, out ulong value, out bool isLong)
+    private static bool TryGetIntLiteral(Expression? expr, out ulong value, out bool isLong)
     {
         value = 0;
         isLong = false;
@@ -109,7 +111,8 @@ public static class ArrayIndexAndBoundsCleaner
         }
     }
 
-    private static Expression UnwrapParens(Expression expr)
+    [return: NotNullIfNotNull(nameof(expr))]
+    private static Expression? UnwrapParens(Expression? expr)
     {
         while (expr is ParenthesizedExpression p) expr = p.Expression;
         return expr;
@@ -185,7 +188,7 @@ public static class ArrayIndexAndBoundsCleaner
 
         if (traps.Count == 0) return;
         var referenced = new HashSet<string>(StringComparer.Ordinal);
-        AstWalk.Visit<GotoStatement>(body, g => referenced.Add(g.Label));
+        AstWalk.Visit<GotoStatement>(body, g => { if (g.Label is { } label) referenced.Add(label); });
         foreach (var (name, entry) in traps)
         {
             if (entry.Label.Parent is null || referenced.Contains(name)) continue;
@@ -299,7 +302,7 @@ public static class ArrayIndexAndBoundsCleaner
                 continue;
             }
             if (cur is ThrowStatement { Expression: NullReferenceExpression }
-                || cur is GotoStatement gs && traps.ContainsKey(gs.Label))
+                || cur is GotoStatement gs && gs.Label is { } trapLabel && traps.ContainsKey(trapLabel))
             {
                 stmtsToRemove.Add(cur);
                 return true;
@@ -321,7 +324,7 @@ public static class ArrayIndexAndBoundsCleaner
 
     private static bool IsSingleTrapStatement(Statement stmt, Dictionary<string, TrapBlockEntry> traps) =>
         stmt is ThrowStatement { Expression: NullReferenceExpression }
-        || stmt is GotoStatement gs && traps.ContainsKey(gs.Label);
+        || stmt is GotoStatement gs && gs.Label is { } trapLabel && traps.ContainsKey(trapLabel);
 
     private static bool IsTrapStatements(AstNodeCollection<Statement> statements, Dictionary<string, TrapBlockEntry> traps)
     {
@@ -395,20 +398,20 @@ public static class ArrayIndexAndBoundsCleaner
         return true;
     }
 
-    private static bool IsArrayLengthExpr(Expression expr)
+    private static bool IsArrayLengthExpr(Expression? expr)
     {
         expr = UnwrapCastAndParens(expr);
         return expr is MemberReferenceExpression { MemberName: "Length" or "LongLength" };
     }
 
-    private static bool IsUnsignedCastOrLiteral(Expression expr)
+    private static bool IsUnsignedCastOrLiteral(Expression? expr)
     {
         expr = UnwrapParens(expr);
         return expr is CastExpression { Type: PrimitiveType { Keyword: "uint" or "ulong" or "nuint" } }
             || expr is PrimitiveExpression { Value: uint or ulong };
     }
 
-    private static Expression UnwrapCastAndParens(Expression expr)
+    private static Expression? UnwrapCastAndParens(Expression? expr)
     {
         while (true)
         {

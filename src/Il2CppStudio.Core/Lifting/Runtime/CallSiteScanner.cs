@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Iced.Intel;
 using Il2CppStudio.Core.Analysis;
+using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Core.Lifting.Runtime;
@@ -8,7 +9,21 @@ namespace Il2CppStudio.Core.Lifting.Runtime;
 /// <summary>Per-target call-site statistics gathered by <see cref="CallSiteScanner"/>.</summary>
 public sealed class CallSiteStats
 {
-    public int Sites, WriteBarrierShape, FollowedByInt3, FollowedByTrap, RcxSetJustBefore, RdxFromTypeInfo, RcxLeaUsage, RaxUsedAfter, FollowedByIndirectCallAtRax, RcxLeaStack, RcxFromTypeInfo, Xmm0SetBefore, Xmm1SetBefore, FollowedByRad2Deg, FollowedByInitFlagWrite, MemZeroShape;
+    public int Sites, WriteBarrierShape, FollowedByInt3, FollowedByTrap, RcxSetJustBefore, RdxFromTypeInfo, RcxLeaUsage, RaxUsedAfter, FollowedByIndirectCallAtRax, RcxLeaStack, RcxFromTypeInfo, Xmm0SetBefore, Xmm1SetBefore, FollowedByRad2Deg, FollowedByInitFlagWrite, MemZeroShape, RcxFromStringLiteral, RcxFromIl2CppType, RdxFromIl2CppType, RdxConst, ResultKlassUse, ResultByvalUse;
+    // Trait-census additions: result consumed through a memory operand based on RAX
+    // (lea/mov reg,[rax+disp]) which RaxUsedAfter does not see; constant-zero second
+    // argument and constant third argument (memset(dst, 0, size) shape); stack-address
+    // first argument within a small window rather than only immediately before the call.
+    public int ResultDerefAfter, RdxConstZero, R8Const, RcxLeaStackWindow;
+    // Direct use-pattern evidence (Win64): each counter is a conjunction of two independent
+    // site facts, never a single trait. GuardNullThrow/GuardBoundsThrow: a zero test or an
+    // unsigned compare against the array-length field branches to (or falls through to) this
+    // call immediately followed by a trap. AllocatorPattern: arg0 is the content of a
+    // type-info slot and the result becomes arg0 of a constructor of that same class within
+    // 12 instructions. IcallResolverPattern: arg0 is the address of a member-name string
+    // that resolves to an internal-call method and the result is tested or cached in a static global.
+    // SlotAddressArg: arg0 is the address of a metadata slot (lea), not its content.
+    public int GuardNullThrow, GuardBoundsThrow, AllocatorPattern, IcallResolverPattern, SlotAddressArg;
     public readonly ConcurrentDictionary<ulong, int> NextCalls = new();
     public void Inc(ref int field) => Interlocked.Increment(ref field);
 }
@@ -19,14 +34,31 @@ public sealed class CallSiteStats
 /// </summary>
 public static class CallSiteScanner
 {
-    public static ConcurrentDictionary<ulong, CallSiteStats> Scan(NativeSymbolizer sym, Disassembly.X64Disassembler disasm, NativeAbi abi = NativeAbi.Win64, IcfCrossCallerProfile? icfProfile = null)
+    public static ConcurrentDictionary<ulong, CallSiteStats> Scan(NativeSymbolizer sym, Disassembly.X64Disassembler disasm, NativeAbi abi = NativeAbi.Win64, IcfCrossCallerProfile? icfProfile = null,
+        Func<string, int>? resolveInternalCall = null)
     {
         var stats = new ConcurrentDictionary<ulong, CallSiteStats>();
-        var syms = sym.Map.Symbols.Values.Where(s => s.MethodSpecIndex < 0).GroupBy(s => s.Va).Select(g => g.First()).ToList();
+        var syms = sym.Map.Symbols.Values.Where(s => s.MethodSpecIndex < 0).GroupBy(s => s.Va)
+            .Select(g => g.OrderBy(s => s.MethodIndex).First()).OrderBy(s => s.Va).ToList();
         Parallel.ForEach(syms, callerSym =>
         {
             var fn = disasm.Disassemble(callerSym.Va, 0x4000);
             var ins = fn.Instructions;
+            // Conditional-branch origins by target, for guard-thrower sites whose trap block
+            // sits out of line: the branch into the call is the guard, wherever it lives.
+            Dictionary<ulong, List<int>>? branchOrigins = null;
+            if (abi == NativeAbi.Win64)
+            {
+                branchOrigins = [];
+                for (var b = 0; b < ins.Count; b++)
+                    if (ins[b].FlowControl == FlowControl.ConditionalBranch
+                        && ins[b].Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
+                    {
+                        if (!branchOrigins.TryGetValue(ins[b].NearBranchTarget, out var list))
+                            branchOrigins[ins[b].NearBranchTarget] = list = [];
+                        list.Add(b);
+                    }
+            }
             for (var i = 0; i < ins.Count; i++)
             {
                 var isCall = ins[i].Mnemonic == Mnemonic.Call;
@@ -42,7 +74,8 @@ public static class CallSiteScanner
                         RecordFoldedCallSite(icfProfile, target, callerSym.MethodIndex, ins, i, sym, abi);
                     continue;
                 }
-                Record(stats.GetOrAdd(target, _ => new CallSiteStats()), ins, i, sym, ArgumentLocations.IntArg(0, abi), ArgumentLocations.IntArg(1, abi), isTailJmp);
+                Record(stats.GetOrAdd(target, _ => new CallSiteStats()), ins, i, sym, ArgumentLocations.IntArg(0, abi), ArgumentLocations.IntArg(1, abi), isTailJmp, ArgumentLocations.IntArg(2, abi),
+                    branchOrigins, resolveInternalCall);
             }
         });
         return stats;
@@ -141,7 +174,8 @@ public static class CallSiteScanner
         return x.Op1Kind != OpKind.Register || x.Op1Register.GetFullRegister() != Register.ZMM0;
     }
 
-    private static void Record(CallSiteStats s, IReadOnlyList<Instruction> ins, int i, NativeSymbolizer sym, Register a0, Register a1, bool isTailJmp = false)
+    private static void Record(CallSiteStats s, IReadOnlyList<Instruction> ins, int i, NativeSymbolizer sym, Register a0, Register a1, bool isTailJmp = false, Register a2 = Register.None,
+        Dictionary<ulong, List<int>>? branchOrigins = null, Func<string, int>? resolveInternalCall = null)
     {
         var is32 = sym.Registration.Reader.PointerSize == 4;
         s.Inc(ref s.Sites);
@@ -166,8 +200,27 @@ public static class CallSiteScanner
                     if (ins[k].Mnemonic == Mnemonic.Mov && ins[k].Op0Kind == OpKind.Memory && ins[k].MemoryBase == l.MemoryBase && ins[k].MemorySize.GetSize() == 8
                         && ins[k].MemoryIndex == l.MemoryIndex && ins[k].MemoryDisplacement64 == l.MemoryDisplacement64 + LeaAdjust(ins, i, a0)) { s.Inc(ref s.WriteBarrierShape); break; }
 
-            if (SourceUsage(ins, i, a1, sym) is { Kind: MetadataUsageKind.TypeInfo }) s.Inc(ref s.RdxFromTypeInfo);
-            if (SourceUsage(ins, i, a0, sym) is { Kind: MetadataUsageKind.TypeInfo }) s.Inc(ref s.RcxFromTypeInfo);
+            var a1Usage = SourceUsage(ins, i, a1, sym);
+            if (a1Usage is { Kind: MetadataUsageKind.TypeInfo }) s.Inc(ref s.RdxFromTypeInfo);
+            if (a1Usage is { Kind: MetadataUsageKind.Il2CppType }) s.Inc(ref s.RdxFromIl2CppType);
+            var a0Usage = SourceUsage(ins, i, a0, sym);
+            if (a0Usage is { Kind: MetadataUsageKind.TypeInfo }) s.Inc(ref s.RcxFromTypeInfo);
+            if (a0Usage is { Kind: MetadataUsageKind.StringLiteral }) s.Inc(ref s.RcxFromStringLiteral);
+            if (a0Usage is { Kind: MetadataUsageKind.Il2CppType }) s.Inc(ref s.RcxFromIl2CppType);
+            if (a1 != Register.None && IsConstSetBefore(ins, i, a1)) s.Inc(ref s.RdxConst);
+            if (a1 != Register.None && ConstValueBefore(ins, i, a1) == 0) s.Inc(ref s.RdxConstZero);
+            if (a2 != Register.None && ConstValueBefore(ins, i, a2) is > 0) s.Inc(ref s.R8Const);
+            for (var k = i - 1; k >= Math.Max(0, i - 6); k--)
+            {
+                if (ins[k].FlowControl != FlowControl.Next) break;
+                if (ins[k].Op0Kind != OpKind.Register || ins[k].Op0Register.GetFullRegister() != a0) continue;
+                if (ins[k].Mnemonic == Mnemonic.Lea && ins[k].MemoryBase == Register.RSP && ins[k].MemoryIndex == Register.None)
+                    s.Inc(ref s.RcxLeaStackWindow);
+                break;
+            }
+            var klassUse = ResultUsedAsKlass(ins, i);
+            if (klassUse > 0) s.Inc(ref s.ResultKlassUse);
+            if (klassUse == 2) s.Inc(ref s.ResultByvalUse);
             if (i > 0 && ins[i - 1].Mnemonic == Mnemonic.Lea && ins[i - 1].Op0Register == a0 && ins[i - 1].MemoryBase == Register.RSP)
                 s.Inc(ref s.RcxLeaStack);
             var rcxUsage = false;
@@ -186,15 +239,9 @@ public static class CallSiteScanner
             RecordWin32Args(s, ins, i, sym);
         }
 
-        var xmm0Seen = false;
-        var xmm1Seen = false;
-        for (var k = i - 1; k >= Math.Max(0, i - 6); k--)
-        {
-            if (ins[k].Op0Kind != OpKind.Register) continue;
-            var full = ins[k].Op0Register.GetFullRegister();
-            if (!xmm0Seen && full == Register.ZMM0) { s.Inc(ref s.Xmm0SetBefore); xmm0Seen = true; }
-            if (!xmm1Seen && full == Register.ZMM1) { s.Inc(ref s.Xmm1SetBefore); xmm1Seen = true; }
-        }
+        var (xmm0Seen, xmm1Seen) = XmmArgsSetBefore(ins, i);
+        if (xmm0Seen) s.Inc(ref s.Xmm0SetBefore);
+        if (xmm1Seen) s.Inc(ref s.Xmm1SetBefore);
 
         var flagCheckStart = i + 1;
         if (flagCheckStart < ins.Count && ins[flagCheckStart].Mnemonic == Mnemonic.Add
@@ -209,6 +256,8 @@ public static class CallSiteScanner
         }
 
         var raxSeen = false;
+        var derefSeen = false;
+        var resultHolders = new HashSet<Register> { Register.RAX };
         for (var k = i + 1; k < Math.Min(ins.Count, i + 10); k++)
         {
             if (k < i + 5 && ins[k].Mnemonic is Mnemonic.Mulss or Mnemonic.Vmulss)
@@ -223,6 +272,15 @@ public static class CallSiteScanner
             }
             if (!raxSeen && OverwritesRaxWithoutReading(ins[k]))
             { raxSeen = true; }
+            if (!derefSeen && ins[k].Op1Kind == OpKind.Memory && resultHolders.Contains(ins[k].MemoryBase.GetFullRegister())
+                && ins[k].Mnemonic is Mnemonic.Mov or Mnemonic.Lea or Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Cmp)
+            { s.Inc(ref s.ResultDerefAfter); derefSeen = true; }
+            if (ins[k].Mnemonic == Mnemonic.Mov && ins[k].Op0Kind == OpKind.Register
+                && ins[k].Op1Kind == OpKind.Register && resultHolders.Contains(ins[k].Op1Register.GetFullRegister()))
+                resultHolders.Add(ins[k].Op0Register.GetFullRegister());
+            else if (ins[k].Op0Kind == OpKind.Register && resultHolders.Contains(ins[k].Op0Register.GetFullRegister())
+                && ins[k].Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test))
+                resultHolders.Remove(ins[k].Op0Register.GetFullRegister());
             if (!raxSeen && ((ins[k].Op1Kind == OpKind.Register && ins[k].Op1Register.GetFullRegister() == Register.RAX)
                 || (ins[k].Mnemonic == Mnemonic.Push && ins[k].Op0Kind == OpKind.Register && ins[k].Op0Register.GetFullRegister() == Register.RAX)
                 || (ins[k].Mnemonic == Mnemonic.Test && ins[k].Op0Kind == OpKind.Register && ins[k].Op0Register.GetFullRegister() == Register.RAX)
@@ -238,6 +296,356 @@ public static class CallSiteScanner
                 break;
             }
         }
+
+        if (a0 == Register.RCX && !isTailJmp)
+            RecordUsePatterns(s, ins, i, sym, branchOrigins, resolveInternalCall);
+    }
+
+    /// <summary>
+    /// Whether XMM0 / XMM1 were written in the few instructions immediately
+    /// before the call at <paramref name="i"/>. The scan stops at any
+    /// control-flow instruction: a write before an intervening call set up
+    /// that call's argument, and the volatile register does not survive it,
+    /// so it is no evidence this call takes a second float argument (the
+    /// one-argument inverse-cosine shape after a two-argument minimum call
+    /// was misread as the two-argument arctangent).
+    /// </summary>
+    internal static (bool Xmm0, bool Xmm1) XmmArgsSetBefore(IReadOnlyList<Instruction> ins, int i)
+    {
+        var xmm0Seen = false;
+        var xmm1Seen = false;
+        for (var k = i - 1; k >= Math.Max(0, i - 6); k--)
+        {
+            if (ins[k].FlowControl != FlowControl.Next) break;
+            if (ins[k].Op0Kind != OpKind.Register) continue;
+            var full = ins[k].Op0Register.GetFullRegister();
+            if (full == Register.ZMM0) xmm0Seen = true;
+            if (full == Register.ZMM1) xmm1Seen = true;
+        }
+        return (xmm0Seen, xmm1Seen);
+    }
+
+    /// <summary>
+    /// Direct use-pattern evidence for one Win64 call site. Every counter conjoins the
+    /// argument/result shape with an independent second fact (trap behind the call,
+    /// same-class constructor consuming the result, member name resolving to an
+    /// internal-call method), so no single trait can name a helper.
+    /// </summary>
+    private static void RecordUsePatterns(CallSiteStats s, IReadOnlyList<Instruction> ins, int i,
+        NativeSymbolizer sym, Dictionary<ulong, List<int>>? branchOrigins, Func<string, int>? resolveInternalCall)
+    {
+        // Guard throwers: the trap byte behind the call is the noreturn proof; the guard
+        // branch into (or over) the call is the check that failed.
+        if (i + 1 < ins.Count && ins[i + 1].Mnemonic == Mnemonic.Int3)
+        {
+            if (IsGuardTrap(ins, i, branchOrigins, nullGuard: true)) s.Inc(ref s.GuardNullThrow);
+            else if (IsGuardTrap(ins, i, branchOrigins, nullGuard: false)) s.Inc(ref s.GuardBoundsThrow);
+            else if (ShapeCounters.Enabled)
+            {
+                // Unrecognized trap shape, for guard-recognition coverage work.
+                var fallthrough = i >= 1 && ins[i - 1].FlowControl == FlowControl.ConditionalBranch
+                    ? $"{ins[i - 1].Mnemonic}/{(i >= 2 ? ins[i - 2].Mnemonic : Mnemonic.INVALID)}" : "none";
+                var origin = branchOrigins is not null && branchOrigins.TryGetValue(ins[i].IP, out var origins)
+                    && origins.Count > 0
+                    ? $"{ins[origins[0]].Mnemonic}/{(origins[0] >= 1 ? ins[origins[0] - 1].Mnemonic : Mnemonic.INVALID)}"
+                    : "none";
+                ShapeCounters.Hit($"guard-miss:fallthrough-{fallthrough}:origin-{origin}");
+            }
+        }
+
+        var arg0Write = LastWriteBefore(ins, i, Register.RCX, window: 4);
+        if (arg0Write < 0) return;
+        var w = ins[arg0Write];
+
+        // Metadata initializer: arg0 is the address of a metadata slot. Every other
+        // helper family receives slot content, so the lea itself discriminates.
+        if (w.Mnemonic == Mnemonic.Lea && w.IsIPRelativeMemoryOperand
+            && sym.TryGetUsage(w.IPRelativeMemoryAddress, out _))
+            s.Inc(ref s.SlotAddressArg);
+        else if (w.Mnemonic == Mnemonic.Mov && w.Op1Kind == OpKind.Immediate64
+            && sym.TryGetUsage(w.GetImmediate(1), out _))
+            s.Inc(ref s.SlotAddressArg);
+
+        // Allocator: arg0 is type-info slot content and the result is constructed by a
+        // constructor of that same class shortly after.
+        if (TypeInfoContentClass(ins, arg0Write, sym) is >= 0 and var classDef
+            && ResultConstructedBySameClass(ins, i, sym, classDef))
+            s.Inc(ref s.AllocatorPattern);
+
+        // Internal-call resolver: arg0 is a member-name string that resolves to an
+        // internal-call method, and the result is tested or cached in a static global
+        // within the next few instructions (codegen vintages differ on which). A
+        // reporter that receives the same string returns nothing, so consuming the
+        // result as a function pointer separates them.
+        if (resolveInternalCall is not null
+            && w.Mnemonic == Mnemonic.Lea && w.IsIPRelativeMemoryOperand
+            && !sym.TryGetUsage(w.IPRelativeMemoryAddress, out _))
+        {
+            var text = sym.Registration.Reader.ReadCString(w.IPRelativeMemoryAddress, 256);
+            var memberName = text is not null && text.Contains("::", StringComparison.Ordinal)
+                && text.All(c => c is >= ' ' and <= '~');
+            var tested = ResultTestedOrCachedSoon(ins, i);
+            if (ShapeCounters.Enabled && memberName)
+            {
+                ShapeCounters.Hit($"icall-pattern:member-name:tested-{tested}:resolved-{resolveInternalCall(text!) >= 0}");
+                var next = i + 1 < ins.Count ? ins[i + 1].Mnemonic : Mnemonic.INVALID;
+                var next2 = i + 2 < ins.Count ? ins[i + 2].Mnemonic : Mnemonic.INVALID;
+                ShapeCounters.Hit($"icall-pattern:next-{next}-{next2}");
+            }
+            if (memberName && tested && resolveInternalCall(text!) >= 0)
+                s.Inc(ref s.IcallResolverPattern);
+        }
+    }
+
+    /// <summary>True when the call result (tracked through register copies) is
+    /// zero-tested or stored to a static global within six instructions, before any
+    /// control transfer. The store is the resolver cache write; a void reporter has
+    /// no result to cache.</summary>
+    private static bool ResultTestedOrCachedSoon(IReadOnlyList<Instruction> ins, int i)
+    {
+        var holders = new HashSet<Register> { Register.RAX };
+        for (var k = i + 1; k < Math.Min(ins.Count, i + 7); k++)
+        {
+            var x = ins[k];
+            if (x.Mnemonic == Mnemonic.Mov && x.Op0Kind == OpKind.Memory && x.IsIPRelativeMemoryOperand
+                && x.MemorySize.GetSize() == 8 && x.Op1Kind == OpKind.Register
+                && holders.Contains(x.Op1Register.GetFullRegister()))
+                return true;
+            if (x.Mnemonic == Mnemonic.Test && x.Op0Kind == OpKind.Register && x.Op1Kind == OpKind.Register
+                && holders.Contains(x.Op0Register.GetFullRegister())
+                && x.Op0Register.GetFullRegister() == x.Op1Register.GetFullRegister())
+                return true;
+            if (x.Mnemonic == Mnemonic.Cmp && x.Op0Kind == OpKind.Register
+                && holders.Contains(x.Op0Register.GetFullRegister())
+                && x.Op1Kind is OpKind.Immediate8 or OpKind.Immediate32 or OpKind.Immediate32to64 or OpKind.Immediate64
+                && x.GetImmediate(1) == 0)
+                return true;
+            if (x.FlowControl != FlowControl.Next) return false;
+            if (x.Mnemonic == Mnemonic.Mov && x.Op0Kind == OpKind.Register && x.Op1Kind == OpKind.Register
+                && holders.Contains(x.Op1Register.GetFullRegister()))
+                holders.Add(x.Op0Register.GetFullRegister());
+            else if (x.Op0Kind == OpKind.Register && holders.Contains(x.Op0Register.GetFullRegister())
+                && x.Mnemonic is not (Mnemonic.Test or Mnemonic.Cmp))
+                holders.Remove(x.Op0Register.GetFullRegister());
+            if (holders.Count == 0) return false;
+        }
+        return false;
+    }
+
+    /// <summary>Index of the last write to <paramref name="reg"/> within the window before
+    /// <paramref name="i"/>, or -1 when a control transfer intervenes or none is visible.</summary>
+    private static int LastWriteBefore(IReadOnlyList<Instruction> ins, int i, Register reg, int window)
+    {
+        for (var k = i - 1; k >= Math.Max(0, i - window); k--)
+        {
+            if (ins[k].FlowControl != FlowControl.Next) return -1;
+            if (ins[k].Op0Kind == OpKind.Register && ins[k].Op0Register.GetFullRegister() == reg
+                && ins[k].Mnemonic is not (Mnemonic.Test or Mnemonic.Cmp))
+                return k;
+        }
+        return -1;
+    }
+
+    /// <summary>
+    /// Type-definition index when the write at <paramref name="k"/> loads arg0 with the
+    /// content of a type-info metadata slot (<c>mov rcx,[slot]</c>, optionally through one
+    /// register copy), else -1. A lea of the slot is its address, not content, and declines.
+    /// </summary>
+    private static int TypeInfoContentClass(IReadOnlyList<Instruction> ins, int k, NativeSymbolizer sym)
+    {
+        var w = ins[k];
+        if (w.Mnemonic == Mnemonic.Mov && w.Op1Kind == OpKind.Register)
+        {
+            var hop = LastWriteBefore(ins, k, w.Op1Register.GetFullRegister(), window: 6);
+            if (hop < 0) return -1;
+            w = ins[hop];
+        }
+        if (w.Mnemonic != Mnemonic.Mov || !w.IsIPRelativeMemoryOperand) return -1;
+        if (!sym.TryGetUsage(w.IPRelativeMemoryAddress, out var usage)
+            || usage.Kind != MetadataUsageKind.TypeInfo) return -1;
+        return sym.Registration.TryGetType(usage.Index, out var type)
+            ? sym.Names.ResolveTypeDefIndex(type) : -1;
+    }
+
+    /// <summary>
+    /// True when, within 12 instructions after the call at <paramref name="i"/>, the result
+    /// (tracked through register copies) is arg0 of a call to a constructor whose declaring
+    /// type is <paramref name="classDef"/>. Any intervening call or control transfer ends
+    /// the window: the construction must be the allocation's own next step.
+    /// </summary>
+    private static bool ResultConstructedBySameClass(IReadOnlyList<Instruction> ins, int i,
+        NativeSymbolizer sym, int classDef)
+    {
+        var holders = new HashSet<Register> { Register.RAX };
+        for (var k = i + 1; k < Math.Min(ins.Count, i + 13); k++)
+        {
+            var x = ins[k];
+            if (x.Mnemonic == Mnemonic.Call && x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
+            {
+                if (!holders.Contains(Register.RCX)) return false;
+                foreach (var candidate in sym.Map.CandidatesAt(x.NearBranchTarget))
+                {
+                    if ((uint)candidate.MethodIndex >= (uint)sym.Metadata.Methods.Length) continue;
+                    var method = sym.Metadata.Methods[candidate.MethodIndex];
+                    if (method.DeclaringType == classDef
+                        && sym.Metadata.GetString(method.NameIndex) == ".ctor")
+                        return true;
+                }
+                return false;
+            }
+            if (x.FlowControl != FlowControl.Next) return false;
+            if (x.Mnemonic == Mnemonic.Mov && x.Op0Kind == OpKind.Register && x.Op1Kind == OpKind.Register
+                && holders.Contains(x.Op1Register.GetFullRegister()))
+                holders.Add(x.Op0Register.GetFullRegister());
+            else if (x.Op0Kind == OpKind.Register && holders.Contains(x.Op0Register.GetFullRegister())
+                && x.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test))
+                holders.Remove(x.Op0Register.GetFullRegister());
+            if (holders.Count == 0) return false;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// True when the trap call at <paramref name="i"/> (already known to be followed by a
+    /// trap byte) is reached only on guard failure: either a conditional branch targets the
+    /// call directly, or the branch skips over the call+trap pair, and the instruction
+    /// feeding the branch is the guard comparison — a pointer zero test for the null
+    /// thrower, an unsigned compare against the array-length field for the bounds thrower.
+    /// </summary>
+    internal static bool IsGuardTrap(IReadOnlyList<Instruction> ins, int i,
+        Dictionary<ulong, List<int>>? branchOrigins, bool nullGuard)
+    {
+        if (i + 1 >= ins.Count || ins[i + 1].Mnemonic != Mnemonic.Int3) return false;
+        // Fallthrough form: <guard cmp>; j<pass> after-trap; call F; int3; after-trap:
+        if (i >= 2 && ins[i - 1].FlowControl == FlowControl.ConditionalBranch
+            && i + 2 < ins.Count && ins[i - 1].NearBranchTarget == ins[i + 2].IP
+            && GuardCompareMatches(ins, i - 2, nullGuard, branchTakenOnFailure: false, ins[i - 1].Mnemonic))
+            return true;
+        // Out-of-line form: <guard cmp>; j<fail> trap; ...; trap: call F; int3
+        if (branchOrigins is not null && branchOrigins.TryGetValue(ins[i].IP, out var origins))
+            foreach (var b in origins)
+                if (b >= 1 && GuardCompareMatches(ins, b - 1, nullGuard, branchTakenOnFailure: true, ins[b].Mnemonic))
+                    return true;
+        return false;
+    }
+
+    private static bool GuardCompareMatches(IReadOnlyList<Instruction> ins, int cmpIndex, bool nullGuard,
+        bool branchTakenOnFailure, Mnemonic branch)
+    {
+        if (cmpIndex < 0) return false;
+        var cmp = ins[cmpIndex];
+        if (nullGuard)
+        {
+            var zeroTest = cmp.Mnemonic == Mnemonic.Test && cmp.Op0Kind == OpKind.Register
+                    && cmp.Op1Kind == OpKind.Register
+                    && cmp.Op0Register.GetFullRegister() == cmp.Op1Register.GetFullRegister()
+                || cmp.Mnemonic == Mnemonic.Cmp && cmp.Op0Kind == OpKind.Register
+                    && cmp.Op1Kind is OpKind.Immediate8 or OpKind.Immediate32 or OpKind.Immediate32to64 or OpKind.Immediate64
+                    && cmp.GetImmediate(1) == 0;
+            // Failure is the zero outcome: je taken to the trap, or jne skipping over it.
+            return zeroTest && branch == (branchTakenOnFailure ? Mnemonic.Je : Mnemonic.Jne);
+        }
+        // Bounds: unsigned compare of an index against the array-length field at offset
+        // 0x18, directly as a memory operand or through a register loaded from it.
+        if (cmp.Mnemonic != Mnemonic.Cmp) return false;
+        var lengthOnRight = IsArrayLengthOperand(ins, cmpIndex, operand: 1);
+        var lengthOnLeft = IsArrayLengthOperand(ins, cmpIndex, operand: 0);
+        if (lengthOnRight == lengthOnLeft) return false;
+        // Failure is index >= length. With length on the right (cmp index, length) that is
+        // the above-or-equal outcome; with length on the left (cmp length, index) it is
+        // below-or-equal. The pass branch is the exact complement.
+        var failure = lengthOnRight ? Mnemonic.Jae : Mnemonic.Jbe;
+        var pass = lengthOnRight ? Mnemonic.Jb : Mnemonic.Ja;
+        return branch == (branchTakenOnFailure ? failure : pass);
+    }
+
+    private static bool IsArrayLengthOperand(IReadOnlyList<Instruction> ins, int cmpIndex, int operand)
+    {
+        var cmp = ins[cmpIndex];
+        var kind = operand == 0 ? cmp.Op0Kind : cmp.Op1Kind;
+        if (kind == OpKind.Memory)
+            return cmp.MemoryBase != Register.None && cmp.MemoryBase != Register.RIP
+                && cmp.MemoryIndex == Register.None && cmp.MemoryDisplacement64 == 0x18;
+        if (kind != OpKind.Register) return false;
+        var reg = (operand == 0 ? cmp.Op0Register : cmp.Op1Register).GetFullRegister();
+        var load = LastWriteBefore(ins, cmpIndex, reg, window: 4);
+        if (load < 0) return false;
+        var w = ins[load];
+        return w.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx
+            && w.Op1Kind == OpKind.Memory && w.MemoryBase != Register.None && w.MemoryBase != Register.RIP
+            && w.MemoryIndex == Register.None && w.MemoryDisplacement64 == 0x18;
+    }
+
+    /// <summary>True when <paramref name="reg"/> is set to a small constant shortly before the call
+    /// (<c>mov edx,1</c> / <c>xor edx,edx</c>), with no intervening write.</summary>
+    /// <summary>Constant value <paramref name="reg"/> is set to shortly before the call, or null
+    /// when the last write in the window is not a constant materialisation.</summary>
+    private static long? ConstValueBefore(IReadOnlyList<Instruction> ins, int i, Register reg)
+    {
+        for (var k = i - 1; k >= Math.Max(0, i - 8); k--)
+        {
+            var x = ins[k];
+            if (x.FlowControl != FlowControl.Next) return null;
+            if (x.Op0Kind != OpKind.Register || x.Op0Register.GetFullRegister() != reg) continue;
+            if (x.Mnemonic == Mnemonic.Mov && x.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32
+                or OpKind.Immediate32 or OpKind.Immediate32to64 or OpKind.Immediate64)
+                return (long)x.GetImmediate(1);
+            if (x.Mnemonic == Mnemonic.Xor && x.Op1Kind == OpKind.Register
+                && x.Op1Register.GetFullRegister() == reg)
+                return 0;
+            return null;
+        }
+        return null;
+    }
+
+    private static bool IsConstSetBefore(IReadOnlyList<Instruction> ins, int i, Register reg)
+    {
+        for (var k = i - 1; k >= Math.Max(0, i - 6); k--)
+        {
+            var x = ins[k];
+            if (x.FlowControl != FlowControl.Next) return false;
+            if (x.Op0Kind != OpKind.Register || x.Op0Register.GetFullRegister() != reg) continue;
+            return x.Mnemonic == Mnemonic.Mov && x.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32
+                || x.Mnemonic == Mnemonic.Xor && x.Op1Kind == OpKind.Register
+                    && x.Op1Register.GetFullRegister() == reg;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// True when the call result is consumed at a klass-descriptor offset shortly after the call:
+    /// <c>lea rcx,[rax+20h]</c> (byval_arg), <c>mov reg,[rax+0B8h]</c> (static_fields),
+    /// <c>mov reg,[rax+0C0h]</c> (rgctx_data), <c>mov reg,[rax+40h]</c> (element_class), or the
+    /// same through one register copy of the result. A reflection Type object result is
+    /// dereferenced as an object header / fields, never at these descriptor offsets, so this
+    /// separates class-from-type from type-object where argument shape alone cannot.
+    /// </summary>
+    /// <returns>0 = no klass-descriptor use, 1 = descriptor-field load, 2 = byval_arg lea.</returns>
+    private static int ResultUsedAsKlass(IReadOnlyList<Instruction> ins, int i)
+    {
+        var holders = new HashSet<Register> { Register.RAX };
+        for (var k = i + 1; k < Math.Min(ins.Count, i + 12); k++)
+        {
+            var x = ins[k];
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall
+                or FlowControl.Return or FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch)
+                return 0;
+            if (x.Op1Kind == OpKind.Memory && x.MemoryIndex == Register.None
+                && holders.Contains(x.MemoryBase.GetFullRegister()))
+            {
+                var disp = (long)x.MemoryDisplacement64;
+                if (x.Mnemonic == Mnemonic.Lea && disp == 0x20) return 2;
+                if (x.Mnemonic == Mnemonic.Mov && disp is 0xB8 or 0x98 or 0xC0 or 0xA0 or 0x40) return 1;
+            }
+            if (x.Op0Kind == OpKind.Register && x.Mnemonic == Mnemonic.Mov
+                && x.Op1Kind == OpKind.Register && holders.Contains(x.Op1Register.GetFullRegister()))
+                holders.Add(x.Op0Register.GetFullRegister());
+            else if (x.Op0Kind == OpKind.Register && holders.Contains(x.Op0Register.GetFullRegister())
+                && x.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test))
+                holders.Remove(x.Op0Register.GetFullRegister());
+            if (holders.Count == 0) return 0;
+        }
+        return 0;
     }
 
     private static bool OverwritesRaxWithoutReading(in Instruction ins)

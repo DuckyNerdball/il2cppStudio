@@ -91,8 +91,8 @@ public static class SignatureAccessibility
     /// <summary>Adds every simple type name under (and including) <paramref name="node"/>; true when a name was new.</summary>
     private static bool AddSimpleTypes(AstNode node, HashSet<string> dest)
     {
-        var changed = node is SimpleType root && dest.Add(root.Identifier);
-        AstWalk.Visit<SimpleType>(node, st => changed |= dest.Add(st.Identifier));
+        var changed = node is SimpleType { Identifier: { } rootName } && dest.Add(rootName);
+        AstWalk.Visit<SimpleType>(node, st => changed |= st.Identifier is { } name && dest.Add(name));
         return changed;
     }
 

@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
+using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Core.Decompilation;
 
@@ -14,18 +15,19 @@ internal readonly record struct CachedDecompiledType(int TypeIndex, string FileN
 internal static class DecompileCache
 {
     private const uint Magic = 0x43444C49; // "ILDC"
-    private const int FormatVersion = 2;
+    private const int FormatVersion = 3;
+    private const long MaxDecompressedBytes = 1L << 30; // 1 GiB decompression cap
 
-    public static bool IsDisabled => Environment.GetEnvironmentVariable("IL2CPPSTUDIO_NO_CACHE") == "1";
+    public static bool IsDisabled => EnvSwitches.IsOn(EnvSwitches.NoCache);
 
     public static string CacheDirectory
     {
         get
         {
-            var overrideDir = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_CACHE_DIR");
+            var overrideDir = EnvSwitches.GetValue(EnvSwitches.CacheDir);
             return !string.IsNullOrWhiteSpace(overrideDir)
                 ? overrideDir
-                : Path.Combine(Path.GetTempPath(), "Il2CppStudio", "decompile-cache");
+                : Path.Combine(SecureCache.Root, "decompile-cache");
         }
     }
 
@@ -73,13 +75,21 @@ internal static class DecompileCache
         hasher.AppendData(bytes);
     }
 
-    public static bool TryRead(string cacheKey, out List<CachedDecompiledType> entries, string? cacheDir = null)
+    public static bool TryRead(string cacheKey, out List<CachedDecompiledType> entries, string? cacheDir = null) =>
+        TryRead(cacheKey, out entries, out _, cacheDir);
+
+    public static bool TryRead(
+        string cacheKey,
+        out List<CachedDecompiledType> entries,
+        out List<DecompilationErrorLog.Entry> errorEntries,
+        string? cacheDir = null)
     {
         entries = [];
+        errorEntries = [];
         if (IsDisabled || string.IsNullOrEmpty(cacheKey)) return false;
 
-        var path = Path.Combine(cacheDir ?? CacheDirectory, cacheKey + ".dcache");
-        if (!File.Exists(path)) return false;
+        var path = Path.Combine(cacheDir ?? CacheDirectory, SafePath.SanitizeSegment(cacheKey) + ".dcache");
+        if (!File.Exists(path) || SecureCache.IsSymlink(path)) return false;
 
         try
         {
@@ -90,7 +100,8 @@ internal static class DecompileCache
             if (hdrBr.ReadString() != cacheKey) return false;
 
             using var brotli = new BrotliStream(fs, CompressionMode.Decompress, leaveOpen: false);
-            using var buffered = new BufferedStream(brotli, 65536);
+            using var capped = new CappedReadStream(brotli, MaxDecompressedBytes);
+            using var buffered = new BufferedStream(capped, 65536);
             using var br = new BinaryReader(buffered, Encoding.UTF8);
             var count = br.ReadInt32();
             if (count < 0 || count > 2_000_000) return false;
@@ -103,16 +114,32 @@ internal static class DecompileCache
                 var il = br.ReadString();
                 entries.Add(new CachedDecompiledType(typeIndex, fileName, cs, il));
             }
+            // Error-log entries the decompilation produced, replayed on a hit
+            // so the exported error log is identical cold and warm.
+            var errorCount = br.ReadInt32();
+            if (errorCount < 0 || errorCount > 1_000_000) return false;
+            errorEntries = new List<DecompilationErrorLog.Entry>(errorCount);
+            for (var i = 0; i < errorCount; i++)
+            {
+                var kind = br.ReadString();
+                var member = br.ReadString();
+                var rva = br.ReadBoolean() ? br.ReadString() : null;
+                var message = br.ReadString();
+                var action = br.ReadBoolean() ? br.ReadString() : null;
+                errorEntries.Add(new DecompilationErrorLog.Entry(default, kind, member, rva, message, action));
+            }
             return true;
         }
         catch
         {
             entries = [];
+            errorEntries = [];
             return false;
         }
     }
 
-    public static void Write(string cacheKey, IReadOnlyList<CachedDecompiledType> entries, string? cacheDir = null)
+    public static void Write(string cacheKey, IReadOnlyList<CachedDecompiledType> entries, string? cacheDir = null,
+        IReadOnlyList<DecompilationErrorLog.Entry>? errorEntries = null)
     {
         if (IsDisabled || string.IsNullOrEmpty(cacheKey)) return;
 
@@ -121,7 +148,7 @@ internal static class DecompileCache
         var tmp = Path.Combine(dir, $"{cacheKey}.{Guid.NewGuid():N}.tmp");
         try
         {
-            Directory.CreateDirectory(dir);
+            SecureCache.CreatePrivateDirectory(dir);
             using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 using (var hdrBw = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: true))
@@ -141,12 +168,52 @@ internal static class DecompileCache
                     bw.Write(e.CSharpText);
                     bw.Write(e.IlText);
                 }
+                bw.Write(errorEntries?.Count ?? 0);
+                if (errorEntries is not null)
+                    foreach (var e in errorEntries)
+                    {
+                        bw.Write(e.Kind);
+                        bw.Write(e.Member);
+                        bw.Write(e.Rva is not null);
+                        if (e.Rva is not null) bw.Write(e.Rva);
+                        bw.Write(e.Message);
+                        bw.Write(e.Action is not null);
+                        if (e.Action is not null) bw.Write(e.Action);
+                    }
             }
+            SecureCache.RestrictFile(tmp);
             File.Move(tmp, path, overwrite: true);
         }
         catch
         {
             try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* best-effort temp cleanup */ }
+        }
+    }
+
+    /// <summary>Read stream that fails fast once a decompression budget is exceeded (zip-bomb guard).</summary>
+    private sealed class CappedReadStream(Stream inner, long limit) : Stream
+    {
+        private long _read;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => _read; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var n = inner.Read(buffer, offset, count);
+            _read += n;
+            if (_read > limit) throw new InvalidDataException("Decompressed cache exceeds size limit.");
+            return n;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
         }
     }
 }

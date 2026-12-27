@@ -31,11 +31,13 @@ public static class DispatchLayout
                 i++;
                 continue;
             }
-            if (stmts[i] is ExpressionStatement { Expression: InvocationExpression { Target: MemberReferenceExpression { MemberName: "Stmt" } } } stmtEsc)
+            if (stmts[i] is ExpressionStatement { Expression: InvocationExpression { Target: MemberReferenceExpression { MemberName: "Stmt" } } })
             {
-                stmtEsc.Remove();
-                stmts.RemoveAt(i);
-                continue;
+                // A leading native-statement escape is a real side effect whose payload
+                // is not proven to be dispatch plumbing, and a member merely named
+                // Stmt may not be an intrinsic at all. Deleting it by name would hide
+                // evidence, so reconstruction refuses and the statement stays visible.
+                return null;
             }
             if (stmts[i] is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: IdentifierExpression { Identifier: "_" }, Right: var discRhs } } discStmt
                 && (StateEvaluator.IsStateOnly(discRhs, aliases) || IsThisField(discRhs) || discRhs is ThisReferenceExpression or IdentifierExpression))
@@ -141,7 +143,7 @@ public static class DispatchLayout
         }
     }
 
-    internal static bool IsTrivialZeroOrNullInit(Expression init) =>
+    internal static bool IsTrivialZeroOrNullInit(Expression? init) =>
         init is null
         || init is DefaultValueExpression or NullReferenceExpression
         || init is PrimitiveExpression
@@ -237,7 +239,8 @@ public static class DispatchLayout
             Expression? cond = null;
             foreach (var cl in sec.CaseLabels)
             {
-                var eq = new BinaryOperatorExpression(sw.Expression.Clone(), BinaryOperatorType.Equality, cl.Expression.Detach());
+                if (cl.Expression is not { } caseExpr) continue;
+                var eq = new BinaryOperatorExpression(sw.Expression.Clone(), BinaryOperatorType.Equality, caseExpr.Detach());
                 cond = cond is null ? eq : new BinaryOperatorExpression(cond, BinaryOperatorType.ConditionalOr, eq);
             }
             if (cond is null) continue;
@@ -683,7 +686,7 @@ public static class DispatchLayout
         return -1;
     }
 
-    private static bool IsThisField(Expression e) =>
+    private static bool IsThisField(Expression? e) =>
         e is IdentifierExpression { Identifier: StateMachineInfo.ThisField }
           or MemberReferenceExpression { Target: ThisReferenceExpression, MemberName: StateMachineInfo.ThisField };
 

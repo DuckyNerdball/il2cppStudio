@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
@@ -103,10 +104,10 @@ internal static class PatternBclRepair
                     && vds.Type is not SimpleType { Identifier: "var" } =>
                     new DefaultValueExpression(vds.Type.Clone()),
                 BinaryOperatorExpression boe
-                    when (boe.Left == mr ? boe.Right : boe.Left).Annotation<ResolveResult>()?.Type.Kind == TypeKind.Null =>
+                    when (boe.Left == mr ? boe.Right : boe.Left)?.Annotation<ResolveResult>()?.Type.Kind == TypeKind.Null =>
                     new NullReferenceExpression(),
                 BinaryOperatorExpression boe
-                    when (boe.Left == mr ? boe.Right : boe.Left).Annotation<ResolveResult>()?.Type is { Kind: not (TypeKind.Unknown or TypeKind.Null) } ot =>
+                    when (boe.Left == mr ? boe.Right : boe.Left)?.Annotation<ResolveResult>()?.Type is { Kind: not (TypeKind.Unknown or TypeKind.Null) } ot =>
                     new DefaultValueExpression(astBuilder.ConvertType(ot)),
                 _ => new PrimitiveExpression(0),
             };
@@ -319,7 +320,8 @@ internal static class PatternBclRepair
             || targetType.GetAllBaseTypes().Any(bt => bt.Equals(decl) || bt.FullName == decl.FullName);
     }
 
-    private static Expression UnwrapParens(Expression e) => e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? UnwrapParens(Expression? e) => e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
 
     private static bool IsNullOrDefault(Expression e) => UnwrapParens(e) switch
     {

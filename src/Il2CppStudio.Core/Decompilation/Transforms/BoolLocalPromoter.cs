@@ -91,7 +91,7 @@ public static class BoolLocalPromoter
         };
     }
 
-    private static bool IsBoolSibling(Expression sib, AstNode scope)
+    private static bool IsBoolSibling(Expression? sib, AstNode scope)
     {
         if (BoolNormalizer.TryBool(sib) is not null) return true;
         while (sib is CastExpression { Type: PrimitiveType { Keyword: "uint" or "int" or "byte" or "bool" } } or ParenthesizedExpression)

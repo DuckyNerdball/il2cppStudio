@@ -1,3 +1,4 @@
+using Il2CppStudio.Core;
 using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
@@ -6,30 +7,21 @@ using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Tests;
 
-[CollectionDefinition(nameof(RegistrationCacheTests), DisableParallelization = true)]
-public sealed class RegistrationCacheTestCollection { }
-
-[Collection(nameof(RegistrationCacheTests))]
+// Redirects the registration cache through an environment switch; see
+// EnvironmentSwitchCollection.
+[Collection(EnvironmentSwitchCollection.Name)]
 public sealed class RegistrationCacheTests
 {
-    private static string TargetOrSkip(string name)
-    {
-        var root = TemplateBuildFixture.RepositoryRoot;
-        var path = root is null ? null : Path.Combine(root, "testdata", name);
-        if (path is null || (!Directory.Exists(path) && !File.Exists(path)))
-            Assert.Skip($"Test target '{name}' not found.");
-        return path!;
-    }
-
     [Theory]
-    [InlineData("template il2cpp 2022 win")]
-    [InlineData("template il2cpp 2018 win 32")]
-    public void RegistrationCache_EndToEnd_MissHitInvalidationAndCorruptRecovery(string build)
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeX64, 31, 3)]
+    [InlineData(SyntheticWorkspaceFixture.BinaryKind.PeX86, 24, 1)]
+    public void RegistrationCache_EndToEnd_MissHitInvalidationAndCorruptRecovery(
+        SyntheticWorkspaceFixture.BinaryKind kind, int major, int expectedUsageCount)
     {
-        var srcDir = TargetOrSkip(build);
-        var files = GameFolderLocator.Locate(srcDir, NullDiagnosticSink.Instance);
-        Assert.NotNull(files.BinaryPath);
-        Assert.NotNull(files.MetadataPath);
+        using var build = SyntheticWorkspaceFixture.WriteFolder(kind, new MetadataVersion(major));
+        var files = GameFolderLocator.Locate(build.Root, NullDiagnosticSink.Instance);
+        Assert.Equal(build.BinaryPath, files.BinaryPath);
+        Assert.Equal(build.MetadataPath, files.MetadataPath);
 
         var tempRoot = Path.Combine(Path.GetTempPath(), $"il2cppstudio-regcache-test-{Guid.NewGuid():N}");
         var workDir = Path.Combine(tempRoot, "game");
@@ -37,7 +29,7 @@ public sealed class RegistrationCacheTests
         Directory.CreateDirectory(workDir);
         Directory.CreateDirectory(cacheDir);
 
-        var prevEnv = Environment.GetEnvironmentVariable("IL2CPPSTUDIO_REG_CACHE_DIR");
+        var prevEnv = EnvSwitches.GetValue(EnvSwitches.RegCacheDir);
         try
         {
             var binCopy = Path.Combine(workDir, Path.GetFileName(files.BinaryPath!));
@@ -45,7 +37,7 @@ public sealed class RegistrationCacheTests
             File.Copy(files.BinaryPath!, binCopy);
             File.Copy(files.MetadataPath!, metaCopy);
 
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_REG_CACHE_DIR", cacheDir);
+            Environment.SetEnvironmentVariable(EnvSwitches.RegCacheDir, cacheDir);
 
             // 1. Cache miss -> full scan + cache file written.
             using var bin1 = PeBinaryImage.Load(binCopy, NullDiagnosticSink.Instance);
@@ -56,6 +48,9 @@ public sealed class RegistrationCacheTests
 
             var reg1 = Il2CppRegistration.Load(bin1, md1, NullDiagnosticSink.Instance);
             Assert.True(reg1.IsComplete);
+            Assert.Equal(5, reg1.TypeCount);
+            Assert.Equal(expectedUsageCount, reg1.MetadataUsages.Count);
+            Assert.Equal(2, reg1.CodeGenModules.Count);
             Assert.True(File.Exists(cacheFile1));
             var expectedCodeVa = reg1.CodeRegistrationVa;
             var expectedMetaVa = reg1.MetadataRegistrationVa;
@@ -81,14 +76,15 @@ public sealed class RegistrationCacheTests
             bin1.Dispose();
             md1.Dispose();
 
-            // 4. Key invalidates when file mtime or leading bytes change.
+            // 4. The key is content-addressed: an mtime-only change keeps it,
+            // while a leading-byte change invalidates it.
             string keyMtime;
             File.SetLastWriteTimeUtc(binCopy, DateTime.UtcNow.AddMinutes(5));
             using (var binMtime = PeBinaryImage.Load(binCopy, NullDiagnosticSink.Instance))
             using (var mdMtime = GlobalMetadata.Load(metaCopy, NullDiagnosticSink.Instance))
             {
                 keyMtime = RegistrationCache.ComputeKey(binMtime, mdMtime);
-                Assert.NotEqual(key1, keyMtime);
+                Assert.Equal(key1, keyMtime);
             }
 
             // Modify an unused padding byte inside the first 64 KB header area (DOS stub unused region at 0x4E) -> key changes.
@@ -106,7 +102,7 @@ public sealed class RegistrationCacheTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("IL2CPPSTUDIO_REG_CACHE_DIR", prevEnv);
+            Environment.SetEnvironmentVariable(EnvSwitches.RegCacheDir, prevEnv);
             try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
@@ -118,8 +114,9 @@ public sealed class RegistrationCacheTests
         Directory.CreateDirectory(tempRoot);
         try
         {
-            var srcDir = TargetOrSkip("template il2cpp 2022 win");
-            var files = GameFolderLocator.Locate(srcDir, NullDiagnosticSink.Instance);
+            using var build = SyntheticWorkspaceFixture.WriteFolder(
+                SyntheticWorkspaceFixture.BinaryKind.PeX64, new MetadataVersion(31));
+            var files = GameFolderLocator.Locate(build.Root, NullDiagnosticSink.Instance);
             using var bin = PeBinaryImage.Load(files.BinaryPath!, NullDiagnosticSink.Instance);
             using var md = GlobalMetadata.Load(files.MetadataPath!, NullDiagnosticSink.Instance);
 

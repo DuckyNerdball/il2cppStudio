@@ -1124,8 +1124,9 @@ public static class SharedGenericRecovery
             else if (bt is SimpleType { TypeArguments.Count: > 0 } st)
             {
                 if (IsAllObject(st.TypeArguments) && own is null) continue;
+                if (st.Identifier is not { } constrainedName) continue;
                 constrainedScope ??= new Dictionary<string, List<AstType>>(StringComparer.Ordinal);
-                constrainedScope[st.Identifier] = new List<AstType>(st.TypeArguments);
+                constrainedScope[constrainedName] = new List<AstType>(st.TypeArguments);
             }
         }
         // Walk the base-class chain for transitive generic bases (e.g. multi-level CRTP hierarchies
@@ -1193,9 +1194,9 @@ public static class SharedGenericRecovery
             if (IsAllObject(typeArgs))
             {
                 List<AstType>? args = null;
-                if (scope is not null && scope.TryGetValue(name, out var directArgs) && directArgs.Count == typeArgs.Count)
+                if (name is not null && scope is not null && scope.TryGetValue(name, out var directArgs) && directArgs.Count == typeArgs.Count)
                     args = directArgs;
-                else if (constrainedScope is not null && constrainedScope.TryGetValue(name, out var cArgs)
+                else if (name is not null && constrainedScope is not null && constrainedScope.TryGetValue(name, out var cArgs)
                     && cArgs.Count == typeArgs.Count && HasAnyTypeConstraint(type))
                     args = cArgs;
                 if (args is not null)
@@ -1219,7 +1220,7 @@ public static class SharedGenericRecovery
     }
 
     // The AstBuilder writes System.Object as PrimitiveType("object") and names recovered from metadata as SimpleType.
-    internal static bool IsObject(AstType t) => t switch
+    internal static bool IsObject(AstType? t) => t switch
     {
         PrimitiveType { Keyword: "object" } => true,
         SimpleType { TypeArguments.Count: 0 } st => st.Identifier is "object" or "Object" or "__Canon",

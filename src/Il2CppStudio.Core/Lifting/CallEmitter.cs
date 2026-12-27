@@ -121,7 +121,7 @@ public sealed class CallEmitter(
             EmitParameter(ctx, shape.Parameters[0], shape.FirstParameterPosition);
             ctx.IL.Add(CilOpCodes.Newobj, target);
             var size = mem.ValueSize(nullable);
-            for (var k = slot.Key; k < slot.Key + size; k++) regs.ClearSlot(k);
+            for (var k = slot.Key; k < slot.Key + size; k++) regs.ClearSlot(k, "nullable-ctor");
             var local = slots.GetOrCreate(slot.Key, nullable, size, isMutableLvalue: true);
             ctx.IL.Add(CilOpCodes.Stloc, local);
             regs.SetSlotLocal(slot.Key, local);
@@ -134,8 +134,12 @@ public sealed class CallEmitter(
             && DelegateCtorFor(inlined, target) is null
             && inlined.Definition is not null && stubs.GetMethodDef(methodIndex)?.DeclaringType != inlined.Definition)
         {
-            // Base .ctor on a fresh object: the derived constructor was inlined. Create the object (implies base .ctor).
-            inlined.Materialize(ctx);
+            // Base .ctor on a fresh object: the derived constructor was inlined. Materialize the
+            // uninitialized allocation, then run the base constructor with its real arguments.
+            var inlinedLocal = inlined.Materialize(ctx);
+            inlinedLocal.Emit(ctx);
+            for (var i = 0; i < shape.Parameters.Count; i++) EmitParameter(ctx, shape.Parameters[i], shape.FirstParameterPosition + i);
+            ctx.IL.Add(CilOpCodes.Call, target);
             regs.ClobberVolatiles(Volatile);
             return true;
         }
@@ -290,7 +294,7 @@ public sealed class CallEmitter(
         }
         if (value is ConstExpr { Value: 0 }) { ctx.IL.Add(CilOpCodes.Ldnull); return; }
         value.Emit(ctx);
-        if (value.Kind != ValueKind.Ref) Expr.Convert(ctx, value.Kind, ValueKind.Ref, declSig);
+        if (value.Kind != ValueKind.Ref) Expr.Convert(ctx, value.Kind, ValueKind.Ref, declSig, value.Type);
     }
 
     private void EmitParameter(EmitContext ctx, TypeSignature type, int position, Expr? forwardedArgument = null, bool exactRgctxSignature = false)
@@ -347,6 +351,11 @@ public sealed class CallEmitter(
             return;
         }
         var v = forwardedArgument ?? ArgumentLocations.Read(regs, position, MethodShape.IsFloat(type));
+        if (v is NativeExpr { Producer: "stack-arg" })
+            ShapeCounters.Hit(
+                $"stack-arg-consumer:pos{Math.Min(position, 12)}:typekind={Expr.KindOf(type)}"
+                + $":typeform={(type is GenericInstanceTypeSignature ? "generic-instance" : type.IsValueType ? "struct" : type.ElementType.ToString())}"
+                + $":typesize{Math.Min(mem.ValueSize(type), 64)}");
         if (v is StructChunkExpr { Offset: 0 } c && Expr.KindOf(type) == ValueKind.Struct) v = c.Source;
         // Type.GetTypeFromHandle(RuntimeTypeHandle): an Il2CppType* marker becomes ldtoken <Type>.
         if (type.FullName == "System.RuntimeTypeHandle" && v is MarkerExpr { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } tu2 }
@@ -452,6 +461,15 @@ public sealed class CallEmitter(
         {
             NewObjExpr n => n.Type,
             AddressExpr a => a.Target.Type,
+            // An add-adjusted field address (`lea rcx, [this+offset]` before a
+            // struct field method call) is the field's type, proven by the
+            // field layout, not the containing object's type.
+            BinaryExpr { Op.Code: CilCode.Add, Left: var inner, Right: ConstExpr c }
+                when mem.ResolveFieldAddress(inner is ConvExpr conv ? conv.Operand : inner, c.Value)
+                    is AddressExpr { Target.Type: { } fieldType } => fieldType,
+            BinaryExpr { Op.Code: CilCode.Sub, Left: var inner, Right: ConstExpr c }
+                when mem.ResolveFieldAddress(inner is ConvExpr conv ? conv.Operand : inner, -c.Value)
+                    is AddressExpr { Target.Type: { } fieldType } => fieldType,
             var e => e.Type,
         };
     }
@@ -560,7 +578,7 @@ public sealed class CallEmitter(
             StackAddrPlaceholder sp when slots.TryFind(sp.Key, out var slotLocal, out var fieldOff) && fieldOff == 0 => mem.TypeDefOf(slotLocal.VariableType),
             StackAddrPlaceholder sp when regs.GetSlot(sp.Key) is { Type: { } slotType } => mem.TypeDefOf(slotType),
             StackAddrPlaceholder sp when regs.GetSlot(sp.Key) is StructChunkExpr { Offset: 0, Source.Type: { } chunkType } => mem.TypeDefOf(chunkType),
-            var e => mem.TypeDefOf(e.Type),
+            _ => mem.TypeDefOf(ReceiverType()),
         };
     }
 
@@ -569,7 +587,7 @@ public sealed class CallEmitter(
         var s0 = regs.GetSlot(regs.SlotKey(0));
         if (s0 is StackAddrPlaceholder or AddressExpr or null && regs.GetSlot(regs.SlotKey(4)) is { } s1)
             return s1;
-        return s0 ?? new NativeExpr("win32_this");
+        return s0 ?? new NativeExpr("win32_this") { Producer = "win32-this" };
     }
 
     /// <summary>
@@ -657,7 +675,7 @@ public sealed class CallEmitter(
         {
             case StackAddrPlaceholder p:
                 var size = mem.ValueSize(type);
-                for (var k = p.Key; k < p.Key + size; k++) regs.ClearSlot(k);
+                for (var k = p.Key; k < p.Key + size; k++) regs.ClearSlot(k, "return-buffer");
                 local = slots.GetOrCreate(p.Key, type, size);
                 break;
             case AddressExpr { Target: LocalExpr result }:
@@ -697,7 +715,7 @@ public sealed class CallEmitter(
         {
             return;
         }
-        if (type.FullName is "UnityEngine.Vector3" or "UnityEngine.Vector4" or "UnityEngine.Quaternion" or "UnityEngine.Color"
+        if (type.FullName is "UnityEngine.Vector2" or "UnityEngine.Vector3" or "UnityEngine.Vector4" or "UnityEngine.Quaternion" or "UnityEngine.Color"
             && chunks.All(c => c is PackedFloatsExpr or PackedFloat4Expr or VectorConstExpr || c.Kind == ValueKind.R4)
             && PackedFloatHelpers.TryEmitPackedFloatStructCtor(ctx, type, PackedFloatHelpers.ExpandPackedToFloatLanes(chunks)))
         {

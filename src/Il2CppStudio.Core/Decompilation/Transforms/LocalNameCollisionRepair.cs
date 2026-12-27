@@ -35,9 +35,9 @@ public static class LocalNameCollisionRepair
             var taken = new HashSet<string>(StringComparer.Ordinal);
             AstWalk.Visit<IdentifierExpression>(body, id => taken.Add(id.Identifier));
             foreach (var vi in declarations) taken.Add(vi.Name);
-            foreach (var p in parameters) taken.Add(p.Name);
+            foreach (var p in parameters) if (p.Name is { } paramName) taken.Add(paramName);
 
-            foreach (var name in declarations.Select(v => v.Name).Concat(parameters.Select(p => p.Name)).Distinct().ToList())
+            foreach (var name in declarations.Select(v => v.Name).Concat(parameters.Select(p => p.Name)).OfType<string>().Distinct().ToList())
             {
                 if (!typeNames.Contains(name)) continue;
                 // A bare identifier of the same name that is a *member* of the enclosing type would be captured by the
@@ -86,7 +86,7 @@ public static class LocalNameCollisionRepair
             if (parameters.Count > 0)
             {
                 var parameterTypes = new Dictionary<string, string>(StringComparer.Ordinal);
-                foreach (var p in parameters) parameterTypes[p.Name] = p.Type?.ToString() ?? "";
+                foreach (var p in parameters) if (p.Name is { } parameterName) parameterTypes[parameterName] = p.Type?.ToString() ?? "";
 
                 foreach (var declaration in AstWalk.Collect<VariableDeclarationStatement>(body))
                 {
@@ -154,13 +154,14 @@ public static class LocalNameCollisionRepair
     {
         // Every place a name is introduced before this point, so a repeat can tell whether the earlier one covers it.
         var scopes = new Dictionary<string, List<BlockStatement>>(StringComparer.Ordinal);
-        foreach (var p in parameters) scopes[p.Name] = [body];
+        foreach (var p in parameters) if (p.Name is { } paramName) scopes[paramName] = [body];
         foreach (var local in AstWalk.Collect<VariableDeclarationStatement>(body))
         {
             var owner = EnclosingBlock(local, body);
             foreach (var v in local.Variables)
             {
-                if (!scopes.TryGetValue(v.Name, out var owners)) scopes[v.Name] = owners = [];
+                if (v.Name is not { } localName) continue;
+                if (!scopes.TryGetValue(localName, out var owners)) scopes[localName] = owners = [];
                 owners.Add(owner);
             }
         }
@@ -264,7 +265,7 @@ public static class LocalNameCollisionRepair
         }
     }
 
-    private static BlockStatement GetEntityBody(EntityDeclaration entity) => entity switch
+    private static BlockStatement? GetEntityBody(EntityDeclaration entity) => entity switch
     {
         MethodDeclaration m => m.Body,
         ConstructorDeclaration c => c.Body,

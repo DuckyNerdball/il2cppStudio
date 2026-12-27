@@ -44,7 +44,7 @@ public static class BoolNormalizer
     }
 
     /// <summary>The boolean an integer-valued 0/1 expression stands for, or null.</summary>
-    public static Expression? TryBool(Expression e)
+    public static Expression? TryBool(Expression? e)
     {
         switch (e)
         {
@@ -71,7 +71,7 @@ public static class BoolNormalizer
         }
     }
 
-    private static Expression? TryBoolLowBit(Expression e)
+    private static Expression? TryBoolLowBit(Expression? e)
     {
         if (TryBool(e) is { } direct) return direct;
         return e switch
@@ -94,9 +94,9 @@ public static class BoolNormalizer
     {
         UnaryOperatorExpression { Operator: UnaryOperatorType.Not } u => u.Expression.Clone(),
         ParenthesizedExpression p => Not(p.Expression),
-        BinaryOperatorExpression { Operator: BinaryOperatorType.Equality } b => new BinaryOperatorExpression(b.Left.Clone(), BinaryOperatorType.InEquality, b.Right.Clone()),
-        BinaryOperatorExpression { Operator: BinaryOperatorType.InEquality } b => new BinaryOperatorExpression(b.Left.Clone(), BinaryOperatorType.Equality, b.Right.Clone()),
-        BinaryOperatorExpression { Operator: BinaryOperatorType.ConditionalOr } b when EmptyIfRemover.IsPure(b.Right) =>
+        BinaryOperatorExpression { Operator: BinaryOperatorType.Equality, Left: { } eqL, Right: { } eqR } => new BinaryOperatorExpression(eqL.Clone(), BinaryOperatorType.InEquality, eqR.Clone()),
+        BinaryOperatorExpression { Operator: BinaryOperatorType.InEquality, Left: { } neL, Right: { } neR } => new BinaryOperatorExpression(neL.Clone(), BinaryOperatorType.Equality, neR.Clone()),
+        BinaryOperatorExpression { Operator: BinaryOperatorType.ConditionalOr } b when b.Left is not null && b.Right is not null && EmptyIfRemover.IsPure(b.Right) =>
             new BinaryOperatorExpression(Not(b.Left), BinaryOperatorType.ConditionalAnd, Not(b.Right)),
         _ => new UnaryOperatorExpression(UnaryOperatorType.Not, e.Clone()),
     };
@@ -138,10 +138,10 @@ public static class BoolNormalizer
         }
     }
 
-    public static bool IsZero(Expression e) => e is PrimitiveExpression { Value: 0 or 0u or 0L or (byte)0 or false };
-    public static bool IsOne(Expression e) => e is PrimitiveExpression { Value: 1 or 1u or 1L or (byte)1 or true };
+    public static bool IsZero(Expression? e) => e is PrimitiveExpression { Value: 0 or 0u or 0L or (byte)0 or false };
+    public static bool IsOne(Expression? e) => e is PrimitiveExpression { Value: 1 or 1u or 1L or (byte)1 or true };
 
-    private static bool IsMaskWithLowBitSet(Expression e) => e switch
+    private static bool IsMaskWithLowBitSet(Expression? e) => e switch
     {
         ParenthesizedExpression p => IsMaskWithLowBitSet(p.Expression),
         CastExpression c => IsMaskWithLowBitSet(c.Expression),

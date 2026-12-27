@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Text;
 
+using Il2CppStudio.Core.Workspace;
+
 namespace Il2CppStudio.Core.Decompilation;
 
 /// <summary>
@@ -27,16 +29,20 @@ public sealed class DecompilationErrorLog
     public IReadOnlyList<Entry> EntriesFor(string assembly) => _byAssembly.TryGetValue(assembly, out var q) ? [.. q] : [];
 
     public static string FileNameFor(string assembly) =>
-        (assembly.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? assembly[..^4] : assembly) + "_Error_Logs.txt";
+        SafePath.SanitizeSegment(
+            (assembly.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? assembly[..^4] : assembly)
+            + "_Error_Logs.txt");
 
     /// <summary>Writes one file per assembly that has entries; returns the written paths.</summary>
     public IReadOnlyList<string> WriteAll(string directory)
     {
         Directory.CreateDirectory(directory);
         var written = new List<string>();
-        foreach (var (asm, queue) in _byAssembly)
+        var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (asm, queue) in _byAssembly.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
-            var path = Path.Combine(directory, FileNameFor(asm));
+            var path = Path.Combine(Path.GetFullPath(directory),
+                SafePath.UniqueSegment(FileNameFor(asm), usedNames));
             File.WriteAllText(path, Format(asm, [.. queue]));
             written.Add(path);
         }
@@ -46,11 +52,17 @@ public sealed class DecompilationErrorLog
     public static string Format(string assembly, IReadOnlyList<Entry> entries)
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"Il2CppStudio error log for {assembly} - {entries.Count} entries, generated {DateTimeOffset.Now:u}");
-        foreach (var g in entries.GroupBy(e => e.Kind).OrderBy(g => g.Key))
+        // No generation timestamp and a fully content-defined entry order: the
+        // exported log is byte-identical across runs and thread counts.
+        sb.AppendLine($"Il2CppStudio error log for {assembly} - {entries.Count} entries");
+        foreach (var g in entries.GroupBy(e => e.Kind).OrderBy(g => g.Key, StringComparer.Ordinal))
             sb.AppendLine($"  {g.Key}: {g.Count()}");
         sb.AppendLine(new string('=', 100));
-        foreach (var e in entries.OrderBy(e => e.Member, StringComparer.Ordinal).ThenBy(e => e.Time))
+        foreach (var e in entries.OrderBy(e => e.Member, StringComparer.Ordinal)
+                     .ThenBy(e => e.Kind, StringComparer.Ordinal)
+                     .ThenBy(e => e.Rva, StringComparer.Ordinal)
+                     .ThenBy(e => e.Message, StringComparer.Ordinal)
+                     .ThenBy(e => e.Action, StringComparer.Ordinal))
         {
             sb.AppendLine($"[{e.Kind}] {e.Member}{(e.Rva is null ? "" : $"  (RVA {e.Rva})")}");
             foreach (var line in e.Message.Split('\n')) sb.AppendLine("    " + line.TrimEnd('\r'));

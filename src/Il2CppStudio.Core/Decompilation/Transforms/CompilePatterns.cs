@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
@@ -12,7 +13,8 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 /// </summary>
 internal static class CompilePatterns
 {
-    internal static Expression UnwrapParens(Expression e) =>
+    [return: NotNullIfNotNull(nameof(e))]
+    internal static Expression? UnwrapParens(Expression? e) =>
         e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
 
     internal static bool IsTypeNameInSet(HashSet<string> names, AstType type)
@@ -57,10 +59,10 @@ internal static class CompilePatterns
                     && (enclosingTd.Equals(td) || IsStrictDerivedType(enclosingTd, td))))).Any();
     }
 
-    internal static IType? InferExprType(Expression e)
+    internal static IType? InferExprType(Expression? e)
     {
         var unwrapped = UnwrapParens(e);
-        var direct = (e.Annotation<ResolveResult>() ?? unwrapped.Annotation<ResolveResult>())?.Type
+        var direct = (e?.Annotation<ResolveResult>() ?? unwrapped?.Annotation<ResolveResult>())?.Type
             ?? (unwrapped as CastExpression)?.Type.Annotation<TypeResolveResult>()?.Type
             ?? (unwrapped as DefaultValueExpression)?.Type?.Annotation<TypeResolveResult>()?.Type
             ?? (unwrapped as TypeReferenceExpression)?.Type.Annotation<TypeResolveResult>()?.Type;
@@ -950,7 +952,7 @@ internal static class CompilePatterns
             return (true, s[prefix.Length..dot]);
         }
 
-        string? SimpleTypeName(AstType t) => t switch
+        string? SimpleTypeName(AstType? t) => t switch
         {
             SimpleType st => st.Identifier,
             MemberType mt => mt.MemberName,
@@ -1003,7 +1005,7 @@ internal static class CompilePatterns
                     .Where(x => names.Contains(x.Name)
                         && x.Initializer is IdentifierExpression initId && names.Contains(initId.Identifier)
                         && !string.Equals(x.Name, initId.Identifier, StringComparison.Ordinal))
-                    .Select(x => ((IdentifierExpression)x.Initializer).Identifier));
+                    .Select(x => x.Initializer).OfType<IdentifierExpression>().Select(i => i.Identifier).OfType<string>());
             var sourceNames = fromAssignments.Concat(fromInitializers)
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
@@ -1049,7 +1051,7 @@ internal static class CompilePatterns
             // The upstream printer emits a PrimitiveType for byte[] parameters
             // (and the pattern pass elsewhere sees SimpleType), so accept either
             // shape, plus an annotated System.Byte base.
-            bool IsByteArrayType(AstType t) =>
+            bool IsByteArrayType(AstType? t) =>
                 t is ComposedType { PointerRank: 0 } ct
                 && ct.ArraySpecifiers.Count >= 1
                 && ct.ArraySpecifiers.First().Dimensions == 1
@@ -1149,6 +1151,7 @@ internal static class CompilePatterns
                 }
                 else continue;
             }
+            if (dataName is null) continue;
             var computeHash = new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression(receiverName), "ComputeHash"));
             computeHash.Arguments.Add(new IdentifierExpression(dataName));
             capture.ReplaceWith(computeHash);
@@ -1172,7 +1175,12 @@ internal static class CompilePatterns
                     localDecl = d;
             });
             if (localDecl is null || localDecl.Type is ComposedType { HasRefSpecifier: true } || localDecl.Type is SimpleType { Identifier: "var" }) continue;
-            ret.Expression.ReplaceWith(MakeRefDefaultExpr(localDecl.Type));
+            // Returning a plain local by ref does not bind, but the local is the
+            // storage the native code returned. A reference to a reinterpretation
+            // of it keeps that provenance visible; a freshly allocated array slot
+            // would fabricate storage and lose aliasing and write-back.
+            ret.Expression.ReplaceWith(new DirectionExpression(FieldDirection.Ref,
+                NativeIntrinsicsAst.AsRef(localDecl.Type.Clone(), id.Detach())));
         }
     }
 
@@ -1192,8 +1200,7 @@ internal static class CompilePatterns
                 LocalFunctionDeclarationStatement lf => lf.Declaration.Parameters,
                 _ => null,
             };
-            if ((parameters is not null && parameters.Any(p => p.Name == rhsId.Identifier))
-                || rhsId.Identifier.StartsWith("_outSlot", StringComparison.Ordinal))
+            if (parameters is not null && parameters.Any(p => p.Name == rhsId.Identifier))
                 assign.Right.ReplaceWith(rhsId.Detach());
         }
     }

@@ -17,6 +17,7 @@ public sealed class VirtualReader
 
     public ulong ImageBase { get; }
     public int PointerSize { get; }
+    public CpuArchitecture Architecture => _image.Architecture;
 
     public VirtualReader(IBinaryImage image)
     {

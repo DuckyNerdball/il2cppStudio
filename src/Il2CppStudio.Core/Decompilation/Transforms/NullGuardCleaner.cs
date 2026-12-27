@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
@@ -194,7 +195,7 @@ public static class NullGuardCleaner
         return EndsWithTerminal(nested.TrueStatement) || EndsWithNestedNullGuard(nested.TrueStatement);
     }
 
-    private static bool IsThrowNull(Statement s) => s switch
+    private static bool IsThrowNull(Statement? s) => s switch
     {
         ThrowStatement { Expression: NullReferenceExpression } => true,
         BlockStatement { Statements.Count: 1 } b => b.Statements.First() is ThrowStatement { Expression: NullReferenceExpression },
@@ -222,9 +223,10 @@ public static class NullGuardCleaner
         return false;
     }
 
-    private static bool IsNullLiteral(Expression e) => Unparen(e) is NullReferenceExpression;
+    private static bool IsNullLiteral(Expression? e) => Unparen(e) is NullReferenceExpression;
 
-    private static Expression Unparen(Expression e)
+    [return: NotNullIfNotNull(nameof(e))]
+    private static Expression? Unparen(Expression? e)
     {
         while (e is ParenthesizedExpression p) e = p.Expression;
         return e;

@@ -1,5 +1,6 @@
 using AsmResolver.DotNet.Signatures;
 using Iced.Intel;
+using Il2CppStudio.Core.Diagnostics;
 
 namespace Il2CppStudio.Core.Lifting;
 
@@ -55,7 +56,12 @@ public static class ArgumentLocations
     public static Register IntArg(int n) => IntArg(n, _abi);
 
     /// <summary>Every argument register of the convention (liveness at unknown call targets).</summary>
-    public static Register[] AllArgRegisters(NativeAbi abi) => abi switch { NativeAbi.SysV => [.. SysVInt, .. SysVFloat], NativeAbi.Win32 => [], _ => [.. IntRegs, .. FloatRegs] };
+    private static readonly Register[] SysVAllArgs = [.. SysVInt, .. SysVFloat];
+    private static readonly Register[] Win64AllArgs = [.. IntRegs, .. FloatRegs];
+    private static readonly Register[] NoArgs = [];
+
+    /// <summary>Shared cached array; callers must not mutate it.</summary>
+    public static Register[] AllArgRegisters(NativeAbi abi) => abi switch { NativeAbi.SysV => SysVAllArgs, NativeAbi.Win32 => NoArgs, _ => Win64AllArgs };
 
     public static Register IntRegister(int position) => Locate(position, false) is (var r, _) ? r : Register.None;
 
@@ -63,7 +69,7 @@ public static class ArgumentLocations
 
     /// <summary>Reads helper argument <paramref name="index"/> (from register on 64-bit, or [esp+4*index] on Win32).</summary>
     public static Expr ReadHelperArg(RegisterTracker regs, int index) => _abi == NativeAbi.Win32
-        ? regs.GetSlot(regs.SlotKey(4L * index)) ?? new NativeExpr($"arg{index}")
+        ? regs.GetSlot(regs.SlotKey(4L * index)) ?? new NativeExpr($"arg{index}") { Producer = "arg-slot" }
         : regs.Get(IntArg(index));
 
     public static bool TryReadHelperArg(RegisterTracker regs, int index, out Expr value)
@@ -134,10 +140,38 @@ public static class ArgumentLocations
         if (_abi == NativeAbi.Win32)
         {
             var wkey = regs.SlotKey(4L * stackIndex);
-            return regs.GetSlot(wkey) ?? new NativeExpr($"stack_arg{position}");
+            return regs.GetSlot(wkey) ?? new NativeExpr($"stack_arg{position}") { Producer = "stack-arg" };
         }
         var key = regs.SlotKey((_abi == NativeAbi.Win64 ? 0x20 : 0) + 8L * stackIndex);
-        return regs.GetSlot(key) ?? new NativeExpr($"stack_arg{position}");
+        if (regs.GetSlot(key) is { } slotValue) return slotValue;
+        Diagnostics.ShapeCounters.Hit(
+            $"stack-arg-decline:pos{Math.Min(position, 12)}:rspdelta{(regs.RspDelta == 0 ? "zero" : "nonzero")}"
+            + $":below{(regs.GetSlot(key - 8) is null ? "no" : "yes")}:above{(regs.GetSlot(key + 8) is null ? "no" : "yes")}");
+        // Producer proof obligation: is the argument in a neighbouring slot
+        // (a frame-depth accounting gap) or nowhere tracked (written on a
+        // path the slot merge dropped)? Relative presence only.
+        var neighbours = string.Concat(new[] { -16, -8, 8, 16, 24 }
+            .Select(d => regs.GetSlot(key + d) is null ? "." : "x"));
+        Diagnostics.ShapeCounters.Hit(
+            $"stack-arg-neighbours:pos{Math.Min(position, 12)}:{neighbours}"
+            + $":above-kind{(regs.GetSlot(key + 8) is { } above ? above.GetType().Name + "/" + above.Kind : "none")}");
+        // Wide-store proof obligation: a 16-byte store spanning the
+        // argument slot leaves a wide slot below it; a merge-dropped slot
+        // leaves ordinary widths around a hole. Widths only.
+        var widths = string.Join(",", new[] { -16, -8, 8, 16 }
+            .Select(d => regs.GetSlotWidth(key + d).ToString()));
+        Diagnostics.ShapeCounters.Hit(
+            $"stack-arg-widths:pos{Math.Min(position, 12)}:{widths}");
+        Diagnostics.ShapeCounters.Hit(
+            $"stack-arg-history:pos{Math.Min(position, 12)}:{regs.SlotWriteHistory(key)}"
+            + $":{regs.SlotPredPresence(key)}");
+        Diagnostics.ShapeCounters.Hit(
+            $"stack-arg-storeforms:pos{Math.Min(position, 12)}:{regs.StoreFormsNear(key)}");
+        if (regs.CalleeSaveValue(key) is { } saved)
+            Diagnostics.ShapeCounters.Hit(
+                $"stack-arg-calleesave:pos{Math.Min(position, 12)}:value={saved.GetType().Name}/{saved.Kind}"
+                + $":producer={(saved as NativeExpr)?.Producer ?? "-"}");
+        return new NativeExpr($"stack_arg{position}") { Producer = "stack-arg" };
     }
 
     /// <summary>Binds incoming argument <paramref name="position"/> at function entry (register or stack slot).</summary>

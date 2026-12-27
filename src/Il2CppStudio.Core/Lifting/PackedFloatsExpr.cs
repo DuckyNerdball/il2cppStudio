@@ -1,5 +1,6 @@
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
+using Il2CppStudio.Core.Diagnostics;
 
 namespace Il2CppStudio.Core.Lifting;
 
@@ -14,6 +15,14 @@ public sealed class PackedFloatsExpr(Expr lane0, Expr lane1, TypeSignature singl
     public Expr Lane0 => lane0;
     public Expr Lane1 => lane1;
     public Expr? WholeSource => wholeSource;
+
+    /// <summary>
+    /// The 128-bit register image's upper lanes are provably zero (an
+    /// 8-byte memory load into XMM zeroes them), so lane 2/3 reads are
+    /// exact zeros rather than unknown residue.
+    /// </summary>
+    public bool UpperZero { get; init; }
+
     public override ValueKind Kind => ValueKind.R4;
     public override TypeSignature Type => single;
     public override string Describe() => $"pack({lane0.Describe()}, {lane1.Describe()})";
@@ -110,7 +119,22 @@ public sealed class PackedLanesExpr : Expr
     public override string Describe() =>
         $"lanes{TotalSize}({string.Join(", ", Parts.Select(p => $"@{p.Offset}:{p.Width}={p.Value.Describe()}"))})";
 
-    public override void Emit(EmitContext ctx) => ctx.Native(Describe());
+    public override void Emit(EmitContext ctx)
+    {
+        // A whole-value lane set of at most eight scalar bytes has exact
+        // packed-bits semantics; reference/native lanes (pointer bits) and
+        // uncovered bytes stay native residue.
+        if (TotalSize <= 8 && CoversWholeValue()
+            && Parts.All(part => part.Value.Kind is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8)
+            && !EnvSwitches.IsOn(EnvSwitches.NoPackedLanesEmit))
+        {
+            ShapeCounters.Hit($"packed-lanes-emit:size{TotalSize}:lanes{Parts.Count}");
+            new PackedChunkExpr(Parts, TotalSize).Emit(ctx);
+            return;
+        }
+        ShapeCounters.Hit($"packed-lanes-native:size{TotalSize}:lanes{Parts.Count}");
+        ctx.Native(Describe());
+    }
 
     internal bool CoversWholeValue()
     {
@@ -161,5 +185,48 @@ public sealed class PackedLanesExpr : Expr
             if (Parts[i].Offset != other.Parts[i].Offset || Parts[i].Width != other.Parts[i].Width)
                 return false;
         return true;
+    }
+}
+
+/// <summary>
+/// Exact packed bits of a struct chunk whose every byte is covered by a proven
+/// scalar field (integral, enum, bool/char, or float field, possibly nested):
+/// each lane contributes its masked bits shifted to its byte offset. Reference
+/// and pointer lanes never enter this form — their bits are not a managed
+/// value — and a gap, overlap, or straddling field declines the whole chunk
+/// to visible residue at creation time.
+/// </summary>
+public sealed class PackedChunkExpr(IReadOnlyList<PackedLane> lanes, int totalSize) : Expr
+{
+    public IReadOnlyList<PackedLane> Lanes => lanes;
+    public int TotalSize => totalSize;
+    public override ValueKind Kind => ValueKind.I8;
+    public override string Describe() =>
+        $"packed_fields{totalSize}({string.Join(", ", lanes.Select(l => $"@{l.Offset}:{l.Width}={l.Value.Describe()}"))})";
+
+    public override void Emit(EmitContext ctx)
+    {
+        var f = ctx.Module.CorLibTypeFactory;
+        var first = true;
+        foreach (var lane in lanes.OrderBy(l => l.Offset))
+        {
+            // Float lanes move as raw bits; integral lanes truncate to the
+            // lane width. Both are exact for the field's native bytes.
+            EmitAs(ctx, lane.Value, lane.Width == 8 ? f.Int64 : f.Int32);
+            ctx.IL.Add(CilOpCodes.Conv_U8);
+            if (lane.Width < 8)
+            {
+                ctx.IL.Add(CilOpCodes.Ldc_I8, (1L << (lane.Width * 8)) - 1);
+                ctx.IL.Add(CilOpCodes.And);
+            }
+            if (lane.Offset > 0)
+            {
+                ctx.IL.Add(CilOpCodes.Ldc_I4, lane.Offset * 8);
+                ctx.IL.Add(CilOpCodes.Shl);
+            }
+            if (!first) ctx.IL.Add(CilOpCodes.Or);
+            first = false;
+        }
+        if (first) ctx.IL.Add(CilOpCodes.Ldc_I8, 0L);
     }
 }
