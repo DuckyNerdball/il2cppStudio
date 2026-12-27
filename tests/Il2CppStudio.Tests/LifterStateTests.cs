@@ -16,6 +16,11 @@ namespace Il2CppStudio.Tests;
 /// </summary>
 public sealed class LifterStateTests
 {
+    // These rules are Win64-only (deferred joins and home slots gate on the ABI), and the ABI is
+    // thread-static: a reused test thread that previously lifted ARM64/ARM32/Wasm would otherwise
+    // leak SysV/Win32/Wasm32 into tests that do not set it themselves.
+    public LifterStateTests() => ArgumentLocations.Abi = NativeAbi.Win64;
+
     private static (RegisterTracker Regs, ArgExpr Arg, ArgExpr OtherArg) NewTracker()
     {
         var module = new ModuleDefinition("LifterState", KnownCorLibs.SystemRuntime_v8_0_0_0);
