@@ -187,6 +187,8 @@ internal sealed partial class Arm64BlockTranslator
                 _regs[0] = new AddressExpr(new LocalExpr(unboxedLoc));
                 return;
             }
+            Counter($"arm64-call:unbox-decline:x0{ExprForm(GetRegRaw(0))}"
+                + $":x1{ExprForm(GetRegRaw(1))}");
         }
         // Body-proven allocation identity: the type witness is the
         // descriptor argument; without it the allocation type is unknown
@@ -673,7 +675,7 @@ internal sealed partial class Arm64BlockTranslator
                 || Expr.KindOf(memsetEntry.Type) != ValueKind.Struct
                 || !IsExactStructCopySize(size, _mem.ValueSize(memsetEntry.Type)))
             {
-                Counter("arm64-copy-decline:memset:place");
+                Counter($"arm64-copy-decline:memset:place:dst-{ExprForm(dst)}:size{size}");
                 return false;
             }
             Elided++;
@@ -702,7 +704,8 @@ internal sealed partial class Arm64BlockTranslator
         }
         if (source is null || !IsExactStructCopySize(size, _mem.ValueSize(source.Value.Type)))
         {
-            Counter($"arm64-copy-decline:{name}:src-{GetRegRaw(1).GetType().Name}"
+            Counter($"arm64-copy-decline:{name}:src-{ExprForm(GetRegRaw(1))}"
+                + $":dst-{ExprForm(dst)}:size{size}"
                 + $":{(source is null ? "unproven" : "size")}");
             return false;
         }
@@ -745,8 +748,45 @@ internal sealed partial class Arm64BlockTranslator
             Counter($"arm64-copy:{name}-struct-address");
             return true;
         }
-        Counter($"arm64-copy-decline:{name}:dst-{dst.GetType().Name}");
+        Counter($"arm64-copy-decline:{name}:dst-{ExprForm(dst)}:size{size}");
         return false;
+    }
+
+    // Generic expression form for the opt-in shape counters: the
+    // expression class, its assigned type class, and for address
+    // arithmetic the operand forms and constant offset class. No
+    // identifier enters a counter key.
+    private string ExprForm(Expr expr)
+    {
+        var typeClass = expr.Type switch
+        {
+            null => "untyped",
+            { IsValueType: true } => "value",
+            SzArrayTypeSignature => "array",
+            _ when expr.Type.FullName == "System.String" => "string",
+            _ when expr.Type.FullName == "System.Object" => "object",
+            _ => "class",
+        };
+        var form = $"{expr.GetType().Name}/{expr.Kind}/{typeClass}";
+        if (expr is BinaryExpr binary)
+        {
+            var offset = binary.Right is ConstExpr { Value: var value }
+                ? value == 0 ? "const0"
+                    : value is > 0 and <= 0x100 ? $"const{value:x}"
+                    : value is < 0 and >= -0x100 ? $"constneg{-value:x}"
+                    : "constlarge"
+                : binary.Right.GetType().Name;
+            form += $"[{binary.Op.Code.ToString().ToLowerInvariant()}"
+                + $":{binary.Left.GetType().Name},{offset}]";
+        }
+        if (expr is AddressExpr address)
+            form += $"[addr:{address.Target.GetType().Name}]";
+        if (expr is StackAddrPlaceholder stack)
+            form += TryFindStackStruct(stack.Key, out var start, out var entry)
+                ? $"[stack-struct{(start == stack.Key ? "" : "-interior")}"
+                    + $":size{_mem.ValueSize(entry.Type)}]"
+                : "[stack-unbound]";
+        return form;
     }
 
     /// <summary>
