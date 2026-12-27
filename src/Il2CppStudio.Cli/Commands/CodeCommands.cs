@@ -49,10 +49,11 @@ internal static class CodeCommands
             var s = ws.Model.Statistics;
             if (!pr.GetValue(json))
             {
-                Console.WriteLine($"{ws.ModeLabel}");
-                Console.WriteLine($"Unity {ws.Environment.UnityVersion ?? "?"}  metadata v{ws.Environment.MetadataVersion ?? s.Version}  {s.Assemblies} assemblies, {s.Types:N0} types, {s.Methods:N0} methods");
-                Console.WriteLine($"Native code: {(ws.HasNativeCode ? $"{ws.AddressMap!.ResolvedMethodCount:N0} methods + {ws.AddressMap.GenericInstanceCount:N0} generic instances" : "unavailable")}");
-                Console.WriteLine($"Toolchain: {ws.Toolchain.Display}");
+                var styled = CliStyle.IsEnabled(false);
+                Console.WriteLine(CliStyle.Header(ws.ModeLabel, styled));
+                Console.WriteLine($"Unity {CliStyle.Accent(ws.Environment.UnityVersion ?? "?", styled)}  metadata v{ws.Environment.MetadataVersion ?? s.Version}  {s.Assemblies} assemblies, {s.Types:N0} types, {s.Methods:N0} methods");
+                Console.WriteLine($"Native code: {(ws.HasNativeCode ? CliStyle.BadgeOk($"{ws.AddressMap!.ResolvedMethodCount:N0} methods + {ws.AddressMap.GenericInstanceCount:N0} generic instances", styled) : CliStyle.BadgeWarn("unavailable", styled))}");
+                Console.WriteLine($"Toolchain: {CliStyle.Muted(ws.Toolchain.Display, styled)}");
                 Console.WriteLine($"View: {(ws.SubstituteBcl ? "Substitute BCL (Clean/Fast)" : "Pure Native View")}");
             }
 
@@ -85,16 +86,17 @@ internal static class CodeCommands
                 if (pr.GetValue(json)) CliHost.WriteJson(summary, CliHost.JsonContext.ExportSummary);
                 else
                 {
-                    Console.WriteLine($"Exported {summary.Assemblies.Count} assemblies to {outDir} in {summary.Elapsed.TotalSeconds:F1}s." +
+                    var styled = CliStyle.IsEnabled(false);
+                    Console.WriteLine($"{CliStyle.BadgeOk("Exported", styled)} {summary.Assemblies.Count} assemblies to {outDir} in {CliStyle.Accent($"{summary.Elapsed.TotalSeconds:F1}s", styled)}." +
                         (summary.ResumedAssemblies > 0 ? $" ({summary.ResumedAssemblies} resumed from checkpoint)" : ""));
                     if (summary.Cleanliness is { TotalFiles: > 0 } cleanliness)
                     {
                         foreach (var line in cleanliness.FormatSummaryLines())
                             Console.WriteLine(line);
                     }
-                    Console.WriteLine($"Census: {summary.CensusEmptySilent:N0} empty-silent, {summary.CensusRestored:N0} restored, " +
+                    Console.WriteLine(CliStyle.Muted($"Census: {summary.CensusEmptySilent:N0} empty-silent, {summary.CensusRestored:N0} restored, " +
                         $"{summary.CensusPartial:N0} partial, {summary.CensusMarkerOnly:N0} marker-only, {summary.CensusStub:N0} stub, " +
-                        $"{summary.CensusLegitEmpty:N0} legit-empty, {summary.CensusIntrinsics:N0} intrinsic call(s). Bundle: census.json");
+                        $"{summary.CensusLegitEmpty:N0} legit-empty, {summary.CensusIntrinsics:N0} intrinsic call(s). Bundle: census.json", styled));
                 }
             }
             else if (pr.GetValue(json)) CliHost.WriteJson(new CliLoadOutput(ws.ModeLabel, CliGameFiles.From(ws.Files), s, ws.Environment, ws.Toolchain), CliHost.JsonContext.CliLoadOutput);

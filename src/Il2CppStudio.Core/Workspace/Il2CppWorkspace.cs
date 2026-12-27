@@ -285,8 +285,18 @@ public sealed partial class Il2CppWorkspace : IDisposable
     public SerializationSummary ExportArtifacts(string outDir, bool includeRawSections = true) =>
         WorkspaceSerializer.ExportAll(Metadata, Model, ResourcesFolder, outDir, Sink, includeRawSections, Files.Archive);
 
+    /// <summary>When held warm by the local CLI daemon, prevents per-command <c>using</c> blocks from disposing it.</summary>
+    internal bool KeepAliveForDaemon { get; set; }
+
+    internal void DisposeOwned()
+    {
+        KeepAliveForDaemon = false;
+        Dispose();
+    }
+
     public void Dispose()
     {
+        if (KeepAliveForDaemon) return;
         DisposeViews();
         DisposeNativePipeline();
         Binary?.Dispose();

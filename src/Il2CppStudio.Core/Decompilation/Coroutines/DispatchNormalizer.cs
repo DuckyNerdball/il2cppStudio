@@ -39,6 +39,12 @@ public static class DispatchNormalizer
     private static void NormalizeArm(Statement arm, ISet<string> aliases, int offset, BlockStatement? rootBody, List<Statement>? liftedTails)
     {
         if (arm is BlockStatement b) { Normalize(b, aliases, nested: true, offset, rootBody, liftedTails); MergeNested(b, aliases); }
+        else if (arm is IfElseStatement elseIf && StateEvaluator.IsStateOnly(elseIf.Condition, aliases))
+        {
+            Shift(elseIf.Condition, aliases, offset);
+            NormalizeArm(elseIf.TrueStatement, aliases, offset, rootBody, liftedTails);
+            if (elseIf.FalseStatement is not null) NormalizeArm(elseIf.FalseStatement, aliases, offset, rootBody, liftedTails);
+        }
         else Shift(arm, aliases, offset);
     }
 

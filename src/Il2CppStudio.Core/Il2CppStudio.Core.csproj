@@ -19,6 +19,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="il2cppstudio" />
     <InternalsVisibleTo Include="Il2CppStudio.Tests" />
   </ItemGroup>
 

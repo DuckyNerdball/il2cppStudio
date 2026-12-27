@@ -93,5 +93,26 @@ public sealed class SecurityCacheTests
         finally { Directory.Delete(root, true); Directory.Delete(elsewhere, true); }
     }
 
+    [Fact]
+    public void SecureCache_AtomicReplaceFile_CreatesAndOverwritesTarget()
+    {
+        var dir = TempDir();
+        try
+        {
+            var dst = Path.Combine(dir, ".complete");
+            var tmp1 = Path.Combine(dir, ".complete.tmp1");
+            File.WriteAllText(tmp1, "first");
+            SecureCache.AtomicReplaceFile(tmp1, dst);
+            Assert.Equal("first", File.ReadAllText(dst));
+            Assert.False(File.Exists(tmp1));
+
+            var tmp2 = Path.Combine(dir, ".complete.tmp2");
+            File.WriteAllText(tmp2, "second");
+            SecureCache.AtomicReplaceFile(tmp2, dst);
+            Assert.Equal("second", File.ReadAllText(dst));
+            Assert.False(File.Exists(tmp2));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
 
 }

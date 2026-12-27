@@ -1399,4 +1399,231 @@ public sealed class CoroutineTransformTests
         Assert.Contains("int value = widget.Value;", rendered);
         Assert.Contains("Use (value)", rendered);
     }
+
+    [Fact]
+    public void FactoryCallSites_MatchesAndCollapsesGetUninitializedObjectStateMachine()
+    {
+        var outer = new TypeDeclaration { Name = "SampleOwner", ClassType = ClassType.Class };
+        var factory = new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new SimpleType("IEnumerator"),
+            Body = new BlockStatement(),
+        };
+        outer.Members.Add(factory);
+
+        var alloc = new CastExpression(
+            new SimpleType("<Run>d__1"),
+            new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("RuntimeHelpers"), "GetUninitializedObject"),
+                new TypeOfExpression(new SimpleType("<Run>d__1"))));
+        var caller = new MethodDeclaration
+        {
+            Name = "Trigger",
+            ReturnType = new PrimitiveType("void"),
+            Body = new BlockStatement
+            {
+                new VariableDeclarationStatement(new SimpleType("<Run>d__1"), "d", alloc),
+                new ExpressionStatement(new AssignmentExpression(
+                    new MemberReferenceExpression(new IdentifierExpression("d"), "<>1__state"),
+                    new PrimitiveExpression(0))),
+                new ExpressionStatement(new AssignmentExpression(
+                    new MemberReferenceExpression(new IdentifierExpression("d"), "<>4__this"),
+                    new ThisReferenceExpression())),
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("StartCoroutine"),
+                    new IdentifierExpression("d"))),
+            },
+        };
+        outer.Members.Add(caller);
+
+        var collapsed = FactoryCallSites.Collapse(outer, "<Run>d__1", factory);
+        Assert.Equal(1, collapsed);
+        var rendered = caller.Body.ToString();
+        Assert.Contains("StartCoroutine (Run ())", rendered);
+        Assert.DoesNotContain("GetUninitializedObject", rendered);
+    }
+
+    [Fact]
+    public void YieldRewriter_NormalizesDefaultValueIntResultReturn()
+    {
+        var body = new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "result",
+                new DefaultValueExpression(new PrimitiveType("int"))),
+            new IfElseStatement(
+                new BinaryOperatorExpression(
+                    new CastExpression(new PrimitiveType("uint"), new IdentifierExpression("<>1__state")),
+                    BinaryOperatorType.LessThan,
+                    new PrimitiveExpression(2u)),
+                new BlockStatement
+                {
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                    new IfElseStatement(
+                        new IdentifierExpression("gameOver"),
+                        new BlockStatement
+                        {
+                            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("result"), new PrimitiveExpression(1))),
+                            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(1))),
+                            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>2__current"), new NullReferenceExpression())),
+                        }),
+                }),
+            new ReturnStatement(new BinaryOperatorExpression(
+                new CastExpression(new PrimitiveType("byte"), new IdentifierExpression("result")),
+                BinaryOperatorType.InEquality,
+                new PrimitiveExpression(0))),
+        };
+
+        YieldRewriter.NormalizeBoolResultReturn(body);
+        var rendered = body.ToString();
+        Assert.Contains("return true;", rendered);
+        Assert.Contains("return false;", rendered);
+        Assert.DoesNotContain("(byte)result != 0", rendered);
+        Assert.DoesNotContain("int result", rendered);
+    }
+
+    [Fact]
+    public void DispatchNormalizer_NormalizesElseIfStateArm()
+    {
+        var body = new BlockStatement
+        {
+            new IfElseStatement(
+                new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.LessThanOrEqual, new PrimitiveExpression(1)),
+                new BlockStatement { new ReturnStatement(new PrimitiveExpression(true)) },
+                new IfElseStatement(
+                    new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.InEquality, new PrimitiveExpression(2)),
+                    new BlockStatement
+                    {
+                        new IfElseStatement(
+                            new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.Equality, new PrimitiveExpression(3)),
+                            new BlockStatement { new GotoStatement("arm3") }),
+                        new ReturnStatement(new PrimitiveExpression(false)),
+                    },
+                    new BlockStatement { new GotoStatement("arm2") })),
+        };
+
+        DispatchNormalizer.Normalize(body, new HashSet<string> { "num" }, nested: false);
+        var elseIf = Assert.IsType<IfElseStatement>(Assert.IsType<IfElseStatement>(body.Statements.Single()).FalseStatement);
+        var innerBlock = Assert.IsType<BlockStatement>(elseIf.TrueStatement);
+        var innerIf = Assert.IsType<IfElseStatement>(innerBlock.Statements.Single());
+        Assert.NotNull(innerIf.FalseStatement);
+        Assert.Contains("return false;", innerIf.FalseStatement!.ToString());
+    }
+
+    [Fact]
+    public void YieldRewriter_RemovesUnreachableGotoToBoolReturnAfterAllBranchesExit()
+    {
+        var body = new BlockStatement
+        {
+            new VariableDeclarationStatement(new PrimitiveType("int"), "result", new DefaultValueExpression(new PrimitiveType("int"))),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "num", new IdentifierExpression("<>1__state")),
+            new IfElseStatement(
+                new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.LessThanOrEqual, new PrimitiveExpression(1)),
+                new BlockStatement
+                {
+                    new IfElseStatement(
+                        new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.InEquality, new PrimitiveExpression(0)),
+                        new BlockStatement
+                        {
+                            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("result"), new PrimitiveExpression(0))),
+                            new IfElseStatement(
+                                new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.InEquality, new PrimitiveExpression(1)),
+                                new BlockStatement { new GotoStatement("IL_02c3") }),
+                            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                        },
+                        new BlockStatement
+                        {
+                            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                        }),
+                    new IfElseStatement(
+                        new IdentifierExpression("done"),
+                        new BlockStatement { new GotoStatement("IL_019d") }),
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>2__current"), new NullReferenceExpression())),
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(1))),
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("result"), new PrimitiveExpression(1))),
+                },
+                new IfElseStatement(
+                    new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.InEquality, new PrimitiveExpression(2)),
+                    new BlockStatement
+                    {
+                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("result"), new PrimitiveExpression(0))),
+                        new IfElseStatement(
+                            new BinaryOperatorExpression(new IdentifierExpression("num"), BinaryOperatorType.Equality, new PrimitiveExpression(3)),
+                            new BlockStatement
+                            {
+                                new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                                new GotoStatement("IL_01f1"),
+                            }),
+                    },
+                    new BlockStatement
+                    {
+                        new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new PrimitiveExpression(-1))),
+                        new GotoStatement("IL_019d"),
+                    })),
+            new GotoStatement("IL_02c3"),
+            new LabelStatement { Label = "IL_026f" },
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>1__state"), new IdentifierExpression("num"))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("result"), new PrimitiveExpression(1))),
+            new GotoStatement("IL_02c3"),
+            new LabelStatement { Label = "IL_02c3" },
+            new ReturnStatement(new BinaryOperatorExpression(
+                new CastExpression(new PrimitiveType("byte"), new IdentifierExpression("result")),
+                BinaryOperatorType.InEquality,
+                new PrimitiveExpression(0))),
+            new LabelStatement { Label = "IL_01f1" },
+            new IfElseStatement(
+                new IdentifierExpression("rising"),
+                new BlockStatement
+                {
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>2__current"), new NullReferenceExpression())),
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num"), new PrimitiveExpression(3))),
+                    new GotoStatement("IL_026f"),
+                }),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("result"), new PrimitiveExpression(0))),
+            new GotoStatement("IL_02c3"),
+            new LabelStatement { Label = "IL_019d" },
+            new IfElseStatement(
+                new IdentifierExpression("waiting"),
+                new BlockStatement
+                {
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("<>2__current"), new NullReferenceExpression())),
+                    new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("num"), new PrimitiveExpression(2))),
+                    new GotoStatement("IL_026f"),
+                }),
+            new GotoStatement("IL_01f1"),
+        };
+
+        var smType = new TypeDeclaration
+        {
+            Name = "<BootAnimation>d__19",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                new FieldDeclaration { ReturnType = new PrimitiveType("int"), Variables = { new VariableInitializer("<>1__state") } },
+                new FieldDeclaration { ReturnType = new PrimitiveType("object"), Variables = { new VariableInitializer("<>2__current") } },
+                new MethodDeclaration { Name = "MoveNext", ReturnType = new PrimitiveType("bool"), Body = body },
+            },
+        };
+        var outer = new TypeDeclaration
+        {
+            Name = "GameControllerScript",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                smType,
+                new MethodDeclaration
+                {
+                    Name = "BootAnimation",
+                    ReturnType = new SimpleType("IEnumerator"),
+                    Body = new BlockStatement { new ReturnStatement(new ObjectCreateExpression(new SimpleType("<BootAnimation>d__19"), new PrimitiveExpression(0))) },
+                },
+            },
+        };
+        var tree = new SyntaxTree { Members = { outer } };
+        var reasons = new List<string>();
+        var rebuilt = CoroutineTransform.Apply(tree, (t, r) => reasons.Add($"{t}: {r}"));
+        var cloned = (BlockStatement)body.Clone();
+        YieldRewriter.NormalizeBoolResultReturn(cloned);
+        Assert.True(rebuilt == 1 && reasons.Count == 0, $"rebuilt={rebuilt} reasons=[{string.Join("; ", reasons)}]\nAFTER_NORM:\n{cloned}");
+    }
 }

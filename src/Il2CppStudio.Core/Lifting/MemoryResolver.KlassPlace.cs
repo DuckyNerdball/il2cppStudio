@@ -80,8 +80,8 @@ public sealed partial class MemoryResolver
         // exact spelling, where the historical range applies; on a runtime
         // descriptor a byte at those offsets may be hierarchy depth or flag
         // bits feeding a type test.
-        if (size == 4 && (disp is 0x70 or 0x74 or 0xE4 or 0xE8 or 0xEC
-                || pointerSize == 8 && disp == 0xE0))
+        if (size == 4 && (disp is 0x70 or 0x74
+                || (pointerSize == 8 && disp is 0xE0 or 0xE4 or 0xE8 or 0xEC)))
             return KlassPlace.InitFlag;
         if (size == 1 && pointerSize == 8 && disp == 0xE0)
             return KlassPlace.InitFlag;

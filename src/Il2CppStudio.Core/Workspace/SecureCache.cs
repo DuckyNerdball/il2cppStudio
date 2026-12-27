@@ -126,7 +126,7 @@ public static class SecureCache
             stream.Flush(flushToDisk: true);
         }
         RestrictFile(tmp);
-        File.Move(tmp, marker, overwrite: true);
+        AtomicReplaceFile(tmp, marker);
 
         var parent = Path.GetDirectoryName(Path.GetFullPath(directory));
         var expected = parent is null ? directory : Path.Combine(parent, SafePath.SanitizeSegment(key));
@@ -190,6 +190,29 @@ public static class SecureCache
         {
             try { File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
             catch { /* best effort: filesystem may not support modes */ }
+        }
+    }
+
+    /// <summary>
+    /// Atomically replaces <paramref name="destinationPath"/> with <paramref name="tempPath"/>.
+    /// On Windows AppContainer / sandboxed LocalApplicationData directories where
+    /// <c>MoveFileExW</c> denies rename with <see cref="UnauthorizedAccessException"/>,
+    /// falls back to a symlink-refusing <see cref="File.Copy(string, string, bool)"/> +
+    /// <see cref="RestrictFile"/> + temp delete so private cache guarantees remain intact.
+    /// </summary>
+    internal static void AtomicReplaceFile(string tempPath, string destinationPath)
+    {
+        try
+        {
+            File.Move(tempPath, destinationPath, overwrite: true);
+        }
+        catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows())
+        {
+            if (File.Exists(destinationPath) && IsSymlink(destinationPath))
+                throw;
+            File.Copy(tempPath, destinationPath, overwrite: true);
+            RestrictFile(destinationPath);
+            try { File.Delete(tempPath); } catch { /* best-effort temp cleanup */ }
         }
     }
 

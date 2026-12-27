@@ -42,16 +42,20 @@ internal static class InfoCommands
                 return sink.HasErrors ? 1 : 0;
             }
             var s = model.Statistics;
-            Console.WriteLine($"File      : {md.Path}");
-            Console.WriteLine($"Version   : v{s.Version} ({s.UnityRange})  size {s.FileSize:N0} bytes");
+            var styled = CliStyle.IsEnabled(false);
+            Console.WriteLine($"{CliStyle.Header("File", styled)}      : {md.Path}");
+            Console.WriteLine($"{CliStyle.Header("Version", styled)}   : v{s.Version} ({s.UnityRange})  size {s.FileSize:N0} bytes");
             Console.WriteLine($"Images {s.Images}, assemblies {s.Assemblies}, types {s.Types:N0}, methods {s.Methods:N0}, fields {s.Fields:N0}, params {s.Parameters:N0}");
             Console.WriteLine($"Properties {s.Properties:N0}, events {s.Events:N0}, generic containers {s.GenericContainers:N0}, string literals {s.StringLiterals:N0}, vtable slots {s.VTableSlots:N0}");
             Console.WriteLine();
-            Console.WriteLine($"{"Section",-40} {"Offset",10} {"Size",12} {"Elem",5} {"Count",9}  OK");
+            Console.WriteLine(CliStyle.Header($"{"Section",-40} {"Offset",10} {"Size",12} {"Elem",5} {"Count",9}  OK", styled));
             foreach (var r in md.SectionReports.OrderBy(r => r.Offset))
-                Console.WriteLine($"{r.Name,-40} 0x{r.Offset,8:X} {r.Size,12:N0} {r.ElementSize,5} {r.ElementCount,9:N0}  {(r.InBounds && r.Aligned ? "yes" : "NO")}");
+            {
+                var okBadge = r.InBounds && r.Aligned ? CliStyle.BadgeOk("yes", styled) : CliStyle.BadgeError("NO", styled);
+                Console.WriteLine($"{r.Name,-40} 0x{r.Offset,8:X} {r.Size,12:N0} {r.ElementSize,5} {r.ElementCount,9:N0}  {okBadge}");
+            }
             Console.WriteLine();
-            Console.WriteLine("Assemblies:");
+            Console.WriteLine(CliStyle.Header("Assemblies:", styled));
             foreach (var a in model.Assemblies.OrderByDescending(a => a.TypeCount))
                 Console.WriteLine($"  {a.Name,-45} v{a.Version,-14} {a.TypeCount,6:N0} types");
 
@@ -191,11 +195,12 @@ internal static class InfoCommands
                     CliHost.JsonContext.ListCliHelperEntry);
                 return 0;
             }
-            foreach (var h in rows) Console.WriteLine($"sub_{h.Va - ws.Binary!.ImageBase:X8}  {h.Kind,-16} {h.CallSites,6} sites  {h.Evidence}");
+            var styled = CliStyle.IsEnabled(false);
+            foreach (var h in rows) Console.WriteLine($"{CliStyle.Accent($"sub_{h.Va - ws.Binary!.ImageBase:X8}", styled)}  {h.Kind,-16} {h.CallSites,6} sites  {CliStyle.Muted(h.Evidence, styled)}");
             var discovery = map.Discovery.Values;
             var identifiedSites = discovery.Where(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.Identified).Sum(d => (long)d.CallSites);
             var totalSites = discovery.Sum(d => (long)d.CallSites);
-            Console.WriteLine($"Discovery: {discovery.Count(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.Identified)} identified, " +
+            Console.WriteLine($"{CliStyle.Header("Discovery:", styled)} {discovery.Count(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.Identified)} identified, " +
                 $"{discovery.Count(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.Ambiguous)} ambiguous, " +
                 $"{discovery.Count(d => d.Status == Core.Lifting.Runtime.HelperDiscoveryStatus.InsufficientEvidence)} insufficient-evidence; " +
                 $"{identifiedSites:N0}/{totalSites:N0} call sites role-identified ({(totalSites == 0 ? 0 : 100.0 * identifiedSites / totalSites):F1}%)");

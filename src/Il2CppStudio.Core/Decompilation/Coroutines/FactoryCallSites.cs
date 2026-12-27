@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
@@ -21,9 +22,8 @@ public static class FactoryCallSites
         {
             if (decl.Parent is not BlockStatement block) continue;
             if (decl.Variables.Count != 1 || decl.Variables.First() is not { } v
-                || v.Initializer is not ObjectCreateExpression oce
-                || FactoryTypeArguments(oce.Type, machineName, typeArity) is not { } typeArguments) continue;
-            if (TryCollapseAt(outer, factory, parameters, block, decl, v.Name, oce, typeArguments))
+                || !TryMatchStateMachineAlloc(v.Initializer, machineName, typeArity, out var typeArguments, out var validInitState)) continue;
+            if (TryCollapseAt(outer, factory, parameters, block, decl, v.Name, v.Initializer, validInitState, typeArguments))
                 count++;
         }
 
@@ -36,11 +36,11 @@ public static class FactoryCallSites
                 {
                     Operator: AssignmentOperatorType.Assign,
                     Left: IdentifierExpression lhs,
-                    Right: ObjectCreateExpression oce,
+                    Right: var rhs,
                 }
-                || FactoryTypeArguments(oce.Type, machineName, typeArity) is not { } typeArguments)
+                || !TryMatchStateMachineAlloc(rhs, machineName, typeArity, out var typeArguments, out var validInitState))
                 continue;
-            if (!TryCollapseAt(outer, factory, parameters, block, assignStmt, lhs.Identifier, oce, typeArguments))
+            if (!TryCollapseAt(outer, factory, parameters, block, assignStmt, lhs.Identifier, rhs, validInitState, typeArguments))
                 continue;
             count++;
 
@@ -58,21 +58,56 @@ public static class FactoryCallSites
         if (parameters.Count == 0)
         {
             var factoryIsStatic = factory.Modifiers.HasFlag(Modifiers.Static);
-            foreach (var oce in outer.Descendants.OfType<ObjectCreateExpression>().ToList())
+            foreach (var expr in outer.Descendants.OfType<Expression>().Where(e => e is ObjectCreateExpression or CastExpression).ToList())
             {
-                if (oce.Parent is null || oce.Parent is VariableInitializer or AssignmentExpression or MemberReferenceExpression) continue;
-                if (FactoryTypeArguments(oce.Type, machineName, typeArity) is not { } typeArguments) continue;
-                if (oce.Arguments.Count > 1) continue;
-                if (oce.Arguments.Count == 1 && oce.Arguments.Single() is not PrimitiveExpression { Value: 0 }) continue;
-                if (oce.Ancestors.OfType<TypeDeclaration>().FirstOrDefault() != outer) continue;
-                if (!factoryIsStatic && oce.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Modifiers.HasFlag(Modifiers.Static) == true)
+                if (expr.Parent is null || expr.Parent is VariableInitializer or AssignmentExpression or MemberReferenceExpression) continue;
+                if (!TryMatchStateMachineAlloc(expr, machineName, typeArity, out var typeArguments, out var validInitState) || !validInitState) continue;
+                if (expr.Ancestors.OfType<TypeDeclaration>().FirstOrDefault() != outer) continue;
+                if (!factoryIsStatic && expr.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Modifiers.HasFlag(Modifiers.Static) == true)
                     continue;
-                oce.ReplaceWith(new InvocationExpression(new IdentifierExpression(factory.Name, typeArguments)));
+                expr.ReplaceWith(new InvocationExpression(new IdentifierExpression(factory.Name, typeArguments)));
                 count++;
             }
         }
 
         return count;
+    }
+
+    internal static bool TryMatchStateMachineAlloc(
+        [NotNullWhen(true)] Expression? expr,
+        string machineName,
+        int arity,
+        out AstType[] typeArguments,
+        out bool isValidInitialState)
+    {
+        typeArguments = [];
+        isValidInitialState = false;
+        if (expr is ObjectCreateExpression oce
+            && FactoryTypeArguments(oce.Type, machineName, arity) is { } oceArgs)
+        {
+            typeArguments = oceArgs;
+            isValidInitialState = oce.Arguments.Count == 0
+                || (oce.Arguments.Count == 1 && oce.Arguments.Single() is PrimitiveExpression { Value: 0 });
+            return true;
+        }
+        if (expr is CastExpression
+            {
+                Type: var castType,
+                Expression: InvocationExpression
+                {
+                    Target: MemberReferenceExpression { MemberName: "GetUninitializedObject" },
+                    Arguments.Count: 1,
+                } inv,
+            }
+            && inv.Arguments.Single() is TypeOfExpression { Type: var typeofType }
+            && FactoryTypeArguments(castType, machineName, arity) is { } castArgs
+            && typeofType.ToString().Contains(machineName, StringComparison.Ordinal))
+        {
+            typeArguments = castArgs;
+            isValidInitialState = true;
+            return true;
+        }
+        return false;
     }
 
     private static AstType[]? FactoryTypeArguments(AstType machineType, string machineName, int arity)
@@ -98,14 +133,13 @@ public static class FactoryCallSites
         BlockStatement block,
         Statement allocStmt,
         string varName,
-        ObjectCreateExpression oce,
+        Expression allocExpr,
+        bool validInitialState,
         AstType[] typeArguments)
     {
         // Collapsing into a factory call restarts the machine from its initial
         // state, so an allocation primed with any other state must stand as written.
-        if (oce.Arguments.Count > 1) return false;
-        if (oce.Arguments.Count == 1 && oce.Arguments.Single() is not PrimitiveExpression { Value: 0 })
-            return false;
+        if (!validInitialState) return false;
         var args = new Dictionary<string, Expression>();
         var setup = new List<Statement>();
         var siblings = block.Statements.ToList();
@@ -120,6 +154,23 @@ public static class FactoryCallSites
         var cursor = Next();
         while (cursor is not null)
         {
+            if (cursor is ExpressionStatement
+                {
+                    Expression: InvocationExpression
+                    {
+                        Target: MemberReferenceExpression { MemberName: ".ctor" or "ctor", Target: var ctorTarget },
+                        Arguments.Count: 0,
+                    }
+                }
+                && (ctorTarget is IdentifierExpression cid && cid.Identifier == activeVar
+                    || ctorTarget is CastExpression { Expression: IdentifierExpression ccid } && ccid.Identifier == activeVar
+                    || ctorTarget is ParenthesizedExpression { Expression: CastExpression { Expression: IdentifierExpression pcid } } && pcid.Identifier == activeVar))
+            {
+                setup.Add(cursor);
+                cursor = Next();
+                continue;
+            }
+
             if (cursor is ExpressionStatement { Expression: AssignmentExpression { Left: MemberReferenceExpression { Target: IdentifierExpression id } m } a }
                 && id.Identifier == activeVar)
             {
@@ -230,7 +281,8 @@ public static class FactoryCallSites
             return false;
 
         if (capturedLocal && (cursor is not YieldReturnStatement yield || yield.Expression != uses[0]
-            || oce.Arguments.Count != 1 || oce.Arguments.Single() is not PrimitiveExpression { Value: 0 }
+            || (allocExpr is ObjectCreateExpression capOce
+                && (capOce.Arguments.Count != 1 || capOce.Arguments.Single() is not PrimitiveExpression { Value: 0 }))
             || setup.Any(s => s is ExpressionStatement { Expression: AssignmentExpression
                 { Left: MemberReferenceExpression { MemberName: StateMachineInfo.StateField }, Right: not PrimitiveExpression { Value: 0 } } })
             || args.Values.Any(a => a is not (IdentifierExpression or PrimitiveExpression or NullReferenceExpression))))

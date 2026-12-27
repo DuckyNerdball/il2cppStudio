@@ -121,7 +121,7 @@ internal static class RegistrationCache
                 }
             }
             SecureCache.RestrictFile(tmpPath);
-            File.Move(tmpPath, cachePath, overwrite: true);
+            SecureCache.AtomicReplaceFile(tmpPath, cachePath);
         }
         catch
         {

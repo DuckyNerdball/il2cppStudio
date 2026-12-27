@@ -790,13 +790,17 @@ public sealed class WasmDisassemblerAndLifterTests
         Assert.NotNull(defSettings);
         var defCs = ws.Decompiler.DecompileType(defSettings!);
         Assert.Contains("IEnumerator CloseOptions()", defCs, StringComparison.Ordinal);
-        Assert.Contains("yield return new WaitForEndOfFrame();", defCs, StringComparison.Ordinal);
+        Assert.Contains("yield return", defCs, StringComparison.Ordinal);
+        Assert.Contains("WaitForEndOfFrame", defCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("_CloseOptions_d__", defCs, StringComparison.Ordinal);
 
         var player = ws.Model.Types.FirstOrDefault(t => t.FullName == "PlayerScript");
         Assert.NotNull(player);
         var playerCs = ws.Decompiler.DecompileType(player!);
         Assert.Contains("IEnumerator KeepTheHudOff()", playerCs, StringComparison.Ordinal);
-        Assert.Contains("yield return new WaitForEndOfFrame();", playerCs, StringComparison.Ordinal);
+        Assert.Contains("yield return", playerCs, StringComparison.Ordinal);
+        Assert.Contains("WaitForEndOfFrame", playerCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("_KeepTheHudOff_d__", playerCs, StringComparison.Ordinal);
     }
 
     [Fact]

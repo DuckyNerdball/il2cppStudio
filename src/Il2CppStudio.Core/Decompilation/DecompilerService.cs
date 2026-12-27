@@ -897,9 +897,11 @@ public sealed class DecompilerService : IDisposable
             CancellationToken = ct,
         };
 
-        // Phase 1: check per-assembly .dcache in parallel and compute cache keys for misses.
+        // Phase 1: check per-assembly .dcache in parallel (supporting full hits, subset hits, and partial hits).
         var cacheKeys = new string?[requests.Count];
         var hitFlags = new bool[requests.Count];
+        var partialMaps = new (Dictionary<int, CachedDecompiledType> Types, List<CachedErrorEntry> Errors)?[requests.Count];
+        var missingTypesByReq = new List<TypeModel>?[requests.Count];
         Parallel.For(0, requests.Count, options, reqIdx =>
         {
             var req = requests[reqIdx];
@@ -913,29 +915,51 @@ public sealed class DecompilerService : IDisposable
                 ? DecompileCache.ComputeKey(fingerprint!, req.ImageName, effectiveIl, SubstituteBcl, showTokens, bclDir, RelaxInlinedAccess)
                 : null;
             cacheKeys[reqIdx] = key;
-            if (key is null || !DecompileCache.TryRead(key, out var cached, out var cachedErrors) || cached.Count != req.TopLevelTypes.Count)
+            if (key is null || !DecompileCache.TryReadMap(key, out var cachedMap, out var cachedErrors) || cachedMap.Count == 0)
                 return;
 
-            var byIndex = new Dictionary<int, TypeModel>(req.TopLevelTypes.Count);
-            foreach (var t in req.TopLevelTypes) byIndex[t.Index] = t;
-            var matched = new TypeModel[cached.Count];
-            var seen = new HashSet<int>(cached.Count);
-            for (var j = 0; j < cached.Count; j++)
+            var hits = new List<(TypeModel Type, CachedDecompiledType Entry)>(req.TopLevelTypes.Count);
+            var misses = new List<TypeModel>();
+            var hitIndices = new HashSet<int>(req.TopLevelTypes.Count);
+            foreach (var tm in req.TopLevelTypes)
             {
-                var entry = cached[j];
-                if (!seen.Add(entry.TypeIndex) || !byIndex.TryGetValue(entry.TypeIndex, out var tm))
-                    return;
-                matched[j] = tm;
+                if (cachedMap.TryGetValue(tm.Index, out var entry))
+                {
+                    hits.Add((tm, entry));
+                    hitIndices.Add(tm.Index);
+                }
+                else
+                {
+                    misses.Add(tm);
+                }
             }
+            if (hits.Count == 0)
+                return;
 
-            hitFlags[reqIdx] = true;
-            foreach (var e in cachedErrors)
-                ErrorLog.Add(req.ImageName, e.Kind, e.Member, e.Rva, e.Message, e.Action);
-            for (var j = 0; j < cached.Count; j++)
+            // Emit all cached types right away (preserving error-log parity for matched types).
+            var isFullHit = misses.Count == 0;
+            foreach (var te in cachedErrors)
+            {
+                if (isFullHit || te.TypeIndex < 0 || hitIndices.Contains(te.TypeIndex))
+                {
+                    var e = te.Entry;
+                    ErrorLog.Add(req.ImageName, e.Kind, e.Member, e.Rva, e.Message, e.Action);
+                }
+            }
+            foreach (var (tm, entry) in hits)
             {
                 ct.ThrowIfCancellationRequested();
-                var entry = cached[j];
-                onTypeDecompiled(reqIdx, matched[j], entry.CSharpText, entry.IlText);
+                onTypeDecompiled(reqIdx, tm, entry.CSharpText, entry.IlText);
+            }
+
+            if (isFullHit)
+            {
+                hitFlags[reqIdx] = true;
+            }
+            else
+            {
+                partialMaps[reqIdx] = (cachedMap, cachedErrors);
+                missingTypesByReq[reqIdx] = misses;
             }
         });
 
@@ -944,7 +968,7 @@ public sealed class DecompilerService : IDisposable
         for (var i = 0; i < requests.Count; i++)
         {
             if (hitFlags[i] || requests[i].TopLevelTypes.Count == 0) continue;
-            var types = requests[i].TopLevelTypes;
+            var types = missingTypesByReq[i] ?? requests[i].TopLevelTypes;
             if (types.Count >= 24)
             {
                 var totalWeight = 0;
@@ -980,7 +1004,7 @@ public sealed class DecompilerService : IDisposable
                 var typeSystem = new DecompilerTypeSystem(file, _sharedResolver, settings);
                 var templateProvider = isPristine ? null : new TemplateProvider(this, req.ImageIndex, typeSystem, ct);
 
-                var types = req.TopLevelTypes;
+                var types = missingTypesByReq[reqIdx] ?? req.TopLevelTypes;
                 var ordered = new int[types.Count];
                 var weights = new int[types.Count];
                 for (var idx = 0; idx < types.Count; idx++)
@@ -993,6 +1017,7 @@ public sealed class DecompilerService : IDisposable
 
                 var key = cacheKeys[reqIdx];
                 var cacheBuf = key is not null ? new CachedDecompiledType[types.Count] : null;
+                var partial = partialMaps[reqIdx];
 
                 void SinkSlot(int slot, TypeModel t, string cs, string il)
                 {
@@ -1031,11 +1056,15 @@ public sealed class DecompilerService : IDisposable
                 ClearInlinedTemplateCacheForImage(req.ImageIndex);
                 if (cacheBuf is not null)
                 {
-                    var errorSnapshot = ErrorLog.EntriesFor(req.ImageName);
+                    var errorSnapshot = ErrorLog.EntriesFor(req.ImageName)
+                        .Select(static e => new CachedErrorEntry(-1, e)).ToList();
                     cacheWriteTasks.Add(Task.Run(() =>
                     {
                         cacheWriteGate.Wait();
-                        try { DecompileCache.Write(key!, cacheBuf, errorEntries: errorSnapshot); }
+                        try
+                        {
+                            DecompileCache.WriteMerged(key!, partial?.Types, cacheBuf, partial?.Errors, errorSnapshot);
+                        }
                         finally { cacheWriteGate.Release(); }
                     }, CancellationToken.None));
                 }
@@ -1059,9 +1088,10 @@ public sealed class DecompilerService : IDisposable
                     var templateProvider = isPristine ? null : new TemplateProvider(this, req.ImageIndex, typeSystem, ct);
                     var decompiler = CreateDecompiler(typeSystem, settings, isPristine);
 
-                    var types = req.TopLevelTypes;
+                    var types = missingTypesByReq[reqIdx] ?? req.TopLevelTypes;
                     var key = cacheKeys[reqIdx];
                     var cacheBuf = key is not null ? new CachedDecompiledType[types.Count] : null;
+                    var partial = partialMaps[reqIdx];
 
                     for (var slot = 0; slot < types.Count; slot++)
                     {
@@ -1084,11 +1114,15 @@ public sealed class DecompilerService : IDisposable
 
                     if (cacheBuf is not null)
                     {
-                        var errorSnapshot = ErrorLog.EntriesFor(req.ImageName);
+                        var errorSnapshot = ErrorLog.EntriesFor(req.ImageName)
+                            .Select(static e => new CachedErrorEntry(-1, e)).ToList();
                         cacheWriteTasks.Add(Task.Run(() =>
                         {
                             cacheWriteGate.Wait();
-                            try { DecompileCache.Write(key!, cacheBuf, errorEntries: errorSnapshot); }
+                            try
+                            {
+                                DecompileCache.WriteMerged(key!, partial?.Types, cacheBuf, partial?.Errors, errorSnapshot);
+                            }
                             finally { cacheWriteGate.Release(); }
                         }, CancellationToken.None));
                     }

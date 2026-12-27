@@ -227,19 +227,28 @@ public static class YieldRewriter
                     {
                         var fallback = FindPrecedingConstAssign(gotoIf, name, out var fallbackAssign, out var fv);
                         RewriteFallthroughResultAssigns(gotoIf, name);
-                        if (fallback && DispatchLayout.CanFallThrough(gotoIf))
+                        if (!DispatchLayout.CanFallThrough(gotoIf))
+                        {
+                            // Every path through gotoIf now returns or jumps; the jump after it is unreachable.
+                            g.Remove();
+                        }
+                        else if (fallback)
                         {
                             ClearOrRemoveAssign(fallbackAssign);
                             g.ReplaceWith(new ReturnStatement(new PrimitiveExpression(fv != 0)));
                         }
                         else
                         {
-                            // The result value on this path is not proven constant, so
-                            // return exactly what the shared tail would have returned
-                            // instead of inventing a value or dropping the jump.
-                            g.ReplaceWith(new ReturnStatement(finalExpr.Clone()));
+                            // Return the proven value reaching this jump, or keep the
+                            // exact expression the shared tail would have returned.
+                            if (ProvenValueAt(body, g, name) is { } jv)
+                                g.ReplaceWith(new ReturnStatement(new PrimitiveExpression(jv != 0)));
+                            else
+                                g.ReplaceWith(new ReturnStatement(finalExpr.Clone()));
                         }
                     }
+                    else if (ProvenValueAt(body, g, name) is { } jv2)
+                        g.ReplaceWith(new ReturnStatement(new PrimitiveExpression(jv2 != 0)));
                     else g.ReplaceWith(new ReturnStatement(finalExpr.Clone()));
                 }
                 if (FindPrecedingConstAssign(retLbl, name, out var fallAssign, out var fv2))
@@ -313,7 +322,7 @@ public static class YieldRewriter
                     } && l.Identifier == name).ToList()) s.Remove();
                 foreach (var d in OwnNodes<VariableDeclarationStatement>(body).Where(d => d.Variables.Count == 1
                     && d.Variables.Single().Name == name
-                    && d.Variables.Single().Initializer is null or PrimitiveExpression or NullReferenceExpression).ToList()) d.Remove();
+                    && d.Variables.Single().Initializer is null or PrimitiveExpression or NullReferenceExpression or DefaultValueExpression).ToList()) d.Remove();
             }
             if (!keepProvenReturn)
             {
@@ -341,6 +350,87 @@ public static class YieldRewriter
             (falls, values) = EvalFallthrough(stmt, name, values);
         }
         return falls && values is { Count: 1 } ? values.Single() : null;
+    }
+
+    private static int? ProvenValueAt(BlockStatement body, Statement target, string name)
+    {
+        bool TryEval(IEnumerable<Statement> seq, HashSet<int>? incoming, out bool reached, out int? result, out bool falls, out HashSet<int>? outgoing)
+        {
+            var cur = incoming;
+            falls = true;
+            foreach (var stmt in seq)
+            {
+                if (stmt == target)
+                {
+                    reached = true;
+                    result = falls && cur is { Count: 1 } ? cur.Single() : null;
+                    outgoing = cur;
+                    return true;
+                }
+                if (!falls) break;
+                if (stmt.Descendants.Contains(target))
+                {
+                    if (stmt is BlockStatement b && TryEval(b.Statements, cur, out reached, out result, out _, out _))
+                    {
+                        outgoing = null;
+                        return true;
+                    }
+                    if (stmt is IfElseStatement ifs)
+                    {
+                        if (WritesResult(ifs.Condition, name)) cur = null;
+                        if (ifs.TrueStatement == target || ifs.FalseStatement == target)
+                        {
+                            reached = true;
+                            result = cur is { Count: 1 } ? cur.Single() : null;
+                            outgoing = null;
+                            return true;
+                        }
+                        if (ifs.TrueStatement is BlockStatement tb && tb.Descendants.Contains(target)
+                            && TryEval(tb.Statements, cur, out reached, out result, out _, out _))
+                        {
+                            outgoing = null;
+                            return true;
+                        }
+                        if (ifs.FalseStatement is BlockStatement fb && fb.Descendants.Contains(target)
+                            && TryEval(fb.Statements, cur, out reached, out result, out _, out _))
+                        {
+                            outgoing = null;
+                            return true;
+                        }
+                        if (ifs.FalseStatement is IfElseStatement elseIf && elseIf.Descendants.Contains(target)
+                            && TryEval([elseIf], cur, out reached, out result, out _, out _))
+                        {
+                            outgoing = null;
+                            return true;
+                        }
+                    }
+                    if (stmt is SwitchStatement sw)
+                    {
+                        if (WritesResult(sw.Expression, name)) cur = null;
+                        foreach (var sec in sw.SwitchSections)
+                        {
+                            if (sec.Descendants.Contains(target)
+                                && TryEval(sec.Statements, cur, out reached, out result, out _, out _))
+                            {
+                                outgoing = null;
+                                return true;
+                            }
+                        }
+                    }
+                    reached = false;
+                    result = null;
+                    outgoing = null;
+                    return false;
+                }
+                (falls, cur) = EvalFallthrough(stmt, name, cur);
+            }
+            reached = false;
+            result = null;
+            outgoing = cur;
+            return false;
+        }
+
+        return TryEval(body.Statements, null, out var reached, out var value, out _, out _) && reached ? value : null;
     }
 
     private static (bool Falls, HashSet<int>? Values) EvalFallthrough(
@@ -376,10 +466,6 @@ public static class YieldRewriter
             case SwitchStatement sw:
             {
                 if (WritesResult(sw.Expression, name)) incoming = null;
-                // A break bound to this switch reaches past it with whatever value
-                // held at the break; that path is not modelled, so stay unknown.
-                if (sw.SwitchSections.Any(sec => GotoRules.HasUnboundBreakOrContinue(sec)))
-                    return (true, null);
                 var falls = false;
                 HashSet<int>? values = null;
                 var first = true;
@@ -398,15 +484,14 @@ public static class YieldRewriter
                     Merge(true, incoming);
                 foreach (var section in sw.SwitchSections)
                 {
-                    var sectionValues = incoming;
-                    var sectionFalls = true;
-                    foreach (var inner in section.Statements)
-                    {
-                        var (innerFalls, next) = EvalFallthrough(inner, name, sectionValues);
-                        if (!innerFalls) { sectionFalls = false; break; }
-                        sectionValues = next;
-                    }
+                    var hasBreak = false;
+                    var breakUnknown = false;
+                    var breakValues = new HashSet<int>();
+                    var (sectionFalls, sectionValues) = EvalSwitchStatements(
+                        section.Statements, name, incoming, ref hasBreak, ref breakUnknown, breakValues);
                     Merge(sectionFalls, sectionValues);
+                    if (hasBreak)
+                        Merge(true, breakUnknown ? null : breakValues);
                 }
                 return (falls, values);
             }
@@ -419,8 +504,7 @@ public static class YieldRewriter
                 return (true, initializer switch
                 {
                     PrimitiveExpression { Value: int v } => [v],
-                    null when decl.Type is PrimitiveType { Keyword: "int" or "long" or "byte" or "sbyte"
-                        or "short" or "ushort" or "uint" or "ulong" } => [0],
+                    null or DefaultValueExpression when IsZeroInitIntDecl(decl) => [0],
                     _ => null,
                 });
             }
@@ -444,6 +528,59 @@ public static class YieldRewriter
             var merged = new HashSet<int>(a);
             merged.UnionWith(b);
             return (true, merged);
+        }
+
+        static (bool Falls, HashSet<int>? Values) EvalSwitchStatements(
+            IEnumerable<Statement> stmts,
+            string name,
+            HashSet<int>? incoming,
+            ref bool hasBreak,
+            ref bool breakUnknown,
+            HashSet<int> breakValues)
+        {
+            var cur = incoming;
+            foreach (var inner in stmts)
+            {
+                var (innerFalls, next) = EvalSwitchStmt(inner, name, cur, ref hasBreak, ref breakUnknown, breakValues);
+                if (!innerFalls) return (false, null);
+                cur = next;
+            }
+            return (true, cur);
+        }
+
+        static (bool Falls, HashSet<int>? Values) EvalSwitchStmt(
+            Statement inner,
+            string name,
+            HashSet<int>? incoming,
+            ref bool hasBreak,
+            ref bool breakUnknown,
+            HashSet<int> breakValues)
+        {
+            switch (inner)
+            {
+                case BreakStatement:
+                    hasBreak = true;
+                    if (incoming is null) breakUnknown = true;
+                    else breakValues.UnionWith(incoming);
+                    return (false, null);
+                case ContinueStatement:
+                    hasBreak = true;
+                    breakUnknown = true;
+                    return (false, null);
+                case BlockStatement b:
+                    return EvalSwitchStatements(b.Statements, name, incoming, ref hasBreak, ref breakUnknown, breakValues);
+                case IfElseStatement ifs:
+                {
+                    if (WritesResult(ifs.Condition, name)) incoming = null;
+                    var (tf, tv) = EvalSwitchStmt(ifs.TrueStatement, name, incoming, ref hasBreak, ref breakUnknown, breakValues);
+                    var (ff, fv) = ifs.FalseStatement is null
+                        ? (true, incoming)
+                        : EvalSwitchStmt(ifs.FalseStatement, name, incoming, ref hasBreak, ref breakUnknown, breakValues);
+                    return Union(tf, tv, ff, fv);
+                }
+                default:
+                    return EvalFallthrough(inner, name, incoming);
+            }
         }
     }
 
@@ -538,12 +675,21 @@ public static class YieldRewriter
                 return false;
 
             if (cur is VariableDeclarationStatement { Variables.Count: 1 } vd
-                && vd.Variables.First() is { Name: var vdName, Initializer: PrimitiveExpression { Value: int dk } }
+                && vd.Variables.First() is { Name: var vdName } vInit
                 && vdName == varName)
             {
-                assignStmt = vd;
-                value = dk;
-                return true;
+                if (vInit.Initializer is PrimitiveExpression { Value: int dk })
+                {
+                    assignStmt = vd;
+                    value = dk;
+                    return true;
+                }
+                if (IsZeroInitIntDecl(vd))
+                {
+                    assignStmt = vd;
+                    value = 0;
+                    return true;
+                }
             }
 
             if (cur is ExpressionStatement
@@ -566,6 +712,12 @@ public static class YieldRewriter
         }
         return false;
     }
+
+    private static bool IsZeroInitIntDecl(VariableDeclarationStatement decl) =>
+        decl.Variables.Count == 1
+        && decl.Type is PrimitiveType { Keyword: "int" or "long" or "byte" or "sbyte"
+            or "short" or "ushort" or "uint" or "ulong" }
+        && decl.Variables.Single().Initializer is null or DefaultValueExpression;
 
     private static void ClearOrRemoveAssign(Statement assignStmt)
     {

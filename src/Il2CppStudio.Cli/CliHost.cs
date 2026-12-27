@@ -92,6 +92,21 @@ internal static class CliHost
         }
     }
 
+    [ThreadStatic] private static Func<string, WorkspaceOptions, IDiagnosticSink, Il2CppWorkspace>? t_warmWorkspaceProvider;
+
+    internal static IDisposable EnterWarmWorkspaceProvider(
+        Func<string, WorkspaceOptions, IDiagnosticSink, Il2CppWorkspace> provider)
+    {
+        var previous = t_warmWorkspaceProvider;
+        t_warmWorkspaceProvider = provider;
+        return new WarmScope(previous);
+    }
+
+    private sealed class WarmScope(Func<string, WorkspaceOptions, IDiagnosticSink, Il2CppWorkspace>? previous) : IDisposable
+    {
+        public void Dispose() => t_warmWorkspaceProvider = previous;
+    }
+
     public static Il2CppWorkspace Load(string path, DiagnosticCollector sink, bool substituteBcl, string? bclDir = null, string? switchKeysetPath = null, string? ps4Passcode = null, bool useBuildBackup = true, string? metadataXorKey = null, bool relaxInlinedAccess = false,
         bool isMemoryDump = false, ulong? imageBaseOverride = null, CpuArchitecture archOverride = CpuArchitecture.Unknown, ulong? codeRegVa = null, ulong? metaRegVa = null,
         string? signaturesPath = null, bool signaturesClosest = false)
@@ -104,7 +119,7 @@ internal static class CliHost
                     $"'{signaturesPath}' is not an il2cppstudio-helper-signatures v1 library; " +
                     "generate one with generate-signatures from a binary you own.");
         }
-        var ws = Il2CppWorkspace.Load(path, sink, new WorkspaceOptions
+        var loadOptions = new WorkspaceOptions
         {
             SubstituteBcl = substituteBcl,
             RelaxInlinedAccess = relaxInlinedAccess,
@@ -120,7 +135,10 @@ internal static class CliHost
             MetadataRegistrationVa = metaRegVa,
             HelperSignatures = signatures,
             HelperSignaturesClosestFallback = signaturesClosest,
-        });
+        };
+        var ws = t_warmWorkspaceProvider is { } warmProvider
+            ? warmProvider(path, loadOptions, sink)
+            : Il2CppWorkspace.Load(path, sink, loadOptions);
         if (ws.SignatureLibraryStatus is { } sigStatus)
             Console.Error.WriteLine(sigStatus.Describe());
         Console.Error.WriteLine(ws.ModeLabel);

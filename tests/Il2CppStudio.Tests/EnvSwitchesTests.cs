@@ -91,7 +91,7 @@ public sealed class EnvSwitchesTests
     {
         var root = RepoRoot();
         // Non-switch variables the codebase legitimately reads directly.
-        var allowed = new HashSet<string>(StringComparer.Ordinal) { "PATH", "DOTNET_ROOT", "CI" };
+        var allowed = new HashSet<string>(StringComparer.Ordinal) { "PATH", "DOTNET_ROOT", "CI", "NO_COLOR", "TERM" };
         var literal = new Regex("\"IL2CPPSTUDIO_[A-Z0-9_]+\"");
         var directRead = new Regex(@"GetEnvironmentVariable\(\s*""([^""]+)""");
         var offenders = new List<string>();

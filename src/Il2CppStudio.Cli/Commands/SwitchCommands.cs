@@ -46,23 +46,25 @@ internal static class SwitchCommands
                 return 0;
             }
 
+            var styled = CliStyle.IsEnabled(false);
             foreach (var group in states.GroupBy(s => s.Switch.Kind).OrderBy(g => g.Key))
             {
-                Console.WriteLine($"{group.Key}:");
+                Console.WriteLine(CliStyle.Header($"{group.Key}:", styled));
                 foreach (var s in group)
                 {
-                    var marker = s.NonDefault ? "*" : " ";
+                    var marker = s.NonDefault ? CliStyle.BadgeWarn("*", styled) : " ";
+                    var stateText = s.NonDefault ? CliStyle.BadgeWarn($"[{s.State}]", styled) : CliStyle.Muted($"[{s.State}]", styled);
                     Console.WriteLine(
-                        $" {marker} {s.Switch.Name} [{s.State}] default: {s.Switch.Default}");
-                    Console.WriteLine($"     {s.Switch.Purpose} (owner: {s.Switch.Owner})");
+                        $" {marker} {s.Switch.Name} {stateText} default: {s.Switch.Default}");
+                    Console.WriteLine(CliStyle.Muted($"     {s.Switch.Purpose} (owner: {s.Switch.Owner})", styled));
                     if (s.Switch.Expiry is { } expiry)
-                        Console.WriteLine($"     expiry: {expiry}");
+                        Console.WriteLine(CliStyle.Muted($"     expiry: {expiry}", styled));
                 }
             }
-            Console.WriteLine("* = non-default in this process. Values are never shown.");
+            Console.WriteLine(CliStyle.Muted("* = non-default in this process. Values are never shown.", styled));
             if (unknown.Count > 0)
-                Console.WriteLine(
-                    $"Unknown switch name(s) in the environment (ignored, likely a typo): {string.Join(", ", unknown)}");
+                Console.WriteLine(CliStyle.BadgeWarn(
+                    $"Unknown switch name(s) in the environment (ignored, likely a typo): {string.Join(", ", unknown)}", styled));
             return 0;
         });
         return cmd;

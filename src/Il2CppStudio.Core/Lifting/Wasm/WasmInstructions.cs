@@ -1117,6 +1117,9 @@ internal sealed partial class WasmMethodEmit
         ctx.RecordAliasNote(sym);
         if (sym is null)
         {
+            if (recvTd >= 0 && TryRebindAllToUniqueBase(symbols, recvTd) is { } uniqueBase
+                && TryEmitDirectManaged(uniqueBase, -1, args, ft))
+                return;
             EmitNativeFallback("ambiguous_folded_call", args, ft);
             return;
         }
@@ -1136,6 +1139,31 @@ internal sealed partial class WasmMethodEmit
         }
         if (!TryEmitDirectManaged(methodIndex, specIndex, args, ft))
             EmitNativeFallback(sym.DisplayName, args, ft);
+    }
+
+    private int? TryRebindAllToUniqueBase(IReadOnlyList<NativeSymbol> symbols, int recvTd)
+    {
+        var recvChain = InheritanceChain(recvTd);
+        int? unique = null;
+        foreach (var s in symbols)
+        {
+            var mIdx = s.MethodIndex < 0 && s.MethodSpecIndex >= 0 && (uint)s.MethodSpecIndex < (uint)_reg.MethodSpecs.Count
+                ? _reg.MethodSpecs[s.MethodSpecIndex].MethodDefinitionIndex
+                : s.MethodIndex;
+            if ((uint)mIdx >= (uint)_md.Methods.Length) return null;
+            var mdef = _md.Methods[mIdx];
+            if ((mdef.Flags & 0x0010) != 0) continue; // static twin cannot match instance receiver
+            int target;
+            if (recvChain.Contains(mdef.DeclaringType))
+                target = mIdx;
+            else if (RebindFoldedExplicitInterfaceToBase(mIdx, recvTd) is { } rebound)
+                target = rebound;
+            else
+                continue;
+            if (unique is null) unique = target;
+            else if (unique.Value != target) return null;
+        }
+        return unique;
     }
 
     private int? RebindFoldedExplicitInterfaceToBase(int methodIndex, int recvTd)

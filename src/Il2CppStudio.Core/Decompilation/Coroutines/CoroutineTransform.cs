@@ -349,7 +349,9 @@ public static class CoroutineTransform
         var shortName = LastSegment(info.MethodName);
         var candidates = outer.Members.OfType<MethodDeclaration>()
             .Where(m => (m.Name == info.MethodName || LastSegment(m.Name) == shortName) && m.Body is not null
-                        && m.Body.Descendants.OfType<ObjectCreateExpression>().Any(o => o.Type.ToString().Contains(machine.Name)))
+                        && m.Body.Descendants.OfType<Expression>().Any(e =>
+                            (e is ObjectCreateExpression o && o.Type.ToString().Contains(machine.Name, StringComparison.Ordinal))
+                            || FactoryCallSites.TryMatchStateMachineAlloc(e, machine.Name, 0, out _, out _)))
             .ToList();
         if (candidates.Count <= 1) return candidates.FirstOrDefault();
 

@@ -7,15 +7,18 @@ using Il2CppStudio.Core.Workspace;
 namespace Il2CppStudio.Core.Decompilation;
 
 internal readonly record struct CachedDecompiledType(int TypeIndex, string FileName, string CSharpText, string IlText);
+internal readonly record struct CachedErrorEntry(int TypeIndex, DecompilationErrorLog.Entry Entry);
 
 /// <summary>
 /// Compressed per-assembly cache of decompiled C# (and optional IL) type outputs keyed by SHA-256 over the binary/metadata
-/// fingerprint, assembly image name, decompilation options, and BCL reference path. Written atomically via a temporary file.
+/// fingerprint, assembly image name, decompilation options, and BCL reference path. Supports both full-assembly hits and
+/// incremental subset/partial reuse (merging newly decompiled types sorted by <c>TypeIndex</c>). Written atomically via
+/// <see cref="SecureCache.AtomicReplaceFile"/>.
 /// </summary>
 internal static class DecompileCache
 {
     private const uint Magic = 0x43444C49; // "ILDC"
-    private const int FormatVersion = 3;
+    private const int FormatVersion = 4;
     private const long MaxDecompressedBytes = 1L << 30; // 1 GiB decompression cap
 
     public static bool IsDisabled => EnvSwitches.IsOn(EnvSwitches.NoCache);
@@ -86,6 +89,21 @@ internal static class DecompileCache
     {
         entries = [];
         errorEntries = [];
+        if (!TryReadMap(cacheKey, out var byType, out var taggedErrors, cacheDir))
+            return false;
+        entries = [.. byType.Values.OrderBy(static e => e.TypeIndex)];
+        errorEntries = [.. taggedErrors.Select(static e => e.Entry)];
+        return true;
+    }
+
+    public static bool TryReadMap(
+        string cacheKey,
+        out Dictionary<int, CachedDecompiledType> byType,
+        out List<CachedErrorEntry> errorEntries,
+        string? cacheDir = null)
+    {
+        byType = [];
+        errorEntries = [];
         if (IsDisabled || string.IsNullOrEmpty(cacheKey)) return false;
 
         var path = Path.Combine(cacheDir ?? CacheDirectory, SafePath.SanitizeSegment(cacheKey) + ".dcache");
@@ -105,47 +123,102 @@ internal static class DecompileCache
             using var br = new BinaryReader(buffered, Encoding.UTF8);
             var count = br.ReadInt32();
             if (count < 0 || count > 2_000_000) return false;
-            entries = new List<CachedDecompiledType>(count);
+            byType = new Dictionary<int, CachedDecompiledType>(count);
             for (var i = 0; i < count; i++)
             {
                 var typeIndex = br.ReadInt32();
                 var fileName = br.ReadString();
                 var cs = br.ReadString();
                 var il = br.ReadString();
-                entries.Add(new CachedDecompiledType(typeIndex, fileName, cs, il));
+                byType[typeIndex] = new CachedDecompiledType(typeIndex, fileName, cs, il);
             }
-            // Error-log entries the decompilation produced, replayed on a hit
-            // so the exported error log is identical cold and warm.
             var errorCount = br.ReadInt32();
             if (errorCount < 0 || errorCount > 1_000_000) return false;
-            errorEntries = new List<DecompilationErrorLog.Entry>(errorCount);
+            errorEntries = new List<CachedErrorEntry>(errorCount);
             for (var i = 0; i < errorCount; i++)
             {
+                var ownerTypeIndex = br.ReadInt32();
                 var kind = br.ReadString();
                 var member = br.ReadString();
                 var rva = br.ReadBoolean() ? br.ReadString() : null;
                 var message = br.ReadString();
                 var action = br.ReadBoolean() ? br.ReadString() : null;
-                errorEntries.Add(new DecompilationErrorLog.Entry(default, kind, member, rva, message, action));
+                errorEntries.Add(new CachedErrorEntry(
+                    ownerTypeIndex,
+                    new DecompilationErrorLog.Entry(default, kind, member, rva, message, action)));
             }
             return true;
         }
         catch
         {
-            entries = [];
+            byType = [];
             errorEntries = [];
             return false;
         }
     }
 
-    public static void Write(string cacheKey, IReadOnlyList<CachedDecompiledType> entries, string? cacheDir = null,
+    public static void Write(
+        string cacheKey,
+        IReadOnlyList<CachedDecompiledType> entries,
+        string? cacheDir = null,
         IReadOnlyList<DecompilationErrorLog.Entry>? errorEntries = null)
+    {
+        var tagged = errorEntries is null
+            ? null
+            : errorEntries.Select(static e => new CachedErrorEntry(-1, e)).ToList();
+        WriteTagged(cacheKey, entries, tagged, cacheDir);
+    }
+
+    public static void WriteMerged(
+        string cacheKey,
+        IReadOnlyDictionary<int, CachedDecompiledType>? existingTypes,
+        IReadOnlyList<CachedDecompiledType> newTypes,
+        IReadOnlyList<CachedErrorEntry>? existingErrors,
+        IReadOnlyList<CachedErrorEntry>? newErrors,
+        string? cacheDir = null)
+    {
+        var merged = new Dictionary<int, CachedDecompiledType>(
+            (existingTypes?.Count ?? 0) + newTypes.Count);
+        if (existingTypes is not null)
+        {
+            foreach (var (k, v) in existingTypes)
+                merged[k] = v;
+        }
+        var updatedIndices = new HashSet<int>(newTypes.Count);
+        foreach (var e in newTypes)
+        {
+            merged[e.TypeIndex] = e;
+            updatedIndices.Add(e.TypeIndex);
+        }
+
+        var mergedErrors = new List<CachedErrorEntry>();
+        if (existingErrors is not null)
+        {
+            foreach (var err in existingErrors)
+            {
+                if (err.TypeIndex >= 0 && !updatedIndices.Contains(err.TypeIndex))
+                    mergedErrors.Add(err);
+            }
+        }
+        if (newErrors is not null)
+            mergedErrors.AddRange(newErrors);
+
+        WriteTagged(cacheKey, [.. merged.Values.OrderBy(static e => e.TypeIndex)], mergedErrors, cacheDir);
+    }
+
+    public static void WriteTagged(
+        string cacheKey,
+        IReadOnlyList<CachedDecompiledType> entries,
+        IReadOnlyList<CachedErrorEntry>? errorEntries,
+        string? cacheDir = null)
     {
         if (IsDisabled || string.IsNullOrEmpty(cacheKey)) return;
 
+        var sorted = entries.OrderBy(static e => e.TypeIndex).ToList();
         var dir = cacheDir ?? CacheDirectory;
-        var path = Path.Combine(dir, cacheKey + ".dcache");
-        var tmp = Path.Combine(dir, $"{cacheKey}.{Guid.NewGuid():N}.tmp");
+        var safeKey = SafePath.SanitizeSegment(cacheKey);
+        var path = Path.Combine(dir, safeKey + ".dcache");
+        var tmp = Path.Combine(dir, $"{safeKey}.{Guid.NewGuid():N}.tmp");
         try
         {
             SecureCache.CreatePrivateDirectory(dir);
@@ -160,8 +233,8 @@ internal static class DecompileCache
                 using var brotli = new BrotliStream(fs, new BrotliCompressionOptions { Quality = 0 }, leaveOpen: false);
                 using var buffered = new BufferedStream(brotli, 65536);
                 using var bw = new BinaryWriter(buffered, Encoding.UTF8);
-                bw.Write(entries.Count);
-                foreach (var e in entries)
+                bw.Write(sorted.Count);
+                foreach (var e in sorted)
                 {
                     bw.Write(e.TypeIndex);
                     bw.Write(e.FileName);
@@ -170,8 +243,11 @@ internal static class DecompileCache
                 }
                 bw.Write(errorEntries?.Count ?? 0);
                 if (errorEntries is not null)
-                    foreach (var e in errorEntries)
+                {
+                    foreach (var te in errorEntries)
                     {
+                        var e = te.Entry;
+                        bw.Write(te.TypeIndex);
                         bw.Write(e.Kind);
                         bw.Write(e.Member);
                         bw.Write(e.Rva is not null);
@@ -180,9 +256,10 @@ internal static class DecompileCache
                         bw.Write(e.Action is not null);
                         if (e.Action is not null) bw.Write(e.Action);
                     }
+                }
             }
             SecureCache.RestrictFile(tmp);
-            File.Move(tmp, path, overwrite: true);
+            SecureCache.AtomicReplaceFile(tmp, path);
         }
         catch
         {

@@ -43,14 +43,15 @@ internal static class SignatureCommands
                     signaturesPath: pr.GetValue(signatures), signaturesClosest: pr.GetValue(closest));
                 WorkspaceSetup.Attach(ws);
                 var s = ws.Model.Statistics;
-                Console.WriteLine($"{ws.ModeLabel}");
-                Console.WriteLine($"Unity {ws.Environment.UnityVersion ?? "unknown"} ({ws.Environment.UnityVersionSource ?? "no source"})  " +
+                var styled = CliStyle.IsEnabled(pr.GetValue(json));
+                Console.WriteLine(CliStyle.Header(ws.ModeLabel, styled));
+                Console.WriteLine($"Unity {CliStyle.Accent(ws.Environment.UnityVersion ?? "unknown", styled)} {CliStyle.Muted($"({ws.Environment.UnityVersionSource ?? "no source"})", styled)}  " +
                     $"metadata v{ws.Environment.MetadataVersion ?? s.Version}  {s.Assemblies} assemblies, {s.Types:N0} types, {s.Methods:N0} methods");
                 Console.WriteLine($"Binary: {ws.Binary?.Format} {ws.Binary?.Architecture}  native methods: " +
-                    $"{(ws.HasNativeCode ? $"{ws.AddressMap!.ResolvedMethodCount:N0} resolved" : "unavailable")}");
-                Console.WriteLine(ws.SignatureLibraryStatus?.Describe()
+                    $"{(ws.HasNativeCode ? CliStyle.BadgeOk($"{ws.AddressMap!.ResolvedMethodCount:N0} resolved", styled) : CliStyle.BadgeWarn("unavailable", styled))}");
+                Console.WriteLine(CliStyle.Muted(ws.SignatureLibraryStatus?.Describe()
                     ?? "signature library: none supplied; role discovery only " +
-                       "(generate one from this binary with generate-signatures; no bundled third-party data)");
+                       "(generate one from this binary with generate-signatures; no bundled third-party data)", styled));
                 if (ws.RuntimeHelpers is { } map)
                 {
                     var discovery = map.Discovery.Values;

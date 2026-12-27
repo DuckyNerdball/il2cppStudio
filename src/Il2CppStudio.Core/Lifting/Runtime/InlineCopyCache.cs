@@ -201,7 +201,7 @@ internal static class InlineCopyCache
                 }
             }
             SecureCache.RestrictFile(tmp);
-            File.Move(tmp, path, overwrite: true);
+            SecureCache.AtomicReplaceFile(tmp, path);
         }
         catch
         {
