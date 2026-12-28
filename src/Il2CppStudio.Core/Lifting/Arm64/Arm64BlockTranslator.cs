@@ -326,6 +326,29 @@ internal sealed partial class Arm64BlockTranslator
                 else if (predMarkers.Any(m => m is not null))
                     Counter("arm64-marker-join:decline-disagree");
             }
+            if (!_regs.ContainsKey(r) && values.Count > 0)
+                Counter($"arm64-join-decline:cls={(r >= 32 ? "vector" : r <= 7 ? $"arg{r}" : r is >= 19 and <= 28 ? "callee-saved" : "other")}"
+                    + $":preds{preds.Count}:alldone={(allDone ? "yes" : "no")}:values{values.Count}"
+                    + $":forms={string.Join("+", values.Select(v => v!.GetType().Name + "/" + v.Kind + "/" + _mem.SpecialTypeCategory(v.Type)).Distinct().Order())}");
+            // A join local created by whichever predecessor spilled
+            // first can carry a plain integer (or object) type even
+            // when every predecessor value proves a reference type:
+            // a null arm beside a typed reference arm is the common
+            // shape. Retype the local to the proven phi type and
+            // rewrite the already-emitted predecessor stores (zero
+            // to ldnull, reinterpretation of a proven reference
+            // removed or narrowed to a cast), so consumers in this
+            // and later blocks see the reference instead of native
+            // residue. Any store or prior load the rewrite cannot
+            // prove declines and the local keeps its type.
+            if (allDone && preds.Count >= 2 && values.Count == preds.Count
+                && _regs.TryGetValue(r, out var chosenReg) && chosenReg is LocalExpr chosenLocal
+                && (Expr.KindOf(chosenLocal.Local.VariableType) == ValueKind.I8
+                    || chosenLocal.Local.VariableType.FullName == "System.Object")
+                && JoinPhiHelpers.ChooseSlotPhiType(values!, _f, _mem) is { } joinPhi
+                && Expr.KindOf(joinPhi) == ValueKind.Ref
+                && !SignatureComparer.Default.Equals(joinPhi, chosenLocal.Local.VariableType))
+                TryRetypeJoinLocal(chosenLocal.Local, joinPhi);
             if (_regs.TryGetValue(r, out var bound) && bound is LocalExpr bl)
                 (_entryLocals.TryGetValue(block, out var m) ? m : _entryLocals[block] = [])[r] = bl.Local;
         }

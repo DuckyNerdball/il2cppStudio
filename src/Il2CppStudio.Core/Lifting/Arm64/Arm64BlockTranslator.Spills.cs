@@ -595,6 +595,162 @@ internal sealed partial class Arm64BlockTranslator
         }
     }
 
+    // Retype a join local to the reference type every predecessor
+    // value proves, rewriting the stores already emitted into it.
+    // A store is provable only when its producer is a literal zero
+    // (becomes ldnull) or a reference-typed producer behind at most
+    // a reinterpretation/conversion chain (the chain is removed,
+    // or narrowed to a cast when the producer type is wider than
+    // the proven type). A prior load is provable only when it fed
+    // a reinterpretation to a reference type or a zero comparison.
+    // Anything else declines with the local untouched: the phi
+    // proof covers the predecessor values, not an unproven store
+    // or an integer consumer that already read the local.
+    private bool TryRetypeJoinLocal(CilLocalVariable local, TypeSignature target)
+    {
+        var insns = _body.Instructions;
+        var rewrites = new List<Action>();
+        var stores = 0;
+        string? decline = null;
+        for (var i = 0; i < insns.Count && decline is null; i++)
+        {
+            var ins = insns[i];
+            if (ins.OpCode.Code == CilCode.Ldloca && ReferenceEquals(ins.Operand, local))
+                decline = "address-taken";
+            else if (ins.OpCode.Code == CilCode.Stloc && ReferenceEquals(ins.Operand, local))
+            {
+                stores++;
+                var chain = new List<int>();
+                var j = i - 1;
+                while (j >= 0 && insns[j].OpCode.Code == CilCode.Nop) j--;
+                while (j >= 0 && (IsReinterpretCall(insns[j]) is not null
+                        || insns[j].OpCode.Code is CilCode.Conv_I8 or CilCode.Conv_I or CilCode.Conv_U8))
+                {
+                    chain.Add(j);
+                    j--;
+                    while (j >= 0 && insns[j].OpCode.Code == CilCode.Nop) j--;
+                }
+                if (j < 0) { decline = "store-no-producer"; break; }
+                var producer = insns[j];
+                if (IsZeroProducer(producer))
+                {
+                    var p = producer;
+                    rewrites.Add(() => { p.OpCode = CilOpCodes.Ldnull; p.Operand = null; });
+                    foreach (var c in chain) { var ci = insns[c]; rewrites.Add(() => NopInsn(ci)); }
+                }
+                else if (ProducerRefType(producer, local) is { } producerType)
+                {
+                    var reinterpret = chain.FirstOrDefault(c => IsReinterpretCall(insns[c]) is not null, -1);
+                    foreach (var c in chain)
+                    {
+                        var ci = insns[c];
+                        if (c == reinterpret
+                            && !SignatureComparer.Default.Equals(producerType, target)
+                            && target.FullName != "System.Object")
+                            rewrites.Add(() => { ci.OpCode = CilOpCodes.Castclass; ci.Operand = Expr.TypeToken(target); });
+                        else
+                            rewrites.Add(() => NopInsn(ci));
+                    }
+                    if (reinterpret < 0 && chain.Count == 0
+                        && !SignatureComparer.Default.Equals(producerType, target)
+                        && target.FullName != "System.Object")
+                        decline = "store-no-chain";
+                }
+                else decline = "store-producer-" + producer.OpCode.Code;
+            }
+            else if (ins.OpCode.Code == CilCode.Ldloc && ReferenceEquals(ins.Operand, local))
+            {
+                var j = i + 1;
+                while (j < insns.Count && insns[j].OpCode.Code == CilCode.Nop) j++;
+                if (j >= insns.Count) { decline = "load-at-end"; break; }
+                var next = insns[j];
+                if (IsReinterpretCall(next) is { } loadTarget
+                    && Expr.KindOf(loadTarget) == ValueKind.Ref)
+                {
+                    if (SignatureComparer.Default.Equals(loadTarget, target)
+                        || loadTarget.FullName == "System.Object")
+                        rewrites.Add(() => NopInsn(next));
+                    else
+                        rewrites.Add(() => { next.OpCode = CilOpCodes.Castclass; next.Operand = Expr.TypeToken(loadTarget); });
+                }
+                else if (IsZeroProducer(next) && j + 1 < insns.Count
+                    && insns[j + 1].OpCode.Code is CilCode.Ceq or CilCode.Clt_Un or CilCode.Cgt_Un)
+                {
+                    rewrites.Add(() => { next.OpCode = CilOpCodes.Ldnull; next.Operand = null; });
+                }
+                else decline = "prior-load-" + next.OpCode.Code;
+            }
+        }
+        if (decline is null && stores == 0) decline = "no-stores";
+        if (decline is not null)
+        {
+            Counter($"arm64-join-retype-decline:{decline}:target={_mem.SpecialTypeCategory(target)}");
+            return false;
+        }
+        foreach (var rewrite in rewrites) rewrite();
+        local.VariableType = target;
+        // The local no longer holds plain integers: a later integer
+        // spill for this register must allocate its own local
+        // instead of reusing this one through the spill cache.
+        foreach (var key in _spillLocals.Where(kv => ReferenceEquals(kv.Value, local))
+                     .Select(kv => kv.Key).ToList())
+            _spillLocals.Remove(key);
+        Counter($"arm64-join-retype:target={_mem.SpecialTypeCategory(target)}:stores{Math.Min(stores, 8)}");
+        return true;
+    }
+
+    private static void NopInsn(CilInstruction ins)
+    {
+        ins.OpCode = CilOpCodes.Nop;
+        ins.Operand = null;
+    }
+
+    internal static bool IsZeroProducer(CilInstruction ins) => ins.OpCode.Code switch
+    {
+        CilCode.Ldc_I4_0 => true,
+        CilCode.Ldc_I4 or CilCode.Ldc_I8 => ins.Operand is 0 or 0L,
+        _ => false,
+    };
+
+    private TypeSignature? IsReinterpretCall(CilInstruction ins)
+    {
+        if (ins.OpCode.Code != CilCode.Call
+            || ins.Operand is not MethodSpecification spec
+            || spec.Method?.Name != "Reinterpret"
+            || spec.Method?.DeclaringType?.FullName != "Il2CppStudio.Native.NativeIntrinsics"
+            || spec.Signature?.TypeArguments.Count != 1)
+            return null;
+        return spec.Signature.TypeArguments[0];
+    }
+
+    // The reference type a store producer proves, or null when the
+    // producer form proves none (integer arithmetic, native
+    // residue, a load of the local itself).
+    private TypeSignature? ProducerRefType(CilInstruction ins, CilLocalVariable self)
+    {
+        var type = ins.OpCode.Code switch
+        {
+            CilCode.Ldnull => _f.Object,
+            CilCode.Ldstr => _f.String,
+            CilCode.Ldloc when ins.Operand is CilLocalVariable other && !ReferenceEquals(other, self)
+                => other.VariableType,
+            CilCode.Ldarg when ins.Operand is AsmResolver.DotNet.Collections.Parameter parameter
+                => parameter.ParameterType,
+            CilCode.Ldfld or CilCode.Ldsfld when ins.Operand is IFieldDescriptor field
+                => field.Signature?.FieldType,
+            CilCode.Call or CilCode.Callvirt when ins.Operand is IMethodDescriptor method
+                && IsReinterpretCall(ins) is null
+                => method.Signature?.ReturnType,
+            CilCode.Newobj when ins.Operand is IMethodDescriptor ctor
+                => ctor.DeclaringType?.ToTypeSignature(null),
+            CilCode.Castclass or CilCode.Isinst when ins.Operand is ITypeDefOrRef castType
+                => castType.ToTypeSignature(false),
+            CilCode.Box => _f.Object,
+            _ => null,
+        };
+        return type is not null && Expr.KindOf(type) == ValueKind.Ref ? type : null;
+    }
+
     private bool SameSpillFamily(TypeSignature existing, TypeSignature candidate, Expr e)
     {
         if (existing is ByReferenceTypeSignature && candidate is ByReferenceTypeSignature)

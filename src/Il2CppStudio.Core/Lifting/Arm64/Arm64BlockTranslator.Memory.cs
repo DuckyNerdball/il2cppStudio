@@ -144,6 +144,7 @@ internal sealed partial class Arm64BlockTranslator
                 : "")
             + (baseExpr is LocalExpr provLocal
                 ? $":prov={(_gotLocalValues.ContainsKey(provLocal.Local) ? "got-marker" : _gotLocals.Contains(provLocal.Local) ? "got" : _derefedRefLocals.Contains(provLocal.Local) ? "derefed-ref" : _byRefOffsetBias.ContainsKey(provLocal.Local) ? "byref-bias" : "none")}"
+                  + $":localorigin={LocalProvenance(provLocal.Local)}:stores={LocalStoreForm(provLocal.Local)}"
                 : ""));
         // Descriptor-place residue: what the following instructions
         // do with the value ranks whether a consumer proof (guard,

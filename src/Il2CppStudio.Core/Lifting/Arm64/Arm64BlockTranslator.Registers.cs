@@ -24,6 +24,37 @@ internal sealed partial class Arm64BlockTranslator
     {
         if (key < 0) return new ConstExpr(0, ValueKind.I8);
         if (_regs.TryGetValue(key, out var e)) return e;
+        // Rank why a register has no proven value: never seeded at
+        // entry, live-in but no predecessor exit carried it (join
+        // decline or unemitted back-edge), or not live-in at all
+        // (defined in this block by an unmodeled instruction or a
+        // call clobber). Generic forms only.
+        if (Diagnostics.ShapeCounters.Enabled)
+        {
+            var block = _currentBlock;
+            var ctxClass = block is null ? "noblock"
+                : ReferenceEquals(block, _entryBlock) ? "entry"
+                : !block.LiveIn.Contains(key) ? "notlivein"
+                : block.Predecessors.All(_exit.ContainsKey) ? "livein-alldone"
+                : "livein-partial";
+            var exitVals = block is null ? 0
+                : block.Predecessors.Count(p => _exit.TryGetValue(p, out var ex) && ex.ContainsKey(key));
+            Counter($"arm64-unknown-reg:cls={(key >= 32 ? "vector" : key <= 7 ? $"arg{key}" : key is >= 19 and <= 28 ? "callee-saved" : "other")}"
+                + $":ctx={ctxClass}:preds{(block?.Predecessors.Count ?? 0)}:exitvals{exitVals}"
+                + $":insn={(_curInsns is { } ci && (uint)_curInsnIdx < (uint)ci.Count ? ci[_curInsnIdx].Ins.Mnemonic.ToString().ToLowerInvariant() : "none")}");
+            return new NativeExpr(key >= 32 ? $"v{key - 32}" : $"x{key}")
+            {
+                Producer = "unknown-register",
+                ProducerDetail = (key >= 32 ? "vector"
+                    : key <= 7 ? $"arg{key}"
+                    : key == 8 ? "indirect-result"
+                    : key is >= 19 and <= 28 ? "callee-saved"
+                    : key == 29 ? "frame"
+                    : key == 30 ? "link"
+                    : "caller-saved") + $":ctx={ctxClass}:exitvals{exitVals}"
+                    + $":insn={(_curInsns is { } ci2 && (uint)_curInsnIdx < (uint)ci2.Count ? ci2[_curInsnIdx].Ins.Mnemonic.ToString().ToLowerInvariant() : "none")}",
+            };
+        }
         return new NativeExpr(key >= 32 ? $"v{key - 32}" : $"x{key}")
         {
             Producer = "unknown-register",
