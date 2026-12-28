@@ -129,6 +129,59 @@ public sealed class DeclarationTransformTests
         Assert.DoesNotContain("_OpenUI_d__12", output);
     }
 
+    private static InvocationExpression UninitializedAlloc(string machine) => new(
+        new MemberReferenceExpression(new IdentifierExpression("RuntimeHelpers"), "GetUninitializedObject"),
+        new TypeOfExpression(new SimpleType(machine)));
+
+    [Fact]
+    public void NarrowsUninitializedEnumeratorLocalToMachine()
+    {
+        // `IEnumerator obj = RuntimeHelpers.GetUninitializedObject(typeof(_Run_d__1));`
+        // then `result = obj;` into a machine slot: both conversions are CS0266.
+        // The typeof proves the allocated type, so the cast and the declaration
+        // take it.
+        var tree = Tree(
+            Declare("_Run_d__1", "result", null),
+            Declare("IEnumerator", "obj", UninitializedAlloc("_Run_d__1")),
+            Assign("result", new IdentifierExpression("obj")));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("_Run_d__1 obj = (_Run_d__1)RuntimeHelpers.GetUninitializedObject(typeof(_Run_d__1));", output);
+        Assert.DoesNotContain("IEnumerator obj", output);
+        Assert.Contains("result = obj;", output);
+    }
+
+    [Fact]
+    public void KeepsEnumeratorLocalUsedAsReceiverButCastsAllocation()
+    {
+        // `obj.MoveNext()` may bind only against the interface spelling
+        // (explicit implementation), so the declaration stays; the allocation
+        // cast still fixes the object-to-interface initializer.
+        var tree = Tree(
+            Declare("IEnumerator", "obj", UninitializedAlloc("_Run_d__1")),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("obj"), "MoveNext"))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("IEnumerator obj = (_Run_d__1)RuntimeHelpers.GetUninitializedObject(typeof(_Run_d__1));", output);
+    }
+
+    [Fact]
+    public void CastsUninitializedAllocationStoredIntoMachineLocal()
+    {
+        var tree = Tree(
+            Declare("_Run_d__1", "result", null),
+            Assign("result", UninitializedAlloc("_Run_d__1")));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        Assert.Contains("result = (_Run_d__1)RuntimeHelpers.GetUninitializedObject(typeof(_Run_d__1));", Render(tree));
+    }
+
     [Fact]
     public void QualifiesNestedTypeThroughItsDeclaringType()
     {

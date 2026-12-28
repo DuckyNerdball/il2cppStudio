@@ -29,6 +29,7 @@ public static partial class CompileFixups
         DeclareUndeclaredAssignedLocals(tree);
         LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, compilation);
         LocalTypeNarrowing.WidenEnumeratorLocals(tree);
+        NarrowUninitializedObjectLocals(tree);
         LocalTypeNarrowing.RewriteStateMachineBackPointerReads(tree, compilation);
         SpellStructNegationAsUnaryMinus(tree);
         RetargetKeyValuePairCasts(tree);
@@ -47,6 +48,130 @@ public static partial class CompileFixups
             .Where(d => d.Variables.Count == 1)
             .ToList());
         RemoveUnbindableStructLayoutAttributes(tree, compilation);
+    }
+
+    /// <summary>
+    /// An inlined iterator factory allocation whose constructor was inlined away
+    /// lifts as <c>IEnumerator obj = RuntimeHelpers.GetUninitializedObject(typeof(_Run_d__1));</c>
+    /// followed by a store into a machine-typed local (<c>result = obj;</c>). The
+    /// allocation call returns <c>object</c>, so the initializer is CS0266, and the
+    /// interface-typed local cannot store into the machine slot either (CS0266
+    /// again). The <c>typeof</c> argument proves the allocated type exactly, so
+    /// spell the cast the lift had (<c>castclass</c> to the machine) and narrow
+    /// the declaration to that type. Narrowing declines when a use needs the
+    /// interface spelling itself (member receiver, out/ref argument) or a later
+    /// store could hold a different enumerator; the cast alone then remains and
+    /// any residual error stays visible. Runs after enumerator widening, which
+    /// would otherwise widen the narrowed local back to the interface.
+    /// </summary>
+    internal static void NarrowUninitializedObjectLocals(SyntaxTree tree)
+    {
+        static bool IsUninitializedAlloc(Expression? expr, out AstType allocType)
+        {
+            allocType = null!;
+            if (expr is InvocationExpression
+                {
+                    Target: MemberReferenceExpression { MemberName: "GetUninitializedObject" },
+                    Arguments.Count: 1,
+                } inv
+                && inv.Arguments.Single() is TypeOfExpression { Type: { } type })
+            {
+                allocType = type;
+                return true;
+            }
+            return false;
+        }
+
+        static string LastSegment(string printed)
+        {
+            var name = printed.Replace("global::", "", StringComparison.Ordinal);
+            var generic = name.IndexOf('<');
+            if (generic >= 0) name = name[..generic];
+            var dot = name.LastIndexOf('.');
+            return dot >= 0 ? name[(dot + 1)..] : name;
+        }
+
+        foreach (var decl in AstWalk.Collect<VariableDeclarationStatement>(tree).ToList())
+        {
+            if (decl.Variables.Count != 1) continue;
+            var variable = decl.Variables.Single();
+            if (!IsUninitializedAlloc(variable.Initializer, out var allocType)) continue;
+            var declaredName = LastSegment(decl.Type.ToString());
+            if (declaredName is "object" or "Object" or "var") continue;
+
+            var initializer = variable.Initializer!.Detach();
+            variable.Initializer = new CastExpression(allocType.Clone(), initializer);
+
+            // Only the enumerator-interface declaration narrows: the machine
+            // implements that interface, so every remaining use that bound
+            // against the interface still binds against the machine, while a
+            // store into a machine slot starts binding too.
+            if (declaredName is not ("IEnumerator" or "IEnumerable")) continue;
+            if (!LastSegment(allocType.ToString()).Contains("d__", StringComparison.Ordinal)) continue;
+            var body = decl.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Body
+                ?? decl.Ancestors.OfType<ConstructorDeclaration>().FirstOrDefault()?.Body
+                ?? decl.Ancestors.OfType<Accessor>().FirstOrDefault()?.Body;
+            if (body is null) continue;
+            var name = variable.Name;
+            if (AstWalk.Collect<VariableDeclarationStatement>(body)
+                    .Any(other => other != decl && other.Variables.Any(v => v.Name == name)))
+                continue;
+
+            var decline = false;
+            foreach (var id in AstWalk.Collect<IdentifierExpression>(body))
+            {
+                if (id.Identifier != name || id.Ancestors.Contains(decl)) continue;
+                AstNode node = id;
+                while (node.Parent is ParenthesizedExpression paren) node = paren;
+                switch (node.Parent)
+                {
+                    case MemberReferenceExpression member when ReferenceEquals(member.Target, node):
+                    case DirectionExpression:
+                        decline = true;
+                        break;
+                    case AssignmentExpression assign when ReferenceEquals(assign.Left, node):
+                        var right = assign.Right;
+                        if (right is NullReferenceExpression or DefaultValueExpression) break;
+                        if (right is CastExpression cast
+                            && cast.Type.ToString() == allocType.ToString()) break;
+                        if (IsUninitializedAlloc(right, out var storeAlloc)
+                            && storeAlloc.ToString() == allocType.ToString()) break;
+                        if (right is IdentifierExpression source
+                            && AstWalk.Collect<VariableDeclarationStatement>(body)
+                                .Any(d => d.Type.ToString() == allocType.ToString()
+                                    && d.Variables.Any(v => v.Name == source.Identifier))) break;
+                        decline = true;
+                        break;
+                }
+                if (decline) break;
+            }
+            if (!decline) decl.Type = allocType.Clone();
+        }
+
+        // The same allocation stored into an existing local or returned:
+        // the cast to the typeof type is the conversion the lift had.
+        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree).ToList())
+        {
+            if (assign.Operator != AssignmentOperatorType.Assign) continue;
+            if (!IsUninitializedAlloc(assign.Right, out var allocType)) continue;
+            if (assign.Left is not IdentifierExpression left) continue;
+            var body = assign.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Body
+                ?? assign.Ancestors.OfType<ConstructorDeclaration>().FirstOrDefault()?.Body
+                ?? assign.Ancestors.OfType<Accessor>().FirstOrDefault()?.Body;
+            if (body is null) continue;
+            var targetDecl = AstWalk.Collect<VariableDeclarationStatement>(body)
+                .FirstOrDefault(d => d.Variables.Any(v => v.Name == left.Identifier));
+            if (targetDecl is null) continue;
+            if (LastSegment(targetDecl.Type.ToString()) is "object" or "Object" or "var") continue;
+            var right = assign.Right.Detach();
+            assign.Right = new CastExpression(allocType.Clone(), right);
+        }
+        foreach (var ret in AstWalk.Collect<ReturnStatement>(tree).ToList())
+        {
+            if (!IsUninitializedAlloc(ret.Expression, out var allocType)) continue;
+            var expression = ret.Expression!.Detach();
+            ret.Expression = new CastExpression(allocType.Clone(), expression);
+        }
     }
 
     /// <summary>
