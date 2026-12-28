@@ -9,8 +9,16 @@ namespace Il2CppStudio.Core.Disassembly;
 /// <summary>Iced <see cref="CodeReader"/> over a <see cref="ReadOnlyMemory{T}"/> slice of the mapped file (no copy).</summary>
 public sealed class MemoryCodeReader(ReadOnlyMemory<byte> code) : CodeReader
 {
+    private ReadOnlyMemory<byte> _code = code;
     private int _pos;
-    public override int ReadByte() => _pos < code.Length ? code.Span[_pos++] : -1;
+
+    internal void Reset(ReadOnlyMemory<byte> code)
+    {
+        _code = code;
+        _pos = 0;
+    }
+
+    public override int ReadByte() => _pos < _code.Length ? _code.Span[_pos++] : -1;
 }
 
 public sealed record DisassembledFunction(ulong StartVa, ulong EndVa, IReadOnlyList<Instruction> Instructions, bool Truncated, string? DecodeWarning = null, ulong FailedVa = 0, string? FailedBytesHex = null);
@@ -18,6 +26,13 @@ public sealed record DisassembledFunction(ulong StartVa, ulong EndVa, IReadOnlyL
 /// <summary>x86-64 disassembly of method bodies with IL2CPP-aware symbolization (Intel syntax).</summary>
 public sealed class X64Disassembler(NativeSymbolizer symbols)
 {
+    private const int MaxRetainedScratchCapacity = 16_384;
+
+    [ThreadStatic] private static MemoryCodeReader? t_codeReader;
+    [ThreadStatic] private static List<Instruction>? t_instrScratch;
+    [ThreadStatic] private static List<ulong>? t_maxBtPrefix;
+    [ThreadStatic] private static HashSet<ulong>? t_win32JumpTables;
+
     public NativeSymbolizer Symbols => symbols;
 
     public DisassembledFunction Disassemble(ulong va, int maxBytes = 0x10000)
@@ -30,78 +45,133 @@ public sealed class X64Disassembler(NativeSymbolizer symbols)
         return DisassembleBytes(mem, start, reader.ImageBase, bitness, end - start > (ulong)maxBytes, maxBytes);
     }
 
+    /// <summary>
+    /// Disassembles into a caller-owned reusable <paramref name="dest"/> list to avoid per-function
+    /// <see cref="Instruction"/> array allocations (including LOH) during bulk sweeps.
+    /// The returned <see cref="DisassembledFunction.Instructions"/> references <paramref name="dest"/> directly
+    /// and is only valid until the next call reusing <paramref name="dest"/>.
+    /// </summary>
+    internal DisassembledFunction DisassembleInto(ulong va, int maxBytes, List<Instruction> dest)
+    {
+        var (start, end) = symbols.Map.GetFunctionBounds(va, maxBytes);
+        var reader = symbols.Registration.Reader;
+        var length = (int)Math.Min(end - start, (ulong)maxBytes);
+        var mem = reader.SliceMemory(start, length);
+        var bitness = reader.PointerSize == 8 ? 64 : 32;
+        return DisassembleBytesInto(mem, start, reader.ImageBase, bitness, dest, end - start > (ulong)maxBytes, maxBytes);
+    }
+
     internal static DisassembledFunction DisassembleBytes(ReadOnlyMemory<byte> mem, ulong start, ulong imageBase, int bitness, bool preTruncated = false, int maxBytes = 0x10000)
     {
-        var decoder = Decoder.Create(bitness, new MemoryCodeReader(mem), start, DecoderOptions.None);
-        var list = new List<Instruction>(Math.Max(16, mem.Length / 4));
+        var scratch = t_instrScratch ??= new List<Instruction>(256);
+        var fn = DisassembleBytesInto(mem, start, imageBase, bitness, scratch, preTruncated, maxBytes);
+        var exact = scratch.Count == 0 ? [] : scratch.ToArray();
+        scratch.Clear();
+        if (scratch.Capacity > MaxRetainedScratchCapacity)
+            t_instrScratch = null;
+        return fn with { Instructions = exact };
+    }
+
+    internal static DisassembledFunction DisassembleBytesInto(ReadOnlyMemory<byte> mem, ulong start, ulong imageBase, int bitness, List<Instruction> list, bool preTruncated = false, int maxBytes = 0x10000)
+    {
+        list.Clear();
+        var codeReader = t_codeReader;
+        if (codeReader is null)
+            t_codeReader = codeReader = new MemoryCodeReader(mem);
+        else
+            codeReader.Reset(mem);
+
+        var decoder = Decoder.Create(bitness, codeReader, start, DecoderOptions.None);
         var stop = start + (ulong)mem.Length;
         var truncated = preTruncated;
         string? decodeWarning = truncated ? $"truncated at 0x{maxBytes:X} byte limit" : null;
         ulong failedVa = 0;
         string? failedBytesHex = null;
         var maxBranchTarget = start;
-        var maxBtPrefix = new List<ulong>(Math.Max(16, mem.Length / 4));
-        HashSet<ulong>? win32JumpTables = bitness == 32 ? [] : null;
-        while (decoder.IP < stop)
+        var maxBtPrefix = t_maxBtPrefix ??= new List<ulong>(256);
+        maxBtPrefix.Clear();
+        HashSet<ulong>? win32JumpTables = null;
+        if (bitness == 32)
         {
-            var insVa = decoder.IP;
-            if (win32JumpTables is not null && win32JumpTables.Contains(insVa) && insVa >= maxBranchTarget)
-                break;
-            decoder.Decode(out var instr);
-            if (instr.IsInvalid)
+            win32JumpTables = t_win32JumpTables ??= [];
+            win32JumpTables.Clear();
+        }
+        try
+        {
+            while (decoder.IP < stop)
             {
-                var off = (int)(insVa - start);
-                var tail = mem.Span[off..];
-                if (list.Count > 0 && IsTerminator(list[^1])
-                    && (tail[0] is 0x00 or 0xCC || AllPadding(tail) || IsInlineJumpTableTail(tail, insVa, imageBase, start, stop, bitness)))
+                var insVa = decoder.IP;
+                if (win32JumpTables is not null && win32JumpTables.Contains(insVa) && insVa >= maxBranchTarget)
                     break;
-
-                if (TryTrimPostTerminatorJumpTable(list, maxBtPrefix, mem.Span, start, stop, imageBase, bitness))
-                    break;
-
-                truncated = true;
-                failedVa = insVa;
-                failedBytesHex = Convert.ToHexString(tail[..Math.Min(16, tail.Length)]);
-                decodeWarning = $"decoding stopped at RVA 0x{insVa - imageBase:X} after {list.Count} instruction(s) (invalid opcode or inline data)";
-                break;
-            }
-            if (win32JumpTables is not null && instr.Mnemonic == Mnemonic.Jmp && instr.Op0Kind == OpKind.Memory
-                && instr.MemoryBase == Register.None && instr.MemoryIndex != Register.None && instr.MemoryIndexScale == 4
-                && instr.MemoryDisplacement32 != 0)
-            {
-                var tv = (ulong)instr.MemoryDisplacement32;
-                if (tv > insVa && tv < stop) win32JumpTables.Add(tv);
-            }
-            if (instr.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
-                && instr.OpCount >= 1 && instr.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
-            {
-                var bt = instr.NearBranchTarget;
-                if (bt >= start && bt < stop && bt > maxBranchTarget)
-                    maxBranchTarget = bt;
-            }
-            list.Add(instr);
-            maxBtPrefix.Add(maxBranchTarget);
-            if (decoder.IP >= maxBranchTarget)
-            {
-                var off = (int)(decoder.IP - start);
-                var tail = mem.Span[off..];
-                if (win32JumpTables is not null && tail.Length > 0)
+                decoder.Decode(out var instr);
+                if (instr.IsInvalid)
                 {
-                    var padLen = SkipX64Pad(tail);
-                    if (win32JumpTables.Contains(decoder.IP + (ulong)padLen))
+                    var off = (int)(insVa - start);
+                    var tail = mem.Span[off..];
+                    if (list.Count > 0 && IsTerminator(list[^1])
+                        && (tail[0] is 0x00 or 0xCC || AllPadding(tail) || IsInlineJumpTableTail(tail, insVa, imageBase, start, stop, bitness)))
                         break;
-                }
-                if (bitness == 32 && instr.Mnemonic == Mnemonic.Int3)
+
+                    if (TryTrimPostTerminatorJumpTable(list, maxBtPrefix, mem.Span, start, stop, imageBase, bitness))
+                        break;
+
+                    truncated = true;
+                    failedVa = insVa;
+                    failedBytesHex = Convert.ToHexString(tail[..Math.Min(16, tail.Length)]);
+                    decodeWarning = $"decoding stopped at RVA 0x{insVa - imageBase:X} after {list.Count} instruction(s) (invalid opcode or inline data)";
                     break;
-                if (IsTerminator(instr))
-                {
-                    if (tail.Length > 0 && (AllPadding(tail) || IsInlineJumpTableTail(tail, decoder.IP, imageBase, start, stop, bitness)
-                        || (bitness == 32 && (tail[0] == 0xCC || StartsWin32PrologueAfterPad(tail)))))
-                        break;
                 }
+                if (win32JumpTables is not null && instr.Mnemonic == Mnemonic.Jmp && instr.Op0Kind == OpKind.Memory
+                    && instr.MemoryBase == Register.None && instr.MemoryIndex != Register.None && instr.MemoryIndexScale == 4
+                    && instr.MemoryDisplacement32 != 0)
+                {
+                    var tv = (ulong)instr.MemoryDisplacement32;
+                    if (tv > insVa && tv < stop) win32JumpTables.Add(tv);
+                }
+                if (instr.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+                    && instr.OpCount >= 1 && instr.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
+                {
+                    var bt = instr.NearBranchTarget;
+                    if (bt >= start && bt < stop && bt > maxBranchTarget)
+                        maxBranchTarget = bt;
+                }
+                list.Add(instr);
+                maxBtPrefix.Add(maxBranchTarget);
+                if (decoder.IP >= maxBranchTarget)
+                {
+                    var off = (int)(decoder.IP - start);
+                    var tail = mem.Span[off..];
+                    if (win32JumpTables is not null && tail.Length > 0)
+                    {
+                        var padLen = SkipX64Pad(tail);
+                        if (win32JumpTables.Contains(decoder.IP + (ulong)padLen))
+                            break;
+                    }
+                    if (bitness == 32 && instr.Mnemonic == Mnemonic.Int3)
+                        break;
+                    if (IsTerminator(instr))
+                    {
+                        if (tail.Length > 0 && (AllPadding(tail) || IsInlineJumpTableTail(tail, decoder.IP, imageBase, start, stop, bitness)
+                            || (bitness == 32 && (tail[0] == 0xCC || StartsWin32PrologueAfterPad(tail)))))
+                            break;
+                    }
+                }
+            }
+            return new DisassembledFunction(start, stop, list, truncated, decodeWarning, failedVa, failedBytesHex);
+        }
+        finally
+        {
+            codeReader.Reset(default);
+            maxBtPrefix.Clear();
+            if (maxBtPrefix.Capacity > MaxRetainedScratchCapacity)
+                t_maxBtPrefix = null;
+            if (win32JumpTables is not null)
+            {
+                win32JumpTables.Clear();
+                if (win32JumpTables.Count > MaxRetainedScratchCapacity)
+                    t_win32JumpTables = null;
             }
         }
-        return new DisassembledFunction(start, stop, list, truncated, decodeWarning, failedVa, failedBytesHex);
     }
 
     private static bool StartsWin32PrologueAfterPad(ReadOnlySpan<byte> tail)

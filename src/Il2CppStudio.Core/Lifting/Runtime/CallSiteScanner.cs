@@ -40,44 +40,49 @@ public static class CallSiteScanner
         var stats = new ConcurrentDictionary<ulong, CallSiteStats>();
         var syms = sym.Map.Symbols.Values.Where(s => s.MethodSpecIndex < 0).GroupBy(s => s.Va)
             .Select(g => g.OrderBy(s => s.MethodIndex).First()).OrderBy(s => s.Va).ToList();
-        Parallel.ForEach(syms, callerSym =>
-        {
-            var fn = disasm.Disassemble(callerSym.Va, 0x4000);
-            var ins = fn.Instructions;
-            // Conditional-branch origins by target, for guard-thrower sites whose trap block
-            // sits out of line: the branch into the call is the guard, wherever it lives.
-            Dictionary<ulong, List<int>>? branchOrigins = null;
-            if (abi == NativeAbi.Win64)
+        Parallel.ForEach(
+            syms,
+            () => new List<Instruction>(256),
+            (callerSym, _, scratch) =>
             {
-                branchOrigins = [];
-                for (var b = 0; b < ins.Count; b++)
-                    if (ins[b].FlowControl == FlowControl.ConditionalBranch
-                        && ins[b].Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
-                    {
-                        if (!branchOrigins.TryGetValue(ins[b].NearBranchTarget, out var list))
-                            branchOrigins[ins[b].NearBranchTarget] = list = [];
-                        list.Add(b);
-                    }
-            }
-            for (var i = 0; i < ins.Count; i++)
-            {
-                var isCall = ins[i].Mnemonic == Mnemonic.Call;
-                var isTailJmp = !isCall && ins[i].Mnemonic == Mnemonic.Jmp
-                    && ins[i].Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
-                    && (ins[i].NearBranchTarget < fn.StartVa || ins[i].NearBranchTarget >= fn.EndVa);
-                if (!isCall && !isTailJmp) continue;
-                if (ins[i].Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) continue;
-                var target = ins[i].NearBranchTarget;
-                if (sym.Map.SymbolAt(target) is not null)
+                var fn = disasm.DisassembleInto(callerSym.Va, 0x4000, scratch);
+                var ins = fn.Instructions;
+                // Conditional-branch origins by target, for guard-thrower sites whose trap block
+                // sits out of line: the branch into the call is the guard, wherever it lives.
+                Dictionary<ulong, List<int>>? branchOrigins = null;
+                if (abi == NativeAbi.Win64)
                 {
-                    if (icfProfile is not null && sym.Map.CandidatesAt(target).Count > 1)
-                        RecordFoldedCallSite(icfProfile, target, callerSym.MethodIndex, ins, i, sym, abi);
-                    continue;
+                    branchOrigins = [];
+                    for (var b = 0; b < ins.Count; b++)
+                        if (ins[b].FlowControl == FlowControl.ConditionalBranch
+                            && ins[b].Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
+                        {
+                            if (!branchOrigins.TryGetValue(ins[b].NearBranchTarget, out var list))
+                                branchOrigins[ins[b].NearBranchTarget] = list = [];
+                            list.Add(b);
+                        }
                 }
-                Record(stats.GetOrAdd(target, _ => new CallSiteStats()), ins, i, sym, ArgumentLocations.IntArg(0, abi), ArgumentLocations.IntArg(1, abi), isTailJmp, ArgumentLocations.IntArg(2, abi),
-                    branchOrigins, resolveInternalCall);
-            }
-        });
+                for (var i = 0; i < ins.Count; i++)
+                {
+                    var isCall = ins[i].Mnemonic == Mnemonic.Call;
+                    var isTailJmp = !isCall && ins[i].Mnemonic == Mnemonic.Jmp
+                        && ins[i].Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+                        && (ins[i].NearBranchTarget < fn.StartVa || ins[i].NearBranchTarget >= fn.EndVa);
+                    if (!isCall && !isTailJmp) continue;
+                    if (ins[i].Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) continue;
+                    var target = ins[i].NearBranchTarget;
+                    if (sym.Map.SymbolAt(target) is not null)
+                    {
+                        if (icfProfile is not null && sym.Map.CandidatesAt(target).Count > 1)
+                            RecordFoldedCallSite(icfProfile, target, callerSym.MethodIndex, ins, i, sym, abi);
+                        continue;
+                    }
+                    Record(stats.GetOrAdd(target, _ => new CallSiteStats()), ins, i, sym, ArgumentLocations.IntArg(0, abi), ArgumentLocations.IntArg(1, abi), isTailJmp, ArgumentLocations.IntArg(2, abi),
+                        branchOrigins, resolveInternalCall);
+                }
+                return scratch;
+            },
+            static _ => { });
         return stats;
     }
 

@@ -28,16 +28,20 @@ public static class InlineCopyMatcher
         // A body whose bounds exceed the disassembly cap is truncated and rejected below either way, so
         // bounds alone decide that case without decoding a single instruction.
         var candidatePrints = new ConcurrentDictionary<ulong, (string Print, int Count, int BodyBytes, ulong Hash)>();
-        Parallel.ForEach(wanted, va =>
-        {
-            if (!BoundsMayMatch(BoundsLength(sym, va), minBodyBytes: 0)) return;
-            var fn = disasm.Disassemble(va, MaxBodyBytes);
-            var bodyCount = CountBodyInstructions(fn.Instructions);
-            if (fn.Truncated || bodyCount < 3) return;
-            var bodyBytes = fn.Instructions.Where(i => i.Mnemonic != Mnemonic.Int3).Sum(i => i.Length);
-            candidatePrints[va] = (FunctionFingerprint.Compute(fn.Instructions, fn.StartVa, fn.EndVa), bodyCount, bodyBytes,
-                FunctionFingerprint.ComputeHash(fn.Instructions, fn.StartVa, fn.EndVa));
-        });
+        Parallel.ForEach(
+            wanted,
+            () => new List<Instruction>(256),
+            (va, _, scratch) =>
+            {
+                if (!BoundsMayMatch(BoundsLength(sym, va), minBodyBytes: 0)) return scratch;
+                var fn = disasm.DisassembleInto(va, MaxBodyBytes, scratch);
+                var (bodyCount, bodyBytes) = MeasureBody(fn.Instructions);
+                if (fn.Truncated || bodyCount < 3) return scratch;
+                candidatePrints[va] = (FunctionFingerprint.Compute(fn.Instructions, fn.StartVa, fn.EndVa), bodyCount, bodyBytes,
+                    FunctionFingerprint.ComputeHash(fn.Instructions, fn.StartVa, fn.EndVa));
+                return scratch;
+            },
+            static _ => { });
         var byPrint = candidatePrints.GroupBy(c => c.Value.Print).ToDictionary(g => g.Key, g => g.Select(x => x.Key).ToList());
         // Exact prefilters for the originals sweep: equal fingerprints imply
         // equal (instruction count, body bytes) and equal fingerprint hash, so
@@ -54,19 +58,23 @@ public static class InlineCopyMatcher
 
         var matches = new ConcurrentBag<InlineCopyMatch>();
         var originals = sym.Map.Symbols.Values.Where(s => !candidatePrints.ContainsKey(s.Va)).OrderBy(s => s.Va).ToList();
-        Parallel.ForEach(originals, s =>
-        {
-            if (!BoundsMayMatch(BoundsLength(sym, s.Va), minBodyBytes)) return;
-            var fn = disasm.Disassemble(s.Va, MaxBodyBytes);
-            var bodyCount = CountBodyInstructions(fn.Instructions);
-            if (fn.Truncated) return;
-            var bodyBytes = fn.Instructions.Where(i => i.Mnemonic != Mnemonic.Int3).Sum(i => i.Length);
-            if (!shapes.Contains((bodyCount, bodyBytes))) return;
-            if (!candidateHashes.Contains(FunctionFingerprint.ComputeHash(fn.Instructions, fn.StartVa, fn.EndVa))) return;
-            var print = FunctionFingerprint.Compute(fn.Instructions, fn.StartVa, fn.EndVa);
-            if (byPrint.TryGetValue(print, out var copies))
-                foreach (var c in copies) matches.Add(new InlineCopyMatch(c, s, bodyCount));
-        });
+        Parallel.ForEach(
+            originals,
+            () => new List<Instruction>(256),
+            (s, _, scratch) =>
+            {
+                if (!BoundsMayMatch(BoundsLength(sym, s.Va), minBodyBytes)) return scratch;
+                var fn = disasm.DisassembleInto(s.Va, MaxBodyBytes, scratch);
+                if (fn.Truncated) return scratch;
+                var (bodyCount, bodyBytes) = MeasureBody(fn.Instructions);
+                if (!shapes.Contains((bodyCount, bodyBytes))) return scratch;
+                if (!candidateHashes.Contains(FunctionFingerprint.ComputeHash(fn.Instructions, fn.StartVa, fn.EndVa))) return scratch;
+                var print = FunctionFingerprint.Compute(fn.Instructions, fn.StartVa, fn.EndVa);
+                if (byPrint.TryGetValue(print, out var copies))
+                    foreach (var c in copies) matches.Add(new InlineCopyMatch(c, s, bodyCount));
+                return scratch;
+            },
+            static _ => { });
 
         // One original per copy, and only when the fingerprint identifies a single method. Identical-code
         // folding can give several distinct originals with the same fingerprint; picking any of them (by name
@@ -145,8 +153,17 @@ public static class InlineCopyMatcher
     internal static bool BoundsMayMatch(ulong boundsLength, int minBodyBytes) =>
         boundsLength <= MaxBodyBytes && boundsLength >= (ulong)Math.Max(0, minBodyBytes);
 
-    private static int CountBodyInstructions(IReadOnlyList<Instruction> ins) =>
-        ins.Count(i => i.Mnemonic != Mnemonic.Int3);
+    private static (int BodyCount, int BodyBytes) MeasureBody(IReadOnlyList<Instruction> ins)
+    {
+        int count = 0, bytes = 0;
+        for (var i = 0; i < ins.Count; i++)
+        {
+            if (ins[i].Mnemonic == Mnemonic.Int3) continue;
+            count++;
+            bytes += ins[i].Length;
+        }
+        return (count, bytes);
+    }
 
     private static IReadOnlyList<InlineCopyMatch> MatchForwardingWrappers(
         NativeSymbolizer sym, X64Disassembler disasm, IReadOnlyList<ulong> unmatched)

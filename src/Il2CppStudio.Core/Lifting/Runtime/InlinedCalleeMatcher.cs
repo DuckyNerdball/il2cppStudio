@@ -20,33 +20,40 @@ public static class InlinedCalleeMatcher
     {
         if (unmatched.Count == 0) return [];
         var bySig = new Dictionary<string, List<(ulong Va, int Count)>>(StringComparer.Ordinal);
+        var seqScratch = new List<Instruction>(256);
+        var seqFactory = new InstructionInfoFactory();
         foreach (var va in unmatched)
         {
-            var fn = disasm.Disassemble(va, 0x2000);
+            var fn = disasm.DisassembleInto(va, 0x2000, seqScratch);
             if (fn.Truncated || fn.Instructions.Count < 8) continue;
             var (tokens, convs) = Extract(fn, null);
             if (tokens.Count < 4) continue;
-            var sig = Format(tokens, convs, EntryArgReadMask(fn));
+            var sig = Format(tokens, convs, EntryArgReadMask(fn, seqFactory));
             (bySig.TryGetValue(sig, out var list) ? list : bySig[sig] = []).Add((va, fn.Instructions.Count));
         }
         if (bySig.Count == 0) return [];
 
         var calleeCache = new ConcurrentDictionary<ulong, (List<string> Tokens, HashSet<Mnemonic> Convs)>();
         var matches = new ConcurrentBag<InlineCopyMatch>();
-        Parallel.ForEach(sym.Map.Symbols.Values, s =>
-        {
-            var fn = disasm.Disassemble(s.Va, 0x400);
-            if (fn.Truncated || fn.Instructions.Count is < 3 or > 60) return;
-            var callees = NonHelperCallees(fn, map);
-            if (callees.Count != 1) return;
-            var h = callees[0];
-            var hData = calleeCache.GetOrAdd(h, va => Extract(disasm.Disassemble(va, 0x2000), null));
-            if (hData.Tokens.Count == 0) return;
-            var (tokens, convs) = Extract(fn, (h, hData));
-            if (tokens.Count < 4) return;
-            if (bySig.TryGetValue(Format(tokens, convs, EntryArgReadMask(fn)), out var copies))
-                foreach (var c in copies) matches.Add(new InlineCopyMatch(c.Va, s, c.Count));
-        });
+        Parallel.ForEach(
+            sym.Map.Symbols.Values,
+            () => (Scratch: new List<Instruction>(256), CalleeScratch: new List<Instruction>(256), Factory: new InstructionInfoFactory()),
+            (s, _, tls) =>
+            {
+                var fn = disasm.DisassembleInto(s.Va, 0x400, tls.Scratch);
+                if (fn.Truncated || fn.Instructions.Count is < 3 or > 60) return tls;
+                var callees = NonHelperCallees(fn, map);
+                if (callees.Count != 1) return tls;
+                var h = callees[0];
+                var hData = calleeCache.GetOrAdd(h, va => Extract(disasm.DisassembleInto(va, 0x2000, tls.CalleeScratch), null));
+                if (hData.Tokens.Count == 0) return tls;
+                var (tokens, convs) = Extract(fn, (h, hData));
+                if (tokens.Count < 4) return tls;
+                if (bySig.TryGetValue(Format(tokens, convs, EntryArgReadMask(fn, tls.Factory)), out var copies))
+                    foreach (var c in copies) matches.Add(new InlineCopyMatch(c.Va, s, c.Count));
+                return tls;
+            },
+            static _ => { });
         // Parallel completion order must not pick the winner: one proven
         // identity at several addresses resolves to the lowest address.
         return [.. matches.GroupBy(m => m.Va)
@@ -109,9 +116,8 @@ public static class InlinedCalleeMatcher
         return (tokens, convs);
     }
 
-    private static uint EntryArgReadMask(DisassembledFunction fn)
+    private static uint EntryArgReadMask(DisassembledFunction fn, InstructionInfoFactory factory)
     {
-        var factory = new InstructionInfoFactory();
         uint readBeforeWrite = 0;
         uint written = 0;
         foreach (var ins in fn.Instructions)

@@ -92,37 +92,44 @@ public static class GenericSpecCopyMatcher
         var originalsByBag = new ConcurrentDictionary<string, ConcurrentBag<NativeSymbol>>();
         var originalsByNorm = new ConcurrentDictionary<string, ConcurrentBag<NativeSymbol>>[4];
         for (var v = 0; v < 4; v++) originalsByNorm[v] = new();
-        Parallel.ForEach(sym.Map.Symbols.Values, s =>
-        {
-            if (candidatePrints.ContainsKey(s.Va)) return;
-            var (obStart, obEnd) = sym.Map.GetFunctionBounds(s.Va, 0x2000);
-            if (obEnd - obStart > 0x2000) return;
-            var fn = disasm.Disassemble(s.Va, 0x2000);
-            var count = fn.Instructions.Count(i => i.Mnemonic != Mnemonic.Int3);
-            if (fn.Truncated || (!counts.Contains(count) && !nearCounts.Contains(count))) return;
-            if (counts.Contains(count))
+        Parallel.ForEach(
+            sym.Map.Symbols.Values,
+            () => new List<Instruction>(256),
+            (s, _, scratch) =>
             {
-                var print = AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa);
-                if (byPrint.ContainsKey(print))
-                    originalsByPrint.GetOrAdd(print, _ => []).Add(s);
-                var loose = AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa, loose: true);
-                if (byLoose.ContainsKey(loose))
-                    originalsByLoose.GetOrAdd(loose, _ => []).Add(s);
-                var bag = AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa, loose: true, bag: true);
-                if (byBag.ContainsKey(bag))
-                    originalsByBag.GetOrAdd(bag, _ => []).Add(s);
-            }
-            // Normalized attribution requires a spec proof (self/chain/rebind), so only
-            // generic definitions or instantiations can ever be attributed this way;
-            // fingerprinting non-generic originals would be pure cost.
-            if (normEnabled && nearCounts.Contains(count) && IsGenericOriginal(sym, s))
-            {
-                var prints = NormalizedPrints(sym, map, fn.Instructions, fn.StartVa, fn.EndVa);
-                for (var v = 0; v < 4; v++)
-                    if (byNorm[v].ContainsKey(prints[v]))
-                        originalsByNorm[v].GetOrAdd(prints[v], _ => []).Add(s);
-            }
-        });
+                if (candidatePrints.ContainsKey(s.Va)) return scratch;
+                var (obStart, obEnd) = sym.Map.GetFunctionBounds(s.Va, 0x2000);
+                if (obEnd - obStart > 0x2000) return scratch;
+                var fn = disasm.DisassembleInto(s.Va, 0x2000, scratch);
+                var count = 0;
+                for (var idx = 0; idx < fn.Instructions.Count; idx++)
+                    if (fn.Instructions[idx].Mnemonic != Mnemonic.Int3) count++;
+                if (fn.Truncated || (!counts.Contains(count) && !nearCounts.Contains(count))) return scratch;
+                if (counts.Contains(count))
+                {
+                    var print = AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa);
+                    if (byPrint.ContainsKey(print))
+                        originalsByPrint.GetOrAdd(print, _ => []).Add(s);
+                    var loose = AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa, loose: true);
+                    if (byLoose.ContainsKey(loose))
+                        originalsByLoose.GetOrAdd(loose, _ => []).Add(s);
+                    var bag = AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa, loose: true, bag: true);
+                    if (byBag.ContainsKey(bag))
+                        originalsByBag.GetOrAdd(bag, _ => []).Add(s);
+                }
+                // Normalized attribution requires a spec proof (self/chain/rebind), so only
+                // generic definitions or instantiations can ever be attributed this way;
+                // fingerprinting non-generic originals would be pure cost.
+                if (normEnabled && nearCounts.Contains(count) && IsGenericOriginal(sym, s))
+                {
+                    var prints = NormalizedPrints(sym, map, fn.Instructions, fn.StartVa, fn.EndVa);
+                    for (var v = 0; v < 4; v++)
+                        if (byNorm[v].ContainsKey(prints[v]))
+                            originalsByNorm[v].GetOrAdd(prints[v], _ => []).Add(s);
+                }
+                return scratch;
+            },
+            static _ => { });
 
         var result = new List<InlineCopyMatch>();
         var rebindCandidates = new List<(ulong Va, int Definition, int Count)>();
@@ -320,49 +327,54 @@ public static class GenericSpecCopyMatcher
                 if (byVa.ContainsKey(value)) addressTaken[value] = 1;
             }
         }
-        Parallel.ForEach(callerVas, callerVa =>
-        {
-            var fn = disasm.Disassemble(callerVa, 0x40000);
-            var ins = fn.Instructions;
-            for (var i = 0; i < ins.Count; i++)
+        Parallel.ForEach(
+            callerVas,
+            () => new List<Instruction>(512),
+            (callerVa, _, scratch) =>
             {
-                var instr = ins[i];
-                // Address taken: lea of the copy, or its address as an immediate.
-                if (instr.Mnemonic == Mnemonic.Lea && instr.IsIPRelativeMemoryOperand
-                    && byVa.ContainsKey(instr.IPRelativeMemoryAddress))
-                    addressTaken[instr.IPRelativeMemoryAddress] = 1;
-                if (instr.Op1Kind == OpKind.Immediate64 && byVa.ContainsKey(instr.Immediate64))
-                    addressTaken[instr.Immediate64] = 1;
-                var isCall = instr.Mnemonic == Mnemonic.Call;
-                var isTailJmp = !isCall && instr.Mnemonic == Mnemonic.Jmp
-                    && instr.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
-                    && (instr.NearBranchTarget < fn.StartVa || instr.NearBranchTarget >= fn.EndVa);
-                if (!isCall && !isTailJmp) continue;
-                if (instr.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) continue;
-                if (!byVa.TryGetValue(instr.NearBranchTarget, out var cand)) continue;
-                var site = ExtractSite(sym, ins, i, cand.Definition, isTailJmp);
-                sites.GetOrAdd(cand.Va, _ => []).Add(site);
-            }
-            if (fn.Truncated)
-            {
-                // A truncated caller could hide a direct call in its tail: byte-scan the
-                // remainder for a rel32 call to a candidate; a hit is an unproven site.
-                var (start, end) = sym.Map.GetFunctionBounds(callerVa, 0x40000);
-                var tailStart = fn.EndVa > start ? fn.EndVa : start;
-                if (end > tailStart && end - tailStart <= 0x100000)
+                var fn = disasm.DisassembleInto(callerVa, 0x40000, scratch);
+                var ins = fn.Instructions;
+                for (var i = 0; i < ins.Count; i++)
                 {
-                    var tail = sym.Registration.Reader.SliceMemory(tailStart, (int)(end - tailStart)).Span;
-                    for (var k = 0; k + 5 <= tail.Length; k++)
+                    var instr = ins[i];
+                    // Address taken: lea of the copy, or its address as an immediate.
+                    if (instr.Mnemonic == Mnemonic.Lea && instr.IsIPRelativeMemoryOperand
+                        && byVa.ContainsKey(instr.IPRelativeMemoryAddress))
+                        addressTaken[instr.IPRelativeMemoryAddress] = 1;
+                    if (instr.Op1Kind == OpKind.Immediate64 && byVa.ContainsKey(instr.Immediate64))
+                        addressTaken[instr.Immediate64] = 1;
+                    var isCall = instr.Mnemonic == Mnemonic.Call;
+                    var isTailJmp = !isCall && instr.Mnemonic == Mnemonic.Jmp
+                        && instr.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+                        && (instr.NearBranchTarget < fn.StartVa || instr.NearBranchTarget >= fn.EndVa);
+                    if (!isCall && !isTailJmp) continue;
+                    if (instr.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) continue;
+                    if (!byVa.TryGetValue(instr.NearBranchTarget, out var cand)) continue;
+                    var site = ExtractSite(sym, ins, i, cand.Definition, isTailJmp);
+                    sites.GetOrAdd(cand.Va, _ => []).Add(site);
+                }
+                if (fn.Truncated)
+                {
+                    // A truncated caller could hide a direct call in its tail: byte-scan the
+                    // remainder for a rel32 call to a candidate; a hit is an unproven site.
+                    var (start, end) = sym.Map.GetFunctionBounds(callerVa, 0x40000);
+                    var tailStart = fn.EndVa > start ? fn.EndVa : start;
+                    if (end > tailStart && end - tailStart <= 0x100000)
                     {
-                        if (tail[k] != 0xE8) continue;
-                        var rel = BitConverter.ToInt32(tail.Slice(k + 1, 4));
-                        var target = (ulong)((long)tailStart + k + 5 + rel);
-                        if (byVa.ContainsKey(target))
-                            sites.GetOrAdd(target, _ => []).Add(new RebindSite(-1, 0));
+                        var tail = sym.Registration.Reader.SliceMemory(tailStart, (int)(end - tailStart)).Span;
+                        for (var k = 0; k + 5 <= tail.Length; k++)
+                        {
+                            if (tail[k] != 0xE8) continue;
+                            var rel = BitConverter.ToInt32(tail.Slice(k + 1, 4));
+                            var target = (ulong)((long)tailStart + k + 5 + rel);
+                            if (byVa.ContainsKey(target))
+                                sites.GetOrAdd(target, _ => []).Add(new RebindSite(-1, 0));
+                        }
                     }
                 }
-            }
-        });
+                return scratch;
+            },
+            static _ => { });
 
         var result = new List<InlineCopyMatch>();
         foreach (var cand in candidates.OrderBy(c => c.Va))
