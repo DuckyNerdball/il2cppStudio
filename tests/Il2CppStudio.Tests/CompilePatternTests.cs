@@ -1211,6 +1211,68 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void SiblingLocalUnboundGenericSiblingTypeIsNotSpelled()
+    {
+        // The numbered sibling is a var whose inferred type mentions a type
+        // parameter this body does not bind (an erased generic
+        // instantiation). Spelling it on the placeholder would not bind;
+        // the exact out context proves the placeholder type instead.
+        using var pe = new PEFile(typeof(string).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var sequenceDef = compilation.FindType(
+            new FullTypeName("System.Collections.Generic.IEnumerable`1")).GetDefinition()!;
+        var erased = new ParameterizedType(sequenceDef, [sequenceDef.TypeParameters[0]]);
+        var siblingInitializer = new IdentifierExpression("source");
+        siblingInitializer.AddAnnotation(new ResolveResult(erased));
+        var mapType = new SimpleType("Dictionary")
+        {
+            TypeArguments = { new PrimitiveType("string"), new PrimitiveType("object") },
+        };
+        var tree = Tree(
+            new VariableDeclarationStatement(mapType, "map"),
+            new VariableDeclarationStatement(new SimpleType("var"), "value", siblingInitializer),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("map"), "TryGetValue"),
+                new PrimitiveExpression("key"),
+                new DirectionExpression(FieldDirection.Out, new IdentifierExpression("value2")))),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("value2"), "ToString"))));
+        tree.Members.InsertBefore(tree.Members.First(), new UsingDeclaration("System.Collections.Generic"));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("object value2 = ", output);
+        Assert.DoesNotContain("IEnumerable<T>", output);
+    }
+
+    [Fact]
+    public void SiblingLocalUnboundGenericSiblingWithoutContextDeclines()
+    {
+        // Same erased sibling type, but no bound context proves the lost
+        // local's type: no placeholder is minted rather than spelling a
+        // type parameter that is not in scope.
+        using var pe = new PEFile(typeof(string).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var sequenceDef = compilation.FindType(
+            new FullTypeName("System.Collections.Generic.IEnumerable`1")).GetDefinition()!;
+        var erased = new ParameterizedType(sequenceDef, [sequenceDef.TypeParameters[0]]);
+        var siblingInitializer = new IdentifierExpression("source");
+        siblingInitializer.AddAnnotation(new ResolveResult(erased));
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("var"), "value", siblingInitializer),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"),
+                new MemberReferenceExpression(new IdentifierExpression("value5"), "Count"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree, compilation);
+
+        Assert.DoesNotContain("value5 =", Render(tree));
+    }
+
+    [Fact]
     public void MintedPlaceholderLocalRetypesToExactOutContext()
     {
         // The placeholder was already minted with the sibling type before

@@ -221,6 +221,29 @@ public static partial class CompileFixups
             // which is processed on its own; lambdas capture this body's locals.
             bool Own(AstNode n) => !n.Ancestors.TakeWhile(a => a != body)
                 .Any(a => a is LocalFunctionDeclarationStatement);
+            // A type mentioning a type parameter this body does not bind
+            // (an erased generic instantiation, e.g. a sequence of the
+            // element type of a generic helper) cannot be spelled here:
+            // minting it trades the lost declaration for CS0246 plus a
+            // cascade at every use. Such a type proves nothing; only a
+            // context whose type is fully bound may type the placeholder.
+            var boundTypeParameters = root.Ancestors.OfType<TypeDeclaration>()
+                .SelectMany(td => td.TypeParameters.Select(tp => tp.Name))
+                .Concat(root is MethodDeclaration md
+                    ? md.TypeParameters.Select(tp => tp.Name)
+                    : Enumerable.Empty<string>())
+                .ToHashSet(StringComparer.Ordinal);
+            bool ContainsUnboundTypeParameter(IType type) =>
+                type is ITypeParameter tp
+                    ? !boundTypeParameters.Contains(tp.Name)
+                    : type.TypeArguments.Any(ContainsUnboundTypeParameter)
+                        || type is ArrayType at && ContainsUnboundTypeParameter(at.ElementType)
+                        || type is ByReferenceType br && ContainsUnboundTypeParameter(br.ElementType)
+                        || type is PointerType pt && ContainsUnboundTypeParameter(pt.ElementType);
+            bool AstContainsUnboundTypeParameter(AstType type) =>
+                type.DescendantsAndSelf.OfType<AstType>()
+                    .Select(t => t.Annotation<TypeResolveResult>()?.Type)
+                    .Any(t => t is not null && ContainsUnboundTypeParameter(t));
             var declared = new Dictionary<string, AstType>(StringComparer.Ordinal);
             var declaredNames = new HashSet<string>(StringComparer.Ordinal);
             var scopes = new List<(string Name, AstNode Scope)>();
@@ -252,7 +275,8 @@ public static partial class CompileFixups
                 {
                     var type = vds.Type;
                     if (type is SimpleType { Identifier: "var" }
-                        && v.Initializer?.Annotation<ResolveResult>()?.Type is { } inferred)
+                        && v.Initializer?.Annotation<ResolveResult>()?.Type is { } inferred
+                        && !ContainsUnboundTypeParameter(inferred))
                         type = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(inferred);
                     // A for/using/fixed initializer scopes to that statement,
                     // not the enclosing block; a block declaration scopes to
@@ -374,6 +398,8 @@ public static partial class CompileFixups
                 AstType? type = siblingTypes.Count == 1
                     ? declared.First(kv => IsSibling(kv.Key) && kv.Value.ToString() == siblingTypes[0]).Value
                     : null;
+                if (type is not null && AstContainsUnboundTypeParameter(type))
+                    type = null;
 
                 var contexts = uses.Select(ContextType).ToList();
                 // An exact (out/ref parameter) context proves the placeholder
@@ -381,7 +407,8 @@ public static partial class CompileFixups
                 // at that argument at all, while the exact type binds there
                 // and at every other use that does not prove a disagreement.
                 var exactTypes = contexts
-                    .Where(c => c.Exact && c.Type is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) })
+                    .Where(c => c.Exact && c.Type is { Kind: not TypeKind.Unknown }
+                        && !ContainsUnboundTypeParameter(c.Type))
                     .Select(c => c.Type!)
                     .ToList();
                 if (exactTypes.Count > 0 && exactTypes.All(p => SameType(p, exactTypes[0])))
@@ -403,7 +430,8 @@ public static partial class CompileFixups
                     // No agreeing sibling: the consuming context can still
                     // prove the type when every proven context agrees.
                     var proven = contexts
-                        .Where(c => c.Type is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) })
+                        .Where(c => c.Type is { Kind: not TypeKind.Unknown }
+                            && !ContainsUnboundTypeParameter(c.Type))
                         .Select(c => c.Type!)
                         .ToList();
                     if (proven.Count == 0) continue;
@@ -500,7 +528,8 @@ public static partial class CompileFixups
                     // receiver declaration in the tree spells the real one
                     // (a string-keyed object-valued map's out object).
                     var printedParam = PrintedReceiverParameterType(call, index);
-                    if (printedParam is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) })
+                    if (printedParam is { Kind: not TypeKind.Unknown }
+                        && !ContainsUnboundTypeParameter(printedParam))
                         return (printedParam, exact);
                     var callee = call.Annotation<InvocationResolveResult>()?.Member as IMethod
                         ?? call.Target?.Annotation<MemberResolveResult>()?.Member as IMethod;
@@ -553,10 +582,11 @@ public static partial class CompileFixups
             // True only on proven disagreement: an exact context whose type
             // is not the sibling type, an object sibling consumed as a
             // concrete value type, or two different primitive types.
-            static bool Disagrees(AstType sibling, (IType? Type, bool Exact) context)
+            bool Disagrees(AstType sibling, (IType? Type, bool Exact) context)
             {
                 if (context.Type is not { } proven
-                    || proven.Kind is TypeKind.Unknown or TypeKind.TypeParameter)
+                    || proven.Kind is TypeKind.Unknown
+                    || ContainsUnboundTypeParameter(proven))
                     return false;
                 var siblingName = Normalize(sibling.ToString());
                 var provenName = proven.FullName;
@@ -621,6 +651,18 @@ public static partial class CompileFixups
         {
             bool Own(AstNode n) => !n.Ancestors.TakeWhile(a => a != body)
                 .Any(a => a is LocalFunctionDeclarationStatement);
+            var boundTypeParameters = body.Ancestors.OfType<TypeDeclaration>()
+                .SelectMany(td => td.TypeParameters.Select(tp => tp.Name))
+                .Concat(body.Ancestors.OfType<MethodDeclaration>()
+                    .SelectMany(md => md.TypeParameters.Select(tp => tp.Name)))
+                .ToHashSet(StringComparer.Ordinal);
+            bool ContainsUnboundTypeParameter(IType type) =>
+                type is ITypeParameter tp
+                    ? !boundTypeParameters.Contains(tp.Name)
+                    : type.TypeArguments.Any(ContainsUnboundTypeParameter)
+                        || type is ArrayType at && ContainsUnboundTypeParameter(at.ElementType)
+                        || type is ByReferenceType br && ContainsUnboundTypeParameter(br.ElementType)
+                        || type is PointerType pt && ContainsUnboundTypeParameter(pt.ElementType);
             var declared = new Dictionary<string, AstType>(StringComparer.Ordinal);
             foreach (var vds in body.Descendants.OfType<VariableDeclarationStatement>().Where(Own))
                 if (vds.Type is not SimpleType { Identifier: "var" })
@@ -674,7 +716,8 @@ public static partial class CompileFixups
                         var index = call.Arguments.IndexOf(dir);
                         var paramType = index < 0 ? null : PrintedParameterType(call, index);
                         if (paramType is null
-                            || paramType.Kind is TypeKind.Unknown or TypeKind.TypeParameter)
+                            || paramType.Kind is TypeKind.Unknown
+                            || ContainsUnboundTypeParameter(paramType))
                         {
                             declined = true;
                             break;
