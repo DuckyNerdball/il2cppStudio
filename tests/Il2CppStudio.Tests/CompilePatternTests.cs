@@ -943,6 +943,218 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void SiblingLocalLambdaParameterIsNotRedeclared()
+    {
+        // value2 is a lambda parameter: its reads are declared, and a
+        // placeholder at body top would collide with the parameter.
+        var lambda = new LambdaExpression
+        {
+            Body = new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("value2"))),
+        };
+        lambda.Parameters.Add(new ParameterDeclaration { Type = new SimpleType("Vec"), Name = "value2" });
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value3"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Register"), lambda)));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("Asm(\"value2\")", output);
+        Assert.Contains("Use(value2);", output);
+    }
+
+    [Fact]
+    public void SiblingLocalPatternAndDeconstructionDesignationsAreNotRedeclared()
+    {
+        // value2/value3 are declared by tuple deconstruction; their reads
+        // must not mint placeholders that shadow-collide with them.
+        var deconstruction = new DeclarationExpression
+        {
+            Type = new SimpleType("var"),
+            Designation = new ParenthesizedVariableDesignation
+            {
+                VariableDesignations =
+                {
+                    new SingleVariableDesignation { Identifier = "value2" },
+                    new SingleVariableDesignation { Identifier = "value3" },
+                },
+            },
+        };
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value4"),
+            new ExpressionStatement(new AssignmentExpression(deconstruction,
+                new IdentifierExpression("pair"))),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"),
+                new IdentifierExpression("value2"),
+                new IdentifierExpression("value3"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("Asm(", output);
+    }
+
+    [Fact]
+    public void SiblingLocalForInitializerScopesToLoopOnly()
+    {
+        // value2 declared in the for initializer declares reads inside the
+        // loop; the read after the loop is lost and moves to a fresh name
+        // instead of colliding with the initializer declaration.
+        var loop = new ForStatement
+        {
+            Condition = new PrimitiveExpression(true),
+            EmbeddedStatement = new BlockStatement
+            {
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("Use"), new IdentifierExpression("value2"))),
+            },
+        };
+        loop.Initializers.Add(new VariableDeclarationStatement(new SimpleType("Vec"), "value2"));
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value3"),
+            loop,
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("value2"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Vec value2_lost = ", output);
+        Assert.Contains("Use(value2_lost);", output);
+        Assert.Contains("Use(value2);", output);
+    }
+
+    [Fact]
+    public void SiblingLocalOutVariableReadOutsideScopeGetsFreshName()
+    {
+        // value2 is declared by an out variable inside a branch; the read
+        // after the branch is lost, but a same-named placeholder at body
+        // top would make the out declaration shadow-illegal.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value3"),
+            new IfElseStatement(new PrimitiveExpression(true), new BlockStatement
+            {
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("TryGet"),
+                    new DirectionExpression(FieldDirection.Out, new DeclarationExpression
+                    {
+                        Type = new SimpleType("Vec"),
+                        Designation = new SingleVariableDesignation { Identifier = "value2" },
+                    }))),
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("Use"), new IdentifierExpression("value2"))),
+            }),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("value2"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("out Vec value2", output);
+        Assert.Contains("Vec value2_lost = ", output);
+        Assert.Contains("Use(value2_lost);", output);
+    }
+
+    [Fact]
+    public void SiblingLocalDeclinesWhenObjectSiblingServesMemberRead()
+    {
+        // Siblings agree on object, but the lost read accesses a member
+        // object does not declare: the placeholder would only trade one
+        // error for a cascade, so the read stays visible.
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("object"), "value2"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"),
+                new MemberReferenceExpression(new IdentifierExpression("value5"), "width"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        Assert.DoesNotContain("value5 =", Render(tree));
+    }
+
+    [Fact]
+    public void ByRefTypeOfRewritesToMakeByRefType()
+    {
+        var tree = Tree(new ExpressionStatement(new InvocationExpression(
+            new IdentifierExpression("Load"),
+            new TypeOfExpression(new ComposedType
+            {
+                BaseType = new SimpleType("Widget"),
+                HasRefSpecifier = true,
+            }))));
+
+        CompileFixups.RewriteByRefTypeOf(tree);
+
+        var output = Render(tree);
+        Assert.Contains("typeof(Widget).MakeByRefType()", output);
+        Assert.DoesNotContain("typeof(ref", output);
+    }
+
+    [Fact]
+    public void CrossTypeCoroutineAllocationCollapsesToFactoryCall()
+    {
+        // Direct allocation of another type's hidden state machine, primed
+        // at the initial state with its this store, is the inlined factory.
+        var machine = new MemberType(new SimpleType("Outer"), "_Run_d__1");
+        var tree = Tree(
+            new VariableDeclarationStatement(machine.Clone(), "obj",
+                new CastExpression(machine.Clone(), new InvocationExpression(
+                    new MemberReferenceExpression(
+                        new TypeReferenceExpression(new SimpleType("RuntimeHelpers")),
+                        "GetUninitializedObject"),
+                    new TypeOfExpression(machine.Clone())))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("obj"), "__1__state"),
+                new PrimitiveExpression(0))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("obj"), "__4__this"),
+                new IdentifierExpression("owner"))),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("owner"), "Start"),
+                new IdentifierExpression("obj"))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("owner.Start(owner.Run());", output);
+        Assert.DoesNotContain("_Run_d__1", output);
+    }
+
+    [Fact]
+    public void CrossTypeCoroutineAllocationWithCapturedParameterStaysVisible()
+    {
+        // A captured-parameter store proves the factory takes arguments
+        // whose order this tree cannot see; collapsing would invent them.
+        var machine = new MemberType(new SimpleType("Outer"), "_Run_d__1");
+        var tree = Tree(
+            new VariableDeclarationStatement(machine.Clone(), "obj",
+                new CastExpression(machine.Clone(), new InvocationExpression(
+                    new MemberReferenceExpression(
+                        new TypeReferenceExpression(new SimpleType("RuntimeHelpers")),
+                        "GetUninitializedObject"),
+                    new TypeOfExpression(machine.Clone())))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("obj"), "__1__state"),
+                new PrimitiveExpression(0))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("obj"), "__4__this"),
+                new IdentifierExpression("owner"))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("obj"), "count"),
+                new PrimitiveExpression(3))),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("owner"), "Start"),
+                new IdentifierExpression("obj"))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        Assert.Contains("_Run_d__1", Render(tree));
+    }
+
+    [Fact]
     public void SanitizerKeepsGlobalAsmOperandsVisibleInPredicates()
     {
         // An unresolved global read stays visible in its predicate; only the bit-test

@@ -38,6 +38,10 @@ public static partial class CompileFixups
         RepairOutVarUseBeforeDeclaration(tree);
         RepairCallNativeArguments(tree);
         RepairUndeclaredSiblingLocals(tree);
+        RewriteByRefTypeOf(tree);
+        CollapseCrossTypeCoroutineFactories(AstWalk.Collect<VariableDeclarationStatement>(tree)
+            .Where(d => d.Variables.Count == 1)
+            .ToList());
         RemoveUnbindableStructLayoutAttributes(tree, compilation);
     }
 
@@ -180,6 +184,17 @@ public static partial class CompileFixups
     /// agreed type and a visible native placeholder initializer — inventing a
     /// default or renaming the read to a sibling would fabricate semantics.
     /// Sibling disagreement declines: the type is then not proven.
+    /// Every declaration form counts, with its real scope: parameters
+    /// (including lambda/anonymous-method/local-function), block, for, foreach,
+    /// using and fixed declarations, catch variables, out/ref and pattern
+    /// designations (including tuple deconstruction), and query variables. A
+    /// read inside any such scope is declared and never gets a placeholder —
+    /// a placeholder at body top would shadow-illegally collide with the real
+    /// declaration (CS0128/CS0136) and cascade. When only out-of-scope reads
+    /// are lost, they move to a fresh placeholder name for the same reason.
+    /// The siblings' type is also cross-checked against each consuming
+    /// context; a proven disagreement declines instead of minting a
+    /// placeholder whose type breaks every use.
     /// </summary>
     internal static void RepairUndeclaredSiblingLocals(SyntaxTree tree)
     {
@@ -204,38 +219,30 @@ public static partial class CompileFixups
             bool Own(AstNode n) => !n.Ancestors.TakeWhile(a => a != body)
                 .Any(a => a is LocalFunctionDeclarationStatement);
             var declared = new Dictionary<string, AstType>(StringComparer.Ordinal);
-            // Scope of each declaration: a name declared only inside a
-            // sibling branch or loop does not declare reads outside it, and
-            // redeclaring it at body top would shadow-illegal (CS0136)
-            // against the nested declaration. Out-of-scope reads get a
-            // fresh placeholder name instead.
-            var scopes = new List<(string Name, AstNode Scope, AstNode? After)>();
-            void Declare(string? name, AstType? type, AstNode? scope = null, AstNode? after = null)
+            var declaredNames = new HashSet<string>(StringComparer.Ordinal);
+            var scopes = new List<(string Name, AstNode Scope)>();
+            void Declare(string? name, AstType? type, AstNode? scope = null)
             {
-                if (name is { Length: > 0 } && type is not null)
-                {
+                if (name is not { Length: > 0 } || name == "_") return;
+                declaredNames.Add(name);
+                scopes.Add((name, scope ?? body));
+                if (type is not null && type is not SimpleType { Identifier: "var" })
                     declared.TryAdd(name, type);
-                    scopes.Add((name, scope ?? body, after));
-                }
             }
             bool InScope(IdentifierExpression id)
             {
-                foreach (var (scopeName, scope, after) in scopes)
+                foreach (var (scopeName, scope) in scopes)
                 {
                     if (scopeName != id.Identifier) continue;
-                    if (!id.Ancestors.Contains(scope) && id != scope) continue;
-                    if (after is Statement declStmt && scope is BlockStatement block)
-                    {
-                        var useStmt = id.Ancestors.OfType<Statement>()
-                            .FirstOrDefault(st => st.Parent == block);
-                        if (useStmt is not null
-                            && block.Statements.IndexOf(useStmt) < block.Statements.IndexOf(declStmt))
-                            continue;
-                    }
-                    return true;
+                    if (id.Ancestors.Contains(scope)) return true;
                 }
                 return false;
             }
+            AstNode EnclosingScope(AstNode node) =>
+                node.Ancestors.FirstOrDefault(a => a is BlockStatement or SwitchSection
+                    or ForStatement or ForeachStatement or UsingStatement or FixedStatement
+                    or CatchClause) ?? body;
+
             foreach (var par in parameters) Declare(par.Name, par.Type);
             foreach (var vds in body.Descendants.OfType<VariableDeclarationStatement>().Where(Own))
                 foreach (var v in vds.Variables)
@@ -244,23 +251,66 @@ public static partial class CompileFixups
                     if (type is SimpleType { Identifier: "var" }
                         && v.Initializer?.Annotation<ResolveResult>()?.Type is { } inferred)
                         type = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(inferred);
-                    Declare(v.Name, type,
-                        vds.Parent as BlockStatement ?? vds.Ancestors.OfType<BlockStatement>().FirstOrDefault() ?? body,
-                        vds.Parent is BlockStatement ? vds : null);
+                    // A for/using/fixed initializer scopes to that statement,
+                    // not the enclosing block; a block declaration scopes to
+                    // its block (reads before it are use-before-declaration,
+                    // not a lost declaration, and must not be redeclared).
+                    var scope = vds.Parent switch
+                    {
+                        BlockStatement block => (AstNode)block,
+                        ForStatement or UsingStatement or FixedStatement => vds.Parent,
+                        SwitchSection section => section,
+                        _ => EnclosingScope(vds),
+                    };
+                    Declare(v.Name, type, scope);
                 }
-            foreach (var d in body.Descendants.OfType<DeclarationExpression>().Where(Own))
-                if (d.Designation is SingleVariableDesignation svd)
-                    Declare(svd.Identifier, d.Type,
-                        d.Ancestors.OfType<BlockStatement>().FirstOrDefault() ?? body);
+            // Out/ref variables, pattern variables and deconstruction
+            // designations all surface as SingleVariableDesignation.
+            foreach (var svd in body.Descendants.OfType<SingleVariableDesignation>().Where(Own))
+            {
+                var type = svd.Ancestors.OfType<DeclarationExpression>().FirstOrDefault()?.Type;
+                Declare(svd.Identifier, type, EnclosingScope(svd));
+            }
             foreach (var f in body.Descendants.OfType<ForeachStatement>().Where(Own))
                 if (f.VariableDesignation is SingleVariableDesignation svd)
-                    Declare(svd.Identifier, f.VariableType, f.EmbeddedStatement ?? f);
+                    Declare(svd.Identifier, f.VariableType, f);
             foreach (var c in body.Descendants.OfType<CatchClause>().Where(Own))
-                Declare(c.VariableName, c.Type, c.Body ?? body);
-            foreach (var u in body.Descendants.OfType<UsingStatement>().Where(Own))
-                if (u.ResourceAcquisition is VariableDeclarationStatement uvds)
-                    foreach (var v in uvds.Variables)
-                        Declare(v.Name, uvds.Type, u.EmbeddedStatement ?? body);
+                Declare(c.VariableName, c.Type, c.Body ?? (AstNode)c);
+            foreach (var lambda in body.Descendants.OfType<LambdaExpression>().Where(Own))
+                foreach (var par in lambda.Parameters)
+                    Declare(par.Name, par.Type, lambda);
+            foreach (var anon in body.Descendants.OfType<AnonymousMethodExpression>().Where(Own))
+                foreach (var par in anon.Parameters)
+                    Declare(par.Name, par.Type, anon);
+            foreach (var lf in body.Descendants.OfType<LocalFunctionDeclarationStatement>().Where(Own))
+            {
+                Declare(lf.Declaration.Name, null, EnclosingScope(lf));
+                // A placeholder at body top would collide with a same-named
+                // local-function parameter, so the name counts as declared
+                // even though its reads belong to the nested body.
+                foreach (var par in lf.Declaration.Parameters)
+                    Declare(par.Name, null, lf);
+            }
+            foreach (var query in body.Descendants.OfType<QueryExpression>().Where(Own))
+            {
+                foreach (var clause in query.Clauses)
+                {
+                    switch (clause)
+                    {
+                        case QueryFromClause from:
+                            Declare(from.Identifier, from.Type, query);
+                            break;
+                        case QueryLetClause let:
+                            Declare(let.Identifier, null, query);
+                            break;
+                        case QueryJoinClause join:
+                            Declare(join.JoinIdentifier, join.Type, query);
+                            break;
+                    }
+                }
+                foreach (var continuation in query.Descendants.OfType<QueryContinuationClause>())
+                    Declare(continuation.Identifier, null, query);
+            }
 
             var typeDecl = root.Ancestors.OfType<TypeDeclaration>().FirstOrDefault()
                 ?? root as TypeDeclaration;
@@ -276,26 +326,29 @@ public static partial class CompileFixups
                     _ => Enumerable.Empty<string>(),
                 }).ToHashSet(StringComparer.Ordinal) ?? [];
 
-            var missing = new Dictionary<string, (AstType Type, List<IdentifierExpression> Uses)>(StringComparer.Ordinal);
+            var usesByName = new Dictionary<string, List<IdentifierExpression>>(StringComparer.Ordinal);
             foreach (var id in body.Descendants.OfType<IdentifierExpression>().Where(Own))
             {
                 var name = id.Identifier;
                 if (memberNames.Contains(name)) continue;
-                if (missing.TryGetValue(name, out var known))
-                {
-                    if (!InScope(id)) known.Uses.Add(id);
-                    continue;
-                }
-                if (declared.ContainsKey(name) && InScope(id)) continue;
+                if (InScope(id)) continue;
                 if (id.Annotation<MemberResolveResult>() is not null
                     || id.Annotation<TypeResolveResult>() is not null) continue;
-                if (!declared.ContainsKey(name) && id.Annotation<LocalResolveResult>() is not null) continue;
+                if (!declaredNames.Contains(name) && id.Annotation<LocalResolveResult>() is not null) continue;
                 // A bare invocation target with a resolved member is a method
                 // call, not a lost delegate local.
                 if (id.Parent is InvocationExpression inv && inv.Target == id
                     && inv.Annotation<InvocationResolveResult>()?.Member is not null) continue;
                 var stem = name.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
                 if (stem.Length == name.Length || stem.Length == 0) continue;
+                if (!usesByName.TryGetValue(name, out var uses))
+                    usesByName[name] = uses = [];
+                uses.Add(id);
+            }
+
+            foreach (var (name, uses) in usesByName)
+            {
+                var stem = name.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
                 // Numbered siblings may carry a longer stem than the lost
                 // local (valueAngles2 beside value5): any declared local
                 // sharing the stem and ending in a digit counts, provided
@@ -304,59 +357,51 @@ public static partial class CompileFixups
                     && key.StartsWith(stem, StringComparison.Ordinal)
                     && char.IsDigit(key[^1]);
                 var siblingTypes = declared
-                    .Where(kv => IsSibling(kv.Key)
-                        && kv.Value is not SimpleType { Identifier: "var" })
+                    .Where(kv => IsSibling(kv.Key))
                     .Select(kv => kv.Value.ToString())
                     .Distinct(StringComparer.Ordinal)
                     .ToList();
-                if (siblingTypes.Count == 1)
+                AstType? type = siblingTypes.Count == 1
+                    ? declared.First(kv => IsSibling(kv.Key) && kv.Value.ToString() == siblingTypes[0]).Value
+                    : null;
+
+                var contexts = uses.Select(ContextType).ToList();
+                if (type is null)
                 {
-                    missing[name] = (declared.First(kv =>
-                        IsSibling(kv.Key) && kv.Value.ToString() == siblingTypes[0]).Value, [id]);
+                    // No agreeing sibling: the consuming context can still
+                    // prove the type when every proven context agrees.
+                    var proven = contexts
+                        .Where(c => c.Type is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) })
+                        .Select(c => c.Type!)
+                        .ToList();
+                    if (proven.Count == 0) continue;
+                    if (proven.Any(p => !SameType(p, proven[0]))) continue;
+                    type = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(proven[0]);
+                }
+                else if (contexts.Any(c => c.Type is not null && Disagrees(type, c)))
+                {
                     continue;
                 }
-                // No agreeing sibling: the consuming context can still prove
-                // the type — a callee parameter at this argument position, an
-                // assignment target, or the enclosing return type.
-                IType? contextType = null;
-                if (id.Parent is InvocationExpression call)
-                {
-                    var index = call.Arguments.IndexOf(id);
-                    var callee = call.Annotation<InvocationResolveResult>()?.Member as IMethod
-                        ?? call.Target?.Annotation<MemberResolveResult>()?.Member as IMethod;
-                    if (index >= 0 && callee is not null && index < callee.Parameters.Count)
-                        contextType = callee.Parameters[index].Type;
-                }
-                else if (id.Parent is AssignmentExpression assign && assign.Right == id)
-                {
-                    contextType = assign.Left?.Annotation<ResolveResult>()?.Type;
-                }
-                else if (id.Parent is ReturnStatement)
-                {
-                    contextType = (root switch
-                    {
-                        MethodDeclaration md => md.Annotation<MemberResolveResult>()?.Member as IMethod,
-                        _ => null,
-                    })?.ReturnType;
-                }
-                if (contextType is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) })
-                    missing[name] = (new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(contextType), [id]);
-            }
+                // An object placeholder cannot serve a member read the
+                // object type does not declare.
+                if (IsObjectType(type) && uses.Any(u =>
+                        u.Parent is MemberReferenceExpression mr && mr.Target == u
+                        && mr.MemberName is not ("ToString" or "GetHashCode" or "Equals" or "GetType")))
+                    continue;
 
-            foreach (var (name, (type, uses)) in missing)
-            {
-                // A same-named declaration exists in a nested scope: the
-                // placeholder needs a fresh name and only the out-of-scope
-                // reads move to it.
+                // Any same-named declaration anywhere in the body makes a
+                // same-named placeholder at body top shadow-illegal against
+                // it, so only the lost reads move to a fresh name.
                 var fresh = name;
-                if (declared.ContainsKey(name))
+                if (declaredNames.Contains(name))
                 {
                     fresh = name + "_lost";
                     var suffix = 1;
-                    while (declared.ContainsKey(fresh) || memberNames.Contains(fresh))
+                    while (declaredNames.Contains(fresh) || memberNames.Contains(fresh))
                         fresh = name + "_lost" + suffix++;
                     foreach (var use in uses) use.Identifier = fresh;
                 }
+                declaredNames.Add(fresh);
                 var declaration = new VariableDeclarationStatement(type.Clone(), fresh,
                     NativeIntrinsicsAst.Reinterpret(type.Clone(),
                         new InvocationExpression(NativeIntrinsicsAst.Member("Asm"), new PrimitiveExpression(name))));
@@ -365,6 +410,128 @@ public static partial class CompileFixups
                 else
                     body.Statements.Add(declaration);
             }
+
+            // The type a consuming context proves for one read, and whether
+            // that proof is exact (out/ref parameter: the placeholder type
+            // must be that type, not merely convertible to it).
+            (IType? Type, bool Exact) ContextType(IdentifierExpression id)
+            {
+                AstNode node = id;
+                var exact = false;
+                if (id.Parent is DirectionExpression dir && dir.Expression == id)
+                {
+                    node = dir;
+                    exact = true;
+                }
+                if (node.Parent is InvocationExpression call)
+                {
+                    var index = call.Arguments.IndexOf((Expression)node);
+                    var callee = call.Annotation<InvocationResolveResult>()?.Member as IMethod
+                        ?? call.Target?.Annotation<MemberResolveResult>()?.Member as IMethod;
+                    if (index >= 0 && callee is not null && index < callee.Parameters.Count)
+                    {
+                        var paramType = callee.Parameters[index].Type;
+                        if (paramType is ByReferenceType byRef) paramType = byRef.ElementType;
+                        return (paramType, exact);
+                    }
+                    return (null, exact);
+                }
+                if (exact) return (null, exact);
+                if (id.Parent is AssignmentExpression assign)
+                {
+                    if (assign.Right == id)
+                        return (assign.Left?.Annotation<ResolveResult>()?.Type, false);
+                    if (assign.Left == id)
+                        return (assign.Right?.Annotation<ResolveResult>()?.Type, false);
+                }
+                if (id.Parent is VariableInitializer initializer
+                    && initializer.Parent is VariableDeclarationStatement vds
+                    && vds.Type is not SimpleType { Identifier: "var" })
+                {
+                    // The declared type is printed, not resolved; compare by
+                    // name through a synthetic check in Disagrees.
+                    return (initializer.Annotation<ResolveResult>()?.Type
+                        ?? vds.Type.Annotation<TypeResolveResult>()?.Type, false);
+                }
+                if (id.Parent is ReturnStatement)
+                {
+                    return ((root switch
+                    {
+                        MethodDeclaration md => md.Annotation<MemberResolveResult>()?.Member as IMethod,
+                        _ => null,
+                    })?.ReturnType, false);
+                }
+                return (null, false);
+            }
+
+            static bool SameType(IType a, IType b) =>
+                a.FullName == b.FullName && a.TypeArguments.Count == b.TypeArguments.Count;
+
+            static bool IsObjectType(AstType type) =>
+                type is PrimitiveType { Keyword: "object" }
+                || type.ToString() is "object" or "System.Object" or "global::System.Object";
+
+            static string Normalize(string printed) =>
+                printed.Replace("global::", "", StringComparison.Ordinal).Trim();
+
+            // True only on proven disagreement: an exact context whose type
+            // is not the sibling type, an object sibling consumed as a
+            // concrete value type, or two different primitive types.
+            static bool Disagrees(AstType sibling, (IType? Type, bool Exact) context)
+            {
+                if (context.Type is not { } proven
+                    || proven.Kind is TypeKind.Unknown or TypeKind.TypeParameter)
+                    return false;
+                var siblingName = Normalize(sibling.ToString());
+                var provenName = proven.FullName;
+                var primitiveNames = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["bool"] = "System.Boolean", ["byte"] = "System.Byte",
+                    ["sbyte"] = "System.SByte", ["char"] = "System.Char",
+                    ["short"] = "System.Int16", ["ushort"] = "System.UInt16",
+                    ["int"] = "System.Int32", ["uint"] = "System.UInt32",
+                    ["long"] = "System.Int64", ["ulong"] = "System.UInt64",
+                    ["float"] = "System.Single", ["double"] = "System.Double",
+                    ["decimal"] = "System.Decimal", ["string"] = "System.String",
+                    ["object"] = "System.Object",
+                };
+                var siblingFull = primitiveNames.GetValueOrDefault(siblingName, siblingName);
+                bool Matches() =>
+                    siblingFull == provenName
+                    || siblingFull.EndsWith("." + proven.Name, StringComparison.Ordinal)
+                    || provenName.EndsWith("." + siblingFull, StringComparison.Ordinal)
+                    || siblingFull == proven.Name;
+                if (context.Exact) return !Matches();
+                if (IsObjectType(sibling))
+                    return proven.Kind is TypeKind.Struct or TypeKind.Enum
+                        || primitiveNames.ContainsValue(provenName) && provenName != "System.Object";
+                if (primitiveNames.ContainsKey(siblingName)
+                    && primitiveNames.ContainsValue(provenName))
+                    return siblingFull != provenName;
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// A type token for a by-reference type prints as <c>typeof(ref T)</c>,
+    /// which C# cannot parse (CS1073). The token's exact runtime type is the
+    /// by-ref type itself, so spell it the way the BCL names it:
+    /// <c>typeof(T).MakeByRefType()</c> returns that same <c>Type</c> object.
+    /// Dropping the <c>ref</c> would silently change the type identity the
+    /// native code loaded.
+    /// </summary>
+    internal static void RewriteByRefTypeOf(SyntaxTree tree)
+    {
+        foreach (var typeOf in AstWalk.Collect<TypeOfExpression>(tree))
+        {
+            if (typeOf.Parent is null) continue;
+            if (typeOf.Type is not ComposedType { HasRefSpecifier: true } composed) continue;
+            var element = (ComposedType)composed.Clone();
+            element.HasRefSpecifier = false;
+            var plain = new TypeOfExpression(element);
+            typeOf.ReplaceWith(new InvocationExpression(
+                new MemberReferenceExpression(plain, "MakeByRefType")));
         }
     }
 
@@ -687,13 +854,50 @@ public static partial class CompileFixups
         return false;
     }
 
+    /// <summary>
+    /// An iterator factory inlined into a caller in another type lifts as a
+    /// direct state-machine allocation plus its initial-state and
+    /// <c>this</c> stores. The machine class is hidden behind the
+    /// reconstructed factory in its declaring type, so the qualified
+    /// allocation names a type that no longer exists in the output
+    /// (CS0426); the factory call is the exact source shape. Only the
+    /// proven parameterless shape collapses: any captured-parameter store
+    /// means the factory takes arguments whose order this tree cannot see,
+    /// and a non-initial state store would restart a primed machine, so
+    /// both decline and stay visible.
+    /// </summary>
     private static void CollapseCrossTypeCoroutineFactories(List<VariableDeclarationStatement> candidates)
     {
         foreach (var decl in candidates)
         {
             if (decl.Parent is not BlockStatement block) continue;
             var v = decl.Variables.Single();
-            if (v.Initializer is not ObjectCreateExpression { Type: MemberType mt } || ParseStateMachineFactory(mt.MemberName) is not { } factoryName) continue;
+            MemberType? mt = null;
+            var validInitialState = true;
+            switch (v.Initializer)
+            {
+                case ObjectCreateExpression { Type: MemberType oceType } oce:
+                    mt = oceType;
+                    validInitialState = oce.Arguments.Count == 0
+                        || (oce.Arguments.Count == 1 && IsInitialState(oce.Arguments.Single()));
+                    break;
+                // Allocation whose constructor was inlined away:
+                // (Outer._Run_d__1)RuntimeHelpers.GetUninitializedObject(typeof(Outer._Run_d__1))
+                case CastExpression
+                {
+                    Type: MemberType castType,
+                    Expression: InvocationExpression
+                    {
+                        Target: MemberReferenceExpression { MemberName: "GetUninitializedObject" },
+                        Arguments.Count: 1,
+                    } alloc,
+                } when alloc.Arguments.Single() is TypeOfExpression { Type: var typeofType }
+                    && typeofType.ToString().Contains(castType.MemberName, StringComparison.Ordinal):
+                    mt = castType;
+                    break;
+            }
+            if (mt is null || !validInitialState
+                || ParseStateMachineFactory(mt.MemberName) is not { } factoryName) continue;
             var stmts = block.Statements.ToList();
             var idx = stmts.IndexOf(decl) + 1;
             var setup = new List<Statement>();
@@ -702,7 +906,10 @@ public static partial class CompileFixups
             while (idx < stmts.Count && stmts[idx] is ExpressionStatement { Expression: AssignmentExpression { Left: MemberReferenceExpression { Target: IdentifierExpression id } m } a }
                 && id.Identifier == v.Name)
             {
-                if (m.MemberName is "<>1__state" or "__1__state") { }
+                if (m.MemberName is "<>1__state" or "__1__state")
+                {
+                    if (!IsInitialState(a.Right)) { bad = true; break; }
+                }
                 else if (m.MemberName is "<>4__this" or "__4__this") receiver = a.Right;
                 else { bad = true; break; }
                 setup.Add(stmts[idx++]);
@@ -717,10 +924,41 @@ public static partial class CompileFixups
                 return true;
             }, uses);
             if (uses.Count != 1) continue;
+            // The receiver expression moves from its setup store to the use
+            // site. That delay is exact only when the use immediately
+            // follows the setup, or the receiver is a plain local/this that
+            // nothing between setup and use assigns to.
+            var useStmt = stmts.FirstOrDefault(s => s.DescendantsAndSelf.Contains(uses[0]));
+            var useIndex = useStmt is null ? -1 : stmts.IndexOf(useStmt);
+            if (useIndex != idx)
+            {
+                if (useIndex < idx) continue;
+                var between = stmts.Skip(idx).Take(useIndex - idx).ToList();
+                var delaySafe = receiver switch
+                {
+                    ThisReferenceExpression => true,
+                    IdentifierExpression rid => !between.Any(s => s.DescendantsAndSelf.Any(n =>
+                        n is AssignmentExpression { Left: IdentifierExpression w } && w.Identifier == rid.Identifier
+                        || n is VariableDeclarationStatement vd && vd.Variables.Any(x => x.Name == rid.Identifier)
+                        || n is DirectionExpression { Expression: IdentifierExpression d } && d.Identifier == rid.Identifier)),
+                    _ => false,
+                };
+                if (!delaySafe) continue;
+            }
             uses[0].ReplaceWith(new InvocationExpression(new MemberReferenceExpression(receiver.Clone(), factoryName)));
             foreach (var s in setup) s.Remove();
             decl.Remove();
         }
+
+        // Iterator factories prime the machine at 0 (IEnumerator) or -2
+        // (IEnumerable); any other state is a resume point, not a factory.
+        static bool IsInitialState(Expression expr) =>
+            expr is PrimitiveExpression { Value: 0 or -2 }
+            || expr is UnaryOperatorExpression
+            {
+                Operator: UnaryOperatorType.Minus,
+                Expression: PrimitiveExpression { Value: 2 },
+            };
     }
 
     private static string? ParseStateMachineFactory(string memberName)
