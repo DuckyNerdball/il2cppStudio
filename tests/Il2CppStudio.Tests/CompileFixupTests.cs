@@ -817,6 +817,83 @@ public sealed class CompileFixupTests
         Assert.Contains("Holder<System.IntPtr> value;", output);
     }
 
+    private static InvocationExpression UnsafeAsCall(AstType fromType, AstType toType, Expression slot)
+    {
+        var unsafeType = new MemberType(
+            new MemberType(new MemberType(new SimpleType("System"), "Runtime"), "CompilerServices"), "Unsafe");
+        var asRef = new MemberReferenceExpression(new TypeReferenceExpression(unsafeType), "As");
+        asRef.TypeArguments.Add(fromType);
+        asRef.TypeArguments.Add(toType);
+        return new InvocationExpression(
+            asRef, new DirectionExpression(FieldDirection.Ref, slot));
+    }
+
+    private static ComposedType PointerTo(AstType element) =>
+        new() { BaseType = element, PointerRank = 1 };
+
+    private static MemberReferenceExpression SlotAccess() =>
+        new(new IdentifierExpression("owner"), "slot");
+
+    [Fact]
+    public void ApplyLateCleanups_PointerSourceUnsafeAsRespellsAsAsRefOfSlotAddress()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var call = UnsafeAsCall(
+            PointerTo(new PrimitiveType("void")), new SimpleType("Holder"), SlotAccess());
+        var tree = Tree(new ExpressionStatement(
+            new InvocationExpression(new MemberReferenceExpression(call, "Dispose"))));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("Unsafe.AsRef<Holder>(&owner.slot).Dispose()", output);
+        Assert.DoesNotContain("As<void*", output);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_PointerDestinationUnsafeAsRespellsAsDereferencedCastAddress()
+    {
+        var call = UnsafeAsCall(
+            new SimpleType("Holder"), PointerTo(new PrimitiveType("void")), SlotAccess());
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("result"), call)));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("*(void**)", output);
+        Assert.Contains("&owner.slot", output);
+        Assert.DoesNotContain("Unsafe.As<", output);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_PointerSourceUnsafeAsWithoutProvenAsRefStaysVisible()
+    {
+        var call = UnsafeAsCall(
+            PointerTo(new PrimitiveType("void")), new SimpleType("Holder"), SlotAccess());
+        var tree = Tree(new ExpressionStatement(call));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        Assert.Contains("Unsafe.As<void*, Holder>(ref owner.slot)", Render(tree));
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_NonPointerUnsafeAsIsUnchanged()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var call = UnsafeAsCall(new PrimitiveType("int"), new SimpleType("Holder"), SlotAccess());
+        var tree = Tree(new ExpressionStatement(call));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation);
+
+        Assert.Contains("Unsafe.As<int, Holder>(ref owner.slot)", Render(tree));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

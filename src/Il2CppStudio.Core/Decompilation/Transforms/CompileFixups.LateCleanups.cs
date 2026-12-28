@@ -20,7 +20,7 @@ public static partial class CompileFixups
         RewriteLateIntrinsics(tree);
         DropZeroByteCopyBlockUnaligned(tree);
         SanitizeInaccessiblePointerAndByRefNodes(tree);
-        SanitizeInvalidGenericArguments(tree);
+        SanitizeInvalidGenericArguments(tree, compilation);
         StripRedundantZeroFieldStores(tree);
         CastFixups.RepairUnboundGenericCasts(tree, compilation);
         CastFixups.RetargetInvalidValueCasts(tree, compilation);
@@ -1197,8 +1197,9 @@ public static partial class CompileFixups
     /// reference-type constraint likewise falls back to the erased placeholder.
     /// Anything not proven by the resolution annotation is left visible.
     /// </summary>
-    private static void SanitizeInvalidGenericArguments(SyntaxTree tree)
+    private static void SanitizeInvalidGenericArguments(SyntaxTree tree, ICompilation? compilation)
     {
+        RespellPointerUnsafeAsArguments(tree, compilation);
         foreach (var typeNode in AstWalk.Collect<AstType>(tree))
         {
             var printedArgs = typeNode switch
@@ -1285,6 +1286,83 @@ public static partial class CompileFixups
             _ => false,
         };
     }
+
+    /// <summary>
+    /// The lifted IL may instantiate <c>Unsafe.As&lt;TFrom, TTo&gt;(ref slot)</c> with a
+    /// pointer type argument — legal IL, but C# refuses a pointer as a type argument
+    /// (CS0306), so that spelling cannot be what the original source wrote. The call
+    /// reinterprets the slot's address, and C# spells exactly that two ways: when the
+    /// destination is not a pointer, <c>Unsafe.AsRef&lt;TTo&gt;(&amp;slot)</c> returns the
+    /// same managed reference with the same aliasing; when the destination is a pointer,
+    /// dereferencing the cast address <c>*(TTo*)(&amp;slot)</c> is the same lvalue. Both
+    /// keep the destination type and the slot expression verbatim. The AsRef spelling is
+    /// used only when the compilation proves that exact runtime method exists; anything
+    /// else (a non-addressable slot, a by-ref-like or void destination, an unproven
+    /// target) is left visible rather than guessed.
+    /// </summary>
+    private static void RespellPointerUnsafeAsArguments(SyntaxTree tree, ICompilation? compilation)
+    {
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (call.Parent is null || call.Arguments.Count != 1) continue;
+            if (call.Target is not MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } target)
+                continue;
+            if (!IsUnsafeTarget(target.Target)) continue;
+            if (target.Target.Annotation<TypeResolveResult>() is { } resolved
+                && resolved.Type.FullName != "System.Runtime.CompilerServices.Unsafe")
+                continue;
+            var fromType = target.TypeArguments.ElementAt(0);
+            var toType = target.TypeArguments.ElementAt(1);
+            var fromPointer = fromType is ComposedType { PointerRank: > 0, ArraySpecifiers.Count: 0 };
+            var toPointer = toType is ComposedType { PointerRank: > 0, ArraySpecifiers.Count: 0 };
+            if (!fromPointer && !toPointer) continue;
+            if (call.Arguments.Single() is not DirectionExpression
+                { FieldDirection: FieldDirection.Ref, Expression: var slot })
+                continue;
+            if (slot.Annotation<InlinedCallReconstructor.OutlinedReference>() is not null) continue;
+            if (!IsAddressableSlot(slot)) continue;
+
+            if (toPointer)
+            {
+                var castType = new ComposedType { BaseType = toType.Clone(), PointerRank = 1 };
+                var address = new UnaryOperatorExpression(UnaryOperatorType.AddressOf, slot.Detach());
+                call.ReplaceWith(new UnaryOperatorExpression(
+                    UnaryOperatorType.Dereference, new CastExpression(castType, address)));
+                continue;
+            }
+
+            if (toType is PrimitiveType { Keyword: "void" }
+                || toType is ComposedType { HasRefSpecifier: true })
+                continue;
+            if (toType.Annotation<TypeResolveResult>()?.Type.GetDefinition() is { IsByRefLike: true })
+                continue;
+            if (compilation is null || !CanCallRuntimeAsRef(compilation)) continue;
+            var asRef = new MemberReferenceExpression(target.Target.Clone(), "AsRef");
+            asRef.TypeArguments.Add(toType.Clone());
+            call.ReplaceWith(new InvocationExpression(
+                asRef, new UnaryOperatorExpression(UnaryOperatorType.AddressOf, slot.Detach())));
+        }
+    }
+
+    private static bool IsAddressableSlot(Expression slot) => UnwrapParens(slot) switch
+    {
+        IdentifierExpression => true,
+        // A member access is addressable only as a field; a proven property is not.
+        MemberReferenceExpression member =>
+            member.Annotation<MemberResolveResult>()?.Member is not IProperty,
+        PointerReferenceExpression => true,
+        UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference } => true,
+        _ => false,
+    };
+
+    private static bool CanCallRuntimeAsRef(ICompilation compilation) =>
+        compilation.FindType(new FullTypeName("System.Runtime.CompilerServices.Unsafe"))
+            .GetMethods(method => method is { Name: "AsRef", IsStatic: true, TypeParameters.Count: 1, Parameters.Count: 1 }
+                && method.Parameters[0].ReferenceKind == ReferenceKind.None
+                && method.Parameters[0].Type is PointerType pointer
+                && pointer.ElementType.IsKnownType(KnownTypeCode.Void)
+                && method.ReturnType is ByReferenceType { ElementType: ITypeParameter })
+            .Any();
 
     private static void SanitizeInaccessiblePointerAndByRefNodes(SyntaxTree tree)
     {
