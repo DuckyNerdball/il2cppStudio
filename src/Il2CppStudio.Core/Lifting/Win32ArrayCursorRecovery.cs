@@ -163,6 +163,7 @@ internal sealed class Win32ArrayCursorRecovery(BlockGraph graph, RegisterTracker
         {
             if (graph.Elided.Contains(idx)) continue;
             var ins = instructions[idx];
+            if (ins.Mnemonic == Mnemonic.Nop) continue;
 
             // Optional spill store: mov [ebp+disp], cursorReg
             if (idx <= headerIndex + 1 && spillDisp is null
@@ -194,6 +195,18 @@ internal sealed class Win32ArrayCursorRecovery(BlockGraph graph, RegisterTracker
                     {
                         activeReg = BlockGraph.Normalize(ins.Op0Register);
                         reloads.Add(ins.IP);
+                        continue;
+                    }
+                    // Preheader-spilled cursor: MSVC updates [ebp+disp] in the latch right after `add cursorReg, 4`.
+                    if (incrementIndex >= 0 && idx >= latch.Start
+                        && ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Memory && ins.Op1Kind == OpKind.Register
+                        && BlockGraph.Normalize(ins.Op1Register) == activeReg
+                        && ins.MemoryBase == spillBase && ins.MemoryIndex == Register.None
+                        && unchecked((int)ins.MemoryDisplacement32) == sd
+                        && ins.MemorySize == MemorySize.UInt32
+                        && spills.Count == 1 && spills[0] < instructions[headerIndex].IP)
+                    {
+                        spills.Add(ins.IP);
                         continue;
                     }
                     return null;
@@ -272,10 +285,16 @@ internal sealed class Win32ArrayCursorRecovery(BlockGraph graph, RegisterTracker
 
         if (reads.Count == 0 || incrementIndex < 0) return null;
 
-        // If cursor is spilled at the latch back-edge, verify the latch loops back to the spill store (or activeReg is still the cursor if no spill).
+        // If cursor is spilled at the latch back-edge, verify the latch loops back to the spill store (or updates a preheader spill).
         if (spillDisp is not null && spills.Count == 0) return null;
-        if (spillDisp is not null && spills.Count > 0 && instructions[headerIndex].IP != spills[0])
-            return null;
+        if (spillDisp is not null && spills.Count > 0)
+        {
+            var headerSpill = spills.Count == 1 && instructions[headerIndex].IP == spills[0];
+            var preheaderWithLatchUpdate = spills.Count == 2
+                && spills[0] < instructions[headerIndex].IP
+                && spills[1] > instructions[incrementIndex].IP;
+            if (!headerSpill && !preheaderWithLatchUpdate) return null;
+        }
 
         // Verify loop exit condition checks an index against [arr + 0x0C] (ArrayLengthOffset == 12).
         var sawLengthCmp = false;
@@ -283,6 +302,7 @@ internal sealed class Win32ArrayCursorRecovery(BlockGraph graph, RegisterTracker
         {
             if (graph.Elided.Contains(idx)) continue;
             var ins = instructions[idx];
+            if (ins.Mnemonic == Mnemonic.Nop) continue;
             if (ins.Mnemonic == Mnemonic.Cmp
                 && ins.Op1Kind == OpKind.Memory && ins.MemoryIndex == Register.None
                 && ins.MemoryDisplacement32 == (uint)mem.ArrayLengthOffset
@@ -303,12 +323,24 @@ internal sealed class Win32ArrayCursorRecovery(BlockGraph graph, RegisterTracker
             start = block.End;
         }
 
-        // Verify the length-comparison index register was zero-initialized in the preheader (xor r, r / mov r, 0).
+        // Verify the length-comparison index register was zero-initialized in the preheader (xor r, r / mov r, 0),
+        // walking back across up to 2 trap-only null-check fallthrough blocks (MSVC emits `test arr,arr; je trap` before `lea`).
+        var scanFloor = preheader.Start;
+        var walkBlock = preheader;
+        for (var step = 0; step < 2 && walkBlock.Predecessors.Count == 1; step++)
+        {
+            var prev = walkBlock.Predecessors[0];
+            if (prev.End != walkBlock.Start || prev.Successors.Any(s => s != walkBlock && !graph.IsTrapTargetVa(s.Va)))
+                break;
+            scanFloor = prev.Start;
+            walkBlock = prev;
+        }
         var indexZeroed = false;
-        for (var idx = Math.Max(preheader.Start, seedIndex - 12); idx < headerIndex; idx++)
+        for (var idx = Math.Max(scanFloor, seedIndex - 12); idx < headerIndex; idx++)
         {
             if (graph.Elided.Contains(idx)) continue;
             var ins = instructions[idx];
+            if (ins.Mnemonic == Mnemonic.Nop) continue;
             if ((ins.Mnemonic == Mnemonic.Xor && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
                     && ins.Op0Register == ins.Op1Register)
                 || (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register

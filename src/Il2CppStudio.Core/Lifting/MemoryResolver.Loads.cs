@@ -112,6 +112,16 @@ public sealed partial class MemoryResolver
             return MakeChunk(indirect, indirect.Type, (int)disp, size);
         }
 
+        if (index is null && baseExpr is BinaryExpr { Op.Code: CilCode.Add } addBase)
+        {
+            if (addBase.Left is MarkerExpr { Marker: MarkerKind.Klass or MarkerKind.TypeInfo or MarkerKind.StaticFields or MarkerKind.RgctxData } addMarkerR
+                && addBase.Right is ConstExpr { Value: var addOffR })
+                return Load(addMarkerR, null, scale, disp + addOffR, size, desiredKind);
+            if (addBase.Right is MarkerExpr { Marker: MarkerKind.Klass or MarkerKind.TypeInfo or MarkerKind.StaticFields or MarkerKind.RgctxData } addMarkerL
+                && addBase.Left is ConstExpr { Value: var addOffL })
+                return Load(addMarkerL, null, scale, disp + addOffL, size, desiredKind);
+        }
+
         if (baseExpr is MarkerExpr m)
         {
             switch (m.Marker)

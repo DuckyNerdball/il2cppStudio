@@ -429,6 +429,44 @@ public static class IcfResolver
                         };
                     }
                 }
+                else
+                {
+                    bool TypesEqualOrColorVector4(int idxA, int idxB)
+                    {
+                        if (idxA == idxB) return true;
+                        if (!reg.TryGetType(idxA, out var tA) || !reg.TryGetType(idxB, out var tB)) return false;
+                        var nA = names.QualifiedCSharpName(tA);
+                        var nB = names.QualifiedCSharpName(tB);
+                        return (nA == "UnityEngine.Color" && nB == "UnityEngine.Vector4")
+                            || (nA == "UnityEngine.Vector4" && nB == "UnityEngine.Color");
+                    }
+                    var sameShape = a.Decl == b.Decl
+                        && a.ParamCount == b.ParamCount
+                        && ((a.Flags ^ b.Flags) & 0x0010) == 0
+                        && aDef.Slot == ushort.MaxValue && bDef.Slot == ushort.MaxValue
+                        && a.Symbol.MethodSpecIndex < 0 && b.Symbol.MethodSpecIndex < 0
+                        && TypesEqualOrColorVector4(aDef.ReturnType, bDef.ReturnType)
+                        && Enumerable.Range(0, a.ParamCount).All(p =>
+                            TypesEqualOrColorVector4(md.Parameters[aDef.ParameterStart + p].TypeIndex,
+                                md.Parameters[bDef.ParameterStart + p].TypeIndex));
+                    if (sameShape && (isStatic || a.Depth >= 0)
+                        && TryImplicitlyConvertibleAlias(names.TypeDefName(a.Decl, true), a.Name, b.Name, out var convCanonical)
+                        && (context.CallerTypeDef < 0 || IsAccessibleFrom(md, a.Decl, context.CallerTypeDef)))
+                    {
+                        var winner = a.Name == convCanonical ? a : b;
+                        if ((winner.Flags & 0x0007) == 0x0006)
+                        {
+                            Diagnostics.ShapeCounters.Hit("icf-alias-choose");
+                            var other = winner.Name == a.Name ? b.Name : a.Name;
+                            return winner.Symbol with
+                            {
+                                AliasNote = $"call to {names.TypeDefName(a.Decl, true)}.{winner.Name} is a canonical spelling: " +
+                                    $"identical-code folding merged it with {other} (same native body, implicitly convertible Color/Vector4), " +
+                                    "so the original spelling is not recoverable from the binary",
+                            };
+                        }
+                    }
+                }
             }
         }
 
@@ -467,14 +505,16 @@ public static class IcfResolver
                 if (nativeArgs[pos] is not null) return false;
             return true;
         }
+        var receiverIsValueType = (uint)receiverTypeDef < (uint)md.TypeDefinitions.Length
+            && md.TypeDefinitions[receiverTypeDef].IsValueType;
         var exactMatches = exactReceiver
-            .Where(x => (x.Flags & 0x0040) == 0
+            .Where(x => ((x.Flags & 0x0040) == 0 || receiverIsValueType)
                 && (exactReceiver.Count == 1 || ArityLayoutMatches(x)))
             .ToList();
         if (exactMatches.Count == 1
             && inChain.Where(x => x.Depth > 0).All(x =>
                 (x.Flags & 0x0040) != 0 || x.Name == ".ctor" || !ArityLayoutMatches(x))
-            && (dominantArgCount < 0 || exactMatches[0].ParamCount == dominantArgCount)
+            && (dominantArgCount < 0 || exactMatches[0].ParamCount == dominantArgCount || (exactReceiver.Count > 1 && ArityLayoutMatches(exactMatches[0])))
             && (context.ReturnValueUsed is not { } used
                 || used == (exactMatches[0].Ret != RetCategory.Void)))
         {
@@ -637,6 +677,29 @@ public static class IcfResolver
         ("UnityEngine.Rect", "get_x", "get_xMin"),
         ("UnityEngine.Rect", "get_y", "get_yMin"),
     ];
+
+    private static readonly (string DeclaringType, string Canonical, string Alias)[] KnownImplicitlyConvertibleAliases =
+    [
+        ("UnityEngine.Material", "SetColor", "SetVector"),
+        ("UnityEngine.Material", "GetColor", "GetVector"),
+    ];
+
+    /// <summary>Whether two method names on one declaring type form a known implicitly-convertible
+    /// alias pair (e.g. Unity Color/Vector4 shader property accessors), returning the canonical spelling.</summary>
+    internal static bool TryImplicitlyConvertibleAlias(string declaringType, string nameA, string nameB, out string canonical)
+    {
+        foreach (var (decl, canon, alias) in KnownImplicitlyConvertibleAliases)
+        {
+            if (declaringType != decl) continue;
+            if ((nameA == canon && nameB == alias) || (nameA == alias && nameB == canon))
+            {
+                canonical = canon;
+                return true;
+            }
+        }
+        canonical = "";
+        return false;
+    }
 
     /// <summary>Whether two method names on one declaring type form a known alias pair,
     /// returning the canonical spelling to emit.</summary>

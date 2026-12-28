@@ -1,4 +1,5 @@
 using AsmResolver.DotNet.Code.Cil;
+using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Iced.Intel;
 
@@ -137,32 +138,54 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 value = new NativeExpr($"{size}-byte store of {value.Describe()}", size <= 4 ? ValueKind.I4 : ValueKind.I8) { Producer = "store" };
             if (value is not StructChunkExpr
                 && slots.TryFind(k, out var existingLocal, out var fieldOffset, out var isMutableLvalue)
-                && isMutableLvalue
                 && Expr.KindOf(existingLocal.VariableType) == ValueKind.Struct)
             {
                 var structSize = mem.ValueSize(existingLocal.VariableType);
-                if (fieldOffset == 0 && size >= structSize && IsZeroConst(value))
+                if (fieldOffset == 0 && size == structSize
+                    && value.Kind == ValueKind.Struct && value.Type is { } valStructType
+                    && SignatureComparer.Default.Equals(valStructType, existingLocal.VariableType))
                 {
-                    MaterializeReferencesTo(ctx, existingLocal, 0, structSize, ref value);
-                    ctx.IL.Add(CilOpCodes.Ldloca, existingLocal);
-                    ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(existingLocal.VariableType));
-                    for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner, "struct-init");
-                    regs.NoteStoreForm(k, "struct-init");
-                    return;
-                }
-                if (structSize > 0 && fieldOffset >= 0 && fieldOffset + size <= structSize && size < structSize
-                    && mem.TypeDefOf(existingLocal.VariableType) is var std and >= 0
-                    && mem.StructField(new LocalExpr(existingLocal), std, fieldOffset, desiredSize: size) is FieldExpr targetField
-                    && targetField.Type is not null
-                    && (IsZeroConst(value)
-                        || (mem.ValueSize(targetField.Type) == size && value.Kind == targetField.Kind)))
-                {
-                    MaterializeReferencesTo(ctx, existingLocal, (int)fieldOffset, size, ref value);
-                    if (mem.Store(ctx, new AddressExpr(new LocalExpr(existingLocal)), null, 1, fieldOffset, size, value))
+                    if (value is LocalExpr selfLocal && selfLocal.Local == existingLocal)
                     {
-                        for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner, "struct-field");
-                        regs.NoteStoreForm(k, "struct-field");
+                        for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner, "struct-assign");
+                        regs.NoteStoreForm(k, "struct-assign");
                         return;
+                    }
+                    if (isMutableLvalue)
+                    {
+                        MaterializeReferencesTo(ctx, existingLocal, 0, structSize, ref value);
+                        value.Emit(ctx);
+                        ctx.IL.Add(CilOpCodes.Stloc, existingLocal);
+                        for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner, "struct-assign");
+                        regs.NoteStoreForm(k, "struct-assign");
+                        return;
+                    }
+                }
+                if (isMutableLvalue)
+                {
+                    if (fieldOffset == 0 && size >= structSize && IsZeroConst(value))
+                    {
+                        MaterializeReferencesTo(ctx, existingLocal, 0, structSize, ref value);
+                        ctx.IL.Add(CilOpCodes.Ldloca, existingLocal);
+                        ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(existingLocal.VariableType));
+                        for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner, "struct-init");
+                        regs.NoteStoreForm(k, "struct-init");
+                        return;
+                    }
+                    if (structSize > 0 && fieldOffset >= 0 && fieldOffset + size <= structSize && size < structSize
+                        && mem.TypeDefOf(existingLocal.VariableType) is var std and >= 0
+                        && mem.StructField(new LocalExpr(existingLocal), std, fieldOffset, desiredSize: size) is FieldExpr targetField
+                        && targetField.Type is not null
+                        && (IsZeroConst(value)
+                            || (mem.ValueSize(targetField.Type) == size && value.Kind == targetField.Kind)))
+                    {
+                        MaterializeReferencesTo(ctx, existingLocal, (int)fieldOffset, size, ref value);
+                        if (mem.Store(ctx, new AddressExpr(new LocalExpr(existingLocal)), null, 1, fieldOffset, size, value))
+                        {
+                            for (var inner = k; inner < k + size; inner++) regs.ClearSlot(inner, "struct-field");
+                            regs.NoteStoreForm(k, "struct-field");
+                            return;
+                        }
                     }
                 }
             }

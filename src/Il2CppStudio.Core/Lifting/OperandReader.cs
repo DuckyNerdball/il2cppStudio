@@ -88,6 +88,8 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                         if (mem.StructField(inner, std, 0, desiredSize: width) is { Type: not null } f0
                             && mem.ValueSize(f0.Type) == width)
                             return f0;
+                        if (mem.ValueSize(inner.Type) == width && mem.FieldsOf(std, inner.Type).All(f => f.IsStatic))
+                            return inner;
                         // Wider than the field at offset 0 (a 16-bit read of a Nullable<bool>, say): the raw bits of the
                         // value. C# has no struct-to-integer conversion, so reinterpret the value the way any other
                         // struct-to-integer conversion is lifted instead of letting the caller shift an lvalue address.

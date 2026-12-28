@@ -15,6 +15,40 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 
 public static partial class CompileFixups
 {
+    /// <summary>A redundant identity cast on a value-type member receiver — <c>((S)local).Prop = v</c> —
+    /// turns the local into a non-lvalue (CS0131). Unwrap the cast when it names the exact same struct type.</summary>
+    internal static void DropIdentityCastMemberReceivers(SyntaxTree tree)
+    {
+        foreach (var mr in AstWalk.Collect<MemberReferenceExpression>(tree))
+        {
+            if (mr.Parent is null || UnwrapParens(mr.Target) is not CastExpression cast) continue;
+            var operand = UnwrapParens(cast.Expression);
+            if (operand is not (IdentifierExpression or MemberReferenceExpression or ThisReferenceExpression or IndexerExpression))
+                continue;
+            var castType = cast.Type.Annotation<TypeResolveResult>()?.Type
+                ?? cast.Annotation<ResolveResult>()?.Type;
+            var exprType = operand.Annotation<ResolveResult>()?.Type
+                ?? operand.Annotation<LocalResolveResult>()?.Type;
+            var sameStruct = castType is { Kind: TypeKind.Struct } && exprType is { Kind: TypeKind.Struct }
+                && (castType.Equals(exprType)
+                    || (!string.IsNullOrEmpty(castType.FullName) && castType.FullName == exprType.FullName));
+            if (!sameStruct && mr.Parent is AssignmentExpression assign && assign.Left == mr
+                && operand is IdentifierExpression id)
+            {
+                var castText = cast.Type.ToString();
+                var declType = InScopeLocals(mr).FirstOrDefault(l => l.Name == id.Identifier).Type;
+                if (declType is not null && declType.ToString() == castText)
+                {
+                    var resolvedDecl = declType.Annotation<TypeResolveResult>()?.Type;
+                    sameStruct = resolvedDecl is { Kind: TypeKind.Struct }
+                        || (resolvedDecl is null && castType is { Kind: TypeKind.Struct });
+                }
+            }
+            if (!sameStruct) continue;
+            mr.Target = operand.Detach();
+        }
+    }
+
     /// <summary>A <c>(T)null</c> cast to a type parameter does not convert when T may be a non-nullable
     /// value type (CS0037); the native default-initialised slot is <c>default(T)</c>.</summary>
     private static void FixNullCastToStructTypeParameter(SyntaxTree tree)

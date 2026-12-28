@@ -247,6 +247,7 @@ public static partial class CompileFixups
         Pass("CastFixups.RetargetInvalidValueCasts", () => CastFixups.RetargetInvalidValueCasts(tree, compilation));
         Pass("CastFixups.RepairUnconstrainedTypeParameterNullComparisons", () => CastFixups.RepairUnconstrainedTypeParameterNullComparisons(tree));
         Pass("RetargetDisjointFieldReceivers", () => RetargetDisjointFieldReceivers(tree));
+        Pass("DropIdentityCastMemberReceivers", () => DropIdentityCastMemberReceivers(tree));
         Pass("RepairDefaultRefValueTargets", () => RepairDefaultRefValueTargets(tree));
         Pass("MaterializeRefArguments", () => MaterializeRefArguments(tree, compilation: compilation));
         Pass("FixNullCastToStructTypeParameter", () => FixNullCastToStructTypeParameter(tree));

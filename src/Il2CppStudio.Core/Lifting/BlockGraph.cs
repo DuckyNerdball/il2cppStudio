@@ -193,6 +193,30 @@ public sealed class BlockGraph
 
     public NativeBlock? BlockAt(ulong va) => _blockAt.GetValueOrDefault(va);
 
+    /// <summary>True when <paramref name="candidate"/> lies on a cycle in the CFG (reachable back from its own successors).</summary>
+    internal bool IsLoopHeader(NativeBlock candidate)
+    {
+        if (candidate.Predecessors.Count == 0 || candidate.Successors.Count == 0)
+            return false;
+        var visited = new HashSet<NativeBlock>();
+        var stack = new Stack<NativeBlock>();
+        foreach (var succ in candidate.Successors)
+        {
+            if (ReferenceEquals(succ, candidate)) return true;
+            if (visited.Add(succ)) stack.Push(succ);
+        }
+        while (stack.Count > 0)
+        {
+            var cur = stack.Pop();
+            foreach (var succ in cur.Successors)
+            {
+                if (ReferenceEquals(succ, candidate)) return true;
+                if (visited.Add(succ)) stack.Push(succ);
+            }
+        }
+        return false;
+    }
+
     public bool TryIndexOf(ulong va, out int index) => _indexOfVa.TryGetValue(va, out index);
 
     /// <summary>

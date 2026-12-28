@@ -466,6 +466,9 @@ public sealed partial class MemoryResolver
             if (size is 2 or 4 or 8 && ValueSize(ft) < size
                 && TryStorePackedScalarFields(ctx, baseExpr, isStructAddr: false, td, baseExpr.Type, disp, size, value))
                 return true;
+            if (IsZero(value) && size > ValueSize(ft)
+                && StoreZeros(ctx, baseExpr, td, disp, size, isRefObject: true))
+                return true;
             if (Expr.KindOf(ft) == ValueKind.Struct && (value is StructChunkExpr || size < ValueSize(ft) && value.Kind != ValueKind.Struct))
                 return Store(ctx, new AddressExpr(new FieldExpr(baseExpr, fr, ft)), null, 1, 0, size, value);
             // Whole-struct primitive store into a single-field struct: the one

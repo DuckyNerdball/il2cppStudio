@@ -615,7 +615,7 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
         if (!DisableInlineDuplication && next is not null && !next.IsTrap && depth < 2
             && ((inlineJoinBlocks is not null && inlineJoinBlocks.Contains(next))
                 || (next.Predecessors.Count > 1 && next.End - next.Start <= 25
-                    && !next.Predecessors.Any(p => p.Start >= next.Start)
+                    && !graph.IsLoopHeader(next)
                     && !graph.HasIncomingStoresToSameScalarSlot(next)
                     && next.LiveIn.Any(r => r is not (Register.RSP or Register.RBP) && regs.TryGet(r, out var v) && v is MarkerExpr { Marker: MarkerKind.VTableEntry }))))
         {
@@ -681,28 +681,86 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
     private TypeSignature? InspectExpectedReturnType(NativeBlock block, int i)
     {
         if (regs.Mem is not { } mem) return null;
+        long? spillDisp = null;
+        Register spillBase = Register.None;
+        Register eaxCopy = Register.RAX;
+        Register thisAliasReg = Register.None;
         for (var k = i + 1; k < Math.Min(block.End, i + 6); k++)
         {
             if (graph.Elided.Contains(k)) continue;
             var x = graph.Instructions[k];
             if (x.Mnemonic == Mnemonic.Add && x.Op0Kind == OpKind.Register && x.Op0Register is Register.ESP or Register.RSP)
                 continue;
-            if (x.Mnemonic == Mnemonic.Mov && x.Op0Kind == OpKind.Memory && x.Op1Kind == OpKind.Register
-                && x.Op1Register.GetFullRegister() == Register.RAX
-                && x.MemoryIndex == Register.None && x.SegmentPrefix == Register.None
-                && x.MemoryBase is not (Register.None or Register.RSP or Register.ESP or Register.RBP or Register.EBP)
-                && regs.TryGet(x.MemoryBase, out var baseExpr)
-                && baseExpr.Kind == ValueKind.Ref && baseExpr.Type is { } baseType
-                && mem.TypeDefOf(baseType) is var td and >= 0)
+            if (ArgumentLocations.Abi == NativeAbi.Win32
+                && x.Mnemonic == Mnemonic.Mov && x.Op0Kind == OpKind.Register && x.Op1Kind == OpKind.Memory
+                && x.MemoryBase == Register.EBP && x.MemoryIndex == Register.None
+                && x.SegmentPrefix == Register.None && unchecked((int)x.MemoryDisplacement32) == 8)
             {
-                var disp = unchecked((long)x.MemoryDisplacement64);
-                if (ArgumentLocations.PointerSize == 4 && disp > int.MaxValue) disp = unchecked((int)x.MemoryDisplacement32);
-                if (mem.FindInstanceFieldType(td, disp, baseType) is { } fieldType)
-                    return fieldType;
+                thisAliasReg = x.Op0Register.GetFullRegister();
+                continue;
+            }
+            if (x.Mnemonic == Mnemonic.Mov && x.Op0Kind == OpKind.Memory && x.Op1Kind == OpKind.Register
+                && x.Op1Register.GetFullRegister() == eaxCopy
+                && x.MemoryIndex == Register.None && x.SegmentPrefix == Register.None)
+            {
+                if (ArgumentLocations.Abi == NativeAbi.Win32
+                    && thisAliasReg != Register.None && x.MemoryBase.GetFullRegister() == thisAliasReg)
+                {
+                    var thisDisp = unchecked((int)x.MemoryDisplacement32);
+                    if (calls.FindCurrentInstanceFieldType(thisDisp) is { } thisFieldType)
+                        return thisFieldType;
+                }
+                if (x.MemoryBase is not (Register.None or Register.RSP or Register.ESP or Register.RBP or Register.EBP)
+                    && regs.TryGet(x.MemoryBase, out var baseExpr)
+                    && baseExpr.Kind == ValueKind.Ref && baseExpr.Type is { } baseType
+                    && mem.TypeDefOf(baseType) is var td and >= 0)
+                {
+                    var disp = unchecked((long)x.MemoryDisplacement64);
+                    if (ArgumentLocations.PointerSize == 4 && disp > int.MaxValue) disp = unchecked((int)x.MemoryDisplacement32);
+                    if (mem.FindInstanceFieldType(td, disp, baseType) is { } fieldType)
+                        return fieldType;
+                }
+                else if (ArgumentLocations.Abi == NativeAbi.Win32 && spillDisp is null
+                    && x.MemoryBase is Register.EBP or Register.ESP
+                    && x.MemorySize == MemorySize.UInt32)
+                {
+                    spillBase = x.MemoryBase;
+                    spillDisp = unchecked((int)x.MemoryDisplacement32);
+                    break;
+                }
+            }
+            if (x.Mnemonic == Mnemonic.Mov && x.Op0Kind == OpKind.Register && x.Op1Kind == OpKind.Register
+                && x.Op1Register.GetFullRegister() == eaxCopy)
+            {
+                eaxCopy = x.Op0Register.GetFullRegister();
+                continue;
             }
             if (x.FlowControl != FlowControl.Next) break;
-            if (x.OpCount > 0 && x.Op0Kind == OpKind.Register && x.Op0Register.GetFullRegister() == Register.RAX)
+            if (x.OpCount > 0 && x.Op0Kind == OpKind.Register && x.Op0Register.GetFullRegister() == eaxCopy)
                 break;
+        }
+        if (ArgumentLocations.Abi == NativeAbi.Win32 && spillDisp is { } sd)
+        {
+            Register addrReg = Register.None;
+            for (var k = i + 1; k < Math.Min(block.End, i + 20); k++)
+            {
+                if (graph.Elided.Contains(k)) continue;
+                var x = graph.Instructions[k];
+                if (x.Mnemonic == Mnemonic.Lea && x.Op0Kind == OpKind.Register && x.Op1Kind == OpKind.Memory
+                    && x.MemoryBase == spillBase && x.MemoryIndex == Register.None
+                    && x.SegmentPrefix == Register.None && unchecked((int)x.MemoryDisplacement32) == sd)
+                {
+                    addrReg = x.Op0Register.GetFullRegister();
+                    continue;
+                }
+                if (x.FlowControl == FlowControl.Call && x.Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64)
+                {
+                    if (addrReg != Register.None && calls.UniqueDeclaringStructType(x.NearBranchTarget) is { } structType)
+                        return structType;
+                    break;
+                }
+                if (x.FlowControl != FlowControl.Next) break;
+            }
         }
         return null;
     }

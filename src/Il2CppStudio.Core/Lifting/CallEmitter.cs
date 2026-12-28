@@ -470,6 +470,9 @@ public sealed class CallEmitter(
             BinaryExpr { Op.Code: CilCode.Sub, Left: var inner, Right: ConstExpr c }
                 when mem.ResolveFieldAddress(inner is ConvExpr conv ? conv.Operand : inner, -c.Value)
                     is AddressExpr { Target.Type: { } fieldType } => fieldType,
+            StackAddrPlaceholder sp when slots.TryFind(sp.Key, out var slotLocal, out var fieldOff) && fieldOff == 0 => slotLocal.VariableType,
+            StackAddrPlaceholder sp when regs.GetSlot(sp.Key) is { Type: { } slotType } => slotType,
+            StackAddrPlaceholder sp when regs.GetSlot(sp.Key) is StructChunkExpr { Offset: 0, Source.Type: { } chunkType } => chunkType,
             var e => e.Type,
         };
     }
@@ -585,8 +588,16 @@ public sealed class CallEmitter(
     internal Expr Win32ThisCandidate()
     {
         var s0 = regs.GetSlot(regs.SlotKey(0));
-        if (s0 is StackAddrPlaceholder or AddressExpr or null && regs.GetSlot(regs.SlotKey(4)) is { } s1)
-            return s1;
+        var s1 = regs.GetSlot(regs.SlotKey(4));
+        var s1IsRealArg = s1 is not null
+            && s1 is not ConstExpr { Value: 0 }
+            && s1 is not MarkerExpr { Marker: MarkerKind.MethodInfo };
+        // Only skip s0 as an sret buffer when s1 is a real receiver/arg (not trailing MethodInfo* = 0).
+        if (s1IsRealArg && (s0 is null
+            || (s0 is StackAddrPlaceholder sp && !slots.TryFind(sp.Key, out _, out _))
+            || (s0 is StackAddrPlaceholder or AddressExpr
+                && (s1 is StackAddrPlaceholder or AddressExpr || s1!.Kind == ValueKind.Ref))))
+            return s1!;
         return s0 ?? new NativeExpr("win32_this") { Producer = "win32-this" };
     }
 

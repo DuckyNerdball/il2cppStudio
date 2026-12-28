@@ -58,6 +58,69 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
     /// <summary>Signature resolver for il2cpp_resolve_icall strings, when the helper map is available.</summary>
     internal InternalCallSignatures? InternalCalls { get; init; }
 
+    /// <summary>Returns the declaring 4-byte value type when <paramref name="va"/> resolves unambiguously to instance methods on one value type.</summary>
+    internal TypeSignature? UniqueDeclaringStructType(ulong va)
+    {
+        var target = ResolveThunkChain(va);
+        var candidates = sym.Map.CandidatesAt(target);
+        if (candidates.Count == 0) return null;
+        int declTd = -1;
+        foreach (var c in candidates)
+        {
+            var mi = c.MethodIndex >= 0 ? c.MethodIndex
+                : c.MethodSpecIndex >= 0 && (uint)c.MethodSpecIndex < (uint)sym.Registration.MethodSpecs.Count
+                    ? sym.Registration.MethodSpecs[c.MethodSpecIndex].MethodDefinitionIndex : -1;
+            if ((uint)mi >= (uint)sym.Metadata.Methods.Length) return null;
+            var mdMethod = sym.Metadata.Methods[mi];
+            if ((mdMethod.Flags & 0x0010) != 0) return null; // static
+            var td = mdMethod.DeclaringType;
+            if ((uint)td >= (uint)sym.Metadata.TypeDefinitions.Length || !sym.Metadata.TypeDefinitions[td].IsValueType)
+                return null;
+            if (declTd < 0) declTd = td;
+            else if (declTd != td) return null;
+        }
+        if (declTd < 0 || emitter.Stubs.TypeRefFor(emitter.Module, declTd) is not { } typeRef) return null;
+        var sig = typeRef.ToTypeSignature(isValueType: true);
+        return emitter.Mem.ValueSize(sig) == 4 ? sig : null;
+    }
+
+    /// <summary>Looks up an instance field type on the current method's declaring type when the current method is an instance method.</summary>
+    internal TypeSignature? FindCurrentInstanceFieldType(long disp)
+    {
+        if (emitter.CurrentTypeDef < 0 || (uint)CurrentMethodIndex >= (uint)sym.Metadata.Methods.Length) return null;
+        if ((sym.Metadata.Methods[CurrentMethodIndex].Flags & 0x0010) != 0) return null;
+        return emitter.Mem.FindInstanceFieldType(emitter.CurrentTypeDef, disp, null);
+    }
+
+    private bool TryDispatchVTableEntry(EmitContext ctx, MarkerExpr vt, Expr receiverObj, ulong ip)
+    {
+        if (vt.Usage is { Kind: Registration.MetadataUsageKind.MethodDef } iu)
+        {
+            var td = vt.Index;
+            var slot = iu.Index;
+            var resolved = VTableResolver.Resolve(sym.Metadata, td, slot, sym.Registration, sym.Names);
+            if (resolved is { } rt && emitter.Emit(ctx, rt.MethodIndex, rt.SpecIndex, receiverObj))
+                return true;
+            Diagnostics.ShapeCounters.Hit(
+                $"dispatch-decline:register-iface-entry:resolved{(resolved is null ? "no" : "yes")}"
+                + $":slot{(slot <= 64 ? slot.ToString() : "large")}:receiver={receiverObj.GetType().Name}/{receiverObj.Kind}");
+            Report(DiagnosticCodes.UnresolvedVTableCall, $"interface slot {slot} of {sym.Names.TypeDefName(td, true)} could not be resolved.", ip);
+            return false;
+        }
+        else
+        {
+            var td = vt.Usage is { Kind: Registration.MetadataUsageKind.TypeInfo } tu ? tu.Index : emitter.Mem.TypeDefOf(receiverObj.Type);
+            var resolved = td >= 0 ? VTableResolver.Resolve(sym.Metadata, td, vt.Index, sym.Registration, sym.Names) : null;
+            if (resolved is { } t && emitter.Emit(ctx, t.MethodIndex, t.SpecIndex, receiverObj))
+                return true;
+            Diagnostics.ShapeCounters.Hit(
+                $"dispatch-decline:register-vtable-entry:resolved{(resolved is null ? "no" : "yes")}"
+                + $":slot{(vt.Index <= 64 ? vt.Index.ToString() : "large")}:receiver={receiverObj.GetType().Name}/{receiverObj.Kind}");
+            Report(DiagnosticCodes.UnresolvedVTableCall, $"vtable slot {vt.Index} of {(td >= 0 ? sym.Names.TypeDefName(td, true) : receiverObj.Type?.FullName ?? "?")} could not be resolved.", ip);
+            return false;
+        }
+    }
+
     /// <summary>Emits the call. Returns true when the call never returns (throw), terminating the block.</summary>
     public bool Handle(EmitContext ctx, in Instruction ins, Func<Register, long, Expr?> memoryBase, bool resultNullTested = false,
         bool? returnValueUsed = null, ValueKind? expectedReturnKind = null, ValueKind? tailFloatKind = null,
@@ -205,6 +268,27 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                     + $":slot{(slot <= 64 ? slot.ToString() : "large")}:receiver={ifaceObj.GetType().Name}/{ifaceObj.Kind}");
                 Report(DiagnosticCodes.UnresolvedVTableCall, $"interface slot {slot} of {sym.Names.TypeDefName(td, true)} could not be resolved.", ins.IP);
             }
+            else if (baseExpr is StackAddrPlaceholder stackSlot)
+            {
+                var memDisp = ArgumentLocations.PointerSize == 4 && ins.MemoryDisplacement64 > int.MaxValue
+                    ? unchecked((int)ins.MemoryDisplacement32)
+                    : (long)ins.MemoryDisplacement64;
+                var slotKey = ins.MemoryBase is Register.ESP or Register.RSP
+                    ? regs.SlotKey(memDisp)
+                    : stackSlot.Key + memDisp;
+                if (regs.GetSlot(slotKey) is { } slotVal
+                    && regs.ProvenanceMarker(slotVal) is MarkerExpr { Marker: MarkerKind.VTableEntry, Base: { } slotObj } slotVt)
+                {
+                    if (TryDispatchVTableEntry(ctx, slotVt, slotObj, ins.IP)) return false;
+                }
+                else
+                {
+                    Diagnostics.ShapeCounters.Hit(
+                        $"dispatch-decline:memory-base:base=StackAddrPlaceholder/{baseExpr.Kind}"
+                        + $":marker=-:disp{(memDisp is >= 0 and <= 0x400 ? memDisp.ToString("X") : "other")}");
+                    Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through [{ins.MemoryBase}+0x{ins.MemoryDisplacement64:X}] (interface/delegate dispatch).", ins.IP);
+                }
+            }
             else
             {
                 Diagnostics.ShapeCounters.Hit(
@@ -216,29 +300,7 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
         }
         else if (ins.Op0Kind == OpKind.Register && regs.ProvenanceMarker(regs.Get(ins.Op0Register)) is MarkerExpr { Marker: MarkerKind.VTableEntry, Base: { } regObj } vt)
         {
-            if (vt.Usage is { Kind: Registration.MetadataUsageKind.MethodDef } iu)
-            {
-                var td = vt.Index;
-                var slot = iu.Index;
-                var resolved = VTableResolver.Resolve(sym.Metadata, td, (int)slot, sym.Registration, sym.Names);
-                if (resolved is { } rt
-                    && emitter.Emit(ctx, rt.MethodIndex, rt.SpecIndex, regObj)) return false;
-                Diagnostics.ShapeCounters.Hit(
-                    $"dispatch-decline:register-iface-entry:resolved{(resolved is null ? "no" : "yes")}"
-                    + $":slot{(slot <= 64 ? slot.ToString() : "large")}:receiver={regObj.GetType().Name}/{regObj.Kind}");
-                Report(DiagnosticCodes.UnresolvedVTableCall, $"interface slot {slot} of {sym.Names.TypeDefName(td, true)} could not be resolved.", ins.IP);
-            }
-            else
-            {
-                var td = vt.Usage is { Kind: Registration.MetadataUsageKind.TypeInfo } tu ? tu.Index : emitter.Mem.TypeDefOf(regObj.Type);
-                var resolved = td >= 0 ? VTableResolver.Resolve(sym.Metadata, td, vt.Index, sym.Registration, sym.Names) : null;
-                if (resolved is { } t && emitter.Emit(ctx, t.MethodIndex, t.SpecIndex, regObj))
-                    return false;
-                Diagnostics.ShapeCounters.Hit(
-                    $"dispatch-decline:register-vtable-entry:resolved{(resolved is null ? "no" : "yes")}"
-                    + $":slot{(vt.Index <= 64 ? vt.Index.ToString() : "large")}:receiver={regObj.GetType().Name}/{regObj.Kind}");
-                Report(DiagnosticCodes.UnresolvedVTableCall, $"vtable slot {vt.Index} of {(td >= 0 ? sym.Names.TypeDefName(td, true) : regObj.Type?.FullName ?? "?")} could not be resolved.", ins.IP);
-            }
+            if (TryDispatchVTableEntry(ctx, vt, regObj, ins.IP)) return false;
         }
         else if (ins.Op0Kind == OpKind.Memory && ins.IsIPRelativeMemoryOperand)
         {

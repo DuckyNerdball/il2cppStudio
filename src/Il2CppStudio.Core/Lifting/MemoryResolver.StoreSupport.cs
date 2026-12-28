@@ -204,20 +204,67 @@ public sealed partial class MemoryResolver
 
     private static bool IsZero(Expr e) => e is ConstExpr { Value: 0 } or FloatExpr { Value: 0 };
 
-    private bool StoreZeros(EmitContext ctx, Expr target, int td, long disp, int size)
+    private bool StoreZeros(EmitContext ctx, Expr target, int td, long disp, int size, bool isRefObject = false)
     {
-        var any = false;
-        foreach (var f in FieldsOf(td, target.Type).Where(f => !f.IsStatic && f.Offset >= disp && f.Offset < disp + size))
+        if (target.Type is not { } ownerType || size <= 0) return false;
+        var end = disp + size;
+        var leafTargets = new List<FieldExpr>();
+        var straddles = false;
+        void CollectLeaves(Expr ownerExpr, int ownerTd, TypeSignature curType, int baseOff, int depth)
         {
-            if (StructField(target, td, f.Offset) is not FieldExpr part || part.Type is not { } pt) continue;
-            var k = Expr.KindOf(pt);
-            Expr zero = k is ValueKind.R4 or ValueKind.R8 ? new FloatExpr(0, k == ValueKind.R4) : new ConstExpr(0, k == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4);
-            new AddressExpr(part.Instance).Emit(ctx);
-            Expr.EmitAs(ctx, zero, pt);
-            ctx.IL.Add(CilOpCodes.Stfld, part.Field);
-            any = true;
+            if (depth > 6 || straddles) return;
+            foreach (var f in FieldsOf(ownerTd, curType).Where(f => !f.IsStatic).OrderBy(f => f.Offset))
+            {
+                var ft = FieldType(f, curType);
+                var fsz = Math.Max(1, ValueSize(ft));
+                var fStart = baseOff + f.Offset;
+                var fEnd = fStart + fsz;
+                if (fEnd <= disp || fStart >= end) continue;
+                if (FieldRef(f, curType) is not { } fr)
+                {
+                    straddles = true;
+                    return;
+                }
+                var fe = new FieldExpr(ownerExpr, fr, ft);
+                if (Expr.KindOf(ft) == ValueKind.Struct && !IsEnumType(ft) && TypeDefOf(ft) is var subTd and >= 0)
+                {
+                    CollectLeaves(fe, subTd, ft, fStart, depth + 1);
+                }
+                else if (fStart < disp || fEnd > end)
+                {
+                    straddles = true;
+                    return;
+                }
+                else
+                {
+                    leafTargets.Add(fe);
+                }
+            }
         }
-        return any;
+        CollectLeaves(target, td, ownerType, 0, 0);
+        if (straddles || leafTargets.Count == 0) return false;
+        foreach (var part in leafTargets)
+        {
+            if (part.Type is not { } pt) return false;
+            var k = Expr.KindOf(pt);
+            if (isRefObject && ReferenceEquals(part.Instance, target))
+                part.Instance.Emit(ctx);
+            else
+                new AddressExpr(part.Instance).Emit(ctx);
+            if (k == ValueKind.Ref)
+            {
+                ctx.IL.Add(CilOpCodes.Ldnull);
+            }
+            else
+            {
+                Expr zero = k is ValueKind.R4 or ValueKind.R8
+                    ? new FloatExpr(0, k == ValueKind.R4)
+                    : new ConstExpr(0, k == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4);
+                Expr.EmitAs(ctx, zero, pt);
+            }
+            ctx.IL.Add(CilOpCodes.Stfld, part.Field);
+        }
+        return true;
     }
 
     /// <summary>

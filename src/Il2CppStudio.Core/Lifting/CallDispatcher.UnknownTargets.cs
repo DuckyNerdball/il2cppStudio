@@ -74,14 +74,24 @@ public sealed partial class CallDispatcher
         if (isWin32)
         {
             var s0 = regs.GetSlot(regs.SlotKey(0));
-            win32BaseOff = s0 is StackAddrPlaceholder or AddressExpr && regs.GetSlot(regs.SlotKey(4)) is not null ? 4L : 0L;
+            var s1 = regs.GetSlot(regs.SlotKey(4));
+            var s1IsRealArg = s1 is not null
+                && s1 is not ConstExpr { Value: 0 }
+                && s1 is not MarkerExpr { Marker: MarkerKind.MethodInfo };
+            win32BaseOff = s1IsRealArg
+                && ((s0 is StackAddrPlaceholder sp && !emitter.Slots.TryFind(sp.Key, out _, out _))
+                    || (s0 is StackAddrPlaceholder or AddressExpr
+                        && (s1 is StackAddrPlaceholder or AddressExpr || s1!.Kind == ValueKind.Ref)))
+                ? 4L : 0L;
         }
         for (var pos = 0; pos < 6; pos++)
         {
             Expr? expr = null;
             if (isWin32)
             {
-                expr = regs.GetSlot(regs.SlotKey(win32BaseOff + 4L * pos));
+                var key = regs.SlotKey(win32BaseOff + 4L * pos);
+                if (regs.RspDelta > 0 && key >= 0) break;
+                expr = regs.GetSlot(key);
             }
             else if (pos < 4)
             {
@@ -103,7 +113,17 @@ public sealed partial class CallDispatcher
             args[pos] = expr switch
             {
                 ConstExpr c => new IcfNativeArgument(Kind: c.Kind, IsConstant: true, ConstantValue: c.Value),
-                MarkerExpr or NativeExpr or StackAddrPlaceholder => null,
+                MarkerExpr or NativeExpr => null,
+                StackAddrPlaceholder sp when emitter.Slots.TryFind(sp.Key, out var slotLocal, out var fieldOff) =>
+                    fieldOff == 0
+                        ? new IcfNativeArgument(slotLocal.VariableType, ValueKind.Struct, emitter.Mem.TypeDefOf(slotLocal.VariableType))
+                        : emitter.Mem.TypeDefOf(slotLocal.VariableType) is var std and >= 0
+                            && emitter.Mem.StructField(new LocalExpr(slotLocal), std, fieldOff) is { Type: { } ft }
+                            ? new IcfNativeArgument(ft, Expr.KindOf(ft), emitter.Mem.TypeDefOf(ft))
+                            : null,
+                StackAddrPlaceholder sp when regs.GetSlot(sp.Key) is { Type: { } slotType } slotExpr =>
+                    new IcfNativeArgument(slotType, slotExpr.Kind, emitter.Mem.TypeDefOf(slotType)),
+                StackAddrPlaceholder => null,
                 AddressExpr a => new IcfNativeArgument(a.Target.Type, a.Target.Kind,
                     emitter.Mem.TypeDefOf(a.Target.Type)),
                 NewObjExpr n => new IcfNativeArgument(n.Type, ValueKind.Ref, emitter.Mem.TypeDefOf(n.Type)),

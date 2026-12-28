@@ -68,27 +68,6 @@ public static partial class CompileFixups
         static InvocationExpression ReinterpretAs(IType leftType, Expression right) =>
             NativeIntrinsicsAst.Reinterpret(new TypeSystemAstBuilder().ConvertType(leftType), right.Clone());
 
-        static bool HasUserDefinedImplicitConversion(IType source, IType target)
-        {
-            return DeclaresImplicit(source.GetDefinition(), source, target)
-                || DeclaresImplicit(target.GetDefinition(), source, target);
-
-            static bool DeclaresImplicit(ITypeDefinition? def, IType from, IType to)
-            {
-                if (def is null) return false;
-                foreach (var m in def.Methods)
-                {
-                    if (m.IsStatic && m.IsOperator && m.Name == "op_Implicit"
-                        && m.Accessibility == Accessibility.Public
-                        && m.Parameters.Count == 1
-                        && (m.Parameters[0].Type.Equals(from) || from.GetAllBaseTypes().Any(b => b.Equals(m.Parameters[0].Type)))
-                        && m.ReturnType.Equals(to))
-                        return true;
-                }
-                return false;
-            }
-        }
-
         static bool ContainsOutOfScopeTypeParameter(IType type, AstNode context)
         {
             HashSet<string>? inScope = null;
@@ -526,10 +505,41 @@ public static partial class CompileFixups
                 continue;
 
             var isMutableSlot = (isField || isProperty) && ((m.Parent is AssignmentExpression a && a.Left == m) || m.Parent is DirectionExpression);
+            if (!isMutableSlot && HasUserDefinedImplicitConversion(recvType, resolvedDeclType))
+            {
+                m.Target = new ParenthesizedExpression(new CastExpression(astDeclType, target.Detach()));
+                continue;
+            }
             var helperName = isMutableSlot ? "AsRef" : "Reinterpret";
             m.Target = new InvocationExpression(
                 NativeIntrinsicsAst.Member(helperName, astDeclType),
                 target.Detach());
+        }
+    }
+
+    private static bool HasUserDefinedImplicitConversion(IType source, IType target)
+    {
+        return DeclaresImplicit(source.GetDefinition(), source, target)
+            || DeclaresImplicit(target.GetDefinition(), source, target);
+
+        static bool MatchesType(IType a, IType b) =>
+            a.Equals(b)
+            || (a.Kind != TypeKind.TypeParameter && b.Kind != TypeKind.TypeParameter
+                && !string.IsNullOrEmpty(a.FullName) && a.FullName == b.FullName);
+
+        static bool DeclaresImplicit(ITypeDefinition? def, IType from, IType to)
+        {
+            if (def is null) return false;
+            foreach (var m in def.Methods)
+            {
+                if (m.IsStatic && m.Name == "op_Implicit"
+                    && m.Accessibility == Accessibility.Public
+                    && m.Parameters.Count == 1
+                    && (MatchesType(m.Parameters[0].Type, from) || from.GetAllBaseTypes().Any(b => MatchesType(b, m.Parameters[0].Type)))
+                    && MatchesType(m.ReturnType, to))
+                    return true;
+            }
+            return false;
         }
     }
 

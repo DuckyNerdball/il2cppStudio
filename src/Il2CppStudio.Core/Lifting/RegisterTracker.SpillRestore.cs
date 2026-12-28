@@ -542,7 +542,7 @@ public sealed partial class RegisterTracker
             string? decline = null;
             var sources = new List<(NativeBlock Pred, Expr? Source, bool Zero,
                 IReadOnlyList<(AsmResolver.DotNet.IFieldDescriptor Field, TypeSignature FieldType, Expr Value)>? Lanes)>();
-            if (ArgumentLocations.Abi != NativeAbi.Win64) decline = "abi";
+            if (ArgumentLocations.Abi is not (NativeAbi.Win64 or NativeAbi.Win32)) decline = "abi";
             else if (!KeepHomeSlotsEnabled) decline = "iterator";
             else if (Expr.KindOf(cand.Type) != ValueKind.Struct || cand.Size <= 0) decline = "kind";
             else if (cand.Arms.Count != block.Predecessors.Count) decline = "unlifted-pred";
@@ -665,14 +665,48 @@ public sealed partial class RegisterTracker
         if (Mem is null) return null;
         var td = Mem.TypeDefOf(cand.Type);
         if (td < 0) return null;
+        var fields = Mem.FieldsOf(td, cand.Type).Where(f => !f.IsStatic).OrderBy(f => f.Offset).ToList();
+        if (fields.Count == 0) return null;
+        // Packed SIMD slot holding all 4 float lanes (e.g. Color / Vector4 / Quaternion).
+        if (cand.Size == 16 && fields.Count == 4
+            && rec.Slots.GetValueOrDefault(cand.Key) is PackedFloat4Expr pf4)
+        {
+            var packedLanes = new List<(AsmResolver.DotNet.IFieldDescriptor, TypeSignature, Expr)>(4);
+            var ok = true;
+            for (var idx = 0; idx < 4; idx++)
+            {
+                var f = fields[idx];
+                var ft = Mem.FieldType(f, cand.Type);
+                if (f.Offset != idx * 4 || Mem.ValueSize(ft) != 4 || Expr.KindOf(ft) != ValueKind.R4
+                    || Mem.FieldRef(f, cand.Type) is not { } member)
+                { ok = false; break; }
+                var lane = idx switch { 0 => pf4.Lane0, 1 => pf4.Lane1, 2 => pf4.Lane2, _ => pf4.Lane3 };
+                if (lane is NativeExpr or MarkerExpr or AddressExpr or StackAddrPlaceholder || !IsStorable(lane))
+                { ok = false; break; }
+                packedLanes.Add((member, ft, lane));
+            }
+            if (ok) return packedLanes;
+        }
         var lanes = new List<(AsmResolver.DotNet.IFieldDescriptor, TypeSignature, Expr)>();
-        foreach (var f in Mem.FieldsOf(td, cand.Type).Where(f => !f.IsStatic))
+        foreach (var f in fields)
         {
             var fieldType = Mem.FieldType(f, cand.Type);
             var fieldSize = Mem.ValueSize(fieldType);
             if (fieldSize <= 0 || f.Offset < 0 || f.Offset + fieldSize > cand.Size) return null;
             var val = rec.Slots.GetValueOrDefault(cand.Key + f.Offset);
             var width = rec.SlotWidths.GetValueOrDefault(cand.Key + f.Offset);
+            // Extract scalar float lane from a 2-lane PackedFloatsExpr stored at an adjacent offset.
+            if (val is null && f.Offset >= 4 && fieldSize == 4 && Expr.KindOf(fieldType) == ValueKind.R4
+                && rec.Slots.GetValueOrDefault(cand.Key + f.Offset - 4) is PackedFloatsExpr prevPair)
+            {
+                val = prevPair.Lane1;
+                width = 4;
+            }
+            else if (val is PackedFloatsExpr pair && fieldSize == 4 && Expr.KindOf(fieldType) == ValueKind.R4)
+            {
+                val = pair.Lane0;
+                width = 4;
+            }
             if (val is null || val is NativeExpr or MarkerExpr or AddressExpr
                     or StackAddrPlaceholder or StructChunkExpr
                 || !IsStorable(val) || width > fieldSize)

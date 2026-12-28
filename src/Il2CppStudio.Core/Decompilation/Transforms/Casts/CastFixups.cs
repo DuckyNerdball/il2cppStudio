@@ -570,6 +570,7 @@ internal static class CastFixups
             if (target.Kind == TypeKind.Enum || source.Kind == TypeKind.Enum) continue;
             if (source.TypeArguments.Count > 0 || target.TypeArguments.Count > 0) continue;
             if (source.GetDefinition() is { } sourceDef && target.GetDefinition() is { } targetDef && sourceDef == targetDef) continue;
+            if (HasUserConversion(source, target)) continue;
             var repl = new InvocationExpression(
                 NativeIntrinsicsAst.ReinterpretReference(cast.Type.Clone()), cast.Expression.Detach());
             cast.ReplaceWith(repl);
@@ -967,11 +968,22 @@ internal static class CastFixups
     private static bool HasUserConversion(IType? source, IType? target)
     {
         if (source is null || target is null) return false;
-        static bool DeclaresConversion(IType owner, IType other) => owner.GetMembers(m => m.Name is "op_Implicit" or "op_Explicit")
-            .OfType<IMethod>().Any(op => op.IsOperator && op.Parameters.Count == 1
-                && (op.Parameters[0].Type.Equals(owner) || op.Parameters[0].Type.Equals(other))
-                && (op.ReturnType.Equals(owner) || op.ReturnType.Equals(other)));
-        return DeclaresConversion(source, target) || DeclaresConversion(target, source);
+        static bool MatchesType(IType a, IType b) =>
+            a.Equals(b)
+            || (a.Kind != TypeKind.TypeParameter && b.Kind != TypeKind.TypeParameter
+                && !string.IsNullOrEmpty(a.FullName) && a.FullName == b.FullName);
+        static bool DeclaresConversion(IType owner, IType from, IType to)
+        {
+            var candidates = owner.GetMembers(m => m.Name is "op_Implicit" or "op_Explicit").OfType<IMethod>();
+            if (owner.GetDefinition() is { } def)
+                candidates = candidates.Concat(def.Methods.Where(m => m.Name is "op_Implicit" or "op_Explicit"));
+            return candidates.Any(op =>
+                (op.IsOperator || (op.IsStatic && op.Accessibility == Accessibility.Public))
+                && op.Parameters.Count == 1
+                && (MatchesType(op.Parameters[0].Type, from) || from.GetAllBaseTypes().Any(b => MatchesType(b, op.Parameters[0].Type)))
+                && (MatchesType(op.ReturnType, to) || op.ReturnType.GetAllBaseTypes().Any(b => MatchesType(b, to))));
+        }
+        return DeclaresConversion(source, source, target) || DeclaresConversion(target, source, target);
     }
 
     private static bool IsByRefLike(IType? t)

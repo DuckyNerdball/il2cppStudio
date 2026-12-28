@@ -44,10 +44,13 @@ internal static class InlinedTypeTestRecovery
         for (var i0 = 0; i0 + 6 < instructions.Count; i0++)
         {
             if (graph.Elided.Contains(i0)) continue;
+            var coreLen = 6;
+            var reloadObjReg = Register.None;
             var matched = isWin32
                 ? TryMatchWin32Core(instructions, graph.Elided, incomingBranches, i0,
                     typeHierarchyOffset, typeHierarchyDepthOffset,
-                    out var targetReg, out var klassReg, out var depthReg, out var idxReg, out var hierReg, out var failTarget)
+                    out var targetReg, out var klassReg, out var depthReg, out var idxReg, out var hierReg, out var failTarget,
+                    out coreLen, out reloadObjReg)
                 : TryMatchCore(instructions, graph.Elided, incomingBranches, i0,
                     typeHierarchyOffset, typeHierarchyDepthOffset,
                     out targetReg, out klassReg, out depthReg, out idxReg, out hierReg, out failTarget);
@@ -78,15 +81,19 @@ internal static class InlinedTypeTestRecovery
                 continue;
             }
 
-            // Reject if objReg is overwritten between klass load and the hierarchy core.
-            if (WritesBetween(instructions, graph.Elided, factory, klassLoadIdx + 1, i0, objReg))
+            if (reloadObjReg != Register.None && objReg.GetFullRegister() != reloadObjReg)
+                continue;
+
+            // Reject if objReg is overwritten between klass load and the hierarchy core (or reload instruction).
+            var checkEnd = reloadObjReg != Register.None ? i0 + 3 : i0;
+            if (WritesBetween(instructions, graph.Elided, factory, klassLoadIdx + 1, checkEnd, objReg))
             {
                 ShapeCounters.Hit("type-test-decline:obj-overwritten");
                 continue;
             }
 
-            var i6 = i0 + 6;
-            if (graph.Elided.Contains(i6) || HasIncomingBranch(incomingBranches, i6))
+            var i6 = i0 + coreLen;
+            if (i6 >= instructions.Count || graph.Elided.Contains(i6) || HasIncomingBranch(incomingBranches, i6))
             {
                 ShapeCounters.Hit("type-test-decline:next-elided-or-target");
                 continue;
@@ -121,7 +128,7 @@ internal static class InlinedTypeTestRecovery
                     var w32CaptureIdx = WritesBetween(instructions, graph.Elided, factory, i0, i6, objReg) ? klassLoadIdx : -1;
                     if (w32CaptureIdx >= 0) graph.TypeTestCaptures[w32CaptureIdx] = objReg;
                     graph.Elided.Add(i2);
-                    ElideCoreIfScratchDead(graph, instructions, indexOfVa, factory, i0,
+                    ElideCoreIfScratchDead(graph, instructions, indexOfVa, factory, i0, coreLen,
                         [depthReg, idxReg, hierReg], [i6 + 1, indexOfVa[failTarget]]);
                     graph.TypeTestBranches[i6] = new TypeTestBranch(objReg.GetFullRegister(), w32CaptureIdx, usage, BranchOnSuccess: false);
                     recovered++;
@@ -149,7 +156,7 @@ internal static class InlinedTypeTestRecovery
                 var captureIdx = WritesBetween(instructions, graph.Elided, factory, i0, i6, objReg) ? klassLoadIdx : -1;
                 if (captureIdx >= 0) graph.TypeTestCaptures[captureIdx] = objReg;
                 graph.Elided.Add(i2);
-                ElideCoreIfScratchDead(graph, instructions, indexOfVa, factory, i0,
+                ElideCoreIfScratchDead(graph, instructions, indexOfVa, factory, i0, 6,
                     [depthReg, idxReg, hierReg], [i6 + 1, indexOfVa[failTarget]]);
                 graph.TypeTestBranches[i6] = new TypeTestBranch(objReg, captureIdx, usage, BranchOnSuccess: false);
                 recovered++;
@@ -211,7 +218,7 @@ internal static class InlinedTypeTestRecovery
             if (branchCaptureIdx >= 0) graph.TypeTestCaptures[branchCaptureIdx] = objReg;
             graph.Elided.Add(i2);
             if (indexOfVa.TryGetValue(successTarget, out var successIdx))
-                ElideCoreIfScratchDead(graph, instructions, indexOfVa, factory, i0,
+                ElideCoreIfScratchDead(graph, instructions, indexOfVa, factory, i0, coreLen,
                     [depthReg, idxReg, hierReg], [failIdx, successIdx],
                     overwrittenAfterCore: hasFlagSet ? flagReg : Register.None);
             graph.TypeTestBranches[jeIdx] = new TypeTestBranch(objReg, branchCaptureIdx, usage, BranchOnSuccess: true);
@@ -348,10 +355,11 @@ internal static class InlinedTypeTestRecovery
         IReadOnlyList<Instruction> instructions, HashSet<int> elided, Dictionary<int, List<int>> incoming, int i0,
         ulong typeHierarchyOffset, ulong typeHierarchyDepthOffset,
         out Register targetReg, out Register klassReg, out Register depthReg, out Register idxReg, out Register hierReg,
-        out ulong failTarget)
+        out ulong failTarget, out int coreLen, out Register reloadObjReg)
     {
-        targetReg = klassReg = depthReg = idxReg = hierReg = Register.None;
+        targetReg = klassReg = depthReg = idxReg = hierReg = reloadObjReg = Register.None;
         failTarget = 0;
+        coreLen = 6;
 
         for (var k = i0 + 1; k <= i0 + 5; k++)
             if (elided.Contains(k) || HasIncomingBranch(incoming, k))
@@ -391,7 +399,7 @@ internal static class InlinedTypeTestRecovery
             depthReg = dLoad.Op0Register.GetFullRegister();
             if (dCmp is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, Op1Kind: OpKind.Register }
                 || dCmp.MemorySize != MemorySize.UInt8
-                || dCmp.MemoryIndex != Register.None
+                || dCmp.MemoryIndex == Register.None
                 || dCmp.MemoryDisplacement32 != typeHierarchyDepthOffset
                 || !IsNonFrameGpr32(dCmp.MemoryBase)
                 || !dCmp.Op1Register.IsGPR8()
@@ -408,8 +416,31 @@ internal static class InlinedTypeTestRecovery
         if (jb.Mnemonic != Mnemonic.Jb) return false;
         failTarget = jb.NearBranchTarget;
 
-        var first = instructions[i0 + 3];
-        var second = instructions[i0 + 4];
+        var hierBaseReg = klassReg;
+        var restStart = i0 + 3;
+        if (depthReg == klassReg)
+        {
+            // MSVC register-pressure 7-instruction core: `mov al, [eax+depth]` clobbered eax,
+            // so `mov eax, [edx]` reloads the klass pointer right after `jb`.
+            if (i0 + 6 >= instructions.Count || elided.Contains(i0 + 6) || HasIncomingBranch(incoming, i0 + 6))
+                return false;
+            var reload = instructions[i0 + 3];
+            if (reload is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
+                || !reload.Op0Register.IsGPR32()
+                || reload.MemorySize != MemorySize.UInt32
+                || reload.MemoryIndex != Register.None
+                || reload.MemoryDisplacement32 != 0
+                || !IsNonFrameGpr32(reload.MemoryBase))
+                return false;
+            hierBaseReg = reload.Op0Register.GetFullRegister();
+            reloadObjReg = reload.MemoryBase.GetFullRegister();
+            if (hierBaseReg == targetReg || hierBaseReg == reloadObjReg) return false;
+            restStart = i0 + 4;
+            coreLen = 7;
+        }
+
+        var first = instructions[restStart];
+        var second = instructions[restStart + 1];
         var swapped = first.Mnemonic == Mnemonic.Mov && second.Mnemonic == Mnemonic.Movzx;
         var idxExt = swapped ? second : first;
         var hLoad = swapped ? first : second;
@@ -429,7 +460,7 @@ internal static class InlinedTypeTestRecovery
         if (hLoad is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory }
             || !hLoad.Op0Register.IsGPR32()
             || hLoad.MemorySize != MemorySize.UInt32
-            || hLoad.MemoryBase.GetFullRegister() != klassReg
+            || hLoad.MemoryBase.GetFullRegister() != hierBaseReg
             || hLoad.MemoryIndex != Register.None
             || hLoad.MemoryDisplacement32 != typeHierarchyOffset)
             return false;
@@ -437,7 +468,7 @@ internal static class InlinedTypeTestRecovery
         if (hierReg == targetReg || hierReg == idxReg) return false;
         if (swapped && idxFromReg && hierReg == depthReg) return false;
 
-        var hCmp = instructions[i0 + 5];
+        var hCmp = instructions[restStart + 2];
         if (hCmp is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, Op1Kind: OpKind.Register }
             || hCmp.MemorySize != MemorySize.UInt32
             || hCmp.MemoryBase.GetFullRegister() != hierReg
@@ -928,7 +959,7 @@ internal static class InlinedTypeTestRecovery
     /// </summary>
     private static void ElideCoreIfScratchDead(
         BlockGraph graph, IReadOnlyList<Instruction> instructions, Dictionary<ulong, int> indexOfVa,
-        InstructionInfoFactory factory, int i0, Register[] scratch, int[] successorStarts,
+        InstructionInfoFactory factory, int i0, int coreLen, Register[] scratch, int[] successorStarts,
         Register overwrittenAfterCore = Register.None)
     {
         if (EnvSwitches.IsOn(EnvSwitches.NoTypetestCoreElide)) return;
@@ -943,7 +974,7 @@ internal static class InlinedTypeTestRecovery
                     return;
                 }
         }
-        for (var k = i0; k <= i0 + 5; k++) graph.Elided.Add(k);
+        for (var k = i0; k < i0 + coreLen; k++) graph.Elided.Add(k);
         ShapeCounters.Hit("type-test-core-elided");
     }
 
