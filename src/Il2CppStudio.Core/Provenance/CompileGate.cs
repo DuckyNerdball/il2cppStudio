@@ -444,11 +444,13 @@ public static partial class CompileGate
         }
     }
 
-    private sealed record Compiler(string Dotnet, string CscDll, IReadOnlyList<string> References);
+    internal sealed record Compiler(string Dotnet, string CscDll, IReadOnlyList<string> References);
 
-    private static Compiler? FindCompiler()
+    private static Compiler? FindCompiler() => FindCompiler(DotnetRoots());
+
+    internal static Compiler? FindCompiler(IEnumerable<string> roots)
     {
-        foreach (var root in DotnetRoots())
+        foreach (var root in roots)
         {
             var sdkDir = Path.Combine(root, "sdk");
             if (!Directory.Exists(sdkDir)) continue;
@@ -480,26 +482,62 @@ public static partial class CompileGate
         return null;
     }
 
-    private static IEnumerable<string> DotnetRoots()
+    private static IEnumerable<string> DotnetRoots() => DotnetRoots(
+        Environment.GetEnvironmentVariable("DOTNET_ROOT"),
+        Environment.ProcessPath,
+        System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory(),
+        Environment.GetEnvironmentVariable("PATH"));
+
+    /// <summary>
+    /// Candidate .NET install roots in priority order: DOTNET_ROOT, the running
+    /// process's directory, the runtime directory's root, then every PATH entry
+    /// carrying a dotnet executable. A PATH dotnet is commonly a symlink into the
+    /// real install (for example a link in a shared bin directory pointing at the
+    /// install root), and the SDK layout lives beside the link target, not beside
+    /// the link, so the final link target's directory is the candidate root. This
+    /// matters most for a self-contained publish, where neither the process
+    /// directory nor the runtime directory names an SDK install and DOTNET_ROOT
+    /// is unset: the symlinked PATH dotnet is the only route to the compiler.
+    /// </summary>
+    internal static IEnumerable<string> DotnetRoots(
+        string? dotnetRoot, string? processPath, string? runtimeDirectory, string? pathVariable)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string?[] candidates =
         [
-            Environment.GetEnvironmentVariable("DOTNET_ROOT"),
-            Environment.ProcessPath is { } processPath ? Path.GetDirectoryName(processPath) : null,
-            // The runtime directory is <root>/shared/Microsoft.NETCore.App/<version>.
-            Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(
-                System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory()))),
+            dotnetRoot,
+            processPath is not null ? Path.GetDirectoryName(processPath) : null,
+            // The runtime directory is <root>/shared/Microsoft.NETCore.App/<version>,
+            // reported with a trailing separator; trim it first, or the first
+            // GetDirectoryName only strips that separator and the candidate
+            // lands on <root>/shared instead of the install root.
+            runtimeDirectory is not null
+                ? Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(
+                    runtimeDirectory.TrimEnd(
+                        Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))))
+                : null,
         ];
         foreach (var candidate in candidates)
             if (!string.IsNullOrEmpty(candidate) && seen.Add(candidate))
                 yield return candidate;
-        var path = Environment.GetEnvironmentVariable("PATH") ?? "";
-        foreach (var entry in path.Split(Path.PathSeparator))
+        foreach (var entry in (pathVariable ?? "").Split(Path.PathSeparator))
         {
             if (string.IsNullOrWhiteSpace(entry)) continue;
             var dotnet = Path.Combine(entry, OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet");
-            if (File.Exists(dotnet) && seen.Add(entry)) yield return entry;
+            if (!File.Exists(dotnet)) continue;
+            string? root;
+            try
+            {
+                var target = new FileInfo(dotnet).ResolveLinkTarget(returnFinalTarget: true);
+                root = Path.GetDirectoryName(target?.FullName ?? dotnet);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // An unresolvable link still names its own directory as a
+                // candidate, exactly as a plain executable there would.
+                root = entry;
+            }
+            if (!string.IsNullOrEmpty(root) && seen.Add(root)) yield return root;
         }
     }
 }
