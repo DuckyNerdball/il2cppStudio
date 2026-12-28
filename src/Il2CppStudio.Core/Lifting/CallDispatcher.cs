@@ -61,7 +61,7 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
     /// <summary>Emits the call. Returns true when the call never returns (throw), terminating the block.</summary>
     public bool Handle(EmitContext ctx, in Instruction ins, Func<Register, long, Expr?> memoryBase, bool resultNullTested = false,
         bool? returnValueUsed = null, ValueKind? expectedReturnKind = null, ValueKind? tailFloatKind = null,
-        bool stelemProven = false)
+        bool stelemProven = false, TypeSignature? expectedReturnType = null)
     {
         if (ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16)
         {
@@ -111,7 +111,8 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                         || recv is LocalExpr freshLocal
                             && regs.FreshAllocationType(freshLocal.Local) is { } freshType
                             && freshLocal.Type is not null
-                            && SignatureComparer.Default.Equals(freshType, freshLocal.Type));
+                            && SignatureComparer.Default.Equals(freshType, freshLocal.Type),
+                    ExpectedReturnType: expectedReturnType);
                 var receiverTypeDef = emitter.ReceiverTypeDef();
                 if (receiverTypeDef < 0 && candidates.Count > 1 && recv is StackAddrPlaceholder slot)
                     receiverTypeDef = ForwardReceiverTypeDef(slot.Key, candidates);

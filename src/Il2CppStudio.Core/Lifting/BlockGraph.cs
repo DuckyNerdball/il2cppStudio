@@ -806,7 +806,7 @@ public sealed class BlockGraph
             }
             if (br.Mnemonic != Mnemonic.Jne || !_indexOfVa.TryGetValue(br.NearBranchTarget, out var target)) continue;
             var gap = target - (brIndex + 1);
-            if (gap is < 1 or > 3) continue;
+            if (gap is < 1 or > 4) continue;
 
             var callIdx = -1;
             if (gap == 1)
@@ -821,7 +821,19 @@ public sealed class BlockGraph
             }
             else if (Instructions[brIndex + 1].Mnemonic == Mnemonic.Push && Instructions[brIndex + 1].Op0Kind == OpKind.Register
                 && Normalize(Instructions[brIndex + 1].Op0Register) == baseReg
-                && (gap == 2 || (gap == 3 && Instructions[brIndex + 3].Mnemonic == Mnemonic.Add && Instructions[brIndex + 3].Op0Register == Register.ESP)))
+                && (gap == 2
+                    || (gap == 3 && Instructions[brIndex + 3].Mnemonic == Mnemonic.Add && Instructions[brIndex + 3].Op0Register == Register.ESP)
+                    || (gap == 4
+                        && ArgumentLocations.Abi == NativeAbi.Win32
+                        && isCctorCmp
+                        && i > 0
+                        && Instructions[i - 1].Mnemonic == Mnemonic.Mov
+                        && Instructions[i - 1].Op0Kind == OpKind.Register && Normalize(Instructions[i - 1].Op0Register) == baseReg
+                        && Instructions[i - 1].Op1Kind == OpKind.Memory && DirectGlobalAddr(Instructions[i - 1]) is var gVa and not 0
+                        && Instructions[brIndex + 3].Mnemonic == Mnemonic.Mov
+                        && Instructions[brIndex + 3].Op0Kind == OpKind.Register && Normalize(Instructions[brIndex + 3].Op0Register) == baseReg
+                        && Instructions[brIndex + 3].Op1Kind == OpKind.Memory && DirectGlobalAddr(Instructions[brIndex + 3]) == gVa
+                        && Instructions[brIndex + 4].Mnemonic == Mnemonic.Add && Instructions[brIndex + 4].Op0Register == Register.ESP)))
             {
                 callIdx = brIndex + 2;
             }
@@ -1552,10 +1564,11 @@ public sealed class BlockGraph
     private bool IsTrapTargetVa(ulong va)
     {
         if (!_indexOfVa.TryGetValue(va, out var t)) return false;
-        for (var skip = 0; skip <= 2 && t + 1 < Instructions.Count; skip++, t++)
+        for (var skip = 0; skip <= 3 && t < Instructions.Count; skip++, t++)
         {
             if (Instructions[t].FlowControl == FlowControl.Call
-                && (Instructions[t + 1].Mnemonic == Mnemonic.Int3 || IsRuntimeExceptionCall(Instructions[t])))
+                && ((t + 1 < Instructions.Count && Instructions[t + 1].Mnemonic == Mnemonic.Int3)
+                    || IsRuntimeExceptionCall(Instructions[t])))
                 return true;
             if (Instructions[t].Mnemonic is not (Mnemonic.Push or Mnemonic.Mov or Mnemonic.Xor)) break;
         }

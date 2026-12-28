@@ -578,6 +578,12 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                     va => sym.TryGetUsage(va, out var usage) ? usage : null,
                     usage => OperandReader.UsageValue(sym, f, usage));
             }
+            else if (abi == NativeAbi.Win32)
+            {
+                var w32Cursors = new Win32ArrayCursorRecovery(graph, regs, mem);
+                writer.Win32ArrayCursors = w32Cursors;
+                ops.Win32ArrayCursors = w32Cursors;
+            }
             AllocTrace("graph");
             var entry = new EntryState(method, shape, regs, mem);
             var returns = new ReturnEmitter(shape, regs, entry, mem);

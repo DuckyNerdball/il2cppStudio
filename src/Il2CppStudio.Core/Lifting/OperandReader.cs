@@ -18,6 +18,8 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
     /// <summary>Resolved icall cache globals for the current method: VA → metadata method index.</summary>
     public IReadOnlyDictionary<ulong, int>? InternalCallCache { get; init; }
 
+    internal Win32ArrayCursorRecovery? Win32ArrayCursors { get; set; }
+
     internal Expr ReadMoveSource(EmitContext ctx, in Instruction ins)
     {
         if (ArgumentLocations.Abi != NativeAbi.Win64 || ins.Op0Kind != OpKind.Register || !ins.Op0Register.IsXMM()
@@ -116,6 +118,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
 
     public Expr ReadMemory(in Instruction ins)
     {
+        if (Win32ArrayCursors?.TryRead(ins, out var cursorElem) == true) return cursorElem;
         var size = Math.Max(1, ins.MemorySize.GetSize());
         if (ins.IsIPRelativeMemoryOperand) return ReadGlobal(ins.IPRelativeMemoryAddress, ins.MemorySize, ins.Mnemonic.ToString());
         if (ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 != 0)

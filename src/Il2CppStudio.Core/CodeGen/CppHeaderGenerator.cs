@@ -34,7 +34,7 @@ public sealed class CppHeaderGenerator(
         var structName = names.CppStructName(type.Index);
         sb.AppendLine($"// {type.Kind} {type.FullName}  [{type.ImageName}]  token 0x{type.Token:X8}  typedef #{type.Index}");
         if (reg is not null && reg.GetInstanceSize(type.Index) is var size and > 0)
-            sb.AppendLine($"// instance_size 0x{size:X}{(def.IsValueType ? $" (unboxed 0x{size - 16:X})" : "")}");
+            sb.AppendLine($"// instance_size 0x{size:X}{(def.IsValueType ? $" (unboxed 0x{size - 2 * reg.Ptr:X})" : "")}");
 
         var parent = ParentTypeDef(def);
         var inherit = def.IsValueType || def.IsInterface ? "" : parent >= 0 ? $" : public {names.CppStructName(parent)}" : " : public RuntimeObject";
@@ -106,7 +106,7 @@ public sealed class CppHeaderGenerator(
             if ((attrs & 0x40) != 0 || isStatic != statics) continue;   // skip literal constants
             var off = reg?.GetFieldOffset(type.Index, k) ?? -1;
             if (off < 0) continue;
-            if (!statics && type.Raw.IsValueType) off -= 16;
+            if (!statics && type.Raw.IsValueType) off -= 2 * (reg?.Ptr ?? 8);
             list.Add((f, off));
         }
         list.Sort((a, b) => a.Item2.CompareTo(b.Item2));

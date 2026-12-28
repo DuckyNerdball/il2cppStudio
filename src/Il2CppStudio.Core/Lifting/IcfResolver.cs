@@ -62,7 +62,8 @@ public readonly record struct IcfCallContext(
     bool ReceiverIsFreshAllocation = false,
     // AAPCS64 evidence is indexed by integer register (x0-x7), not by
     // parameter position: float/HFA parameters consume no integer slot.
-    bool NativeArgumentsAreIntRegisters = false);
+    bool NativeArgumentsAreIntRegisters = false,
+    TypeSignature? ExpectedReturnType = null);
 
 /// <summary>
 /// Chooses among methods folded to one address by identical-code folding (/OPT:ICF), or declines
@@ -226,6 +227,11 @@ public static class IcfResolver
 
             // Signal 3: Method Signature / Return-Value Usage (single-site + cross-caller)
             var retAdjust = ScoreReturnUsage(reg, mdef, context, foldedStats);
+            if (context.ExpectedReturnType is { } expRetType && stubs is not null && module is not null)
+            {
+                var candRetSig = stubs.ToSig(module, mdef.ReturnType);
+                retAdjust += SignatureComparer.Default.Equals(candRetSig, expRetType) ? -450 : 250;
+            }
 
             // Keep direct receiver match (depth >= 0) cleanly dominant over unrelated depth < 0 candidates.
             // Proven native argument values are held back as a second pass: they may

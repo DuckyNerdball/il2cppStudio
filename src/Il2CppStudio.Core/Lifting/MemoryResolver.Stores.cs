@@ -312,6 +312,14 @@ public sealed partial class MemoryResolver
                 IndirectExpr.EmitStore(ctx, elem);
                 return true;
             }
+            if (RecoverStructMemory && disp == 0 && value.Kind == ValueKind.Struct && value.Type is { } srcStructType
+                && SignatureComparer.Default.Equals(srcStructType, elem) && size == ValueSize(elem))
+            {
+                baseExpr.Emit(ctx);
+                value.Emit(ctx);
+                il.Add(CilOpCodes.Stobj, Expr.TypeToken(elem));
+                return true;
+            }
             if (TypeDefOf(elem) is var btd and >= 0 && Expr.KindOf(elem) == ValueKind.Struct && !IsEnumType(elem))
                 return Store(ctx, new IndirectStructExpr(elem, baseExpr), null, 1, disp, size, value);
         }
@@ -542,6 +550,74 @@ public sealed partial class MemoryResolver
         foreach (var f in FieldsOf(td))
             if (!f.IsStatic && f.Offset > disp && f.Offset < disp + size)
                 return false;
+        return true;
+    }
+
+    /// <summary>
+    /// True when <paramref name="lanes"/> covers every non-static leaf field byte of the struct
+    /// located at <c>[baseExpr + disp]</c> with total size <paramref name="size"/>, proving any
+    /// uncovered bytes in the vector store are alignment padding rather than live fields.
+    /// </summary>
+    internal bool LanesCoverAllStructFields(Expr baseExpr, long disp, int size, PackedLanesExpr lanes)
+    {
+        TypeSignature? structType = null;
+        if (baseExpr.Type is ByReferenceTypeSignature br && disp == 0)
+            structType = br.BaseType;
+        else if (baseExpr is AddressExpr addr && disp == 0)
+            structType = addr.Target.Type;
+        else if (baseExpr.Kind == ValueKind.Ref && baseExpr.Type is { } bt && TypeDefOf(bt) is var td and >= 0
+                 && FindInstanceField(td, disp, bt) is { } f)
+            structType = FieldType(f, bt);
+        else if (baseExpr is AddressExpr addrBase && TypeDefOf(addrBase.Target.Type) is var atd and >= 0
+                 && StructField(addrBase.Target, atd, disp) is FieldExpr fe)
+            structType = fe.Type;
+
+        if (structType is null || Expr.KindOf(structType) != ValueKind.Struct || IsEnumType(structType)
+            || ValueSize(structType) != size || TypeDefOf(structType) is not (var std and >= 0))
+            return false;
+
+        var leafRanges = new List<(int Start, int End)>();
+        bool CollectLeaves(int curTd, TypeSignature curSig, int baseOff, int depth)
+        {
+            if (depth > 4) return false;
+            var fields = FieldsOf(curTd, curSig);
+            var added = false;
+            foreach (var cf in fields)
+            {
+                if (cf.IsStatic) continue;
+                var ct = FieldType(cf, curSig);
+                var csz = ValueSize(ct);
+                if (csz <= 0) return false;
+                var fStart = baseOff + cf.Offset;
+                if (fStart < 0 || fStart + csz > size) return false;
+                if (Expr.KindOf(ct) == ValueKind.Struct && !IsEnumType(ct) && TypeDefOf(ct) is var subTd and >= 0)
+                {
+                    if (!CollectLeaves(subTd, ct, fStart, depth + 1)) return false;
+                }
+                else
+                {
+                    leafRanges.Add((fStart, fStart + csz));
+                }
+                added = true;
+            }
+            return added;
+        }
+
+        if (!CollectLeaves(std, structType, 0, 0) || leafRanges.Count == 0)
+            return false;
+
+        foreach (var (fStart, fEnd) in leafRanges)
+        {
+            for (var b = fStart; b < fEnd; b++)
+            {
+                var covered = false;
+                foreach (var part in lanes.Parts)
+                {
+                    if (b >= part.Offset && b < part.Offset + part.Width) { covered = true; break; }
+                }
+                if (!covered) return false;
+            }
+        }
         return true;
     }
 

@@ -76,6 +76,15 @@ public sealed partial class MemoryResolver
         // (0x10, 0x18, …). No instance field lives in the object header, so a non-negative offset below it, with the
         // rest in order, means the table is header-relative and the header has to be added.
         var instance = fields.Where(f => !f.IsStatic).Select(f => f.Offset).ToList();
+        if (!needsNaturalLayout && !def.IsValueType && instance.Count > 0 && instance.All(o => o == 0))
+        {
+            var parentHasFields = def.ParentIndex >= 0
+                && _reg.TryGetType(def.ParentIndex, out var pType)
+                && _names.ResolveTypeDefIndex(pType) is var ptd and >= 0
+                && _reg.GetInstanceSize(ptd) > ObjectHeaderSize;
+            if (def.GenericContainerIndex >= 0 || parentHasFields)
+                needsNaturalLayout = true;
+        }
         if (!needsNaturalLayout && !def.IsValueType && instance.Count > 0 && instance.Min() < ObjectHeaderSize
             && instance.Min() >= 0
             && fields.Where(f => !f.IsStatic && f.Offset >= 0).Select(f => f.Offset).SequenceEqual(
@@ -101,7 +110,17 @@ public sealed partial class MemoryResolver
         {
             // Reported instance sizes already include the header and inherited fields.
             var baseTypeDef = _names.ResolveTypeDefIndex(baseType);
-            cursor = Math.Max(cursor, _reg.GetInstanceSize(baseTypeDef));
+            var baseSize = _reg.GetInstanceSize(baseTypeDef);
+            if (baseSize <= 0 && (uint)baseTypeDef < (uint)_md.TypeDefinitions.Length)
+            {
+                foreach (var bf in FieldsOf(baseTypeDef))
+                {
+                    if (bf.IsStatic) continue;
+                    var bfEnd = bf.Offset + Math.Max(1, ValueSize(FieldType(bf, null)));
+                    if (bfEnd > baseSize) baseSize = bfEnd;
+                }
+            }
+            cursor = Math.Max(cursor, baseSize);
         }
         for (var k = 0; k < def.FieldCount; k++)
         {
@@ -269,6 +288,9 @@ public sealed partial class MemoryResolver
             : FieldsOf(typeDef);
 
     public ResolvedField? FindInstanceField(int typeDef, long offset) => FindInstanceField(typeDef, offset, null);
+
+    internal TypeSignature? FindInstanceFieldType(int typeDef, long offset, TypeSignature? owner) =>
+        FindInstanceField(typeDef, offset, owner) is { } f ? FieldType(f, owner) : null;
 
     private ResolvedField? FindInstanceField(int typeDef, long offset, TypeSignature? owner)
     {

@@ -21,6 +21,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
     public List<ulong> FallbackSites { get; } = [];
     public Action<Expr, Expr>? OnExprMaterialized { get; set; }
     internal ArrayStoreCursorRecovery? ArrayCursors { get; set; }
+    internal Win32ArrayCursorRecovery? Win32ArrayCursors { get; set; }
 
     internal void ForgetSlot(long key) => slots.Forget(key);
 
@@ -85,8 +86,17 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
                 }
                 else if (!lanes.CoversWholeValue())
                 {
-                    EmitNativeStore(ctx, ins, value);
-                    return;
+                    var rawDisp = unchecked((long)ins.MemoryDisplacement64);
+                    if (ArgumentLocations.PointerSize == 4 && rawDisp > int.MaxValue) rawDisp = unchecked((int)ins.MemoryDisplacement32);
+                    var canWriteFields = !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None
+                        && ins.MemoryBase is not (Register.None or Register.RSP or Register.ESP)
+                        && regs.TryGet(ins.MemoryBase, out var laneBase)
+                        && mem.LanesCoverAllStructFields(laneBase, rawDisp, size, lanes);
+                    if (!canWriteFields)
+                    {
+                        EmitNativeStore(ctx, ins, value);
+                        return;
+                    }
                 }
                 foreach (var part in lanes.Parts)
                     WriteAt(ctx, ins, part.Offset, part.Width, part.Value);

@@ -428,12 +428,13 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                         continue;
                     }
                     var (retUsed, expRet) = InspectReturnUsage(block, i);
+                    var expRetType = InspectExpectedReturnType(block, i);
                     calls.ForwardInstructions = graph.Instructions;
                     calls.ForwardIndex = i;
                     calls.ForwardBlockEnd = block.End;
                     calls.ForwardGraph = graph;
                     if (calls.Handle(ctx, ins, (r, _) => regs.Get(r), NextTestsRax(block, i), retUsed, expRet,
-                        stelemProven: IsInstStelemProven(block, i, ins))) return true;   // no-return helper emitted a throw
+                        stelemProven: IsInstStelemProven(block, i, ins), expectedReturnType: expRetType)) return true;   // no-return helper emitted a throw
                     continue;
                 }
                 case FlowControl.Return:
@@ -585,6 +586,8 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                 regs.ClearSlot(dummyKey, "dummy-slot-push");
                 continue;
             }
+            if (arith.Writer.Win32ArrayCursors?.TryIntercept(ctx, ins) == true)
+                continue;
             if (arith.Translate(ctx, ins))
             {
                 if ((ins.RflagsModified & IntegerFlags) != 0) branch.NoteResult(ins.OpCount > 0 && ins.Op0Kind == OpKind.Register ? ins.Op0Register : Register.None);
@@ -673,6 +676,35 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                 break;
         }
         return (null, null);
+    }
+
+    private TypeSignature? InspectExpectedReturnType(NativeBlock block, int i)
+    {
+        if (regs.Mem is not { } mem) return null;
+        for (var k = i + 1; k < Math.Min(block.End, i + 6); k++)
+        {
+            if (graph.Elided.Contains(k)) continue;
+            var x = graph.Instructions[k];
+            if (x.Mnemonic == Mnemonic.Add && x.Op0Kind == OpKind.Register && x.Op0Register is Register.ESP or Register.RSP)
+                continue;
+            if (x.Mnemonic == Mnemonic.Mov && x.Op0Kind == OpKind.Memory && x.Op1Kind == OpKind.Register
+                && x.Op1Register.GetFullRegister() == Register.RAX
+                && x.MemoryIndex == Register.None && x.SegmentPrefix == Register.None
+                && x.MemoryBase is not (Register.None or Register.RSP or Register.ESP or Register.RBP or Register.EBP)
+                && regs.TryGet(x.MemoryBase, out var baseExpr)
+                && baseExpr.Kind == ValueKind.Ref && baseExpr.Type is { } baseType
+                && mem.TypeDefOf(baseType) is var td and >= 0)
+            {
+                var disp = unchecked((long)x.MemoryDisplacement64);
+                if (ArgumentLocations.PointerSize == 4 && disp > int.MaxValue) disp = unchecked((int)x.MemoryDisplacement32);
+                if (mem.FindInstanceFieldType(td, disp, baseType) is { } fieldType)
+                    return fieldType;
+            }
+            if (x.FlowControl != FlowControl.Next) break;
+            if (x.OpCount > 0 && x.Op0Kind == OpKind.Register && x.Op0Register.GetFullRegister() == Register.RAX)
+                break;
+        }
+        return null;
     }
 
     /// <summary>
