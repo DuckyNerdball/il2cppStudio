@@ -17,6 +17,16 @@
     <StripSymbols>true</StripSymbols>
     <NativeDebugSymbols Condition="'$(NativeDebugSymbols)' == ''">false</NativeDebugSymbols>
     <IlcGenerateStackTraceData>true</IlcGenerateStackTraceData>
+    <PublishTrimmed>true</PublishTrimmed>
+    <!-- Trimming/feature switches: no EventSource, HTTP activity propagation,
+         or hot-reload metadata updater is used by either executable; disabling
+         them lets the trimmer drop that runtime code instead of rooting it.
+         Resource strings become keys (smaller); stack-trace data stays on. -->
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <EventSourceSupport>false</EventSourceSupport>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+    <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
     <!-- Default to x86-64-v3 on x64 (AVX2/BMI2/FMA/F16C/LZCNT/MOVBE, Haswell/Excavator and later)
          for higher throughput. The binary refuses to start on pre-v3 CPUs; pass
          -p:Il2CppCpuBaseline=generic for those, =avx2 for the narrower AVX2 bundle,
