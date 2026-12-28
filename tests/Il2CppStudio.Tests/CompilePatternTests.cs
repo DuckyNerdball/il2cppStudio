@@ -1076,6 +1076,74 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void SiblingLocalExactOutContextOverridesSiblingType()
+    {
+        // The lost local is the out argument of a lookup on a printed
+        // string-keyed object-valued map: the exact parameter type is
+        // object, so a string placeholder from the numbered sibling would
+        // not bind at the argument. The placeholder takes the exact type.
+        using var pe = new PEFile(typeof(CompilePatternTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var mapType = new SimpleType("Dictionary")
+        {
+            TypeArguments = { new PrimitiveType("string"), new PrimitiveType("object") },
+        };
+        var tree = Tree(
+            new VariableDeclarationStatement(mapType, "map"),
+            new VariableDeclarationStatement(new PrimitiveType("string"), "value"),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("map"), "TryGetValue"),
+                new PrimitiveExpression("key"),
+                new DirectionExpression(FieldDirection.Out, new IdentifierExpression("value2")))),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("value2"), "ToString"))));
+        tree.Members.InsertBefore(tree.Members.First(), new UsingDeclaration("System.Collections.Generic"));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("object value2 = ", output);
+        Assert.Contains("Reinterpret<object>(", output);
+        Assert.DoesNotContain("string value2", output);
+    }
+
+    [Fact]
+    public void MintedPlaceholderLocalRetypesToExactOutContext()
+    {
+        // The placeholder was already minted with the sibling type before
+        // the exact out context was provable; it retypes to the printed
+        // receiver's parameter type when its other uses allow it.
+        using var pe = new PEFile(typeof(CompilePatternTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var mapType = new SimpleType("Dictionary")
+        {
+            TypeArguments = { new PrimitiveType("string"), new PrimitiveType("object") },
+        };
+        var tree = Tree(
+            new VariableDeclarationStatement(mapType, "map"),
+            new VariableDeclarationStatement(new PrimitiveType("string"), "value2",
+                NativeIntrinsicsAst.Reinterpret(new PrimitiveType("string"),
+                    new InvocationExpression(NativeIntrinsicsAst.Member("Asm"),
+                        new PrimitiveExpression("value2")))),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("map"), "TryGetValue"),
+                new PrimitiveExpression("key"),
+                new DirectionExpression(FieldDirection.Out, new IdentifierExpression("value2")))),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("value2"), "ToString"))));
+        tree.Members.InsertBefore(tree.Members.First(), new UsingDeclaration("System.Collections.Generic"));
+
+        CompileFixups.RetypePlaceholderLocalsForExactContexts(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("object value2 = ", output);
+        Assert.Contains("Reinterpret<object>(", output);
+        Assert.DoesNotContain("string value2", output);
+    }
+
+    [Fact]
     public void ByRefTypeOfRewritesToMakeByRefType()
     {
         var tree = Tree(new ExpressionStatement(new InvocationExpression(

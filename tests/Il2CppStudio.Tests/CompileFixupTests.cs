@@ -669,6 +669,135 @@ public sealed class CompileFixupTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ApplyLateCleanups_PointerArgumentToReinterpretCastsToLongWithoutSelfChild(bool parenthesized)
+    {
+        // A pointer-typed argument that is not parenthesized is the unwrapped node
+        // itself; detaching it into a fresh cast before replacing it used to insert
+        // the cast into itself and lose the whole enclosing type.
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var pointer = new IdentifierExpression("pointer");
+        pointer.AddAnnotation(new ResolveResult(
+            new PointerType(compilation.FindType(KnownTypeCode.Int32))));
+        Expression argument = parenthesized ? new ParenthesizedExpression(pointer) : pointer;
+        var tree = Tree(new ExpressionStatement(
+            NativeIntrinsicsAst.Reinterpret(new PrimitiveType("long"), argument)));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("Reinterpret<long>((long)", output);
+        Assert.Contains("pointer)", output);
+    }
+
+    [Fact]
+    public void StripBodiesToFailureResidue_KeepsDeclarationsAndEnumValuesDropsBodiesAndInitializers()
+    {
+        var widget = new TypeDeclaration { Name = "Widget", ClassType = ClassType.Class };
+        widget.Members.Add(new FieldDeclaration
+        {
+            ReturnType = new PrimitiveType("int"),
+            Variables = { new VariableInitializer("count", new PrimitiveExpression(3)) },
+        });
+        widget.Members.Add(new MethodDeclaration
+        {
+            Name = "Run",
+            ReturnType = new PrimitiveType("int"),
+            Body = new BlockStatement { new ReturnStatement(new PrimitiveExpression(1)) },
+        });
+        widget.Members.Add(new PropertyDeclaration
+        {
+            Name = "Size",
+            ReturnType = new PrimitiveType("int"),
+            ExpressionBody = new PrimitiveExpression(2),
+        });
+        var shade = new TypeDeclaration { Name = "Shade", ClassType = ClassType.Enum };
+        shade.Members.Add(new FieldDeclaration
+        {
+            ReturnType = new SimpleType("Shade"),
+            Variables = { new VariableInitializer("Dark", new PrimitiveExpression(4)) },
+        });
+        var tree = new SyntaxTree();
+        tree.Members.Add(widget);
+        tree.Members.Add(shade);
+
+        DecompilerService.StripBodiesToFailureResidue(tree, new InvalidOperationException("synthetic failure"));
+
+        var output = Render(tree);
+        Assert.Contains("class Widget", output);
+        Assert.Contains("int count;", output);
+        Assert.Contains("int Run()", output);
+        Assert.Contains("NativeIntrinsics.Stmt(\"decompilation failed: InvalidOperationException: synthetic failure\")", output);
+        Assert.Contains("throw new System.NotImplementedException", output);
+        Assert.Contains("Dark = 4", output);
+        Assert.DoesNotContain("return 1;", output);
+        Assert.DoesNotContain("=> 2", output);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_PointerGenericArgumentRespellsAsIntPtrCarrier()
+    {
+        var holder = new SimpleType("Holder")
+        {
+            TypeArguments =
+            {
+                new ComposedType { BaseType = new PrimitiveType("int"), PointerRank = 1 },
+            },
+        };
+        var tree = Tree(new VariableDeclarationStatement(holder, "value"));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Holder<System.IntPtr> value;", output);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ApplyLateCleanups_ValueOrPointerArgumentUnderReferenceConstraintFallsBackToObject(bool pointer)
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var definition = compilation.FindType(new FullTypeName("System.WeakReference`1")).GetDefinition()!;
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        AstType printedArg = pointer
+            ? new ComposedType { BaseType = new PrimitiveType("int"), PointerRank = 1 }
+            : new PrimitiveType("int");
+        var holder = new MemberType(new SimpleType("System"), "WeakReference")
+        {
+            TypeArguments = { printedArg },
+        };
+        holder.AddAnnotation(new TypeResolveResult(new ParameterizedType(
+            definition, [pointer ? new PointerType(intType) : intType])));
+        var tree = Tree(new VariableDeclarationStatement(holder, "value"));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("System.WeakReference<object> value;", output);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_ValueArgumentWithoutProvenConstraintStaysVisible()
+    {
+        var holder = new SimpleType("Holder")
+        {
+            TypeArguments = { new PrimitiveType("int") },
+        };
+        var tree = Tree(new VariableDeclarationStatement(holder, "value"));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Holder<int> value;", output);
+    }
+
+    [Theory]
     [InlineData(typeof(ExplicitList), true)]
     [InlineData(typeof(ExplicitOnly), false)]
     public void ExplicitInterfaceFlattening_PreservesIndexerThatWouldHideBase(Type fixture, bool staysExplicit)

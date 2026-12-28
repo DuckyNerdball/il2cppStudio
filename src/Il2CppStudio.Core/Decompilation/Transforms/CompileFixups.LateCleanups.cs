@@ -20,6 +20,7 @@ public static partial class CompileFixups
         RewriteLateIntrinsics(tree);
         DropZeroByteCopyBlockUnaligned(tree);
         SanitizeInaccessiblePointerAndByRefNodes(tree);
+        SanitizeInvalidGenericArguments(tree);
         StripRedundantZeroFieldStores(tree);
         CastFixups.RepairUnboundGenericCasts(tree, compilation);
         CastFixups.RetargetInvalidValueCasts(tree, compilation);
@@ -37,7 +38,8 @@ public static partial class CompileFixups
         RepairBoolLiteralNullableMembers(tree);
         RepairOutVarUseBeforeDeclaration(tree);
         RepairCallNativeArguments(tree);
-        RepairUndeclaredSiblingLocals(tree);
+        RepairUndeclaredSiblingLocals(tree, compilation);
+        RetypePlaceholderLocalsForExactContexts(tree, compilation);
         RewriteByRefTypeOf(tree);
         CollapseCrossTypeCoroutineFactories(AstWalk.Collect<VariableDeclarationStatement>(tree)
             .Where(d => d.Variables.Count == 1)
@@ -196,7 +198,7 @@ public static partial class CompileFixups
     /// context; a proven disagreement declines instead of minting a
     /// placeholder whose type breaks every use.
     /// </summary>
-    internal static void RepairUndeclaredSiblingLocals(SyntaxTree tree)
+    internal static void RepairUndeclaredSiblingLocals(SyntaxTree tree, ICompilation? compilation = null)
     {
         var bodies = new List<(BlockStatement Body, IEnumerable<ParameterDeclaration> Parameters, AstNode Root)>();
         foreach (var m in AstWalk.Collect<MethodDeclaration>(tree))
@@ -366,6 +368,28 @@ public static partial class CompileFixups
                     : null;
 
                 var contexts = uses.Select(ContextType).ToList();
+                // An exact (out/ref parameter) context proves the placeholder
+                // type outright: a sibling-typed placeholder would not bind
+                // at that argument at all, while the exact type binds there
+                // and at every other use that does not prove a disagreement.
+                var exactTypes = contexts
+                    .Where(c => c.Exact && c.Type is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) })
+                    .Select(c => c.Type!)
+                    .ToList();
+                if (exactTypes.Count > 0 && exactTypes.All(p => SameType(p, exactTypes[0])))
+                {
+                    var exactAst = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(exactTypes[0]);
+                    if (type is null || contexts.Any(c => c.Type is not null && Disagrees(type, c)))
+                    {
+                        if (contexts.Any(c => !c.Exact && c.Type is not null && Disagrees(exactAst, c)))
+                            continue;
+                        type = exactAst;
+                    }
+                }
+                else if (exactTypes.Count > 0)
+                {
+                    continue;
+                }
                 if (type is null)
                 {
                     // No agreeing sibling: the consuming context can still
@@ -411,6 +435,41 @@ public static partial class CompileFixups
                     body.Statements.Add(declaration);
             }
 
+            // Parameter type proven by the printed receiver declaration:
+            // resolve the receiver's printed type, then the named method on
+            // it. Only a unique parameter type across overloads counts.
+            IType? PrintedReceiverParameterType(InvocationExpression call, int index)
+            {
+                if (compilation is null
+                    || call.Target is not MemberReferenceExpression member)
+                    return null;
+                var receiver = UnwrapParens(member.Target);
+                var receiverAst = receiver switch
+                {
+                    IdentifierExpression receiverId => declared.GetValueOrDefault(receiverId.Identifier),
+                    CastExpression cast => cast.Type,
+                    TypeReferenceExpression typeRef => typeRef.Type,
+                    _ => null,
+                };
+                var receiverType = (receiverAst is null
+                        ? null
+                        : TypeFromPrinted(receiverAst, compilation,
+                            tree.Descendants.OfType<NamespaceDeclaration>().FirstOrDefault()?.Name ?? ""))
+                    ?? receiver.Annotation<ResolveResult>()?.Type
+                    ?? receiver.Annotation<TypeResolveResult>()?.Type;
+                if (receiverType is null || receiverType.Kind == TypeKind.Unknown)
+                    return null;
+                var paramTypes = receiverType
+                    .GetMethods(m => m.Name == member.MemberName
+                        && m.Parameters.Count == call.Arguments.Count)
+                    .Select(m => m.Parameters[index].Type is ByReferenceType byRef
+                        ? byRef.ElementType
+                        : m.Parameters[index].Type)
+                    .ToList();
+                if (paramTypes.Count == 0) return null;
+                return paramTypes.All(p => SameType(p, paramTypes[0])) ? paramTypes[0] : null;
+            }
+
             // The type a consuming context proves for one read, and whether
             // that proof is exact (out/ref parameter: the placeholder type
             // must be that type, not merely convertible to it).
@@ -426,9 +485,18 @@ public static partial class CompileFixups
                 if (node.Parent is InvocationExpression call)
                 {
                     var index = call.Arguments.IndexOf((Expression)node);
+                    if (index < 0) return (null, exact);
+                    // The printed receiver type is the proof that survives
+                    // late passes: annotations on a rebuilt call may name the
+                    // erased declaring instantiation (out T) while the
+                    // receiver declaration in the tree spells the real one
+                    // (a string-keyed object-valued map's out object).
+                    var printedParam = PrintedReceiverParameterType(call, index);
+                    if (printedParam is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) })
+                        return (printedParam, exact);
                     var callee = call.Annotation<InvocationResolveResult>()?.Member as IMethod
                         ?? call.Target?.Annotation<MemberResolveResult>()?.Member as IMethod;
-                    if (index >= 0 && callee is not null && index < callee.Parameters.Count)
+                    if (callee is not null && index < callee.Parameters.Count)
                     {
                         var paramType = callee.Parameters[index].Type;
                         if (paramType is ByReferenceType byRef) paramType = byRef.ElementType;
@@ -509,6 +577,176 @@ public static partial class CompileFixups
                     && primitiveNames.ContainsValue(provenName))
                     return siblingFull != provenName;
                 return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// A placeholder local minted before its exact consuming context was
+    /// provable (a sibling-typed <c>Reinterpret&lt;T&gt;(Asm("name"))</c>
+    /// declaration later passed as <c>out</c> to a printed receiver whose
+    /// parameter is a different type) does not bind at that argument. When
+    /// every exact out/ref context proves one type and every other use is
+    /// syntactically compatible with it, the placeholder declaration and its
+    /// reinterpretation take the exact type. Any use that might need the
+    /// sibling type declines and stays visible.
+    /// </summary>
+    internal static void RetypePlaceholderLocalsForExactContexts(SyntaxTree tree, ICompilation? compilation)
+    {
+        if (compilation is null) return;
+        var enclosingNs = tree.Descendants.OfType<NamespaceDeclaration>().FirstOrDefault()?.Name ?? "";
+        var bodies = new List<BlockStatement>();
+        foreach (var m in AstWalk.Collect<MethodDeclaration>(tree))
+            if (m.Body is { } b) bodies.Add(b);
+        foreach (var c in AstWalk.Collect<ConstructorDeclaration>(tree))
+            if (c.Body is { } b) bodies.Add(b);
+        foreach (var o in AstWalk.Collect<OperatorDeclaration>(tree))
+            if (o.Body is { } b) bodies.Add(b);
+        foreach (var a in AstWalk.Collect<Accessor>(tree))
+            if (a.Body is { } b) bodies.Add(b);
+        foreach (var d in AstWalk.Collect<DestructorDeclaration>(tree))
+            if (d.Body is { } b) bodies.Add(b);
+        foreach (var lf in AstWalk.Collect<LocalFunctionDeclarationStatement>(tree))
+            if (lf.Declaration.Body is { } b) bodies.Add(b);
+
+        foreach (var body in bodies)
+        {
+            bool Own(AstNode n) => !n.Ancestors.TakeWhile(a => a != body)
+                .Any(a => a is LocalFunctionDeclarationStatement);
+            var declared = new Dictionary<string, AstType>(StringComparer.Ordinal);
+            foreach (var vds in body.Descendants.OfType<VariableDeclarationStatement>().Where(Own))
+                if (vds.Type is not SimpleType { Identifier: "var" })
+                    foreach (var v in vds.Variables)
+                        declared.TryAdd(v.Name, vds.Type);
+
+            foreach (var vds in body.Descendants.OfType<VariableDeclarationStatement>().Where(Own).ToList())
+            {
+                if (vds.Variables.Count != 1) continue;
+                var variable = vds.Variables.Single();
+                if (variable.Initializer is not InvocationExpression
+                    {
+                        Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } reinterpret,
+                        Arguments.Count: 1,
+                    } initializer
+                    || !NativeIntrinsicsAst.IsTarget(reinterpret.Target)
+                    || initializer.Arguments.Single() is not InvocationExpression
+                    {
+                        Target: MemberReferenceExpression { MemberName: "Asm" },
+                        Arguments.Count: 1,
+                    } asm
+                    || asm.Arguments.Single() is not PrimitiveExpression { Value: string asmName }
+                    || (asmName != variable.Name
+                        && !variable.Name.StartsWith(asmName + "_lost", StringComparison.Ordinal)))
+                    continue;
+
+                // A second declaration of the name would own some uses.
+                var otherDeclarations = body.Descendants.OfType<VariableDeclarationStatement>()
+                    .Where(other => other != vds && Own(other))
+                    .SelectMany(other => other.Variables)
+                    .Count(v => v.Name == variable.Name)
+                    + body.Descendants.OfType<SingleVariableDesignation>()
+                        .Count(svd => Own(svd) && svd.Identifier == variable.Name);
+                if (otherDeclarations > 0) continue;
+
+                var uses = body.Descendants.OfType<IdentifierExpression>()
+                    .Where(id => Own(id) && id.Identifier == variable.Name
+                        && !id.Ancestors.Contains(vds))
+                    .ToList();
+                if (uses.Count == 0) continue;
+
+                IType? exactType = null;
+                var declined = false;
+                foreach (var use in uses)
+                {
+                    if (use.Parent is DirectionExpression dir && dir.Expression == use
+                        && dir.Parent is InvocationExpression call)
+                    {
+                        var index = call.Arguments.IndexOf(dir);
+                        var paramType = index < 0 ? null : PrintedParameterType(call, index);
+                        if (paramType is null
+                            || paramType.Kind is TypeKind.Unknown or TypeKind.TypeParameter)
+                        {
+                            declined = true;
+                            break;
+                        }
+                        if (exactType is not null
+                            && (exactType.FullName != paramType.FullName
+                                || exactType.TypeArguments.Count != paramType.TypeArguments.Count))
+                        {
+                            declined = true;
+                            break;
+                        }
+                        exactType = paramType;
+                    }
+                }
+                if (declined || exactType is null) continue;
+                var exactAst = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(exactType);
+                if (exactAst.ToString() == vds.Type.ToString()) continue;
+                var exactIsObject = exactType.IsKnownType(KnownTypeCode.Object);
+                foreach (var use in uses)
+                {
+                    if (UseCompatibleWithExactType(use, exactIsObject)) continue;
+                    declined = true;
+                    break;
+                }
+                if (declined) continue;
+
+                vds.Type = exactAst;
+                reinterpret.TypeArguments.ReplaceWith([exactAst.Clone()]);
+                declared[variable.Name] = exactAst;
+            }
+
+            IType? PrintedParameterType(InvocationExpression call, int index)
+            {
+                if (call.Target is not MemberReferenceExpression member) return null;
+                var receiver = UnwrapParens(member.Target);
+                var receiverAst = receiver switch
+                {
+                    IdentifierExpression receiverId => declared.GetValueOrDefault(receiverId.Identifier),
+                    CastExpression cast => cast.Type,
+                    TypeReferenceExpression typeRef => typeRef.Type,
+                    _ => null,
+                };
+                var receiverType = (receiverAst is null
+                        ? null
+                        : TypeFromPrinted(receiverAst, compilation, enclosingNs))
+                    ?? receiver.Annotation<ResolveResult>()?.Type
+                    ?? receiver.Annotation<TypeResolveResult>()?.Type;
+                if (receiverType is null || receiverType.Kind == TypeKind.Unknown)
+                    return null;
+                var paramTypes = receiverType
+                    .GetMethods(m => m.Name == member.MemberName
+                        && m.Parameters.Count == call.Arguments.Count)
+                    .Select(m => m.Parameters[index].Type is ByReferenceType byRef
+                        ? byRef.ElementType
+                        : m.Parameters[index].Type)
+                    .ToList();
+                if (paramTypes.Count == 0) return null;
+                return paramTypes.All(p => p.FullName == paramTypes[0].FullName
+                    && p.TypeArguments.Count == paramTypes[0].TypeArguments.Count)
+                    ? paramTypes[0]
+                    : null;
+            }
+
+            static bool UseCompatibleWithExactType(IdentifierExpression use, bool exactIsObject)
+            {
+                AstNode node = use;
+                while (node.Parent is ParenthesizedExpression paren && paren.Expression == node)
+                    node = paren;
+                return node.Parent switch
+                {
+                    DirectionExpression dir when dir.Expression == node => true,
+                    MemberReferenceExpression mr when mr.Target == node =>
+                        !exactIsObject
+                        || mr.MemberName is "ToString" or "GetHashCode" or "Equals" or "GetType",
+                    BinaryOperatorExpression bin when bin.Left == node || bin.Right == node =>
+                        !exactIsObject
+                        || bin.Operator is BinaryOperatorType.Equality or BinaryOperatorType.InEquality,
+                    AssignmentExpression assign when assign.Left == node => true,
+                    CastExpression cast when cast.Expression == node => true,
+                    ExpressionStatement statement when statement.Expression == node => true,
+                    _ => false,
+                };
             }
         }
     }
@@ -667,6 +905,105 @@ public static partial class CompileFixups
         return text == simpleName
             || text == fullName
             || text == "global::" + fullName;
+    }
+
+    /// <summary>
+    /// A pointer type cannot be a generic argument (CS0306) and a value type cannot
+    /// satisfy a reference-type constraint (CS0453); neither spelling can be what the
+    /// original source wrote, so both are recovery substitutions. A pointer argument
+    /// is respelled with its pointer-sized carrier (<c>System.IntPtr</c>, preserving
+    /// array shape), or with the erased <c>object</c> placeholder when the parameter
+    /// is proven reference-constrained. A value-type argument under a proven
+    /// reference-type constraint likewise falls back to the erased placeholder.
+    /// Anything not proven by the resolution annotation is left visible.
+    /// </summary>
+    private static void SanitizeInvalidGenericArguments(SyntaxTree tree)
+    {
+        foreach (var typeNode in AstWalk.Collect<AstType>(tree))
+        {
+            var printedArgs = typeNode switch
+            {
+                SimpleType simple => simple.TypeArguments.ToList(),
+                MemberType member => member.TypeArguments.ToList(),
+                _ => null,
+            };
+            if (printedArgs is null || printedArgs.Count == 0) continue;
+            var parameterized = typeNode.Annotation<TypeResolveResult>()?.Type as ParameterizedType;
+            var definition = parameterized?.GetDefinition();
+            for (var i = 0; i < printedArgs.Count; i++)
+            {
+                var printed = printedArgs[i];
+                if (printed.Parent is null) continue;
+                var parameter = definition is not null && i < definition.TypeParameters.Count
+                    ? definition.TypeParameters[i]
+                    : null;
+                var annotatedArg = parameterized is not null && i < parameterized.TypeArguments.Count
+                    ? parameterized.TypeArguments[i]
+                    : null;
+                var referenceConstrained = parameter?.HasReferenceTypeConstraint == true;
+
+                if (printed is ComposedType { PointerRank: > 0 } pointer)
+                {
+                    AstType carrier = referenceConstrained
+                        ? new PrimitiveType("object")
+                        : new MemberType(new SimpleType("System"), "IntPtr");
+                    if (pointer.ArraySpecifiers.Count > 0 && !referenceConstrained)
+                    {
+                        var composed = new ComposedType { BaseType = carrier };
+                        foreach (var specifier in pointer.ArraySpecifiers)
+                            composed.ArraySpecifiers.Add((ArraySpecifier)specifier.Clone());
+                        carrier = composed;
+                    }
+                    printed.ReplaceWith(carrier);
+                    continue;
+                }
+
+                if (!referenceConstrained || annotatedArg is null
+                    || annotatedArg.Kind is TypeKind.Unknown or TypeKind.TypeParameter
+                    || annotatedArg.IsReferenceType != false)
+                    continue;
+                var printedName = printed switch
+                {
+                    PrimitiveType primitive => primitive.Keyword,
+                    SimpleType simple => simple.Identifier,
+                    MemberType member => member.MemberName,
+                    ComposedType { HasNullableSpecifier: true, BaseType: PrimitiveType nullableBase } => nullableBase.Keyword,
+                    ComposedType { HasNullableSpecifier: true, BaseType: SimpleType nullableSimple } => nullableSimple.Identifier,
+                    _ => null,
+                };
+                // The printed argument must still name the annotated value type;
+                // a stale annotation on a rewritten node proves nothing.
+                var nullableArg = annotatedArg is ParameterizedType { TypeArguments.Count: 1 } nullable
+                    && nullable.GetDefinition()?.FullName == "System.Nullable"
+                        ? nullable.TypeArguments[0]
+                        : null;
+                if (printedName is null
+                    || (printedName != annotatedArg.Name
+                        && !IsValueKeywordFor(printedName, annotatedArg)
+                        && !(nullableArg is not null
+                            && (printedName == nullableArg.Name || IsValueKeywordFor(printedName, nullableArg)))))
+                    continue;
+                printed.ReplaceWith(new PrimitiveType("object"));
+            }
+        }
+
+        static bool IsValueKeywordFor(string keyword, IType type) => keyword switch
+        {
+            "bool" => type.IsKnownType(KnownTypeCode.Boolean),
+            "byte" => type.IsKnownType(KnownTypeCode.Byte),
+            "sbyte" => type.IsKnownType(KnownTypeCode.SByte),
+            "char" => type.IsKnownType(KnownTypeCode.Char),
+            "short" => type.IsKnownType(KnownTypeCode.Int16),
+            "ushort" => type.IsKnownType(KnownTypeCode.UInt16),
+            "int" => type.IsKnownType(KnownTypeCode.Int32),
+            "uint" => type.IsKnownType(KnownTypeCode.UInt32),
+            "long" => type.IsKnownType(KnownTypeCode.Int64),
+            "ulong" => type.IsKnownType(KnownTypeCode.UInt64),
+            "float" => type.IsKnownType(KnownTypeCode.Single),
+            "double" => type.IsKnownType(KnownTypeCode.Double),
+            "decimal" => type.IsKnownType(KnownTypeCode.Decimal),
+            _ => false,
+        };
     }
 
     private static void SanitizeInaccessiblePointerAndByRefNodes(SyntaxTree tree)

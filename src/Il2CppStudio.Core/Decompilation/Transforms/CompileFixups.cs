@@ -285,7 +285,7 @@ public static partial class CompileFixups
         Pass("RepairBoolLiteralNullableMembers", () => RepairBoolLiteralNullableMembers(tree));
         Pass("RepairOutVarUseBeforeDeclaration", () => RepairOutVarUseBeforeDeclaration(tree));
         Pass("RepairCallNativeArguments", () => RepairCallNativeArguments(tree));
-        Pass("RepairUndeclaredSiblingLocals", () => RepairUndeclaredSiblingLocals(tree));
+        Pass("RepairUndeclaredSiblingLocals", () => RepairUndeclaredSiblingLocals(tree, compilation));
         Pass("RemoveUnbindableStructLayoutAttributes", () => RemoveUnbindableStructLayoutAttributes(tree, compilation));
         Pass("EmptyIfRemover.Apply", () => EmptyIfRemover.Apply(tree));
         Pass("CompileHygiene.RefreshUnsafe", () => CompileHygiene.RefreshUnsafe(tree));
