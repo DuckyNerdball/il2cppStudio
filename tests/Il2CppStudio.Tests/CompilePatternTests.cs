@@ -994,6 +994,46 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void NumberedForeachVariableReadsRetargetToIterationVariable()
+    {
+        // The second loop's declaration was uniquified to item3 because the
+        // first loop declared item, but its body reads keep the slot's
+        // original name, which is out of scope there (CS0103). The read can
+        // only mean the iteration variable. A write declines: the iteration
+        // variable is read-only.
+        static ForeachStatement Loop(string name, params Statement[] body)
+        {
+            var block = new BlockStatement();
+            foreach (var statement in body) block.Statements.Add(statement);
+            return new ForeachStatement
+            {
+                VariableType = new SimpleType("Widget"),
+                VariableDesignation = new SingleVariableDesignation { Identifier = name },
+                InExpression = new IdentifierExpression("widgets"),
+                EmbeddedStatement = block,
+            };
+        }
+        static ExpressionStatement Use(string name) => new(new InvocationExpression(
+            new IdentifierExpression("Use"), new IdentifierExpression(name)));
+
+        var tree = Tree(
+            Loop("item", Use("item")),
+            Loop("item3",
+                Use("item"),
+                new ExpressionStatement(new AssignmentExpression(
+                    new IdentifierExpression("item"), new IdentifierExpression("other")))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("foreach (Widget item in widgets)", output);
+        Assert.Contains("foreach (Widget item3 in widgets)", output);
+        Assert.Contains("Use(item3);", output);
+        Assert.Contains("item = other;", output);
+        Assert.DoesNotContain("Asm(", output);
+    }
+
+    [Fact]
     public void SiblingLocalLambdaParameterIsNotRedeclared()
     {
         // value2 is a lambda parameter: its reads are declared, and a

@@ -39,6 +39,7 @@ public static partial class CompileFixups
         RewriteMissingCorlibApis(tree, compilation);
         RepairBoolLiteralNullableMembers(tree);
         RepairOutVarUseBeforeDeclaration(tree);
+        DefiniteAssignment.HoistBypassedDeconstructions(tree);
         RepairCallNativeArguments(tree);
         RepairUndeclaredSiblingLocals(tree, compilation);
         RetypePlaceholderLocalsForExactContexts(tree, compilation);
@@ -325,8 +326,102 @@ public static partial class CompileFixups
     /// context; a proven disagreement declines instead of minting a
     /// placeholder whose type breaks every use.
     /// </summary>
+    /// <summary>
+    /// A second loop over the same collection reuses the iteration slot: the
+    /// decompiler uniquifies its declaration (<c>foreach (Material material3
+    /// in materials)</c>, because an earlier loop already declared
+    /// <c>material</c>) but the body reads keep the slot's original name
+    /// (<c>material.HasProperty(...)</c>), which names nothing in that scope
+    /// (CS0103). The read sits inside exactly one numbered iteration
+    /// variable whose stem it spells, and no in-scope declaration, parameter
+    /// or member carries the stem, so the iteration variable is the only
+    /// storage it can mean: retarget the read to it. Writes decline (the
+    /// iteration variable is read-only), as do reads an inner declaration
+    /// could bind and reads whose proven type disagrees with the iteration
+    /// type.
+    /// </summary>
+    private static void RetargetNumberedForeachVariableReads(SyntaxTree tree)
+    {
+        foreach (var loop in AstWalk.Collect<ForeachStatement>(tree))
+        {
+            if (loop.VariableDesignation is not SingleVariableDesignation designation) continue;
+            var declaredName = designation.Identifier;
+            var stem = declaredName.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
+            if (stem.Length == 0 || stem.Length == declaredName.Length) continue;
+            if (loop.EmbeddedStatement is not { } embedded) continue;
+
+            // The numbering only happens because the stem is declared
+            // elsewhere in the body; without that witness the numbered name
+            // may be the original and the stem read a different lost local.
+            var entity = loop.Ancestors.FirstOrDefault(a =>
+                a is MethodDeclaration or ConstructorDeclaration or OperatorDeclaration or Accessor or DestructorDeclaration);
+            if (entity is null) continue;
+            IEnumerable<ParameterDeclaration> parameters = entity switch
+            {
+                MethodDeclaration m => m.Parameters,
+                ConstructorDeclaration c => c.Parameters,
+                OperatorDeclaration o => o.Parameters,
+                _ => [],
+            };
+            if (parameters.Any(p => p.Name == stem)) continue;
+            var stemDeclaredElsewhere =
+                AstWalk.Collect<VariableInitializer>(entity, v => v.Name == stem).Count > 0
+                || AstWalk.Collect<SingleVariableDesignation>(entity,
+                    d => d.Identifier == stem && !embedded.Ancestors.Contains(d) && d != designation).Count > 0
+                || AstWalk.Collect<CatchClause>(entity, c => c.VariableName == stem).Count > 0;
+            if (!stemDeclaredElsewhere) continue;
+            var typeDecl = entity.Ancestors.OfType<TypeDeclaration>().FirstOrDefault();
+            if (typeDecl is not null && typeDecl.Members.Any(m => m.Name == stem)) continue;
+
+            foreach (var use in AstWalk.Collect<IdentifierExpression>(embedded, id => id.Identifier == stem))
+            {
+                if (use.Annotation<MemberResolveResult>() is not null
+                    || use.Annotation<TypeResolveResult>() is not null) continue;
+                // A write cannot mean the read-only iteration variable.
+                if (use.Parent is AssignmentExpression assign && assign.Left == use) continue;
+                if (use.Parent is DirectionExpression) continue;
+                if (use.Parent is UnaryOperatorExpression
+                    { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement
+                        or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement }) continue;
+                // An inner declaration of the stem (or of another numbered
+                // variant) between the read and this loop could bind it.
+                var shadowed = false;
+                for (AstNode? node = use.Parent; node is not null && node != loop; node = node.Parent)
+                {
+                    shadowed = node switch
+                    {
+                        BlockStatement block => block.Statements.OfType<VariableDeclarationStatement>()
+                            .Any(d => d.Variables.Any(v => v.Name == stem)),
+                        ForeachStatement inner => inner.VariableDesignation is SingleVariableDesignation innerDesignation
+                            && (innerDesignation.Identifier == stem
+                                || innerDesignation.Identifier.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9') == stem),
+                        ForStatement forLoop => forLoop.Initializers.OfType<VariableDeclarationStatement>()
+                            .Any(d => d.Variables.Any(v => v.Name == stem)),
+                        CatchClause clause => clause.VariableName == stem,
+                        LambdaExpression lambda => lambda.Parameters.Any(p => p.Name == stem),
+                        AnonymousMethodExpression anon => anon.Parameters.Any(p => p.Name == stem),
+                        _ => false,
+                    };
+                    if (shadowed) break;
+                }
+                if (shadowed) continue;
+                // A pattern/out designation of the stem inside the loop body
+                // could be the declaration the read binds to.
+                if (AstWalk.Collect<SingleVariableDesignation>(embedded, d => d.Identifier == stem).Count > 0)
+                    continue;
+                var useType = use.Annotation<ResolveResult>()?.Type
+                    ?? use.Annotation<LocalResolveResult>()?.Type;
+                var loopType = loop.VariableType?.Annotation<TypeResolveResult>()?.Type;
+                if (useType is { Kind: not TypeKind.Unknown } && loopType is { Kind: not TypeKind.Unknown }
+                    && useType.FullName != loopType.FullName) continue;
+                use.Identifier = declaredName;
+            }
+        }
+    }
+
     internal static void RepairUndeclaredSiblingLocals(SyntaxTree tree, ICompilation? compilation = null)
     {
+        RetargetNumberedForeachVariableReads(tree);
         var bodies = new List<(BlockStatement Body, IEnumerable<ParameterDeclaration> Parameters, AstNode Root)>();
         foreach (var m in AstWalk.Collect<MethodDeclaration>(tree))
             if (m.Body is { } b) bodies.Add((b, m.Parameters, m));
