@@ -41,6 +41,7 @@ public static partial class CompileFixups
         RepairCallNativeArguments(tree);
         RepairUndeclaredSiblingLocals(tree, compilation);
         RetypePlaceholderLocalsForExactContexts(tree, compilation);
+        RespellUnconvertibleStructConversions(tree, compilation);
         RewriteByRefTypeOf(tree);
         CollapseCrossTypeCoroutineFactories(AstWalk.Collect<VariableDeclarationStatement>(tree)
             .Where(d => d.Variables.Count == 1)

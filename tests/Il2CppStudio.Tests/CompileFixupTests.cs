@@ -139,6 +139,68 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void RespellUnconvertibleStructConversions_WrapsSlotReuseDeclinesConvertible()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var pointType = compilation.FindType(typeof(StructSlotPointFixture));
+        var sizeType = compilation.FindType(typeof(StructSlotSizeFixture));
+        var withOpType = compilation.FindType(typeof(StructSlotWithOperatorFixture));
+        var tupleIntType = compilation.FindType(typeof(ValueTuple<int>));
+        var tupleStringType = compilation.FindType(typeof(ValueTuple<string>));
+
+        IdentifierExpression Id(string name, IType type)
+        {
+            var id = new IdentifierExpression(name);
+            id.AddAnnotation(new ResolveResult(type));
+            return id;
+        }
+
+        var castType = new SimpleType("ValueTuple", new PrimitiveType("string"));
+        castType.AddAnnotation(new TypeResolveResult(tupleStringType));
+        var sizeCastType = new SimpleType("StructSlotSizeFixture");
+        sizeCastType.AddAnnotation(new TypeResolveResult(sizeType));
+        // Erased annotation (dummy type parameter) under a concrete print:
+        // the printed instantiation is what the compiler binds.
+        var erasedCastType = new MemberType(new SimpleType("System"), "ValueTuple", new PrimitiveType("string"));
+        var tupleDefinition = tupleStringType.GetDefinition()!;
+        erasedCastType.AddAnnotation(new TypeResolveResult(
+            new ParameterizedType(tupleDefinition, tupleDefinition.TypeParameters.ToArray())));
+
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("StructSlotSizeFixture"), "size"),
+            new VariableDeclarationStatement(new SimpleType("StructSlotPointFixture"), "point"),
+            // Slot reuse: a point-typed local stored into a size-typed local.
+            new ExpressionStatement(new AssignmentExpression(
+                Id("size", sizeType), Id("point", pointType))),
+            // Same type: a genuine copy, untouched.
+            new ExpressionStatement(new AssignmentExpression(
+                Id("point", pointType), Id("point2", pointType))),
+            // A declared implicit conversion is genuine, untouched.
+            new ExpressionStatement(new AssignmentExpression(
+                Id("size", sizeType), Id("withOp", withOpType))),
+            // Distinct instantiations of one struct definition still do not convert.
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("tuple"),
+                new CastExpression(castType, Id("tupleInt", tupleIntType)))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("casted"),
+                new CastExpression(sizeCastType, Id("point", pointType)))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("erased"),
+                new CastExpression(erasedCastType, Id("tupleInt2", tupleIntType)))));
+
+        CompileFixups.RespellUnconvertibleStructConversions(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("size = Il2CppStudio.Native.NativeIntrinsics.Reinterpret<StructSlotSizeFixture>(point);", output);
+        Assert.Contains("point = point2;", output);
+        Assert.Contains("size = withOp;", output);
+        Assert.Contains("Reinterpret<ValueTuple<string>>(tupleInt)", output);
+        Assert.Contains("Reinterpret<StructSlotSizeFixture>(point)", output);
+        Assert.DoesNotContain("(ValueTuple<string>)tupleInt", output);
+        Assert.Contains("Reinterpret<System.ValueTuple<string>>(tupleInt2)", output);
+    }
+
+    [Fact]
     public void ZeroMemberReceiverBecomesReinterpretNotFabricatedStorage()
     {
         using var pe = new PEFile(typeof(StringBuilder).Assembly.Location);
@@ -4970,6 +5032,26 @@ internal struct StructCastWithExplicit
     public ushort Value;
     public StructCastWithExplicit() { Value = 0; }
     public static explicit operator ushort(StructCastWithExplicit s) => s.Value;
+}
+
+internal struct StructSlotPointFixture
+{
+    public float X; public float Y; public float Z;
+    public StructSlotPointFixture() { X = 0; Y = 0; Z = 0; }
+}
+
+internal struct StructSlotSizeFixture
+{
+    public float Width; public float Height;
+    public StructSlotSizeFixture() { Width = 0; Height = 0; }
+}
+
+internal struct StructSlotWithOperatorFixture
+{
+    public float Width;
+    public StructSlotWithOperatorFixture() { Width = 0; }
+    public static implicit operator StructSlotSizeFixture(StructSlotWithOperatorFixture s) =>
+        new() { Width = s.Width };
 }
 
 internal struct ItemFixture

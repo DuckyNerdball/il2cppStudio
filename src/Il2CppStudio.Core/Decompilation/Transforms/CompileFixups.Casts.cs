@@ -116,6 +116,185 @@ public static partial class CompileFixups
         }
     }
 
+    /// <summary>
+    /// A cast or assignment between two distinct plain struct types has no
+    /// conversion in C# (CS0030/CS0029): the native code reused one stack
+    /// slot for both shapes (a position read into a rotation-typed local),
+    /// or copied a span's internal by-reference carrier at a different
+    /// element type. The slot reinterpretation is exactly what happened, so
+    /// spell it visibly instead of leaving a conversion that cannot bind.
+    /// Declines whenever a conversion could exist: primitive/enum/nullable
+    /// structs, type parameters anywhere in either type, or any user-defined
+    /// conversion operator declared on either side.
+    /// </summary>
+    internal static void RespellUnconvertibleStructConversions(SyntaxTree tree, ICompilation? compilation = null)
+    {
+        var enclosingNs = AstWalk.Collect<NamespaceDeclaration>(tree).FirstOrDefault()?.Name ?? "";
+
+        IType? Printed(AstType? ast)
+        {
+            if (ast is null) return null;
+            var annotated = ast.Annotation<TypeResolveResult>()?.Type;
+            // An erased annotation can spell a dummy type parameter where
+            // the printed type is concrete (a span carrier cast to the
+            // object instantiation); the print is what the compiler binds.
+            if (annotated is not null && MentionsTypeParameter(annotated))
+                return TypeFromPrintedText(ast.ToString(), compilation, enclosingNs) ?? annotated;
+            return annotated ?? TypeFromPrinted(ast, compilation, enclosingNs);
+        }
+
+        IType? ExprType(Expression expr)
+        {
+            var unwrapped = UnwrapParens(expr);
+            // The printed declaration is what the compiler binds against;
+            // the annotation on a read names the native slot's type at that
+            // use, which is exactly the disagreement being repaired (a
+            // rotation-typed placeholder read as a position). Prefer print.
+            var printed = unwrapped switch
+            {
+                IdentifierExpression id => Printed(
+                    InScopeLocals(id).FirstOrDefault(l => l.Name == id.Identifier).Type),
+                MemberReferenceExpression mr => PrintedMemberType(mr),
+                CastExpression cast => Printed(cast.Type),
+                _ => null,
+            };
+            if (printed is { Kind: not TypeKind.Unknown }) return printed;
+            var annotated = unwrapped.Annotation<ResolveResult>()?.Type
+                ?? unwrapped.Annotation<LocalResolveResult>()?.Type;
+            if (annotated is { Kind: not TypeKind.Unknown }) return annotated;
+            return unwrapped is MemberReferenceExpression member
+                ? (member.Annotation<MemberResolveResult>()?.Member
+                    ?? member.GetSymbol() as IMember) switch
+                {
+                    IField f => f.ReturnType,
+                    IProperty p => p.ReturnType,
+                    _ => null,
+                }
+                : null;
+        }
+
+        // Field/property type as printed through the receiver's declared
+        // type, with the receiver's generic arguments substituted (a span's
+        // internal carrier at the span's element type, not at the erased
+        // object type the annotation carries).
+        IType? PrintedMemberType(MemberReferenceExpression mr)
+        {
+            var receiver = UnwrapParens(mr.Target);
+            var receiverAst = receiver switch
+            {
+                IdentifierExpression id => InScopeLocals(id)
+                    .FirstOrDefault(l => l.Name == id.Identifier).Type,
+                CastExpression cast => cast.Type,
+                TypeReferenceExpression typeRef => typeRef.Type,
+                _ => null,
+            };
+            var receiverType = Printed(receiverAst)
+                ?? receiver.Annotation<ResolveResult>()?.Type
+                ?? receiver.Annotation<LocalResolveResult>()?.Type;
+            if (receiverType is null || receiverType.Kind == TypeKind.Unknown) return null;
+            var memberType = receiverType.GetMembers(m => m.Name == mr.MemberName)
+                .Select(m => m switch
+                {
+                    IField f => f.ReturnType,
+                    IProperty p => p.ReturnType,
+                    _ => null,
+                })
+                .FirstOrDefault(t => t is not null);
+            if (memberType is null) return null;
+            var definition = receiverType.GetDefinition();
+            if (definition is null || receiverType.TypeArguments.Count == 0) return memberType;
+            var substitution = definition.TypeParameters
+                .Select((tp, i) => (tp.Name, Arg: receiverType.TypeArguments.ElementAtOrDefault(i)))
+                .Where(x => x.Arg is not null)
+                .ToDictionary(x => x.Name, x => x.Arg!, StringComparer.Ordinal);
+            return Substitute(memberType, substitution);
+
+            static IType Substitute(IType type, Dictionary<string, IType> map)
+            {
+                if (type is ITypeParameter tp && map.TryGetValue(tp.Name, out var arg)) return arg;
+                if (type.TypeArguments.Count == 0) return type;
+                var args = type.TypeArguments.Select(a => Substitute(a, map)).ToArray();
+                return type.GetDefinition() is { } def
+                    ? new ParameterizedType(def, args)
+                    : type;
+            }
+        }
+
+        static bool IsPlainStruct(IType? type) =>
+            type is { Kind: TypeKind.Struct }
+            && type.GetDefinition()?.KnownTypeCode is null or KnownTypeCode.None
+            && !(type.Namespace == "System" && type.Name == "Nullable`1")
+            && !MentionsTypeParameter(type);
+
+        static bool MentionsTypeParameter(IType type) =>
+            type is ITypeParameter
+            || type.TypeArguments.Any(MentionsTypeParameter)
+            || type is ArrayType at && MentionsTypeParameter(at.ElementType)
+            || type is ByReferenceType br && MentionsTypeParameter(br.ElementType)
+            || type is PointerType pt && MentionsTypeParameter(pt.ElementType);
+
+        // Only an operator between these two types makes the conversion
+        // genuine; an unrelated conversion declared on either side (a
+        // three-component vector's implicit widening to four components)
+        // proves nothing about this pair.
+        static bool HasConversionOperator(IType source, IType target)
+        {
+            static bool SameShape(IType a, IType b) =>
+                a.Equals(b) || a.GetDefinition()?.FullName == b.GetDefinition()?.FullName
+                    && a.TypeArguments.Count == b.TypeArguments.Count;
+            bool Converts(IType owner) => owner
+                .GetMethods(m => m.Name is "op_Implicit" or "op_Explicit")
+                .Any(m => m.Parameters.Count == 1
+                    && SameShape(m.Parameters[0].Type, source)
+                    && SameShape(m.ReturnType, target));
+            return Converts(source) || Converts(target);
+        }
+
+        static bool Unconvertible(IType? source, IType? target) =>
+            IsPlainStruct(source) && IsPlainStruct(target)
+            && !source!.Equals(target)
+            && !HasConversionOperator(source, target!);
+
+        static bool IsValueRead(Expression expr) => UnwrapParens(expr) is
+            IdentifierExpression or MemberReferenceExpression or IndexerExpression
+            or ThisReferenceExpression;
+
+        foreach (var cast in AstWalk.Collect<CastExpression>(tree))
+        {
+            if (cast.Parent is null || !IsValueRead(cast.Expression)) continue;
+            if (!Unconvertible(ExprType(cast.Expression), Printed(cast.Type))) continue;
+            cast.ReplaceWith(NativeIntrinsicsAst.Reinterpret(
+                cast.Type.Clone(), cast.Expression.Detach()));
+        }
+
+        foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree))
+        {
+            if (assign.Parent is null || assign.Operator != AssignmentOperatorType.Assign) continue;
+            if (!IsValueRead(assign.Right)) continue;
+            var leftType = ExprType(assign.Left);
+            if (!Unconvertible(ExprType(assign.Right), leftType)) continue;
+            var leftAst = UnwrapParens(assign.Left) is IdentifierExpression leftId
+                ? InScopeLocals(leftId).FirstOrDefault(l => l.Name == leftId.Identifier).Type?.Clone()
+                : null;
+            leftAst ??= new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(leftType!);
+            assign.Right = NativeIntrinsicsAst.Reinterpret(leftAst, assign.Right.Detach());
+        }
+
+        foreach (var vds in AstWalk.Collect<VariableDeclarationStatement>(tree))
+        {
+            if (vds.Parent is null) continue;
+            var declaredType = Printed(vds.Type);
+            if (!IsPlainStruct(declaredType)) continue;
+            foreach (var variable in vds.Variables)
+            {
+                if (variable.Initializer is not { } initializer || !IsValueRead(initializer)) continue;
+                if (!Unconvertible(ExprType(initializer), declaredType)) continue;
+                variable.Initializer = NativeIntrinsicsAst.Reinterpret(
+                    vds.Type.Clone(), initializer.Detach());
+            }
+        }
+    }
+
     /// <summary>Pointer arithmetic spelled on the pointer's static type — <c>0 - inStr</c> over a char array
     /// (CS0019). Native code computes on the address bits, so reinterpret both sides as long.</summary>
     private static void RepairPointerSubtraction(SyntaxTree tree)
