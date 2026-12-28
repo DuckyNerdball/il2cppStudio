@@ -38,6 +38,11 @@ public static class NullGuardCleaner
             var inner = cast.Expression;
             var innerType = inner.Annotation<ResolveResult>()?.Type;
             if (innerType?.IsReferenceType == false) continue;
+            // The merged annotation can claim object while the printed
+            // expression is a conditional over value-typed branches; a null
+            // pattern on that does not bind (CS0037). The object cast boxes,
+            // so it stays whenever a branch is proven non-nullable value.
+            if (IsProvenNonNullableValue(inner)) continue;
 
             var rr = bin.Annotation<ResolveResult>();
             var isEq = bin.Operator == BinaryOperatorType.Equality;
@@ -61,6 +66,55 @@ public static class NullGuardCleaner
             bin.ReplaceWith(replacement);
         }
     }
+
+    /// <summary>True when the printed expression's own shape proves a non-nullable value type,
+    /// whatever its merged annotation claims: a conditional with a value-typed branch, a cast to a
+    /// primitive value type, a value literal, or a reinterpretation to a primitive value type.</summary>
+    private static bool IsProvenNonNullableValue(Expression expr)
+    {
+        expr = Unparen(expr) ?? expr;
+        switch (expr)
+        {
+            case ConditionalExpression conditional:
+                return IsProvenNonNullableValue(conditional.TrueExpression)
+                    || IsProvenNonNullableValue(conditional.FalseExpression);
+            case CastExpression cast:
+                return IsPrimitiveValueType(cast.Type);
+            case PrimitiveExpression primitive:
+                return primitive.Value is not null and not string;
+            case InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } member }:
+                return IsPrimitiveValueType(member.TypeArguments.SingleNode());
+            case BinaryOperatorExpression binary:
+                // Comparisons and logical operators always produce bool.
+                return binary.Operator is BinaryOperatorType.Equality or BinaryOperatorType.InEquality
+                    or BinaryOperatorType.LessThan or BinaryOperatorType.LessThanOrEqual
+                    or BinaryOperatorType.GreaterThan or BinaryOperatorType.GreaterThanOrEqual
+                    or BinaryOperatorType.ConditionalAnd or BinaryOperatorType.ConditionalOr
+                    or BinaryOperatorType.IsPattern;
+            case UnaryOperatorExpression unary:
+                return unary.Operator is UnaryOperatorType.Not or UnaryOperatorType.BitNot
+                    or UnaryOperatorType.Minus or UnaryOperatorType.Plus;
+            default:
+                var type = expr.Annotation<ResolveResult>()?.Type
+                    ?? expr.Annotation<LocalResolveResult>()?.Type;
+                return type is { IsReferenceType: false, Kind: not TypeKind.TypeParameter }
+                    && !NullableType.IsNullable(type);
+        }
+    }
+
+    private static bool IsPrimitiveValueType(AstType type) => type switch
+    {
+        PrimitiveType primitive => primitive.Keyword is "bool" or "byte" or "sbyte" or "char"
+            or "decimal" or "double" or "float" or "int" or "uint" or "long" or "ulong"
+            or "short" or "ushort" or "nint" or "nuint",
+        SimpleType { TypeArguments.Count: 0 } simple => simple.Identifier is "Boolean" or "Byte"
+            or "SByte" or "Char" or "Decimal" or "Double" or "Single" or "Int32" or "UInt32"
+            or "Int64" or "UInt64" or "Int16" or "UInt16" or "IntPtr" or "UIntPtr",
+        MemberType { TypeArguments.Count: 0 } member => member.MemberName is "Boolean" or "Byte"
+            or "SByte" or "Char" or "Decimal" or "Double" or "Single" or "Int32" or "UInt32"
+            or "Int64" or "UInt64" or "Int16" or "UInt16" or "IntPtr" or "UIntPtr",
+        _ => false,
+    };
 
     private static void UnwrapNullGuards(SyntaxTree tree)
     {

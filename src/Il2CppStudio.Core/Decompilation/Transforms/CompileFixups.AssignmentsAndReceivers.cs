@@ -49,6 +49,14 @@ public static partial class CompileFixups
                     && ci.Method.ReturnType.Equals(leftType)))
                 return null;
             if (preferLayout && SameLayout(leftType, rightType)) return ReinterpretAs(leftType, value);
+            // Integral bits assigned to a reference local have no conversion
+            // C# can spell (CS0029): the native move stored a pointer in a
+            // wide integral slot. Spell the reinterpretation visibly instead
+            // of inventing a cast. Boxing to object needs no repair.
+            if ((IsIntegralType(rightType)
+                    || rightType.IsKnownType(KnownTypeCode.IntPtr) || rightType.IsKnownType(KnownTypeCode.UIntPtr))
+                && leftType.IsReferenceType == true && !leftType.IsKnownType(KnownTypeCode.Object))
+                return ReinterpretAs(leftType, value);
             var erased = rightType.IsKnownType(KnownTypeCode.Object);
             var floatToIntegral = (rightType.IsKnownType(KnownTypeCode.Single) || rightType.IsKnownType(KnownTypeCode.Double))
                 && IsIntegralType(leftType);

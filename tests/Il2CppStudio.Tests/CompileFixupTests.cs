@@ -5420,6 +5420,146 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void RepairErasedAssignments_IntegralBitsAssignedToReferenceReinterpret()
+    {
+        // A plain long local assigned to a List<object> local (CS0029) is the
+        // collection's pointer bits, not a conversion C# can spell; the
+        // visible reinterpretation is the honest form. Boxing to object and
+        // a reference-to-reference mismatch stay untouched.
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+        var listDef = compilation.FindType(typeof(List<>)).GetDefinition()!;
+        var listObject = new ParameterizedType(listDef, [compilation.FindType(KnownTypeCode.Object)]);
+        var longType = compilation.FindType(KnownTypeCode.Int64);
+
+        var listLocal = new IdentifierExpression("items");
+        listLocal.AddAnnotation(new ResolveResult(listObject));
+        var bits = new IdentifierExpression("bits");
+        bits.AddAnnotation(new ResolveResult(longType));
+        var objectLocal = new IdentifierExpression("boxed");
+        objectLocal.AddAnnotation(new ResolveResult(compilation.FindType(KnownTypeCode.Object)));
+        var bits2 = new IdentifierExpression("bits");
+        bits2.AddAnnotation(new ResolveResult(longType));
+        var text = new IdentifierExpression("text");
+        text.AddAnnotation(new ResolveResult(compilation.FindType(KnownTypeCode.String)));
+        var listLocal2 = new IdentifierExpression("items");
+        listLocal2.AddAnnotation(new ResolveResult(listObject));
+
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(listLocal, AssignmentOperatorType.Assign, bits)),
+            new ExpressionStatement(new AssignmentExpression(objectLocal, AssignmentOperatorType.Assign, bits2)),
+            new ExpressionStatement(new AssignmentExpression(listLocal2, AssignmentOperatorType.Assign, text)));
+
+        CompileFixups.RepairErasedAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("items = Il2CppStudio.Native.NativeIntrinsics.Reinterpret<System.Collections.Generic.List<object>>(bits);", output);
+        Assert.Contains("boxed = bits;", output);
+        Assert.Contains("items = text;", output);
+    }
+
+    [Fact]
+    public void NullGuardCleaner_ValueConditionalKeepsObjectCast()
+    {
+        // (object)(flag ? num : Reinterpret<int>(value)) != null: the merged
+        // annotation may say object, but the printed conditional is int, so
+        // a null pattern on it does not bind (CS0037). The object cast boxes
+        // and stays. A reference conditional still simplifies.
+        var valueConditional = new ConditionalExpression(
+            new IdentifierExpression("flag"),
+            new IdentifierExpression("num"),
+            NativeIntrinsicsAst.Reinterpret(new PrimitiveType("int"), new IdentifierExpression("value")));
+        var referenceConditional = new ConditionalExpression(
+            new IdentifierExpression("flag"),
+            new NullReferenceExpression(),
+            new IdentifierExpression("item"));
+        var tree = Tree(
+            new ExpressionStatement(new BinaryOperatorExpression(
+                new CastExpression(new PrimitiveType("object"), new ParenthesizedExpression(valueConditional)),
+                BinaryOperatorType.InEquality, new NullReferenceExpression())),
+            new ExpressionStatement(new BinaryOperatorExpression(
+                new CastExpression(new PrimitiveType("object"), referenceConditional),
+                BinaryOperatorType.InEquality, new NullReferenceExpression())));
+
+        NullGuardCleaner.CleanNullComparisonCasts(tree);
+
+        var output = Render(tree);
+        Assert.Contains("(object)(flag ? num : Il2CppStudio.Native.NativeIntrinsics.Reinterpret<int>(value)) != null", output);
+        Assert.Contains("is not null", output);
+        Assert.DoesNotContain("(object)(flag ? null", output);
+    }
+
+    [Fact]
+    public void BridgeCastRecovery_KeepsCastWhenContextNeedsErasedType()
+    {
+        // return (List<object>)(object)Fetch(); where Fetch returns object:
+        // unwrapping strands an object in a List<object> return (CS0266), so
+        // the explicit cast stays. The same bridge assigned to a concrete
+        // instantiation is the artifact and unwraps, as does a receiver.
+        var returnBridge = new CastExpression(
+            CollectionType("List", new PrimitiveType("object")),
+            new CastExpression(new PrimitiveType("object"),
+                new InvocationExpression(new IdentifierExpression("Fetch"))));
+        var assignBridge = new CastExpression(
+            CollectionType("List", new PrimitiveType("object")),
+            new CastExpression(new PrimitiveType("object"), new IdentifierExpression("value")));
+        var receiverBridge = new CastExpression(
+            CollectionType("List", new PrimitiveType("object")),
+            new CastExpression(new PrimitiveType("object"), new IdentifierExpression("items")));
+        var tree = Tree(
+            new VariableDeclarationStatement(
+                CollectionType("List", new SimpleType("Item")), "typed", assignBridge),
+            new ExpressionStatement(new MemberReferenceExpression(receiverBridge, "Count")));
+        var method = (MethodDeclaration)((TypeDeclaration)tree.Members.First()).Members.First();
+        method.ReturnType = CollectionType("List", new PrimitiveType("object"));
+        ((BlockStatement)method.Body!).Statements.Add(new ReturnStatement(returnBridge));
+
+        var rewritten = BridgeCastRecovery.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Equal(2, rewritten);
+        Assert.Contains("return (List<object>)(object)Fetch();", output);
+        Assert.Contains("List<Item> typed = value;", output);
+        Assert.Contains("items.Count;", output);
+    }
+
+    [Fact]
+    public void RewriteUnresolvedDelegateCreations_IntPtrLocalOnProvenDelegate()
+    {
+        // new Action(target, (IntPtr)ptr) does not bind (CS0149): the
+        // delegate constructor taking a raw method pointer is not callable
+        // from C#. A proven delegate creation becomes a visible
+        // reinterpretation keeping the pointer expression; an ordinary
+        // two-argument constructor taking an IntPtr stays as written.
+        using var corePe = new PEFile(typeof(object).Assembly.Location);
+        var coreResolver = new UniversalAssemblyResolver(corePe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(corePe, coreResolver);
+
+        var delegateType = new SimpleType("Action");
+        delegateType.AddAnnotation(new TypeResolveResult(compilation.FindType(typeof(Action))));
+        var delegateCreate = new ObjectCreateExpression(delegateType,
+            new IdentifierExpression("target"),
+            new CastExpression(new SimpleType("IntPtr"), new IdentifierExpression("ptr")));
+        var holderType = new SimpleType("Holder");
+        holderType.AddAnnotation(new TypeResolveResult(compilation.FindType(typeof(StringBuilder))));
+        var holderCreate = new ObjectCreateExpression(holderType,
+            new IdentifierExpression("target"),
+            new CastExpression(new SimpleType("IntPtr"), new IdentifierExpression("ptr")));
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Action"), "handler", delegateCreate),
+            new VariableDeclarationStatement(new SimpleType("Holder"), "holder", holderCreate));
+        var flags = AstWalk.ScanFlags(tree);
+
+        CompileFixups.Apply(tree, in flags, visibleInReference: null);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("new Action(", output);
+        Assert.Contains("NativeIntrinsics.Reinterpret<Action>((IntPtr)ptr)", output);
+        Assert.Contains("new Holder(target, (IntPtr)ptr)", output);
+    }
+
+    [Fact]
     public void RewriteUnresolvedDelegateCreations_HandlesReinterpretIntPtrAfterCastFixups()
     {
         // new Action((object)(int)NativeIntrinsics.Asm("a"), (IntPtr)(int)NativeIntrinsics.Asm("b"))

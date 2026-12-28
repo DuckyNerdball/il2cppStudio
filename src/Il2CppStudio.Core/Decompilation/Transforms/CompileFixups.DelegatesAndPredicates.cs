@@ -57,8 +57,23 @@ public static partial class CompileFixups
                 oce.ReplaceWith(new InvocationExpression(
                     NativeIntrinsicsAst.ReinterpretReference(oce.Type.Clone()),
                     new PrimitiveExpression("unresolved delegate target")));
+            else if (IsProvenDelegateCreation(oce) && IsIntPtrCast(last))
+                // new Handler(target, (IntPtr)ptr): the delegate constructor
+                // taking a raw method pointer is not callable from C#
+                // (CS0149). Keep the pointer expression visible as the
+                // reinterpretation's operand. An ordinary constructor
+                // taking an IntPtr is not a proven delegate and stays.
+                oce.ReplaceWith(NativeIntrinsicsAst.Reinterpret(oce.Type.Clone(), last.Detach()));
         }
     }
+
+    private static bool IsProvenDelegateCreation(ObjectCreateExpression oce) =>
+        oce.Annotation<ResolveResult>()?.Type.Kind == TypeKind.Delegate
+        || oce.Type.Annotation<TypeResolveResult>()?.Type.Kind == TypeKind.Delegate
+        || (oce.GetSymbol() as IMethod)?.DeclaringType.Kind == TypeKind.Delegate;
+
+    private static bool IsIntPtrCast(Expression last) =>
+        UnwrapParens(last) is CastExpression cast && IsNintAstType(cast.Type);
 
     private static bool TryGetAsmDelegateTarget(Expression last, out Expression target)
     {

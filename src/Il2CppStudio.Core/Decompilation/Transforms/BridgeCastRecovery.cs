@@ -1,4 +1,7 @@
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.Semantics;
+using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
@@ -15,14 +18,18 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 /// instantiations and does not compile (<c>CS0030</c>/<c>CS0266</c>/<c>CS0029</c>).
 /// </para>
 /// <para>
-/// Only casts whose target is a generic instantiation filled entirely with <c>object</c> are unwrapped, which is the
+/// Only casts whose target is a generic instantiation filled entirely with <c>object</c> are candidates, which is the
 /// exact shape of the artifact and does not collide with real casts (a <c>castclass</c> in the IL already prints as
-/// one cast, and a genuine box-then-cast targets a concrete instantiation).
+/// one cast, and a genuine box-then-cast targets a concrete instantiation). Unwrapping is still context-dependent:
+/// when the surrounding assignment, return or argument actually needs the erased instantiation — or the value is
+/// only known as <c>object</c> — the explicit cast is the conversion that binds, and removing it strands an
+/// <c>object</c> in a typed slot (<c>CS0266</c>). Those casts stay.
 /// </para>
 /// </summary>
 public static class BridgeCastRecovery
 {
-    /// <summary>Unwraps every artifact bridge cast in <paramref name="tree"/>. Returns the number rewritten.</summary>
+    /// <summary>Unwraps every artifact bridge cast in <paramref name="tree"/> whose context proves the
+    /// cast is not the binding conversion. Returns the number rewritten.</summary>
     public static int Apply(SyntaxTree tree)
     {
         var casts = new List<CastExpression>();
@@ -31,6 +38,7 @@ public static class BridgeCastRecovery
             if (n is CastExpression c) casts.Add(c);
         });
 
+        Dictionary<string, AstType?>? declaredTypes = null;
         var rewritten = 0;
         foreach (var cast in casts)
         {
@@ -38,6 +46,7 @@ public static class BridgeCastRecovery
             if (!IsObjectInstantiation(cast.Type)) continue;
             if (UnwrapParens(cast.Expression) is not CastExpression { Type: var bridge } inner) continue;
             if (!IsObjectKeyword(bridge)) continue;
+            if (!ContextAllowsUnwrap(cast, inner.Expression, tree, ref declaredTypes)) continue;
 
             var value = inner.Expression.Detach();
             cast.ReplaceWith(value is IdentifierExpression or MemberReferenceExpression or ThisReferenceExpression
@@ -48,6 +57,207 @@ public static class BridgeCastRecovery
         }
         return rewritten;
     }
+
+    private static bool ContextAllowsUnwrap(
+        CastExpression cast, Expression value, SyntaxTree tree,
+        ref Dictionary<string, AstType?>? declaredTypes)
+    {
+        AstNode node = cast;
+        while (true)
+        {
+            switch (node.Parent)
+            {
+                case ParenthesizedExpression paren:
+                    node = paren;
+                    continue;
+                case ConditionalExpression conditional when node != conditional.Condition:
+                    // A branch inherits the conditional's own context.
+                    node = conditional;
+                    continue;
+                case ExpressionStatement:
+                    return true;
+                case MemberReferenceExpression member when member.Target == node:
+                case IndexerExpression indexer when indexer.Target == node:
+                    // Receiver position is the artifact's home, unless the
+                    // value is only known as object: then the cast is what
+                    // makes the member bind at all.
+                    return InnerType(value)?.IsKnownType(KnownTypeCode.Object) != true;
+                case CastExpression:
+                case AsExpression:
+                    return true;
+                case BinaryOperatorExpression
+                    { Operator: BinaryOperatorType.IsPattern or BinaryOperatorType.Equality or BinaryOperatorType.InEquality }:
+                    // Equality between unrelated instantiations does not
+                    // bind; the bare value compares as itself.
+                    return true;
+                case AssignmentExpression assignment when assignment.Right == node:
+                    return TypedContextAllowsUnwrap(cast, value,
+                        DeclaredTypeOf(assignment.Left, tree, ref declaredTypes));
+                case VariableInitializer initializer:
+                    return TypedContextAllowsUnwrap(cast, value, initializer.Parent switch
+                    {
+                        VariableDeclarationStatement declaration => declaration.Type,
+                        FieldDeclaration field => field.ReturnType,
+                        _ => null,
+                    });
+                case ReturnStatement:
+                    return TypedContextAllowsUnwrap(cast, value, EnclosingReturnType(node));
+                case NamedArgumentExpression named:
+                    return TypedContextAllowsUnwrap(cast, value, ParameterTypeOf(named));
+                case InvocationExpression invocation when invocation.Target != node:
+                    return TypedContextAllowsUnwrap(cast, value, ParameterTypeOf(invocation, node));
+                case ObjectCreateExpression create:
+                    return TypedContextAllowsUnwrap(cast, value, ParameterTypeOf(create, node));
+                default:
+                    // Arithmetic, throw, collection initializers and every
+                    // other position: the explicit cast binds as written,
+                    // the bare value may not. Keep it without proof.
+                    return false;
+            }
+        }
+    }
+
+    private static bool TypedContextAllowsUnwrap(CastExpression cast, Expression value, AstType? required)
+    {
+        if (required is null)
+        {
+            // Unknown slot: only the artifact's own signature proves the
+            // unwrap — the value already carries a concrete instantiation
+            // of the cast's definition, so the erased cast is the odd one out.
+            var innerType = InnerType(value);
+            return innerType is ParameterizedType parameterized
+                && parameterized.Name == HeadName(cast.Type)
+                && parameterized.TypeArguments.Any(arg => !arg.IsKnownType(KnownTypeCode.Object));
+        }
+        if (IsObjectKeyword(required)) return true;
+        if (HeadName(required) == HeadName(cast.Type))
+        {
+            // Same definition: a concrete instantiation wants the bare
+            // value; the erased instantiation itself wants the cast.
+            return !IsObjectInstantiation(required)
+                && Normalized(required) != Normalized(cast.Type);
+        }
+        // A different slot type binds the bare value only when the value's
+        // own type is that type or derives from it.
+        var valueType = InnerType(value);
+        return valueType is not null
+            && (valueType.Name == HeadName(required)
+                || valueType.GetAllBaseTypes().Any(baseType => baseType.Name == HeadName(required)));
+    }
+
+    private static IType? InnerType(Expression value)
+    {
+        value = UnwrapParens(value) ?? value;
+        return value.Annotation<ResolveResult>()?.Type
+            ?? value.Annotation<LocalResolveResult>()?.Type
+            ?? (value is InvocationExpression invocation
+                ? (invocation.Target.GetSymbol() as IMethod)?.ReturnType
+                : null);
+    }
+
+    private static AstType? DeclaredTypeOf(
+        Expression left, SyntaxTree tree, ref Dictionary<string, AstType?>? declaredTypes)
+    {
+        var name = UnwrapParens(left) switch
+        {
+            IdentifierExpression identifier => identifier.Identifier,
+            MemberReferenceExpression member => member.MemberName,
+            _ => null,
+        };
+        if (name is null) return null;
+        declaredTypes ??= CollectDeclaredTypes(tree);
+        return declaredTypes.GetValueOrDefault(name);
+    }
+
+    private static Dictionary<string, AstType?> CollectDeclaredTypes(SyntaxTree tree)
+    {
+        var declared = new Dictionary<string, AstType?>(StringComparer.Ordinal);
+        void Record(string name, AstType type)
+        {
+            if (declared.TryGetValue(name, out var existing))
+            {
+                if (existing is not null && Normalized(existing) != Normalized(type))
+                    declared[name] = null;
+            }
+            else
+            {
+                declared[name] = type;
+            }
+        }
+        AstWalk.ForEachNode(tree, node =>
+        {
+            switch (node)
+            {
+                case VariableDeclarationStatement declaration:
+                    foreach (var variable in declaration.Variables) Record(variable.Name, declaration.Type);
+                    break;
+                case FieldDeclaration field:
+                    foreach (var variable in field.Variables) Record(variable.Name, field.ReturnType);
+                    break;
+                case ParameterDeclaration parameter:
+                    if (parameter.Name is not null && parameter.Type is not null) Record(parameter.Name, parameter.Type);
+                    break;
+            }
+        });
+        return declared;
+    }
+
+    private static AstType? EnclosingReturnType(AstNode node)
+    {
+        for (var parent = node.Parent; parent is not null; parent = parent.Parent)
+        {
+            switch (parent)
+            {
+                case MethodDeclaration method:
+                    return method.ReturnType;
+                case LocalFunctionDeclarationStatement localFunction:
+                    return localFunction.Declaration.ReturnType;
+                case LambdaExpression:
+                case AnonymousMethodExpression:
+                    return null;
+            }
+        }
+        return null;
+    }
+
+    private static AstType? ParameterTypeOf(NamedArgumentExpression named)
+    {
+        var method = (named.Parent as InvocationExpression)?.Target.GetSymbol() as IMethod
+            ?? (named.Parent as ObjectCreateExpression)?.GetSymbol() as IMethod;
+        var parameter = method?.Parameters.FirstOrDefault(p => p.Name == named.Name);
+        return parameter is null
+            ? null
+            : new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(parameter.Type);
+    }
+
+    private static AstType? ParameterTypeOf(InvocationExpression invocation, AstNode argument)
+    {
+        var method = invocation.Target.GetSymbol() as IMethod
+            ?? invocation.Annotation<InvocationResolveResult>()?.Member as IMethod;
+        return ParameterTypeAt(method, invocation.Arguments, argument);
+    }
+
+    private static AstType? ParameterTypeOf(ObjectCreateExpression create, AstNode argument) =>
+        ParameterTypeAt(create.GetSymbol() as IMethod, create.Arguments, argument);
+
+    private static AstType? ParameterTypeAt(IMethod? method, AstNodeCollection<Expression> arguments, AstNode argument)
+    {
+        if (method is null) return null;
+        var index = arguments.TakeWhile(a => a != argument).Count();
+        if (index >= method.Parameters.Count) return null;
+        return new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(method.Parameters[index].Type);
+    }
+
+    private static string? HeadName(AstType type) => type switch
+    {
+        SimpleType simple => simple.Identifier,
+        MemberType member => member.MemberName,
+        PrimitiveType primitive => primitive.Keyword,
+        _ => null,
+    };
+
+    private static string Normalized(AstType type) =>
+        type.ToString().Replace("global::", "", StringComparison.Ordinal).Replace(" ", "", StringComparison.Ordinal);
 
     /// <summary>True when the type is a generic instantiation whose every type argument is <c>object</c>.</summary>
     private static bool IsObjectInstantiation(AstType type)
