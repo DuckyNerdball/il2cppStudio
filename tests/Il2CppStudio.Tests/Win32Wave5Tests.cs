@@ -1001,6 +1001,67 @@ public sealed class Win32Wave5Tests
         Assert.Equal(1, IcfResolver.Choose([cBase, cExact], receiverTypeDef: 2, md, reg, names, context: baseCtx)!.MethodIndex);
     }
 
+    [Fact]
+    public void GenericSpecCopyMatcher_HashesMatchNormalizedAndAbstractEquivalence()
+    {
+        IReadOnlyList<Instruction> Decode64(Action<Assembler> emit)
+        {
+            var a = new Assembler(64);
+            emit(a);
+            var ms = new MemoryStream();
+            a.Assemble(new StreamCodeWriter(ms), 0x140001000UL);
+            return Il2CppStudio.Core.Disassembly.X64Disassembler.DisassembleBytes(ms.ToArray(), 0x140001000UL, 0x140000000UL, 64).Instructions;
+        }
+
+        // Abstract hashes: exact distinguishes registers; loose ignores registers; bag ignores order.
+        var abs1 = Decode64(a => { a.mov(r8, rbx); a.add(r8, 4); a.ret(); });
+        var absRenamed = Decode64(a => { a.mov(rcx, rdx); a.add(rcx, 4); a.ret(); });
+        var absReordered = Decode64(a => { a.add(rcx, 4); a.mov(rcx, rdx); a.ret(); });
+        var h1 = Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeAbstractHashes(null, null, abs1, 0x140001000UL, 0x140002000UL);
+        var hRen = Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeAbstractHashes(null, null, absRenamed, 0x140001000UL, 0x140002000UL);
+        var hReo = Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeAbstractHashes(null, null, absReordered, 0x140001000UL, 0x140002000UL);
+        Assert.NotEqual(h1.Exact, hRen.Exact);
+        Assert.Equal(h1.Loose, hRen.Loose);
+        Assert.NotEqual(hRen.Loose, hReo.Loose);
+        Assert.Equal(hRen.Bag, hReo.Bag);
+
+        // Normalized hashes: xor/sub zero == mov 0, test r,r == cmp r,0, inc == add 1, dec == sub -1, L2 addss == addsd.
+        var xorZero = Decode64(a => { a.xor(eax, eax); a.ret(); });
+        var subZero = Decode64(a => { a.sub(ecx, ecx); a.ret(); });
+        var movZero = Decode64(a => { a.mov(edx, 0); a.ret(); });
+        var nXor = Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeNormalizedHashes(null, null, xorZero, 0x140001000UL, 0x140002000UL);
+        var nSub = Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeNormalizedHashes(null, null, subZero, 0x140001000UL, 0x140002000UL);
+        var nMov = Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeNormalizedHashes(null, null, movZero, 0x140001000UL, 0x140002000UL);
+        Assert.Equal(nMov.N1, nXor.N1);
+        Assert.Equal(nMov.N1, nSub.N1);
+        Assert.Equal(nMov.N2, nXor.N2);
+
+        var testSelf = Decode64(a => { a.test(eax, eax); a.ret(); });
+        var cmpZero = Decode64(a => { a.cmp(ecx, 0); a.ret(); });
+        Assert.Equal(
+            Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeNormalizedHashes(null, null, cmpZero, 0x140001000UL, 0x140002000UL).N1,
+            Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeNormalizedHashes(null, null, testSelf, 0x140001000UL, 0x140002000UL).N1);
+
+        var incIns = Decode64(a => { a.inc(eax); a.ret(); });
+        var addOne = Decode64(a => { a.add(ecx, 1); a.ret(); });
+        Assert.Equal(
+            Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeNormalizedHashes(null, null, addOne, 0x140001000UL, 0x140002000UL).N1,
+            Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeNormalizedHashes(null, null, incIns, 0x140001000UL, 0x140002000UL).N1);
+
+        var decIns = Decode64(a => { a.dec(eax); a.ret(); });
+        var subNegOne = Decode64(a => { a.sub(ecx, -1); a.ret(); });
+        Assert.Equal(
+            Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeNormalizedHashes(null, null, subNegOne, 0x140001000UL, 0x140002000UL).N1,
+            Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeNormalizedHashes(null, null, decIns, 0x140001000UL, 0x140002000UL).N1);
+
+        var addSs = Decode64(a => { a.addss(xmm0, xmm1); a.ret(); });
+        var addSd = Decode64(a => { a.addsd(xmm0, xmm1); a.ret(); });
+        var nSs = Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeNormalizedHashes(null, null, addSs, 0x140001000UL, 0x140002000UL);
+        var nSd = Il2CppStudio.Core.Lifting.Runtime.GenericSpecCopyMatcher.ComputeNormalizedHashes(null, null, addSd, 0x140001000UL, 0x140002000UL);
+        Assert.NotEqual(nSs.N1, nSd.N1);
+        Assert.Equal(nSs.N2, nSd.N2);
+    }
+
     private sealed class TestImage32(byte[]? data = null) : IBinaryImage
     {
         private readonly byte[] _data = data ?? [];

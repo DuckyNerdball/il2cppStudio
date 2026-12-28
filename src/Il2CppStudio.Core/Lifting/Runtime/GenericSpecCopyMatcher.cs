@@ -42,22 +42,37 @@ public static class GenericSpecCopyMatcher
         if (EnvSwitches.IsOn(EnvSwitches.NoGenericSpecCopy)) return [];
 
         var normEnabled = !EnvSwitches.IsOn(EnvSwitches.NoGenericSpecNorm);
-        var candidatePrints = new ConcurrentDictionary<ulong, (string Print, string Loose, string Bag, string[] Norm, int NormTokens, int Count, List<Instruction> Ins, ulong Start, ulong End)>();
+        var candidatePrints = new ConcurrentDictionary<ulong, (string Print, string Loose, string Bag, ulong PrintHash, ulong LooseHash, ulong BagHash, string[] Norm, ulong N1Hash, ulong N1BagHash, ulong N2Hash, ulong N2BagHash, int NormTokens, int Count, List<Instruction> Ins, ulong Start, ulong End)>();
         Parallel.ForEach(unmatched, va =>
         {
             // Bounds past the cap truncate and decline without decoding.
             var (cbStart, cbEnd) = sym.Map.GetFunctionBounds(va, 0x2000);
             if (cbEnd - cbStart > 0x2000) return;
             var fn = disasm.Disassemble(va, 0x2000);
-            var count = fn.Instructions.Count(i => i.Mnemonic != Mnemonic.Int3);
+            var count = 0;
+            for (var idx = 0; idx < fn.Instructions.Count; idx++)
+                if (fn.Instructions[idx].Mnemonic != Mnemonic.Int3) count++;
             if (fn.Truncated || count < 3) return;
+            var absH = ComputeAbstractHashes(sym, map, fn.Instructions, fn.StartVa, fn.EndVa);
             var norm = normEnabled
                 ? NormalizedPrints(sym, map, fn.Instructions, fn.StartVa, fn.EndVa)
                 : [];
+            var normH = normEnabled
+                ? ComputeNormalizedHashes(sym, map, fn.Instructions, fn.StartVa, fn.EndVa)
+                : default;
+            var normTokens = 0;
+            if (norm.Length > 0 && norm[0].Length >= 0)
+            {
+                normTokens = 1;
+                var n0 = norm[0];
+                for (var ci = 0; ci < n0.Length; ci++)
+                    if (n0[ci] == ';') normTokens++;
+            }
             candidatePrints[va] = (AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa),
                 AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa, loose: true),
                 AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa, loose: true, bag: true),
-                norm, norm.Length > 0 ? norm[0].Split(';').Length : 0,
+                absH.Exact, absH.Loose, absH.Bag,
+                norm, normH.N1, normH.N1Bag, normH.N2, normH.N2Bag, normTokens,
                 count, [.. fn.Instructions], fn.StartVa, fn.EndVa);
         });
         if (candidatePrints.Count == 0) return [];
@@ -67,6 +82,24 @@ public static class GenericSpecCopyMatcher
             .ToDictionary(g => g.Key, g => g.Select(x => x.Key).ToList());
         var byBag = candidatePrints.GroupBy(c => c.Value.Bag)
             .ToDictionary(g => g.Key, g => g.Select(x => x.Key).ToList());
+        var printHashes = new HashSet<ulong>();
+        var looseHashes = new HashSet<ulong>();
+        var bagHashes = new HashSet<ulong>();
+        var normHashes = new HashSet<ulong>[4];
+        for (var v = 0; v < 4; v++) normHashes[v] = [];
+        foreach (var cand in candidatePrints.Values)
+        {
+            printHashes.Add(cand.PrintHash);
+            looseHashes.Add(cand.LooseHash);
+            bagHashes.Add(cand.BagHash);
+            if (normEnabled)
+            {
+                normHashes[0].Add(cand.N1Hash);
+                normHashes[1].Add(cand.N1BagHash);
+                normHashes[2].Add(cand.N2Hash);
+                normHashes[3].Add(cand.N2BagHash);
+            }
+        }
         var byNorm = new Dictionary<string, List<ulong>>[4];
         for (var v = 0; v < 4; v++)
         {
@@ -107,25 +140,48 @@ public static class GenericSpecCopyMatcher
                 if (fn.Truncated || (!counts.Contains(count) && !nearCounts.Contains(count))) return scratch;
                 if (counts.Contains(count))
                 {
-                    var print = AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa);
-                    if (byPrint.ContainsKey(print))
-                        originalsByPrint.GetOrAdd(print, _ => []).Add(s);
-                    var loose = AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa, loose: true);
-                    if (byLoose.ContainsKey(loose))
-                        originalsByLoose.GetOrAdd(loose, _ => []).Add(s);
-                    var bag = AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa, loose: true, bag: true);
-                    if (byBag.ContainsKey(bag))
-                        originalsByBag.GetOrAdd(bag, _ => []).Add(s);
+                    var absH = ComputeAbstractHashes(sym, map, fn.Instructions, fn.StartVa, fn.EndVa);
+                    if (printHashes.Contains(absH.Exact))
+                    {
+                        var print = AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa);
+                        if (byPrint.ContainsKey(print))
+                            originalsByPrint.GetOrAdd(print, _ => []).Add(s);
+                    }
+                    if (looseHashes.Contains(absH.Loose))
+                    {
+                        var loose = AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa, loose: true);
+                        if (byLoose.ContainsKey(loose))
+                            originalsByLoose.GetOrAdd(loose, _ => []).Add(s);
+                    }
+                    if (bagHashes.Contains(absH.Bag))
+                    {
+                        var bag = AbstractPrint(sym, map, fn.Instructions, fn.StartVa, fn.EndVa, loose: true, bag: true);
+                        if (byBag.ContainsKey(bag))
+                            originalsByBag.GetOrAdd(bag, _ => []).Add(s);
+                    }
                 }
                 // Normalized attribution requires a spec proof (self/chain/rebind), so only
                 // generic definitions or instantiations can ever be attributed this way;
                 // fingerprinting non-generic originals would be pure cost.
                 if (normEnabled && nearCounts.Contains(count) && IsGenericOriginal(sym, s))
                 {
-                    var prints = NormalizedPrints(sym, map, fn.Instructions, fn.StartVa, fn.EndVa);
-                    for (var v = 0; v < 4; v++)
-                        if (byNorm[v].ContainsKey(prints[v]))
-                            originalsByNorm[v].GetOrAdd(prints[v], _ => []).Add(s);
+                    var normH = ComputeNormalizedHashes(sym, map, fn.Instructions, fn.StartVa, fn.EndVa);
+                    var hit0 = normHashes[0].Contains(normH.N1);
+                    var hit1 = normHashes[1].Contains(normH.N1Bag);
+                    var hit2 = normHashes[2].Contains(normH.N2);
+                    var hit3 = normHashes[3].Contains(normH.N2Bag);
+                    if (hit0 || hit1 || hit2 || hit3)
+                    {
+                        var prints = NormalizedPrints(sym, map, fn.Instructions, fn.StartVa, fn.EndVa);
+                        if (hit0 && byNorm[0].ContainsKey(prints[0]))
+                            originalsByNorm[0].GetOrAdd(prints[0], _ => []).Add(s);
+                        if (hit1 && byNorm[1].ContainsKey(prints[1]))
+                            originalsByNorm[1].GetOrAdd(prints[1], _ => []).Add(s);
+                        if (hit2 && byNorm[2].ContainsKey(prints[2]))
+                            originalsByNorm[2].GetOrAdd(prints[2], _ => []).Add(s);
+                        if (hit3 && byNorm[3].ContainsKey(prints[3]))
+                            originalsByNorm[3].GetOrAdd(prints[3], _ => []).Add(s);
+                    }
                 }
                 return scratch;
             },
@@ -1121,13 +1177,378 @@ public static class GenericSpecCopyMatcher
         }
     }
 
+    private const ulong FnvOffset = 14695981039346656037UL;
+    private const ulong FnvPrime = 1099511628211UL;
+
+    private static readonly int[] NormFamilyIdL1;
+    private static readonly int[] NormFamilyIdL2;
+    private static readonly int JccFamilyId;
+    private static readonly int MovFamilyIdL1;
+    private static readonly int MovFamilyIdL2;
+    private static readonly int CmpFamilyIdL1;
+    private static readonly int CmpFamilyIdL2;
+
+    static GenericSpecCopyMatcher()
+    {
+        var values = Enum.GetValues<Mnemonic>();
+        var max = 0;
+        for (var i = 0; i < values.Length; i++)
+            if ((int)values[i] > max) max = (int)values[i];
+        NormFamilyIdL1 = new int[max + 1];
+        NormFamilyIdL2 = new int[max + 1];
+
+        var internL1 = new Dictionary<string, int>(StringComparer.Ordinal);
+        var internL2 = new Dictionary<string, int>(StringComparer.Ordinal);
+        var nextId = 1;
+        int Intern(Dictionary<string, int> map, string name)
+        {
+            if (map.TryGetValue(name, out var id)) return id;
+            id = nextId++;
+            map[name] = id;
+            return id;
+        }
+        JccFamilyId = nextId++;
+        internL1["jcc"] = JccFamilyId;
+        internL2["jcc"] = JccFamilyId;
+        MovFamilyIdL1 = Intern(internL1, "mov");
+        MovFamilyIdL2 = Intern(internL2, "mov");
+        CmpFamilyIdL1 = Intern(internL1, "cmp");
+        CmpFamilyIdL2 = Intern(internL2, "cmp");
+
+        for (var i = 0; i < values.Length; i++)
+        {
+            var m = values[i];
+            var idx = (int)m;
+            NormFamilyIdL1[idx] = Intern(internL1, NormalizedFamilyName(m, level: 1));
+            NormFamilyIdL2[idx] = Intern(internL2, NormalizedFamilyName(m, level: 2));
+        }
+    }
+
+    private static ulong Mix(ulong h, ulong value)
+    {
+        h ^= value;
+        h *= FnvPrime;
+        return h;
+    }
+
+    private static ulong Mix64(ulong x)
+    {
+        x ^= x >> 30;
+        x *= 0xBF58476D1CE4E5B9UL;
+        x ^= x >> 27;
+        x *= 0x94D049BB133111EBUL;
+        x ^= x >> 31;
+        return x;
+    }
+
+    internal static (ulong Exact, ulong Loose, ulong Bag) ComputeAbstractHashes(
+        NativeSymbolizer? sym, RuntimeHelperMap? map, IReadOnlyList<Instruction> ins, ulong start, ulong end)
+    {
+        var exactSeq = FnvOffset;
+        var looseSeq = FnvOffset;
+        ulong bagSum = 0;
+        ulong bagXor = 0;
+        for (var idx = 0; idx < ins.Count; idx++)
+        {
+            var i = ins[idx];
+            if (i.Mnemonic == Mnemonic.Int3) continue;
+            var code = (ulong)(int)i.Code;
+            var hExact = Mix(FnvOffset, code);
+            var hLoose = hExact;
+            var opCount = i.OpCount;
+            for (var op = 0; op < opCount; op++)
+            {
+                var kind = i.GetOpKind(op);
+                switch (kind)
+                {
+                    case OpKind.Register:
+                        hExact = Mix(Mix(hExact, 1), (ulong)(int)i.GetOpRegister(op));
+                        hLoose = Mix(hLoose, 2);
+                        break;
+                    case OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64:
+                    {
+                        var t = i.NearBranchTarget;
+                        ulong th;
+                        if (t >= start && t < end)
+                            th = Mix(3, t - start);
+                        else
+                            th = Mix(4, TargetTokenHash(sym, map, t, out _));
+                        hExact = Mix(hExact, th);
+                        hLoose = Mix(hLoose, th);
+                        break;
+                    }
+                    case OpKind.Memory when i.IsIPRelativeMemoryOperand
+                                            || (i.MemoryBase == Register.None && i.MemoryIndex == Register.None
+                                                && i.MemoryDisplacement32 != 0):
+                    {
+                        var uh = Mix(5, UsageTokenHash(sym, in i, out _));
+                        hExact = Mix(hExact, uh);
+                        hLoose = Mix(hLoose, uh);
+                        break;
+                    }
+                    case OpKind.Memory:
+                    {
+                        hExact = Mix(hExact, 6);
+                        hExact = Mix(hExact, (ulong)(int)i.MemoryBase);
+                        hExact = Mix(hExact, (ulong)(int)i.MemoryIndex);
+                        hExact = Mix(hExact, (ulong)i.MemoryIndexScale);
+                        hExact = Mix(hExact, i.MemoryDisplacement64);
+                        hExact = Mix(hExact, (ulong)(int)i.MemorySize);
+                        hExact = Mix(hExact, (ulong)(int)i.MemorySegment);
+
+                        var isFrame = BlockGraph.Normalize(i.MemoryBase) is Register.RSP or Register.RBP ? 1UL : 0UL;
+                        var hasIdx = i.MemoryIndex == Register.None ? 0UL : 1UL;
+                        hLoose = Mix(hLoose, 7);
+                        hLoose = Mix(hLoose, isFrame);
+                        hLoose = Mix(hLoose, hasIdx);
+                        hLoose = Mix(hLoose, (ulong)i.MemoryIndexScale);
+                        hLoose = Mix(hLoose, i.MemoryDisplacement64);
+                        hLoose = Mix(hLoose, (ulong)(int)i.MemorySize);
+                        break;
+                    }
+                    case OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate64
+                        or OpKind.Immediate8_2nd or OpKind.Immediate8to16 or OpKind.Immediate8to32
+                        or OpKind.Immediate8to64 or OpKind.Immediate32to64:
+                    {
+                        var ih = Mix(8, i.GetImmediate(op));
+                        hExact = Mix(hExact, ih);
+                        hLoose = Mix(hLoose, ih);
+                        break;
+                    }
+                    default:
+                    {
+                        var kh = Mix(Mix(9, (ulong)(int)kind), (ulong)(int)i.MemorySegment);
+                        hExact = Mix(hExact, kh);
+                        hLoose = Mix(hLoose, kh);
+                        break;
+                    }
+                }
+            }
+            exactSeq = Mix(exactSeq, hExact);
+            looseSeq = Mix(looseSeq, hLoose);
+            bagSum += Mix64(hLoose);
+            bagXor ^= Mix64(hLoose + 0x9E3779B97F4A7C15UL);
+        }
+        return (exactSeq, looseSeq, Mix(bagSum, bagXor));
+    }
+
+    internal static (ulong N1, ulong N1Bag, ulong N2, ulong N2Bag) ComputeNormalizedHashes(
+        NativeSymbolizer? sym, RuntimeHelperMap? map, IReadOnlyList<Instruction> ins, ulong start, ulong end)
+    {
+        var n1Seq = FnvOffset;
+        var n2Seq = FnvOffset;
+        ulong b1Sum = 0, b1Xor = 0;
+        ulong b2Sum = 0, b2Xor = 0;
+        // Precomputed token hashes matching "mov:r,i0," and "cmp:r,i0," at level 1 & 2.
+        var movZeroL1 = Mix(Mix(Mix(FnvOffset, (ulong)MovFamilyIdL1), 11), 17);
+        var movZeroL2 = Mix(Mix(Mix(FnvOffset, (ulong)MovFamilyIdL2), 11), 17);
+        var cmpZeroL1 = Mix(Mix(Mix(FnvOffset, (ulong)CmpFamilyIdL1), 11), 17);
+        var cmpZeroL2 = Mix(Mix(Mix(FnvOffset, (ulong)CmpFamilyIdL2), 11), 17);
+
+        for (var idx = 0; idx < ins.Count; idx++)
+        {
+            var i = ins[idx];
+            if (IsFrameSetup(in i)) continue;
+            ulong h1, h2;
+            if (i.Mnemonic is Mnemonic.Xor or Mnemonic.Sub && i.OpCount == 2
+                && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register
+                && BlockGraph.Normalize(i.Op0Register) == BlockGraph.Normalize(i.Op1Register))
+            {
+                h1 = movZeroL1;
+                h2 = movZeroL2;
+            }
+            else if (i.Mnemonic == Mnemonic.Test && i.OpCount == 2
+                && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register
+                && BlockGraph.Normalize(i.Op0Register) == BlockGraph.Normalize(i.Op1Register))
+            {
+                h1 = cmpZeroL1;
+                h2 = cmpZeroL2;
+            }
+            else
+            {
+                var fam1 = i.FlowControl == FlowControl.ConditionalBranch ? JccFamilyId : NormFamilyIdL1[(int)i.Mnemonic];
+                var fam2 = i.FlowControl == FlowControl.ConditionalBranch ? JccFamilyId : NormFamilyIdL2[(int)i.Mnemonic];
+                h1 = Mix(FnvOffset, (ulong)fam1);
+                h2 = Mix(FnvOffset, (ulong)fam2);
+                if (i.Mnemonic is Mnemonic.Inc or Mnemonic.Dec)
+                {
+                    h1 = HashNormalizedOperand(sym, map, in i, 0, start, end, level: 1, h1);
+                    h2 = HashNormalizedOperand(sym, map, in i, 0, start, end, level: 2, h2);
+                    h1 = Mix(Mix(h1, 19), unchecked((ulong)(i.Mnemonic == Mnemonic.Inc ? 1L : -1L)));
+                    h2 = Mix(h2, 18);
+                }
+                else
+                {
+                    var opCount = i.OpCount;
+                    for (var op = 0; op < opCount; op++)
+                    {
+                        h1 = HashNormalizedOperand(sym, map, in i, op, start, end, level: 1, h1);
+                        h2 = HashNormalizedOperand(sym, map, in i, op, start, end, level: 2, h2);
+                    }
+                }
+            }
+            n1Seq = Mix(n1Seq, h1);
+            n2Seq = Mix(n2Seq, h2);
+            b1Sum += Mix64(h1);
+            b1Xor ^= Mix64(h1 + 0x9E3779B97F4A7C15UL);
+            b2Sum += Mix64(h2);
+            b2Xor ^= Mix64(h2 + 0x9E3779B97F4A7C15UL);
+        }
+        return (n1Seq, Mix(b1Sum, b1Xor), n2Seq, Mix(b2Sum, b2Xor));
+    }
+
+    private static ulong HashNormalizedOperand(
+        NativeSymbolizer? sym, RuntimeHelperMap? map, in Instruction i, int op,
+        ulong start, ulong end, int level, ulong h)
+    {
+        var kind = i.GetOpKind(op);
+        switch (kind)
+        {
+            case OpKind.Register:
+                return Mix(h, BlockGraph.Normalize(i.GetOpRegister(op)) is Register.RSP or Register.RBP ? 10UL : 11UL);
+            case OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64:
+            {
+                var t = i.NearBranchTarget;
+                if (t >= start && t < end) return Mix(h, 12);
+                var th = TargetTokenHash(sym, map, t, out var isPlainAddr);
+                return level >= 2 && isPlainAddr ? Mix(h, 13) : Mix(Mix(h, 14), th);
+            }
+            case OpKind.Memory when i.IsIPRelativeMemoryOperand
+                                    || (i.MemoryBase == Register.None && i.MemoryIndex == Register.None
+                                        && i.MemoryDisplacement32 != 0):
+            {
+                var uh = UsageTokenHash(sym, in i, out var isRawNonFlag);
+                h = level >= 2 && isRawNonFlag ? Mix(h, 15) : Mix(Mix(h, 16), uh);
+                if (level < 2) h = Mix(h, (ulong)MemoryWidth(i.MemorySize));
+                return h;
+            }
+            case OpKind.Memory:
+            {
+                var frame = BlockGraph.Normalize(i.MemoryBase) is Register.RSP or Register.RBP;
+                if (frame && i.MemoryIndex == Register.None)
+                {
+                    h = Mix(h, 21);
+                    if (level < 2) h = Mix(h, (ulong)MemoryWidth(i.MemorySize));
+                }
+                else if (level >= 2)
+                {
+                    h = Mix(Mix(h, 22), i.MemoryIndex == Register.None ? 0UL : 1UL);
+                }
+                else
+                {
+                    h = Mix(h, 23);
+                    h = Mix(h, i.MemoryIndex == Register.None ? 0UL : 1UL);
+                    h = Mix(h, (ulong)i.MemoryIndexScale);
+                    h = Mix(h, i.MemoryDisplacement64);
+                    h = Mix(h, (ulong)MemoryWidth(i.MemorySize));
+                }
+                return h;
+            }
+            case OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate64
+                or OpKind.Immediate8_2nd or OpKind.Immediate8to16 or OpKind.Immediate8to32
+                or OpKind.Immediate8to64 or OpKind.Immediate32to64:
+            {
+                var value = (long)i.GetImmediate(op);
+                if (level >= 2) return Mix(h, value == 0 ? 17UL : 18UL);
+                if (value == 0) return Mix(h, 17);
+                if (value is >= -0x100 and <= 0x100) return Mix(Mix(h, 19), unchecked((ulong)value));
+                return Mix(h, 20);
+            }
+            default:
+                return Mix(Mix(h, 24), (ulong)(int)kind);
+        }
+    }
+
+    private static ulong TargetTokenHash(NativeSymbolizer? sym, RuntimeHelperMap? map, ulong target, out bool isPlainAddress)
+    {
+        var candidates = sym?.Map.CandidatesAt(target);
+        if (candidates is { Count: > 0 })
+        {
+            isPlainAddress = false;
+            if (candidates.Count == 1)
+                return Mix(Mix(FnvOffset, 1), unchecked((ulong)candidates[0].MethodIndex));
+            var count = candidates.Count;
+            Span<int> buf = count <= 16 ? stackalloc int[16] : new int[count];
+            for (var k = 0; k < count; k++) buf[k] = candidates[k].MethodIndex;
+            var slice = buf[..count];
+            slice.Sort();
+            var h = Mix(FnvOffset, 1);
+            var prev = int.MinValue;
+            var hasPrev = false;
+            for (var k = 0; k < slice.Length; k++)
+            {
+                if (hasPrev && slice[k] == prev) continue;
+                prev = slice[k];
+                hasPrev = true;
+                h = Mix(h, unchecked((ulong)prev));
+            }
+            return h;
+        }
+        var kind = map?.KindOf(target) ?? RuntimeHelperKind.Unknown;
+        if (kind != RuntimeHelperKind.Unknown)
+        {
+            isPlainAddress = false;
+            return Mix(Mix(FnvOffset, 2), (ulong)(int)kind);
+        }
+        isPlainAddress = true;
+        return Mix(Mix(FnvOffset, 3), target);
+    }
+
+    private static ulong UsageTokenHash(NativeSymbolizer? sym, in Instruction i, out bool isRawNonFlag)
+    {
+        var addr = i.IsIPRelativeMemoryOperand ? i.IPRelativeMemoryAddress : i.MemoryDisplacement32;
+        if (sym is null || !sym.TryGetUsage(addr, out var usage))
+        {
+            if (FunctionFingerprint.IsGuardFlagShape(i))
+            {
+                isRawNonFlag = false;
+                return Mix(FnvOffset, 10);
+            }
+            isRawNonFlag = true;
+            return Mix(Mix(FnvOffset, 11), addr);
+        }
+        isRawNonFlag = false;
+        switch (usage.Kind)
+        {
+            case MetadataUsageKind.MethodRef when (uint)usage.Index < (uint)sym.Registration.MethodSpecs.Count:
+                return Mix(Mix(FnvOffset, 12), unchecked((ulong)sym.Registration.MethodSpecs[usage.Index].MethodDefinitionIndex));
+            case MetadataUsageKind.MethodDef:
+                return Mix(Mix(FnvOffset, 12), unchecked((ulong)usage.Index));
+            case MetadataUsageKind.TypeInfo or MetadataUsageKind.Il2CppType:
+                if (sym.Registration.TryGetType(usage.Index, out var type))
+                {
+                    var td = sym.Registration.TypeDefIndexOf(type);
+                    if (td >= 0) return Mix(Mix(FnvOffset, 13), unchecked((ulong)td));
+                }
+                return Mix(Mix(Mix(FnvOffset, 15), (ulong)(int)usage.Kind), unchecked((ulong)usage.Index));
+            case MetadataUsageKind.FieldInfo or MetadataUsageKind.FieldRva:
+                if ((uint)usage.Index < (uint)sym.Metadata.FieldRefs.Length)
+                {
+                    var fieldRef = sym.Metadata.FieldRefs[usage.Index];
+                    if (sym.Registration.TryGetType(fieldRef.TypeIndex, out var ftype))
+                    {
+                        var ftd = sym.Registration.TypeDefIndexOf(ftype);
+                        if (ftd >= 0) return Mix(Mix(Mix(FnvOffset, 14), unchecked((ulong)ftd)), unchecked((ulong)fieldRef.FieldIndex));
+                    }
+                }
+                return Mix(Mix(Mix(FnvOffset, 15), (ulong)(int)usage.Kind), unchecked((ulong)usage.Index));
+            default:
+                return Mix(Mix(Mix(FnvOffset, 15), (ulong)(int)usage.Kind), unchecked((ulong)usage.Index));
+        }
+    }
+
     internal static string NormalizedFamily(in Instruction i, int level)
     {
         if (i.FlowControl == FlowControl.ConditionalBranch) return "jcc";
-        var name = i.Mnemonic.ToString();
+        return NormalizedFamilyName(i.Mnemonic, level);
+    }
+
+    private static string NormalizedFamilyName(Mnemonic mnemonic, int level)
+    {
+        var name = mnemonic.ToString();
         if (name.StartsWith("Set", StringComparison.Ordinal)) return "setcc";
         if (name.StartsWith("Cmov", StringComparison.Ordinal)) return "cmov";
-        return i.Mnemonic switch
+        return mnemonic switch
         {
             Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd
                 or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu
@@ -1259,9 +1680,11 @@ public static class GenericSpecCopyMatcher
 
     private static string TargetToken(NativeSymbolizer? sym, RuntimeHelperMap? map, ulong target)
     {
-        var candidates = sym?.Map.CandidatesAt(target) ?? [];
-        if (candidates.Count > 0)
+        var candidates = sym?.Map.CandidatesAt(target);
+        if (candidates is { Count: > 0 })
         {
+            if (candidates.Count == 1)
+                return $"D{candidates[0].MethodIndex}";
             var definitions = candidates.Select(c => c.MethodIndex).Distinct().Order().ToList();
             return definitions.Count == 1 ? $"D{definitions[0]}" : $"D{string.Join("/", definitions)}";
         }
