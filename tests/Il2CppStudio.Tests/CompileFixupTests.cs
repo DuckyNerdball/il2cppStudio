@@ -945,6 +945,25 @@ public sealed class CompileFixupTests
         Assert.Contains("Unsafe.As<Holder, Holder>(ref args)", Render(tree));
     }
 
+    [Fact]
+    public void ApplyLateCleanups_ValueTypeArgumentUnderStructConstraintFallsBackToInt()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var nullableDefinition = compilation.FindType(typeof(Nullable<>)).GetDefinition()!;
+        var valueType = compilation.FindType(typeof(ValueType));
+        var printed = new SimpleType("Nullable",
+            new MemberType(new SimpleType("System"), "ValueType"));
+        printed.AddAnnotation(new TypeResolveResult(
+            new ParameterizedType(nullableDefinition, [valueType])));
+        var tree = Tree(new VariableDeclarationStatement(printed, "value"));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation);
+
+        Assert.Contains("Nullable<int> value;", Render(tree));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

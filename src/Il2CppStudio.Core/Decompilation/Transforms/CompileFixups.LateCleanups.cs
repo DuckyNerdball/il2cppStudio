@@ -1194,7 +1194,10 @@ public static partial class CompileFixups
     /// is respelled with its pointer-sized carrier (<c>System.IntPtr</c>, preserving
     /// array shape), or with the erased <c>object</c> placeholder when the parameter
     /// is proven reference-constrained. A value-type argument under a proven
-    /// reference-type constraint likewise falls back to the erased placeholder.
+    /// reference-type constraint likewise falls back to the erased placeholder, and
+    /// symmetrically a reference-type argument (the erased <c>System.ValueType</c>
+    /// bound) under a proven value-type constraint falls back to the erased
+    /// <c>int</c> placeholder the other erased-argument repairs already use.
     /// Anything not proven by the resolution annotation is left visible.
     /// </summary>
     private static void SanitizeInvalidGenericArguments(SyntaxTree tree, ICompilation? compilation)
@@ -1239,9 +1242,11 @@ public static partial class CompileFixups
                     continue;
                 }
 
-                if (!referenceConstrained || annotatedArg is null
+                var valueConstrained = parameter?.HasValueTypeConstraint == true;
+                if (annotatedArg is null
                     || annotatedArg.Kind is TypeKind.Unknown or TypeKind.TypeParameter
-                    || annotatedArg.IsReferenceType != false)
+                    || !(referenceConstrained && annotatedArg.IsReferenceType == false
+                        || valueConstrained && annotatedArg.IsReferenceType == true))
                     continue;
                 var printedName = printed switch
                 {
@@ -1264,7 +1269,7 @@ public static partial class CompileFixups
                         && !(nullableArg is not null
                             && (printedName == nullableArg.Name || IsValueKeywordFor(printedName, nullableArg)))))
                     continue;
-                printed.ReplaceWith(new PrimitiveType("object"));
+                printed.ReplaceWith(new PrimitiveType(valueConstrained ? "int" : "object"));
             }
         }
 
