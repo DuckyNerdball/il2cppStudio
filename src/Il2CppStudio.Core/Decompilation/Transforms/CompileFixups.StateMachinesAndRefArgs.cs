@@ -258,6 +258,88 @@ public static partial class CompileFixups
     }
 
     /// <summary>
+    /// A <c>null</c> argument whose resolved overload has a sibling overload that
+    /// <c>null</c> also converts to, with neither parameter type converting to the
+    /// other, is ambiguous at source level (CS0121) even though the IL call target
+    /// is exact. This happens when an internal sibling (for example a task-builder
+    /// <c>SetResult(Task&lt;T&gt;)</c> beside <c>SetResult(T)</c>) is publicized in the
+    /// exported reference set. Casting the <c>null</c> to the resolved parameter
+    /// type spells the exact target the native code called; no semantics change.
+    /// Only the shape where every other parameter is identical between the two
+    /// overloads is repaired, so no other argument could already disambiguate.
+    /// </summary>
+    internal static void CastAmbiguousNullArguments(SyntaxTree tree)
+    {
+        var hosts = new List<(AstNodeCollection<Expression> Arguments, IMethod? Method)>();
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (!inv.Arguments.Any(a => (a as NamedArgumentExpression)?.Expression is NullReferenceExpression
+                    || a is NullReferenceExpression))
+                continue;
+            var method = (inv.Annotation<InvocationResolveResult>()?.Member
+                ?? inv.Target.Annotation<MemberResolveResult>()?.Member
+                ?? inv.Target.GetSymbol()) as IMethod;
+            hosts.Add((inv.Arguments, method));
+        }
+        foreach (var oce in AstWalk.Collect<ObjectCreateExpression>(tree))
+        {
+            if (!oce.Arguments.Any(a => (a as NamedArgumentExpression)?.Expression is NullReferenceExpression
+                    || a is NullReferenceExpression))
+                continue;
+            var method = (oce.Annotation<InvocationResolveResult>()?.Member
+                ?? oce.GetSymbol()) as IMethod;
+            hosts.Add((oce.Arguments, method));
+        }
+        foreach (var (arguments, method) in hosts)
+        {
+            if (method is null || method.Parameters.Count != arguments.Count) continue;
+            var definition = method.MemberDefinition as IMethod ?? method;
+            var declaring = definition.DeclaringTypeDefinition;
+            if (declaring is null) continue;
+            for (var i = 0; i < arguments.Count; i++)
+            {
+                var arg = arguments.ElementAt(i);
+                var named = arg as NamedArgumentExpression;
+                if ((named?.Expression ?? arg) is not NullReferenceExpression) continue;
+                var paramType = method.Parameters[i].Type;
+                if (paramType.Kind is TypeKind.Unknown or TypeKind.TypeParameter
+                    or TypeKind.Pointer or TypeKind.ByReference
+                    || paramType.IsReferenceType != true && !NullableType.IsNullable(paramType))
+                    continue;
+                bool IsAmbiguousSibling(IMethod other)
+                {
+                    if (other.Equals(definition) || other.Name != definition.Name
+                        || other.IsStatic != definition.IsStatic
+                        || other.Parameters.Count != definition.Parameters.Count)
+                        return false;
+                    var siblingType = other.Parameters[i].Type;
+                    return siblingType.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter
+                            or TypeKind.Pointer or TypeKind.ByReference)
+                        && (siblingType.IsReferenceType == true || NullableType.IsNullable(siblingType))
+                        && !siblingType.Equals(paramType)
+                        && !ConvertsTo(paramType, siblingType)
+                        && !ConvertsTo(siblingType, paramType)
+                        && other.Parameters.Where((_, j) => j != i)
+                            .Select(p => p.Type)
+                            .SequenceEqual(definition.Parameters.Where((_, j) => j != i).Select(p => p.Type));
+                }
+                var ambiguous = declaring.Methods.Any(IsAmbiguousSibling);
+                if (!ambiguous) continue;
+                var cast = new CastExpression(
+                    new TypeSystemAstBuilder().ConvertType(paramType),
+                    new NullReferenceExpression());
+                if (named is not null) named.Expression = cast;
+                else arg.ReplaceWith(cast);
+            }
+        }
+
+        static bool ConvertsTo(IType from, IType to) =>
+            from.Equals(to)
+            || from.GetAllBaseTypes().Any(b => b.Equals(to))
+            || to.IsKnownType(KnownTypeCode.Object);
+    }
+
+    /// <summary>
     /// An argument whose static type the erased shared generic code left as <c>object</c> (or an integral type
     /// the source spelled differently) bound to a typed parameter does not convert (CS1503). The native move
     /// carried the same bits, so cast to the parameter's element type; a <c>default(object)</c> becomes that

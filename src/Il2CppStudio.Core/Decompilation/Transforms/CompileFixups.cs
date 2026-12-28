@@ -229,6 +229,7 @@ public static partial class CompileFixups
         Pass("IteratorFixups.UnaddressIteratorAddressOf", () => IteratorFixups.UnaddressIteratorAddressOf(tree));
         Pass("IteratorFixups.StripThisStoreStatements", () => IteratorFixups.StripThisStoreStatements(tree));
         Pass("UnwrapRefArgumentsToValueParameters", () => UnwrapRefArgumentsToValueParameters(tree, compilation));
+        Pass("CastAmbiguousNullArguments", () => CastAmbiguousNullArguments(tree));
         Pass("DropProvenObjectReinterpretWrappers", () => DropProvenObjectReinterpretWrappers(tree));
         Pass("RepairErasedArguments", () => RepairErasedArguments(tree, compilation, model));
         // Pointer receiver and cast lowering (e.g. RetargetInvalidValueCasts below) can
@@ -239,7 +240,7 @@ public static partial class CompileFixups
         Pass("RepairErasedArguments", () => RepairErasedArguments(tree, compilation, model));
         Pass("AlignErasedDelegateReceiverCasts", () => AlignErasedDelegateReceiverCasts(tree));
         Pass("FoldIteratorFactoryStores", () => FoldIteratorFactoryStores(tree));
-        Pass("FoldBaseConstructorStores", () => FoldBaseConstructorStores(tree));
+        Pass("FoldBaseConstructorStores", () => FoldBaseConstructorStores(tree, compilation, model));
         Pass("TrimExcessBaseConstructorArguments", () => TrimExcessBaseConstructorArguments(tree));
         Pass("DropBaseCastThisReceivers", () => DropBaseCastThisReceivers(tree));
         Pass("QualifyHiddenMemberReceivers", () => QualifyHiddenMemberReceivers(tree));

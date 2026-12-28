@@ -41,6 +41,43 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void CastAmbiguousNullArguments_CastsNullToResolvedParameterType()
+    {
+        // The internal SetResult(Task<T>) sibling beside SetResult(T) makes a
+        // bare null ambiguous (CS0121) once internals are publicized; the cast
+        // spells the exact overload the IL call targeted. A null whose sibling
+        // parameter is a base type already binds unambiguously and stays bare.
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var builder = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(AmbiguousResultBuilder));
+        var setResult = builder.GetMethods(m => m.Name == "SetResult" && m.Parameters.Count == 1
+            && m.Parameters[0].Type.IsKnownType(KnownTypeCode.String)).Single();
+        var target = new MemberReferenceExpression(new IdentifierExpression("builder"), "SetResult");
+        target.AddAnnotation(new MemberResolveResult(null, setResult));
+        var ambiguous = new InvocationExpression(target, new NullReferenceExpression());
+
+        var writeLine = compilation.FindType(typeof(Console)).GetMethods(m => m.Name == "WriteLine"
+            && m.Parameters.Count == 1 && m.Parameters[0].Type.IsKnownType(KnownTypeCode.Object)).Single();
+        var writeTarget = new MemberReferenceExpression(new IdentifierExpression("Console"), "WriteLine");
+        writeTarget.AddAnnotation(new MemberResolveResult(null, writeLine));
+        var unambiguous = new InvocationExpression(writeTarget, new NullReferenceExpression());
+
+        var tree = Tree(new ExpressionStatement(ambiguous), new ExpressionStatement(unambiguous));
+        CompileFixups.CastAmbiguousNullArguments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("builder.SetResult((string)null)", output);
+        Assert.Contains("Console.WriteLine(null)", output);
+    }
+
+    private sealed class AmbiguousResultBuilder
+    {
+        public void SetResult(string result) => _ = result;
+        public void SetResult(System.Threading.Tasks.Task<string> task) => _ = task;
+    }
+
+    [Fact]
     public void StringHashMemberCallIsNotRewrittenToGetHashCode()
     {
         // A member named like a string-hash computation is a different algorithm from
@@ -2165,6 +2202,83 @@ public sealed class CompileFixupTests
         var output = Render(tree);
         Assert.Contains(": base(ref x, flag: true)", output);
         Assert.DoesNotContain("_ctor", output);
+    }
+
+    [Fact]
+    public void FoldBaseConstructorStores_SkipsPureLocalPrefix()
+    {
+        // `: base(owner) { float num = 0f; int dirType = 0; motionId_ = 1; … }` —
+        // pure leading local declarations precede the routed base stores and must
+        // not break the fold (CS7036 otherwise). A store reading such a local
+        // cannot fold into the initializer and stays put.
+        using var pe = new PEFile(typeof(BaseStoreDerived).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var derived = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BaseStoreDerived));
+
+        static SyntaxTree Build(Expression motionValue)
+        {
+            var type = new TypeDeclaration { Name = "BaseStoreDerived", ClassType = ClassType.Class };
+            var ctor = new ConstructorDeclaration { Name = "BaseStoreDerived", Modifiers = Modifiers.Public };
+            ctor.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("string"), Name = "owner" });
+            var initializer = new ConstructorInitializer
+            {
+                ConstructorInitializerType = ConstructorInitializerType.Base,
+            };
+            initializer.Arguments.Add(new IdentifierExpression("owner"));
+            ctor.Initializer = initializer;
+            var body = new BlockStatement();
+            body.Statements.Add(new VariableDeclarationStatement(new PrimitiveType("float"), "num", new PrimitiveExpression(0f)));
+            body.Statements.Add(new VariableDeclarationStatement(new PrimitiveType("int"), "dirType", new PrimitiveExpression(0)));
+            body.Statements.Add(new EmptyStatement());
+            body.Statements.Add(new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("motionId_"), motionValue)));
+            body.Statements.Add(new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("appealId_"), new PrimitiveExpression(-1))));
+            body.Statements.Add(new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("isAutoMsg_"), new PrimitiveExpression(false))));
+            ctor.Body = body;
+            type.Members.Add(ctor);
+            var tree = new SyntaxTree();
+            tree.Members.Add(type);
+            return tree;
+        }
+
+        var folded = Build(new PrimitiveExpression(1));
+        folded.Members.OfType<TypeDeclaration>().Single()
+            .AddAnnotation(new TypeResolveResult(derived));
+        CompileFixups.FoldBaseConstructorStores(folded);
+        var foldedOutput = Render(folded);
+        Assert.Contains(": base(owner, 1, -1, false)", foldedOutput);
+        Assert.DoesNotContain("motionId_ = 1", foldedOutput);
+
+        var localRead = Build(new IdentifierExpression("dirType"));
+        localRead.Members.OfType<TypeDeclaration>().Single()
+            .AddAnnotation(new TypeResolveResult(derived));
+        CompileFixups.FoldBaseConstructorStores(localRead);
+        var localOutput = Render(localRead);
+        Assert.Contains(": base(owner)", localOutput);
+        Assert.Contains("motionId_ = dirType", localOutput);
+    }
+
+    private class BaseStoreBase
+    {
+        protected int motionId_;
+        protected int appealId_;
+        protected bool isAutoMsg_;
+
+        public BaseStoreBase(string owner, int motionId, int appealId, bool isAutoMsg)
+        {
+            motionId_ = motionId;
+            appealId_ = appealId;
+            isAutoMsg_ = isAutoMsg;
+            _ = owner;
+        }
+    }
+
+    private sealed class BaseStoreDerived : BaseStoreBase
+    {
+        public BaseStoreDerived(string owner) : base(owner, 1, -1, false) { }
     }
 
     [Fact]

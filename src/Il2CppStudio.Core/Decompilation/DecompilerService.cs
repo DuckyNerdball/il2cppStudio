@@ -204,6 +204,7 @@ public sealed class DecompilerService : IDisposable
             if (Transforms.PassSwitch.IsEnabled("AmbiguousTypeQualification.Apply"))
                 Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.UnwrapRefArgumentsToValueParameters")) Transforms.CompileFixups.UnwrapRefArgumentsToValueParameters(tree, compilation);
+            if (Transforms.PassSwitch.IsEnabled("CompileFixups.CastAmbiguousNullArguments")) Transforms.CompileFixups.CastAmbiguousNullArguments(tree);
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.RepairErasedArguments")) Transforms.CompileFixups.RepairErasedArguments(tree, compilation, _model);
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.RepairErasedAssignments")) Transforms.CompileFixups.RepairErasedAssignments(tree, _model);
             if (Transforms.PassSwitch.IsEnabled("SharedGenericRecovery.RestoreConstrainedReceiverCasts")) Transforms.SharedGenericRecovery.RestoreConstrainedReceiverCasts(tree);
@@ -394,7 +395,7 @@ public sealed class DecompilerService : IDisposable
         {
             if (Transforms.PassSwitch.IsEnabled("AmbiguousTypeQualification.Apply"))
                 Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
-            if (Transforms.PassSwitch.IsEnabled("CompileFixups.ApplyLateCleanups")) Transforms.CompileFixups.ApplyLateCleanups(tree, compilation);
+            if (Transforms.PassSwitch.IsEnabled("CompileFixups.ApplyLateCleanups")) Transforms.CompileFixups.ApplyLateCleanups(tree, compilation, _model);
         }
         var writer = new StringWriter();
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });

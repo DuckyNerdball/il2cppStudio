@@ -15,7 +15,8 @@ namespace Il2CppStudio.Core.Decompilation.Transforms;
 
 public static partial class CompileFixups
 {
-    internal static void ApplyLateCleanups(SyntaxTree tree, ICompilation? compilation = null)
+    internal static void ApplyLateCleanups(SyntaxTree tree, ICompilation? compilation = null,
+        Il2CppStudio.Core.Metadata.MetadataModel? model = null)
     {
         RewriteLateIntrinsics(tree);
         DropZeroByteCopyBlockUnaligned(tree);
@@ -49,6 +50,11 @@ public static partial class CompileFixups
             .Where(d => d.Variables.Count == 1)
             .ToList());
         RemoveUnbindableStructLayoutAttributes(tree, compilation);
+        // The base initializer is restored on the printed tree after the main
+        // pass list, so routed base stores only become foldable here; likewise
+        // late passes can mint a bare null against an ambiguous overload.
+        FoldBaseConstructorStores(tree, compilation, model);
+        CastAmbiguousNullArguments(tree);
     }
 
     /// <summary>
