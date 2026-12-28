@@ -2094,6 +2094,29 @@ internal sealed partial class Arm64BlockTranslator
         return byName != Runtime.RuntimeHelperKind.Unknown ? byName : byKind;
     }
 
+    /// <summary>
+    /// True when one tracked stack lane can be the value a
+    /// descriptor-proven box reads: same stack kind, no wider than
+    /// the boxed type (a narrow boolean/char lane rides in a
+    /// four-byte register lane), and never a reference lane wearing
+    /// a value type's descriptor. A struct lane only proves a
+    /// struct field of exactly its size. Anything else declines —
+    /// the descriptor names the type, but a mismatched lane is not
+    /// that type's value.
+    /// </summary>
+    internal static bool MarkerBoxLaneCompatible(ValueKind targetKind, int targetSize,
+        ValueKind laneKind, int? laneTypeSize, bool laneIsReference)
+    {
+        if (targetSize is < 1 or > 256) return false;
+        if (targetKind == ValueKind.Ref)
+            return laneKind == ValueKind.Ref && laneIsReference && laneTypeSize == targetSize;
+        if (laneIsReference) return false;
+        if (targetKind == ValueKind.Struct)
+            return laneKind == ValueKind.Struct && laneTypeSize == targetSize;
+        if (laneKind != targetKind) return false;
+        return laneTypeSize is null || laneTypeSize <= Math.Max(4, targetSize);
+    }
+
     // Proven-identity emission: the call is a named runtime helper
     // and the argument shape proves the managed value. A string
     // allocation from a proven literal buffer is that literal; a
@@ -2265,9 +2288,79 @@ internal sealed partial class Arm64BlockTranslator
                         && entry.Type is not GenericParameterSignature => entry.Type,
                     _ => null,
                 };
+                // Descriptor-proven box: the marker argument names
+                // the boxed type exactly, so an unbound slot whose
+                // tracked content is one compatible lane (the
+                // underlying value of an enum, an untyped integer
+                // result) or a lane-built struct whose every field
+                // is tracked at its offset boxes as that type. The
+                // content alone could not prove the type; the
+                // descriptor alone could not prove the value;
+                // together they prove the box. A reference, marker,
+                // native or address lane, a width mismatch, a
+                // neighbouring lane inside the value, or a struct
+                // field with no tracked lane declines.
+                Expr? markerBoxValue = null;
+                if (valueType is null
+                    && x0 is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } boxUsage }
+                    && _stubs.ToSig(_module, boxUsage.Index) is { IsValueType: true } boxSig
+                    && boxSig is not GenericParameterSignature and not ByReferenceTypeSignature
+                    && value is StackAddrPlaceholder markerSlot
+                    && !TryFindStackStruct(markerSlot.Key, out _, out _))
+                {
+                    var markerSize = Math.Max(1, _mem.ValueSize(boxSig));
+                    if (Expr.KindOf(boxSig) == ValueKind.Struct
+                        && _mem.TypeDefOf(boxSig) is >= 0 and var markerTd)
+                    {
+                        var fields = _mem.FieldsOf(markerTd, boxSig)
+                            .Where(f => !f.IsStatic).ToList();
+                        var covered = fields.Count > 0 && fields.All(f =>
+                        {
+                            var fieldType = _mem.FieldType(f, boxSig);
+                            return _slots.TryGetValue(markerSlot.Key + f.Offset, out var lane)
+                                && lane is not (MarkerExpr or NativeExpr or StackAddrPlaceholder)
+                                && MarkerBoxLaneCompatible(Expr.KindOf(fieldType),
+                                    Math.Max(1, _mem.ValueSize(fieldType)), lane.Kind,
+                                    lane.Type is null ? null : Math.Max(1, _mem.ValueSize(lane.Type)),
+                                    lane.Type is { IsValueType: false });
+                        });
+                        if (covered)
+                        {
+                            var bound = BindStackStruct(ctx, markerSlot.Key, boxSig);
+                            markerBoxValue = new LocalExpr(bound);
+                            valueType = boxSig;
+                            Counter("arm64-box:marker-struct");
+                        }
+                    }
+                    else if (Expr.KindOf(boxSig) is ValueKind.I4 or ValueKind.I8
+                            or ValueKind.R4 or ValueKind.R8
+                        && _slots.TryGetValue(markerSlot.Key, out var lane)
+                        && lane is not (MarkerExpr or NativeExpr or StackAddrPlaceholder)
+                        && MarkerBoxLaneCompatible(Expr.KindOf(boxSig), markerSize,
+                            lane.Kind,
+                            lane.Type is null ? null : Math.Max(1, _mem.ValueSize(lane.Type)),
+                            lane.Type is { IsValueType: false })
+                        && !_slots.Keys.Any(k => k > markerSlot.Key && k < markerSlot.Key + markerSize))
+                    {
+                        markerBoxValue = lane;
+                        valueType = boxSig;
+                        Counter($"arm64-box:marker-lane:{lane.GetType().Name}");
+                    }
+                }
                 if (valueType is null || x0 is not (MarkerExpr or NativeExpr))
+                {
+                    // Producer-identity ranking: what the descriptor
+                    // argument and the value slot actually hold when
+                    // the box proof declines. Generic forms only.
+                    Counter($"arm64-box-decline:x0={ExprForm(x0)}:x1={ExprForm(value)}"
+                        + (value is StackAddrPlaceholder boxSlot
+                            ? $":slot={StackAddrSlotForm(boxSlot.Key)}:layout={StackAddrSlotLayout(boxSlot.Key)}"
+                            : ""));
                     return Decline();
-                if (slotValue is not null)
+                }
+                if (markerBoxValue is not null)
+                    Expr.EmitAs(ctx, markerBoxValue, valueType);
+                else if (slotValue is not null)
                     Expr.EmitAs(ctx, slotValue, valueType);
                 else if (value is AddressExpr address)
                     Expr.EmitAs(ctx, address.Target, valueType);

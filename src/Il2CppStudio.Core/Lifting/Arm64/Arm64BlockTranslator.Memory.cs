@@ -167,6 +167,31 @@ internal sealed partial class Arm64BlockTranslator
                     + $":origin={(markerBase.Origin is { } om ? om.Marker.ToString() : "none")}"
                     + $":resolved={_mem.SpecialTypeCategory(markerBase.ResolvedType)}"
                     + $":usage={(markerBase.Usage is { } usageKind ? usageKind.Kind.ToString() : "none")}");
+                // Whole-shape ranking for generic-context descriptor
+                // dereferences: the destination register and the
+                // identity class of the first following direct call
+                // decide whether a helper-shape proof could consume
+                // the loaded value. Runtime API names are generic;
+                // every other target is classed, never named.
+                var dstReg = Arm64Lifter.RegKey(dst);
+                var callClass = "none";
+                for (var k = _curInsnIdx + 1; k < Math.Min(followingInsns.Count, _curInsnIdx + 6); k++)
+                {
+                    var nextIns = followingInsns[k].Ins;
+                    if (nextIns.Mnemonic is Arm64Mnemonic.BLR) { callClass = "indirect"; break; }
+                    if (nextIns.Mnemonic is not Arm64Mnemonic.BL) continue;
+                    var targetVa = Arm64Lifter.BranchTarget(followingInsns[k].Address, nextIns, 0);
+                    var targetName = _symbolNames?.GetValueOrDefault(targetVa)
+                        ?? _helpers?.ExportNames.GetValueOrDefault(targetVa);
+                    callClass = targetName is null ? "sub"
+                        : targetName.StartsWith("il2cpp_", StringComparison.Ordinal) ? targetName
+                        : "other-export";
+                    break;
+                }
+                ShapeCounters.Hit(
+                    $"arm64-marker-deref-call:base={markerBase.Marker}:disp{flatDisp:X}:size{size}"
+                    + $":dst{(dstReg is >= 0 and <= 30 ? dstReg.ToString() : "other")}:call={callClass}"
+                    + $":origin={(markerBase.Origin is { } om2 ? om2.Marker.ToString() : "none")}");
             }
         }
         var residue = new NativeExpr($"*({baseExpr.Describe()}+0x{disp:X})",
@@ -506,6 +531,17 @@ internal sealed partial class Arm64BlockTranslator
                     + (dstFields.Count == 0 ? "none" : string.Join(",", dstFields)));
                 Counter($"arm64-stackaddr-store-x:value={StackAddrSlotLayout(valueSp.Key)}"
                     + $":dstfield={(dstFields.Count == 0 ? "none" : string.Join(",", dstFields))}");
+                // Destination layout ranking: whether a field of the
+                // destination type starts exactly at the store offset
+                // (a type proof for the aggregate being addressed) or
+                // the offset only falls inside a larger field.
+                var dstLayout = string.Join(",", _mem.FieldsOf(dstTd, dstEntry.Type)
+                    .Where(f => !f.IsStatic)
+                    .OrderBy(f => f.Offset)
+                    .Select(f => $"{f.Offset}:{_mem.SpecialTypeCategory(_mem.FieldType(f, dstEntry.Type))}"
+                        + $":{_mem.ValueSize(_mem.FieldType(f, dstEntry.Type))}"));
+                Counter($"arm64-stackaddr-store-dstlayout:off{dstOff}:dstsize{dstEntry.Size}"
+                    + $":dsttype={_mem.SpecialTypeCategory(dstEntry.Type)}:fields={dstLayout}");
             }
             if (ResolveBoundStackAddr(ctx, value, allowContent: false) is { } boundValue)
                 value = boundValue;

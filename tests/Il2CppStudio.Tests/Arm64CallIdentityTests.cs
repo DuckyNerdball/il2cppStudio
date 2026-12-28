@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Lifting.Arm64;
 using Il2CppStudio.Core.Lifting.Runtime;
 
@@ -60,6 +61,31 @@ public sealed class Arm64CallIdentityTests
     public void KindWithoutProvenEmissionDeclines() =>
         Assert.Equal(RuntimeHelperKind.Unknown,
             Arm64BlockTranslator.NamedIdentityKind(null, RuntimeHelperKind.ArrayNew));
+
+    [Theory]
+    // Untyped integer lane under an enum/int descriptor, typed
+    // underlying lane, narrow boolean lane in a register-width slot.
+    [InlineData(ValueKind.I4, 4, ValueKind.I4, null, false, true)]
+    [InlineData(ValueKind.I4, 4, ValueKind.I4, 4, false, true)]
+    [InlineData(ValueKind.I4, 1, ValueKind.I4, 4, false, true)]
+    [InlineData(ValueKind.I8, 8, ValueKind.I8, null, false, true)]
+    [InlineData(ValueKind.R8, 8, ValueKind.R8, null, false, true)]
+    // Reference field lane of a lane-built struct.
+    [InlineData(ValueKind.Ref, 8, ValueKind.Ref, 8, true, true)]
+    // Struct lane of exactly the field size.
+    [InlineData(ValueKind.Struct, 16, ValueKind.Struct, 16, false, true)]
+    // Width and kind mismatches decline.
+    [InlineData(ValueKind.I8, 8, ValueKind.I4, 4, false, false)]
+    [InlineData(ValueKind.I4, 4, ValueKind.I8, 8, false, false)]
+    [InlineData(ValueKind.R4, 4, ValueKind.R8, 8, false, false)]
+    [InlineData(ValueKind.I4, 4, ValueKind.Ref, 8, true, false)]
+    [InlineData(ValueKind.Ref, 8, ValueKind.I8, 8, false, false)]
+    [InlineData(ValueKind.Struct, 16, ValueKind.Struct, 8, false, false)]
+    [InlineData(ValueKind.Struct, 16, ValueKind.I8, null, false, false)]
+    public void MarkerBoxLaneCompatibility(ValueKind targetKind, int targetSize,
+        ValueKind laneKind, int? laneTypeSize, bool laneIsReference, bool expected) =>
+        Assert.Equal(expected, Arm64BlockTranslator.MarkerBoxLaneCompatible(
+            targetKind, targetSize, laneKind, laneTypeSize, laneIsReference));
 
     private static byte[] Words(params uint[] words)
     {
