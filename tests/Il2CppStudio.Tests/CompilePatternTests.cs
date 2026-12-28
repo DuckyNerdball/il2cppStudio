@@ -908,6 +908,29 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void OutVarReadBeforeDeclarationSwapsDecompilerOutVarNode()
+    {
+        // The decompiler spells `out var value` as OutVarDeclarationExpression,
+        // not DeclarationExpression; the swap must recognize that node or the
+        // printed shape stays use-before-declaration.
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(
+                new IdentifierExpression("value"),
+                BinaryOperatorType.BitwiseAnd,
+                new CastExpression(new PrimitiveType("bool"),
+                    new InvocationExpression(new IdentifierExpression("TryGet"),
+                        new IdentifierExpression("key"),
+                        new OutVarDeclarationExpression(new SimpleType("var"), "value")))),
+            new BlockStatement()));
+
+        CompileFixups.RepairOutVarUseBeforeDeclaration(tree);
+
+        var output = Render(tree);
+        Assert.True(output.IndexOf("out var value", StringComparison.Ordinal)
+            < output.LastIndexOf("& value", StringComparison.Ordinal), output);
+    }
+
+    [Fact]
     public void UndeclaredSiblingLocalDeclaredWithVisiblePlaceholder()
     {
         // value5 read as a member receiver beside a declared value2: the

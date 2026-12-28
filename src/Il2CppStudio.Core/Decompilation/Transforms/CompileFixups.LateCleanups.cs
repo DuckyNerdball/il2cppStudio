@@ -814,14 +814,22 @@ public static partial class CompileFixups
             if (bin.Left is null || bin.Right is null) continue;
             // The declaration must be evaluated as part of the right operand,
             // not inside a lambda/local function the operand merely creates.
+            // `out var x` arrives as OutVarDeclarationExpression from the
+            // decompiler; DeclarationExpression is the same shape minted by
+            // later passes. Both declare the variable at that point.
+            bool EvaluatedInRight(AstNode d) => !d.Ancestors.TakeWhile(a => a != bin.Right)
+                .Any(a => a is LambdaExpression or AnonymousMethodExpression
+                    or LocalFunctionDeclarationStatement);
             var declared = bin.Right.DescendantsAndSelf.OfType<DeclarationExpression>()
-                .Where(d => !d.Ancestors.TakeWhile(a => a != bin.Right)
-                    .Any(a => a is LambdaExpression or AnonymousMethodExpression
-                        or LocalFunctionDeclarationStatement))
+                .Where(EvaluatedInRight)
                 .Select(d => d.Designation).OfType<SingleVariableDesignation>()
-                .Select(d => d.Identifier).ToHashSet(StringComparer.Ordinal);
+                .Select(d => d.Identifier)
+                .Concat(bin.Right.DescendantsAndSelf.OfType<OutVarDeclarationExpression>()
+                    .Where(EvaluatedInRight)
+                    .Select(d => d.Variable.Name))
+                .ToHashSet(StringComparer.Ordinal);
             if (declared.Count == 0) continue;
-            if (bin.Left.DescendantsAndSelf.OfType<DeclarationExpression>().Any()) continue;
+            if (bin.Left.DescendantsAndSelf.Any(n => n is DeclarationExpression or OutVarDeclarationExpression)) continue;
             var readNodes = bin.Left.DescendantsAndSelf.OfType<IdentifierExpression>()
                 .Where(id => declared.Contains(id.Identifier)).ToList();
             if (readNodes.Count == 0 || !IsPureRead(bin.Left)) continue;
