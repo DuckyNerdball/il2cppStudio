@@ -228,11 +228,75 @@ public static class EnvSwitches
         && !value.Trim().Equals("no", StringComparison.OrdinalIgnoreCase)
         && !value.Trim().Equals("off", StringComparison.OrdinalIgnoreCase);
 
+    private sealed class Snapshot
+    {
+        public readonly Dictionary<string, (string? Raw, bool IsOn)> Values;
+
+        public Snapshot()
+        {
+            Values = new Dictionary<string, (string? Raw, bool IsOn)>(All.Count, StringComparer.Ordinal);
+            for (var i = 0; i < All.Count; i++)
+            {
+                var name = All[i].Name;
+                var raw = Environment.GetEnvironmentVariable(name);
+                Values[name] = (raw, IsTruthy(raw));
+            }
+        }
+    }
+
+    private sealed class ScopeHandle : IDisposable
+    {
+        public void Dispose() => ActiveSnapshot.Value = null;
+    }
+
+    private sealed class NoOpScope : IDisposable
+    {
+        public static readonly NoOpScope Instance = new();
+        public void Dispose() { }
+    }
+
+    private static readonly AsyncLocal<Snapshot?> ActiveSnapshot = new();
+    private static readonly ScopeHandle ActiveScopeHandle = new();
+
+    /// <summary>
+    /// Captures all registered environment switches into an <see cref="AsyncLocal{T}"/> snapshot
+    /// for the duration of the returned scope so hot lifting and transform loops avoid calling
+    /// <see cref="Environment.GetEnvironmentVariable(string)"/> repeatedly. Nested scopes reuse
+    /// the outer snapshot with zero allocation; disposing restores live environment reads.
+    /// </summary>
+    public static IDisposable BeginScope()
+    {
+        if (ActiveSnapshot.Value is not null)
+            return NoOpScope.Instance;
+        ActiveSnapshot.Value = new Snapshot();
+        return ActiveScopeHandle;
+    }
+
     /// <summary>Whether the registered boolean switch <paramref name="name"/> is on.</summary>
-    public static bool IsOn(string name) => IsTruthy(Environment.GetEnvironmentVariable(Require(name)));
+    public static bool IsOn(string name)
+    {
+        var snap = ActiveSnapshot.Value;
+        if (snap is not null)
+            return snap.Values.TryGetValue(name, out var entry)
+                ? entry.IsOn
+                : throw new ArgumentException(
+                    $"Unregistered environment switch '{name}'. Register it in EnvSwitches first.",
+                    nameof(name));
+        return IsTruthy(Environment.GetEnvironmentVariable(Require(name)));
+    }
 
     /// <summary>Raw value of the registered switch <paramref name="name"/>, or null when unset.</summary>
-    public static string? GetValue(string name) => Environment.GetEnvironmentVariable(Require(name));
+    public static string? GetValue(string name)
+    {
+        var snap = ActiveSnapshot.Value;
+        if (snap is not null)
+            return snap.Values.TryGetValue(name, out var entry)
+                ? entry.Raw
+                : throw new ArgumentException(
+                    $"Unregistered environment switch '{name}'. Register it in EnvSwitches first.",
+                    nameof(name));
+        return Environment.GetEnvironmentVariable(Require(name));
+    }
 
     /// <summary>Integer value of the registered switch, or <paramref name="fallback"/> when
     /// unset or unparseable. With <paramref name="requirePositive"/>, non-positive values also

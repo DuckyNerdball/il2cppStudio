@@ -83,6 +83,7 @@ public static class ExportService
         IProgress<string>? progress = null, CancellationToken ct = default, bool includeScripts = false,
         ExportOptions? options = null)
     {
+        using var _envScope = EnvSwitches.BeginScope();
         options ??= new ExportOptions();
         if (options.Checkpoint || options.Resume)
             return ExportCheckpointed(ws, outDir, includeIl, filter, progress, ct, includeScripts, options);

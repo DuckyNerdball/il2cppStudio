@@ -84,6 +84,7 @@ public sealed class LiftingBodyProvider(IMethodLifter driver, IDiagnosticSink si
     public int EnsureLifted(IEnumerable<int> methodIndices, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        using var _envScope = EnvSwitches.BeginScope();
         var todo = methodIndices.Distinct().Where(m => !_results.ContainsKey(m)).Order().ToArray();
         if (todo.Length == 0) return 0;
         var lifted = 0;

@@ -39,6 +39,7 @@ public static class GenericSpecCopyMatcher
         IReadOnlyList<ulong>? extraCallers = null)
     {
         if (unmatched.Count == 0) return [];
+        using var _envScope = EnvSwitches.BeginScope();
         if (EnvSwitches.IsOn(EnvSwitches.NoGenericSpecCopy)) return [];
 
         var normEnabled = !EnvSwitches.IsOn(EnvSwitches.NoGenericSpecNorm);

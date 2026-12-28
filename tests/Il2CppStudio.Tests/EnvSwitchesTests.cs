@@ -242,4 +242,45 @@ public sealed class EnvSwitchesTests
             Environment.SetEnvironmentVariable(EnvSwitches.ExportDegree, previous);
         }
     }
+
+    [Fact]
+    public void BeginScope_SnapshotsAcrossParallelWorkers_AndRestoresLiveReads()
+    {
+        var previous = Environment.GetEnvironmentVariable(EnvSwitches.NoCache);
+        try
+        {
+            Environment.SetEnvironmentVariable(EnvSwitches.NoCache, "1");
+            using (EnvSwitches.BeginScope())
+            {
+                // Mutating the live environment inside a scope must not affect reads within the scope.
+                Environment.SetEnvironmentVariable(EnvSwitches.NoCache, "0");
+                Assert.True(EnvSwitches.IsOn(EnvSwitches.NoCache));
+                Assert.Equal("1", EnvSwitches.GetValue(EnvSwitches.NoCache));
+
+                // Nested scopes reuse the outer snapshot without replacing it.
+                using (EnvSwitches.BeginScope())
+                    Assert.True(EnvSwitches.IsOn(EnvSwitches.NoCache));
+                Assert.True(EnvSwitches.IsOn(EnvSwitches.NoCache));
+
+                // Snapshot flows to Parallel.ForEach workers.
+                Parallel.For(0, 8, _ =>
+                {
+                    Assert.True(EnvSwitches.IsOn(EnvSwitches.NoCache));
+                    Assert.Equal("1", EnvSwitches.GetValue(EnvSwitches.NoCache));
+                });
+
+                // Unregistered switch contract is preserved inside a scope.
+                Assert.Throws<ArgumentException>(() => EnvSwitches.IsOn(UnknownName));
+                Assert.Throws<ArgumentException>(() => EnvSwitches.GetValue(UnknownName));
+            }
+
+            // Disposing the outer scope restores live reads immediately.
+            Assert.False(EnvSwitches.IsOn(EnvSwitches.NoCache));
+            Assert.Equal("0", EnvSwitches.GetValue(EnvSwitches.NoCache));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(EnvSwitches.NoCache, previous);
+        }
+    }
 }

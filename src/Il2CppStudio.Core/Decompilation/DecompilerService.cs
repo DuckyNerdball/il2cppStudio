@@ -829,6 +829,7 @@ public sealed class DecompilerService : IDisposable
         bool noAstTransforms,
         Transforms.IInlinedCallTemplateProvider? templateProvider = null)
     {
+        using var _envScope = EnvSwitches.BeginScope();
         string cs;
         if (isPristine)
         {
@@ -884,6 +885,7 @@ public sealed class DecompilerService : IDisposable
         int? maxDegreeOfParallelism = null)
     {
         if (requests.Count == 0) return;
+        using var _envScope = EnvSwitches.BeginScope();
 
         var noAstTransforms = EnvSwitches.IsOn(EnvSwitches.NoAstTransforms);
         var fingerprint = Annotations?.Fingerprint;
