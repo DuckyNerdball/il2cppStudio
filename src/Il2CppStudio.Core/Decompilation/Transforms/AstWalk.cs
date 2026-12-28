@@ -26,6 +26,17 @@ internal readonly record struct TreeFlags(
 /// </summary>
 internal static class AstWalk
 {
+    [ThreadStatic] private static Stack<AstNode>? t_walkStack;
+
+    internal static T? FirstOrNull<T>(this AstNodeCollection<T> collection) where T : AstNode =>
+        collection.Count > 0 ? collection[0] : null;
+
+    internal static T? LastOrNull<T>(this AstNodeCollection<T> collection) where T : AstNode =>
+        collection.Count > 0 ? collection[collection.Count - 1] : null;
+
+    internal static T SingleNode<T>(this AstNodeCollection<T> collection) where T : AstNode =>
+        collection[0];
+
     public static TreeFlags ScanFlags(SyntaxTree tree)
     {
         bool hasNativeIntrinsics = false, hasCallNative = false, hasSqrt = false, hasYield = false,
@@ -33,11 +44,9 @@ internal static class AstWalk
              hasUsingDeclarations = false, hasCompilerGen = false, hasBodies = false,
              hasStringEquals = false, hasVectorOps = false, hasTruncate = false, hasRound = false;
 
-        var stack = new Stack<AstNode>(64);
-        stack.Push(tree);
-        while (stack.Count > 0)
+        AstNode? n = tree;
+        while (n is not null)
         {
-            var n = stack.Pop();
             switch (n)
             {
                 case UsingDeclaration:
@@ -109,13 +118,21 @@ internal static class AstWalk
             if (!hasPointerSyntax && n is Expression ex && ex.Annotation<ResolveResult>()?.Type.Kind == TypeKind.Pointer)
                 hasPointerSyntax = true;
 
-            // Push in reverse sibling order so FirstChild is visited first.
-            var child = n.LastChild;
-            while (child is not null)
+            var next = n.FirstChild;
+            if (next is not null)
             {
-                stack.Push(child);
-                child = child.PrevSibling;
+                n = next;
+                continue;
             }
+            while (!ReferenceEquals(n, tree))
+            {
+                var sib = n.NextSibling;
+                if (sib is not null) { n = sib; goto ContinueScan; }
+                n = n.Parent;
+                if (n is null) break;
+            }
+            break;
+        ContinueScan: ;
         }
 
         return new TreeFlags(
@@ -127,9 +144,9 @@ internal static class AstWalk
 
     private static bool IsStubOnly(BlockStatement bs)
     {
-        var first = bs.Statements.FirstOrDefault();
+        var first = bs.Statements.FirstOrNull();
         if (first is null) return true;
-        if (first != bs.Statements.LastOrDefault()) return false;
+        if (!ReferenceEquals(first, bs.Statements.LastOrNull())) return false;
         if (first is ThrowStatement { Expression: NullReferenceExpression }) return true;
         return first is ReturnStatement r && (r.Expression is null || r.Expression is NullReferenceExpression or DefaultValueExpression);
     }
@@ -151,45 +168,57 @@ internal static class AstWalk
     public static void CollectInto<T>(AstNode? root, List<T> dest) where T : AstNode
     {
         if (root is null) return;
-        var stack = new Stack<AstNode>(32);
-        var c = root.LastChild;
-        while (c is not null) { stack.Push(c); c = c.PrevSibling; }
-        while (stack.Count > 0)
+        var n = root.FirstChild;
+        while (n is not null)
         {
-            var n = stack.Pop();
             if (n is T match) dest.Add(match);
-            var ch = n.LastChild;
-            while (ch is not null) { stack.Push(ch); ch = ch.PrevSibling; }
+            var next = n.FirstChild;
+            if (next is not null) { n = next; continue; }
+            while (true)
+            {
+                var sib = n.NextSibling;
+                if (sib is not null) { n = sib; break; }
+                n = n.Parent;
+                if (n is null || ReferenceEquals(n, root)) return;
+            }
         }
     }
 
     public static void Collect<T>(AstNode? root, Func<T, bool> predicate, List<T> dest) where T : AstNode
     {
         if (root is null) return;
-        var stack = new Stack<AstNode>(32);
-        var c = root.LastChild;
-        while (c is not null) { stack.Push(c); c = c.PrevSibling; }
-        while (stack.Count > 0)
+        var n = root.FirstChild;
+        while (n is not null)
         {
-            var n = stack.Pop();
             if (n is T match && predicate(match)) dest.Add(match);
-            var ch = n.LastChild;
-            while (ch is not null) { stack.Push(ch); ch = ch.PrevSibling; }
+            var next = n.FirstChild;
+            if (next is not null) { n = next; continue; }
+            while (true)
+            {
+                var sib = n.NextSibling;
+                if (sib is not null) { n = sib; break; }
+                n = n.Parent;
+                if (n is null || ReferenceEquals(n, root)) return;
+            }
         }
     }
 
     public static bool HasAny<T>(AstNode? root) where T : AstNode
     {
         if (root is null) return false;
-        var stack = new Stack<AstNode>(32);
-        var c = root.LastChild;
-        while (c is not null) { stack.Push(c); c = c.PrevSibling; }
-        while (stack.Count > 0)
+        var n = root.FirstChild;
+        while (n is not null)
         {
-            var n = stack.Pop();
             if (n is T) return true;
-            var ch = n.LastChild;
-            while (ch is not null) { stack.Push(ch); ch = ch.PrevSibling; }
+            var next = n.FirstChild;
+            if (next is not null) { n = next; continue; }
+            while (true)
+            {
+                var sib = n.NextSibling;
+                if (sib is not null) { n = sib; break; }
+                n = n.Parent;
+                if (n is null || ReferenceEquals(n, root)) return false;
+            }
         }
         return false;
     }
@@ -197,15 +226,19 @@ internal static class AstWalk
     public static bool HasAny(AstNode? root, Func<AstNode, bool> predicate)
     {
         if (root is null) return false;
-        var stack = new Stack<AstNode>(32);
-        var c = root.LastChild;
-        while (c is not null) { stack.Push(c); c = c.PrevSibling; }
-        while (stack.Count > 0)
+        var n = root.FirstChild;
+        while (n is not null)
         {
-            var n = stack.Pop();
             if (predicate(n)) return true;
-            var ch = n.LastChild;
-            while (ch is not null) { stack.Push(ch); ch = ch.PrevSibling; }
+            var next = n.FirstChild;
+            if (next is not null) { n = next; continue; }
+            while (true)
+            {
+                var sib = n.NextSibling;
+                if (sib is not null) { n = sib; break; }
+                n = n.Parent;
+                if (n is null || ReferenceEquals(n, root)) return false;
+            }
         }
         return false;
     }
@@ -213,31 +246,51 @@ internal static class AstWalk
     public static void Visit<T>(AstNode? root, Action<T> visitor) where T : AstNode
     {
         if (root is null) return;
-        var stack = new Stack<AstNode>(32);
-        var c = root.LastChild;
-        while (c is not null) { stack.Push(c); c = c.PrevSibling; }
-        while (stack.Count > 0)
+        var stack = t_walkStack;
+        t_walkStack = null;
+        stack ??= new Stack<AstNode>(64);
+        try
         {
-            var n = stack.Pop();
-            // Snapshot children before visitor can mutate/replace n.
-            var ch = n.LastChild;
-            while (ch is not null) { stack.Push(ch); ch = ch.PrevSibling; }
-            if (n is T match) visitor(match);
+            var c = root.LastChild;
+            while (c is not null) { stack.Push(c); c = c.PrevSibling; }
+            while (stack.Count > 0)
+            {
+                var n = stack.Pop();
+                // Snapshot children before visitor can mutate/replace n.
+                var ch = n.LastChild;
+                while (ch is not null) { stack.Push(ch); ch = ch.PrevSibling; }
+                if (n is T match) visitor(match);
+            }
+        }
+        finally
+        {
+            stack.Clear();
+            if (t_walkStack is null) t_walkStack = stack;
         }
     }
 
     public static void ForEachNode(AstNode? root, Action<AstNode> visitor)
     {
         if (root is null) return;
-        var stack = new Stack<AstNode>(32);
-        var c = root.LastChild;
-        while (c is not null) { stack.Push(c); c = c.PrevSibling; }
-        while (stack.Count > 0)
+        var stack = t_walkStack;
+        t_walkStack = null;
+        stack ??= new Stack<AstNode>(64);
+        try
         {
-            var n = stack.Pop();
-            var ch = n.LastChild;
-            while (ch is not null) { stack.Push(ch); ch = ch.PrevSibling; }
-            visitor(n);
+            var c = root.LastChild;
+            while (c is not null) { stack.Push(c); c = c.PrevSibling; }
+            while (stack.Count > 0)
+            {
+                var n = stack.Pop();
+                var ch = n.LastChild;
+                while (ch is not null) { stack.Push(ch); ch = ch.PrevSibling; }
+                visitor(n);
+            }
+        }
+        finally
+        {
+            stack.Clear();
+            if (t_walkStack is null) t_walkStack = stack;
         }
     }
 

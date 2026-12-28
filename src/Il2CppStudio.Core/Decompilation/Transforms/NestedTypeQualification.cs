@@ -84,6 +84,7 @@ public static class NestedTypeQualification
     internal sealed class ScopeNames
     {
         private readonly Dictionary<TypeDeclaration, (HashSet<string> Values, HashSet<string> NestedTypes)> _byType = new();
+        private readonly Dictionary<EntityDeclaration, HashSet<string>> _entityValues = new();
 
         public (HashSet<string> Values, HashSet<string> NestedTypes) Get(TypeDeclaration type)
         {
@@ -99,6 +100,38 @@ public static class NestedTypeQualification
             }
             _byType.Add(type, names);
             return names;
+        }
+
+        public HashSet<string> GetEntityValues(EntityDeclaration entity)
+        {
+            if (_entityValues.TryGetValue(entity, out var values)) return values;
+            values = new HashSet<string>(StringComparer.Ordinal);
+            if (entity is MethodDeclaration md)
+            {
+                foreach (var p in md.Parameters)
+                    if (p.Name is not null) values.Add(p.Name);
+                if (md.Body is not null)
+                    AstWalk.ForEachNode(md.Body, n =>
+                    {
+                        if (n is VariableDeclarationStatement vds)
+                            foreach (var v in vds.Variables)
+                                if (v.Name is not null) values.Add(v.Name);
+                    });
+            }
+            else if (entity is ConstructorDeclaration cd)
+            {
+                foreach (var p in cd.Parameters)
+                    if (p.Name is not null) values.Add(p.Name);
+                if (cd.Body is not null)
+                    AstWalk.ForEachNode(cd.Body, n =>
+                    {
+                        if (n is VariableDeclarationStatement vds)
+                            foreach (var v in vds.Variables)
+                                if (v.Name is not null) values.Add(v.Name);
+                    });
+            }
+            _entityValues.Add(entity, values);
+            return values;
         }
     }
 
@@ -120,15 +153,9 @@ public static class NestedTypeQualification
                     // Parameters and locals of the enclosing method bind the name as a
                     // value throughout its body (scanning the whole body is the
                     // conservative direction: it can only skip a qualification).
-                    if (md.Parameters.Any(p => p.Name == name)) return true;
-                    if (md.Body is not null && md.Body.Descendants.OfType<VariableDeclarationStatement>()
-                        .Any(v => v.Variables.Any(x => x.Name == name))) return true;
-                    return false;
+                    return scopeNames.GetEntityValues(md).Contains(name);
                 case ConstructorDeclaration cd:
-                    if (cd.Parameters.Any(p => p.Name == name)) return true;
-                    if (cd.Body is not null && cd.Body.Descendants.OfType<VariableDeclarationStatement>()
-                        .Any(v => v.Variables.Any(x => x.Name == name))) return true;
-                    return false;
+                    return scopeNames.GetEntityValues(cd).Contains(name);
                 case EntityDeclaration:
                     return false;
             }

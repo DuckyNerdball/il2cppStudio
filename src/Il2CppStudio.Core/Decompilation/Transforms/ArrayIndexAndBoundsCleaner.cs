@@ -344,7 +344,7 @@ public static class ArrayIndexAndBoundsCleaner
         if (s is not ExpressionStatement { Expression: InvocationExpression inv }) return false;
         if (inv.Target is not MemberReferenceExpression { MemberName: "CallNative" } mr) return false;
         if (!IsNativeIntrinsicsTarget(mr.Target)) return false;
-        return inv.Arguments.FirstOrDefault() is PrimitiveExpression { Value: string fn }
+        return inv.Arguments.FirstOrNull() is PrimitiveExpression { Value: string fn }
             && fn.StartsWith("sub_", StringComparison.Ordinal);
     }
 
@@ -360,7 +360,7 @@ public static class ArrayIndexAndBoundsCleaner
     private static bool AlwaysTerminates(Statement stmt) => stmt switch
     {
         ReturnStatement or ThrowStatement or GotoStatement or BreakStatement or ContinueStatement => true,
-        BlockStatement bs => bs.Statements.LastOrDefault() is { } last && AlwaysTerminates(last),
+        BlockStatement bs => bs.Statements.LastOrNull() is { } last && AlwaysTerminates(last),
         IfElseStatement ie => ie.FalseStatement is not null && AlwaysTerminates(ie.TrueStatement) && AlwaysTerminates(ie.FalseStatement),
         _ => false,
     };

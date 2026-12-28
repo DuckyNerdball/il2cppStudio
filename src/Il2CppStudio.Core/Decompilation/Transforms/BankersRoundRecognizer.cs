@@ -22,8 +22,8 @@ public static class BankersRoundRecognizer
                 if (stmts[i] is not ExpressionStatement { Expression: InvocationExpression modf } || !IsStackOutNativeCall(modf)) continue;
                 if (stmts[i + 1] is not VariableDeclarationStatement { Variables.Count: 1 } dblDecl
                     || dblDecl.Type is not PrimitiveType { Keyword: "double" }
-                    || dblDecl.Variables.Single().Initializer is not IdentifierExpression floatArg) continue;
-                var dName = dblDecl.Variables.Single().Name;
+                    || dblDecl.Variables.SingleNode().Initializer is not IdentifierExpression floatArg) continue;
+                var dName = dblDecl.Variables.SingleNode().Name;
                 if (stmts[i + 2] is not IfElseStatement ifs || !IsBankersRoundBranch(ifs, dName)) continue;
 
                 // Find the final `(int)res` assignment after the branch.
@@ -34,8 +34,8 @@ public static class BankersRoundRecognizer
 
                 Expression arg = floatArg.Clone();
                 Statement? argDecl = i > 0 && stmts[i - 1] is VariableDeclarationStatement { Variables.Count: 1 } prev
-                    && prev.Variables.Single().Name == floatArg.Identifier ? prev : null;
-                if (argDecl is VariableDeclarationStatement vd && vd.Variables.Single().Initializer is { } vdInit) arg = vdInit.Clone();
+                    && prev.Variables.SingleNode().Name == floatArg.Identifier ? prev : null;
+                if (argDecl is VariableDeclarationStatement vd && vd.Variables.SingleNode().Initializer is { } vdInit) arg = vdInit.Clone();
 
                 var roundCall = new InvocationExpression(
                     new MemberReferenceExpression(new TypeReferenceExpression(new SimpleType("Mathf")), "RoundToInt"), arg);
@@ -52,8 +52,8 @@ public static class BankersRoundRecognizer
                     var remainingIds = new HashSet<string>(StringComparer.Ordinal);
                     AstWalk.Visit<IdentifierExpression>(methodBody, id => remainingIds.Add(id.Identifier));
                     foreach (var d in AstWalk.Collect<VariableDeclarationStatement>(methodBody))
-                        if (d.Variables.Count == 1 && deadTemps.Contains(d.Variables.Single().Name)
-                            && !remainingIds.Contains(d.Variables.Single().Name))
+                        if (d.Variables.Count == 1 && deadTemps.Contains(d.Variables.SingleNode().Name)
+                            && !remainingIds.Contains(d.Variables.SingleNode().Name))
                             d.Remove();
                 }
             }

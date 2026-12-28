@@ -19,7 +19,7 @@ public sealed class AstAnnotator(AnnotationContext ctx, EntityMapper map)
 {
     public void Annotate(SyntaxTree tree)
     {
-        foreach (var node in tree.Descendants.OfType<EntityDeclaration>().ToList())
+        foreach (var node in Transforms.AstWalk.Collect<EntityDeclaration>(tree))
         {
             var symbol = node.GetSymbol();
             var line = symbol switch
@@ -36,7 +36,7 @@ public sealed class AstAnnotator(AnnotationContext ctx, EntityMapper map)
                 foreach (var note in aliasNotes)
                 {
                     var comment = new Comment($" Il2CppStudio: {note}.", CommentType.SingleLine);
-                    if (aliasBody.Statements.FirstOrDefault() is { } firstStmt)
+                    if (Transforms.AstWalk.FirstOrNull(aliasBody.Statements) is { } firstStmt)
                         firstStmt.AddLeadingTrivia(comment);
                     else
                         aliasBody.AddLeadingTrivia(comment);
@@ -51,7 +51,7 @@ public sealed class AstAnnotator(AnnotationContext ctx, EntityMapper map)
     {
         var (rva, offset) = ctx.MethodLocation(m);
         if (ctx.FallbackReason(m) is { } reason && node.GetChild(Slots.Body) is {} body
-            && body.Statements.FirstOrDefault() is { } first
+            && Transforms.AstWalk.FirstOrNull(body.Statements) is { } first
             && (first is ThrowStatement
                 || first.ToString().Contains("NativeIntrinsics.Stmt", StringComparison.Ordinal)))
         {

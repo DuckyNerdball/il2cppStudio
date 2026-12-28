@@ -27,7 +27,7 @@ public static partial class CompileFixups
             for (var s = statement.PrevSibling; s is not null; s = s.PrevSibling)
             {
                 if (s is not VariableDeclarationStatement { Variables.Count: 1 } decl) continue;
-                var v = decl.Variables.Single();
+                var v = decl.Variables.SingleNode();
                 if (v.Name != id.Identifier) continue;
                 return v.Initializer is ThisReferenceExpression or BaseReferenceExpression;
             }
@@ -44,7 +44,7 @@ public static partial class CompileFixups
         if (s.GetParent<ConstructorDeclaration>() is not null && args.Count == 0 && (Unwrap(target.Target) is BaseReferenceExpression or ThisReferenceExpression || IsBaseReceiver(target.Target, s)))
         { s.Remove(); return; }
         if (target.Target is IdentifierExpression local && s.PrevSibling is VariableDeclarationStatement { Variables.Count: 1 } d
-            && d.Variables.Single().Name == local.Identifier && d.Variables.Single().Initializer is ObjectCreateExpression { Arguments.Count: 0 } oce0)
+            && d.Variables.SingleNode().Name == local.Identifier && d.Variables.SingleNode().Initializer is ObjectCreateExpression { Arguments.Count: 0 } oce0)
         {
             if (call.Annotation<InvocationResolveResult>()?.Member is IMethod ctorM
                 && oce0.Annotation<ResolveResult>()?.Type.GetDefinition() is { } createdTd
@@ -60,10 +60,10 @@ public static partial class CompileFixups
         }
         if (target.Target is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } reinterp } outer
             && reinterp.TypeArguments.Count == 1
-            && outer.Arguments.FirstOrDefault() is IdentifierExpression or MemberReferenceExpression)
+            && outer.Arguments.FirstOrNull() is IdentifierExpression or MemberReferenceExpression)
         {
-            var ctorType = reinterp.TypeArguments.First();
-            var loc = outer.Arguments.First();
+            var ctorType = reinterp.TypeArguments.SingleNode();
+            var loc = outer.Arguments.SingleNode();
             if (args.Count == 0 && ctorType is PrimitiveType { Keyword: "object" })
             {
                 // System.Object's base constructor on existing storage does not create or assign a new object.
@@ -84,9 +84,9 @@ public static partial class CompileFixups
                         while (recv is ParenthesizedExpression pe) recv = pe.Expression;
                         if (recv is CastExpression { Type: PrimitiveType { Keyword: "object" } } objCast) { recv = objCast.Expression; continue; }
                         if (recv is InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret" } mr, Arguments.Count: 1 }
-                            && mr.TypeArguments.FirstOrDefault() is PrimitiveType { Keyword: "object" })
+                            && mr.TypeArguments.FirstOrNull() is PrimitiveType { Keyword: "object" })
                         {
-                            recv = mr.Parent is InvocationExpression inv ? inv.Arguments.First() : recv;
+                            recv = mr.Parent is InvocationExpression inv ? inv.Arguments.SingleNode() : recv;
                             continue;
                         }
                         break;

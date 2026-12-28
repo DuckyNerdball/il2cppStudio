@@ -30,18 +30,7 @@ public static partial class InlinedCallReconstructor
         var combined = new Dictionary<string, Expression>(StringComparer.Ordinal);
         foreach (var anc in ancestors)
         {
-            var ancAliases = BuildBlockAliasMap(anc, caller);
-            var ancMutated = new HashSet<string>(StringComparer.Ordinal);
-            AstWalk.ForEachNode(anc, n =>
-            {
-                if (n is AssignmentExpression a && a.Left is IdentifierExpression lid)
-                    ancMutated.Add(lid.Identifier);
-                else if (n is DirectionExpression d && d.Expression is IdentifierExpression did)
-                    ancMutated.Add(did.Identifier);
-                else if (n is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement } u
-                    && u.Expression is IdentifierExpression uid)
-                    ancMutated.Add(uid.Identifier);
-            });
+            var ancAliases = BuildBlockAliasMap(anc, caller, out var ancMutated);
             foreach (var mut in ancMutated)
                 combined.Remove(mut);
             foreach (var kv in ancAliases)
@@ -50,26 +39,33 @@ public static partial class InlinedCallReconstructor
         return combined;
     }
 
-    private static Dictionary<string, Expression> BuildBlockAliasMap(BlockStatement block, CallerContext caller)
+    private static Dictionary<string, Expression> BuildBlockAliasMap(BlockStatement block, CallerContext caller) =>
+        BuildBlockAliasMap(block, caller, out _);
+
+    private static Dictionary<string, Expression> BuildBlockAliasMap(
+        BlockStatement block,
+        CallerContext caller,
+        out HashSet<string> mutatedVars)
     {
         var raw = new Dictionary<string, Expression>(StringComparer.Ordinal);
-        var mutatedVars = new HashSet<string>(StringComparer.Ordinal);
+        mutatedVars = new HashSet<string>(StringComparer.Ordinal);
+        var mutated = mutatedVars;
 
         AstWalk.ForEachNode(block, n =>
         {
             if (n is AssignmentExpression a && a.Left is IdentifierExpression lid)
-                mutatedVars.Add(lid.Identifier);
+                mutated.Add(lid.Identifier);
             else if (n is DirectionExpression d && d.Expression is IdentifierExpression did)
-                mutatedVars.Add(did.Identifier);
+                mutated.Add(did.Identifier);
             else if (n is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement } u
                 && u.Expression is IdentifierExpression uid)
-                mutatedVars.Add(uid.Identifier);
+                mutated.Add(uid.Identifier);
         });
 
         foreach (var s in block.Statements)
         {
             if (s is VariableDeclarationStatement { Variables.Count: 1 } vd
-                && vd.Variables.Single() is { Initializer: {} init } v
+                && vd.Variables.SingleNode() is { Initializer: {} init } v
                 && init is not DefaultValueExpression
                 && !mutatedVars.Contains(v.Name)
                 && !(vd.Type is ComposedType { HasRefSpecifier: true })

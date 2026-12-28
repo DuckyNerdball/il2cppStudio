@@ -96,7 +96,10 @@ public static class TemplateExtractor
                     if (md.Body is null) continue;
                     if (md.Name.Contains('<') || md.Name.Contains('>')) continue;
                     if (md.Modifiers.HasFlag(Modifiers.Abstract) || md.Modifiers.HasFlag(Modifiers.Extern)) continue;
-                    if (md.Parameters.Any(p => p.ParameterModifier != ReferenceKind.None)) continue;
+                    var hasModifierParam = false;
+                    foreach (var p in md.Parameters)
+                        if (p.ParameterModifier != ReferenceKind.None) { hasModifierParam = true; break; }
+                    if (hasModifierParam) continue;
 
                     var stmts = NormalizeBodyStatements(md.Body);
                     if (stmts.Count == 0 || stmts.Count > MaxTemplateStatements) continue;

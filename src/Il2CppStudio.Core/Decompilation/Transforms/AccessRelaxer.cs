@@ -221,20 +221,25 @@ public static class AccessRelaxer
         {
             for (var md = mr.GetParent<MethodDeclaration>(); md is not null; md = md.GetParent<MethodDeclaration>())
             {
-                var param = md.Parameters.FirstOrDefault(p => p.Name == id.Identifier);
-                if (param is not null) return ResolveAst(param.Type);
+                foreach (var param in md.Parameters)
+                    if (param.Name == id.Identifier) return ResolveAst(param.Type);
                 if (md.Body is null) continue;
-                foreach (var vds in md.Body.Descendants.OfType<VariableDeclarationStatement>())
-                    if (vds.Variables.Any(v => v.Name == id.Identifier))
-                        return ResolveAst(vds.Type);
+                foreach (var vds in AstWalk.Collect<VariableDeclarationStatement>(md.Body))
+                    foreach (var v in vds.Variables)
+                        if (v.Name == id.Identifier)
+                            return ResolveAst(vds.Type);
             }
             for (var td = mr.GetParent<TypeDeclaration>(); td is not null; td = td.GetParent<TypeDeclaration>())
             {
-                var field = td.Members.OfType<FieldDeclaration>()
-                    .FirstOrDefault(f => f.Variables.Any(v => v.Name == id.Identifier));
-                if (field is not null) return ResolveAst(field.ReturnType);
-                var prop = td.Members.OfType<PropertyDeclaration>().FirstOrDefault(p => p.Name == id.Identifier);
-                if (prop is not null) return ResolveAst(prop.ReturnType);
+                foreach (var member in td.Members)
+                {
+                    if (member is FieldDeclaration f)
+                        foreach (var v in f.Variables)
+                            if (v.Name == id.Identifier) return ResolveAst(f.ReturnType);
+                }
+                foreach (var member in td.Members)
+                    if (member is PropertyDeclaration p && p.Name == id.Identifier)
+                        return ResolveAst(p.ReturnType);
             }
             return null;
         }

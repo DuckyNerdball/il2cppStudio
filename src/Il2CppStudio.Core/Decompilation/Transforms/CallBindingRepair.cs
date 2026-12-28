@@ -48,7 +48,7 @@ internal static class CallBindingRepair
                 || caller.GetAllBaseTypes().Any(t => t.Equals(method.DeclaringType)))
                 continue;
 
-            var argument = call.Arguments.Single();
+            var argument = call.Arguments.SingleNode();
             var value = argument is NamedArgumentExpression named ? named.Expression : argument;
             if (value is not PrimitiveExpression { Value: true } || !hasForwarder(method)) continue;
             argument.Remove();
@@ -261,7 +261,7 @@ internal static class CallBindingRepair
         foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
         {
             if (call.Target is PointerReferenceExpression pointer
-                && call.Arguments.Count == 1 && call.Arguments.Single() is NullReferenceExpression nullArgument
+                && call.Arguments.Count == 1 && call.Arguments.SingleNode() is NullReferenceExpression nullArgument
                 && (call.Annotation<InvocationResolveResult>()?.Member as IMethod
                     ?? call.Annotations.OfType<CallInstruction>().FirstOrDefault()?.Method) is { } bound
                 && pointer.MemberName == bound.Name)
@@ -281,8 +281,11 @@ internal static class CallBindingRepair
                 || method.Name != target.MemberName)
                 continue;
 
+            var hasMethodGroupArg = false;
+            foreach (var arg in call.Arguments)
+                if (arg.Annotation<MethodGroupResolveResult>() is not null) { hasMethodGroupArg = true; break; }
             if (target.TypeArguments.Count == 0
-                && (call.Arguments.Any(arg => arg.Annotation<MethodGroupResolveResult>() is not null)
+                && (hasMethodGroupArg
                     || HasUninferableTypeParameter(method, call)))
             {
                 // The syntax-resolved method may carry only the open definition's type
@@ -416,14 +419,19 @@ internal static class CallBindingRepair
                     foreach (var statement in block.Statements)
                     {
                         if (ReferenceEquals(statement, node)) break;
-                        if (statement is VariableDeclarationStatement vds
-                            && vds.Variables.Any(v => v.Name == name))
-                            return vds.Type switch
+                        if (statement is VariableDeclarationStatement vds)
+                        {
+                            foreach (var v in vds.Variables)
                             {
-                                SimpleType s => s.Identifier,
-                                MemberType m => m.MemberName,
-                                _ => null,
-                            };
+                                if (v.Name == name)
+                                    return vds.Type switch
+                                    {
+                                        SimpleType s => s.Identifier,
+                                        MemberType m => m.MemberName,
+                                        _ => null,
+                                    };
+                            }
+                        }
                     }
                 }
             }

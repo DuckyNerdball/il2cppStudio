@@ -1304,7 +1304,7 @@ public sealed class DecompilerService : IDisposable
             Transforms.AstWalk.Visit<ICSharpCode.Decompiler.CSharp.Syntax.VariableDeclarationStatement>(tree, vd =>
             {
                 var t = vd.Type?.Annotation<ICSharpCode.Decompiler.Semantics.TypeResolveResult>()?.Type
-                    ?? vd.Variables.FirstOrDefault()?.Initializer?.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type;
+                    ?? Transforms.AstWalk.FirstOrNull(vd.Variables)?.Initializer?.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type;
                 if (t is not null)
                     referenced.TryAdd(t.FullName, 0);
             });

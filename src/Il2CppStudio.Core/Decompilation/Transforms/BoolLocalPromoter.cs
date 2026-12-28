@@ -18,7 +18,7 @@ public static class BoolLocalPromoter
             {
                 if (decl.Parent is not null && decl.Variables.Count == 1 && decl.Type is PrimitiveType { Keyword: "int" or "uint" })
                 {
-                    var init = decl.Variables.Single().Initializer;
+                    var init = decl.Variables.SingleNode().Initializer;
                     if (init is not null && BoolNormalizer.TryBool(init) is not null)
                         (decls ??= []).Add(decl);
                 }
@@ -30,7 +30,7 @@ public static class BoolLocalPromoter
             foreach (var decl in decls)
             {
                 if (!AstWalk.IsAttachedTo(decl, tree) || decl.Variables.Count != 1 || decl.Type is not PrimitiveType { Keyword: "int" or "uint" }) continue;
-                var v = decl.Variables.Single();
+                var v = decl.Variables.SingleNode();
                 if (v.Initializer is null || BoolNormalizer.TryBool(v.Initializer) is not { } value) continue;
                 var scope = decl.Parent!;
                 if (!scopeUses.TryGetValue(scope, out var byName))
@@ -100,13 +100,13 @@ public static class BoolLocalPromoter
         VariableDeclarationStatement? decl = null;
         AstWalk.Visit<VariableDeclarationStatement>(scope, d =>
         {
-            if (decl is null && d.Variables.Count == 1 && d.Variables.Single().Name == id.Identifier)
+            if (decl is null && d.Variables.Count == 1 && d.Variables.SingleNode().Name == id.Identifier)
                 decl = d;
         });
         if (decl is null) return false;
         if (decl.Type is PrimitiveType { Keyword: "bool" }) return true;
         if (decl.Type is not PrimitiveType { Keyword: "int" or "uint" }) return false;
-        var v = decl.Variables.Single();
+        var v = decl.Variables.SingleNode();
         if (v.Initializer is null || BoolNormalizer.TryBool(v.Initializer) is null) return false;
         return !AstWalk.HasAny(scope, n => n is AssignmentExpression a && a.Left is IdentifierExpression w && w.Identifier == id.Identifier);
     }

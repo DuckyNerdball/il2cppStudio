@@ -344,7 +344,7 @@ public static partial class CompileFixups
         {
             InvocationExpression { Target: MemberReferenceExpression { MemberName: "Asm" or "CallNative" } } => true,
             InvocationExpression { Target: MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } rw } =>
-                rw.TypeArguments.First() is PrimitiveType { Keyword: "bool" or "char" or "sbyte" or "byte" or "short" or "ushort"
+                rw.TypeArguments.SingleNode() is PrimitiveType { Keyword: "bool" or "char" or "sbyte" or "byte" or "short" or "ushort"
                     or "int" or "uint" or "long" or "ulong" or "float" or "double" } pr && pr.Keyword is not "string",
             CastExpression { Type: PrimitiveType { Keyword: "bool" or "char" or "sbyte" or "byte" or "short" or "ushort"
                 or "int" or "uint" or "long" or "ulong" or "float" or "double" } } => true,

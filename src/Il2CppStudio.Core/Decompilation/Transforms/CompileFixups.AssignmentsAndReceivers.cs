@@ -28,7 +28,7 @@ public static partial class CompileFixups
         foreach (var vds in AstWalk.Collect<VariableDeclarationStatement>(tree))
         {
             if (vds.Variables.Count != 1) continue;
-            var variable = vds.Variables.Single();
+            var variable = vds.Variables.SingleNode();
             if (variable.Initializer is null) continue;
             var leftType = vds.Type.Annotation<TypeResolveResult>()?.Type;
             if (RepairValue(vds, leftType, variable.Initializer, preferLayout: true) is { } repaired) variable.Initializer = repaired;
