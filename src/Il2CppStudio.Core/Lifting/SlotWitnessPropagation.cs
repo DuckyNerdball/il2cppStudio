@@ -311,13 +311,73 @@ public static class SlotWitnessPropagation
                 ShapeCounters.Hit(
                     $"slot-witness-ref-primitive:producer={ProducerForm(body, producer)}"
                     + $":target={target.ElementType}"
-                    + $":consumer={(i + (box is null ? 2 : 3) < instructions.Count ? instructions[i + (box is null ? 2 : 3)].OpCode.Code.ToString().ToLowerInvariant() : "end")}");
+                    + $":consumer={(i + (box is null ? 2 : 3) < instructions.Count ? instructions[i + (box is null ? 2 : 3)].OpCode.Code.ToString().ToLowerInvariant() : "end")}"
+                    + ConsumerDetail(body, i + (box is null ? 2 : 3)));
             // A reference producer into a value slot is pointer-bit
             // extraction (masking, native-call arguments), not
             // unboxing: without proof the slot holds a boxed value
             // it declines and keeps the visible residue.
         }
         return rewritten;
+    }
+
+    // Identity arithmetic ending at producerIndex: an all-ones
+    // mask, or add/or/xor/sub of zero, over a single proven push,
+    // with the constant on either side and an optional 64-bit
+    // conversion of the proven value in between. The proven push
+    // index and every identity instruction around it are returned;
+    // a jump into any of them declines, since it would execute
+    // the operation on an unknown stack. Anything else (a partial
+    // mask, a nonzero addend, a wider expression) declines.
+    private static bool TryMatchIdentityArithmetic(CilMethodBody body, int producerIndex,
+        HashSet<CilInstruction> jumpTargets,
+        out int provenIndex, out List<int> identityIndices)
+    {
+        provenIndex = -1;
+        identityIndices = [];
+        var instructions = body.Instructions;
+        if (producerIndex < 2 || jumpTargets.Contains(instructions[producerIndex]))
+            return false;
+        var op = instructions[producerIndex].OpCode.Code;
+        if (op is not (CilCode.And or CilCode.Add or CilCode.Or or CilCode.Xor or CilCode.Sub))
+            return false;
+        bool IsIdentityConstant(CilInstruction ins) =>
+            op == CilCode.And ? IsAllOnesConstant(ins) : IsZeroConstant(ins);
+        bool IsConversion(CilInstruction ins) => ins.OpCode.Code is
+            CilCode.Conv_I or CilCode.Conv_I8 or CilCode.Conv_U or CilCode.Conv_U8;
+        // Layouts, proven push first or constant first, each with
+        // an optional conversion of the proven value. Sub of zero
+        // is identity only with the proven value first.
+        (int Proven, int[] Identity)[] layouts =
+        [
+            (producerIndex - 2, [producerIndex - 1, producerIndex]),
+            (producerIndex - 1, [producerIndex - 2, producerIndex]),
+            (producerIndex - 3, [producerIndex - 2, producerIndex - 1, producerIndex]),
+            (producerIndex - 2, [producerIndex - 3, producerIndex - 1, producerIndex]),
+        ];
+        for (var layout = 0; layout < layouts.Length; layout++)
+        {
+            var (proven, identity) = layouts[layout];
+            if (proven < 0 || identity.Any(j => j < 0)) continue;
+            if (op == CilCode.Sub && layout is 1 or 3) continue;
+            var constant = layout switch
+            {
+                0 => producerIndex - 1,
+                1 => producerIndex - 2,
+                2 => producerIndex - 1,
+                _ => producerIndex - 3,
+            };
+            if (!IsIdentityConstant(instructions[constant])) continue;
+            if (layout == 2 && !IsConversion(instructions[producerIndex - 2])) continue;
+            if (layout == 3 && !IsConversion(instructions[producerIndex - 1])) continue;
+            if (identity.Any(j => jumpTargets.Contains(instructions[j]))) continue;
+            if (jumpTargets.Contains(instructions[proven])
+                && identity.Any(j => j < proven)) continue;
+            provenIndex = proven;
+            identityIndices = [.. identity];
+            return true;
+        }
+        return false;
     }
 
     // A value producer whose type is already proven: the same type
@@ -346,31 +406,21 @@ public static class SlotWitnessPropagation
         if (!target.IsValueType && producerIndex >= 1)
         {
             var provenIndex = -1;
-            var constantIndex = -1;
+            var identityIndices = new List<int>();
             if (producer.OpCode.Code is CilCode.Conv_I or CilCode.Conv_I8
-                or CilCode.Conv_U or CilCode.Conv_U8)
-                provenIndex = producerIndex - 1;
-            else if (producerIndex >= 2
-                && producer.OpCode.Code is CilCode.Add or CilCode.Or or CilCode.Xor
-                    or CilCode.And)
+                or CilCode.Conv_U or CilCode.Conv_U8
+                && !jumpTargets.Contains(producer))
             {
-                bool IsIdentityConstant(CilInstruction ins) =>
-                    producer.OpCode.Code == CilCode.And
-                        ? IsAllOnesConstant(ins) : IsZeroConstant(ins);
-                if (IsIdentityConstant(instructions[producerIndex - 1]))
-                {
-                    provenIndex = producerIndex - 2;
-                    constantIndex = producerIndex - 1;
-                }
-                else if (IsIdentityConstant(instructions[producerIndex - 2]))
-                {
-                    provenIndex = producerIndex - 1;
-                    constantIndex = producerIndex - 2;
-                }
+                provenIndex = producerIndex - 1;
+                identityIndices.Add(producerIndex);
             }
-            if (provenIndex >= 0
-                && !jumpTargets.Contains(producer)
-                && (constantIndex < 0 || !jumpTargets.Contains(instructions[constantIndex])))
+            else if (TryMatchIdentityArithmetic(body, producerIndex, jumpTargets,
+                    out var matchedProven, out var matchedIdentity))
+            {
+                provenIndex = matchedProven;
+                identityIndices = matchedIdentity;
+            }
+            if (provenIndex >= 0)
             {
                 var kind = ProducerKind(body, instructions[provenIndex], module, parameters,
                     isStatic, provenZero, out var source);
@@ -383,8 +433,7 @@ public static class SlotWitnessPropagation
                 {
                     instructions[provenIndex].OpCode = CilOpCodes.Ldnull;
                     instructions[provenIndex].Operand = null;
-                    if (constantIndex >= 0) Nop(instructions[constantIndex]);
-                    Nop(producer);
+                    foreach (var j in identityIndices) Nop(instructions[j]);
                     Nop(box);
                     Nop(call);
                     ShapeCounters.Hit("slot-witness-identity-arith:null");
@@ -392,8 +441,7 @@ public static class SlotWitnessPropagation
                 }
                 if (kind == Producer.Reference && source is not null)
                 {
-                    if (constantIndex >= 0) Nop(instructions[constantIndex]);
-                    Nop(producer);
+                    foreach (var j in identityIndices) Nop(instructions[j]);
                     if (SignatureComparer.Default.Equals(source, target))
                     {
                         Nop(box);
@@ -829,7 +877,8 @@ public static class SlotWitnessPropagation
     }
 
     private sealed record StoreInfo(int ProducerIndex, int StoreIndex, Producer Kind,
-        TypeSignature? Source, string Form, TypeSignature? BoxType);
+        TypeSignature? Source, string Form, TypeSignature? BoxType,
+        List<int>? IdentityNops = null);
 
     private static bool TryRetypeLocal(CilMethodBody body, NativeIntrinsics intrinsics,
         ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
@@ -839,12 +888,13 @@ public static class SlotWitnessPropagation
         var instructions = body.Instructions;
         TypeSignature? target = null;
         var loads = new List<(CilInstruction? Box, CilInstruction Call)>();
-        var compareLoads = new List<(CilInstruction? Zero, CilInstruction? Conversion)>();
+        var compareLoads = new List<(CilInstruction? Zero, List<CilInstruction> Identity)>();
         var stores = new List<StoreInfo>();
         var forwardingLoads = 0;
         var addressTaken = false;
         var mixedTargets = false;
         string? otherLoadUse = null;
+        var otherLoadIndex = -1;
 
         for (var i = 0; i < instructions.Count; i++)
         {
@@ -869,35 +919,20 @@ public static class SlotWitnessPropagation
                     // keeps flowing toward its witnessed slot there.
                     forwardingLoads++;
                 }
-                else if (i + 1 < instructions.Count
-                    && instructions[i + 1].OpCode.Code is CilCode.Brtrue or CilCode.Brtrue_S
-                        or CilCode.Brfalse or CilCode.Brfalse_S)
+                else if (TryMatchNullTest(body, i + 1, jumpTargets,
+                    allowNarrowTruthiness: false, out var zero, out var identity))
                 {
-                    // Truthiness of the bits is exactly a null test
-                    // once the local is retyped to the witnessed slot.
-                    compareLoads.Add((null, null));
+                    // Truthiness / zero comparison of the bits is
+                    // exactly a null test once the local is retyped
+                    // to the witnessed slot.
+                    compareLoads.Add((zero, identity));
                 }
-                else if (i + 2 < instructions.Count
-                    && IsZeroConstant(instructions[i + 1])
-                    && instructions[i + 1].OpCode.Code != CilCode.Ldnull
-                    && !jumpTargets.Contains(instructions[i + 1])
-                    && instructions[i + 2].OpCode.Code is CilCode.Ceq or CilCode.Clt_Un
-                        or CilCode.Cgt_Un
-                    && !jumpTargets.Contains(instructions[i + 2]))
+                else if (otherLoadUse is null)
                 {
-                    compareLoads.Add((instructions[i + 1], null));
+                    otherLoadUse = i + 1 < instructions.Count
+                        ? instructions[i + 1].OpCode.Code.ToString().ToLowerInvariant() : "end";
+                    otherLoadIndex = i + 1;
                 }
-                else if (i + 2 < instructions.Count
-                    && instructions[i + 1].OpCode.Code is CilCode.Conv_I8 or CilCode.Conv_U8
-                        or CilCode.Conv_I or CilCode.Conv_U
-                    && !jumpTargets.Contains(instructions[i + 1])
-                    && instructions[i + 2].OpCode.Code is CilCode.Brtrue or CilCode.Brtrue_S
-                        or CilCode.Brfalse or CilCode.Brfalse_S)
-                {
-                    compareLoads.Add((null, instructions[i + 1]));
-                }
-                else otherLoadUse ??= i + 1 < instructions.Count
-                    ? instructions[i + 1].OpCode.Code.ToString().ToLowerInvariant() : "end";
             }
             if (IsStoreTo(ins, body, local))
                 stores.Add(ClassifyStore(body, intrinsics, i, module, parameters, isStatic,
@@ -934,6 +969,7 @@ public static class SlotWitnessPropagation
                     $"slot-witness-join-decline:target={TargetCategory(target)}:reason={decline}"
                     + $":stores={StoreArms(stores, target)}:loads{Math.Min(loads.Count, 8)}"
                     + $":forward{Math.Min(forwardingLoads, 8)}"
+                    + (otherLoadIndex >= 0 ? ConsumerDetail(body, otherLoadIndex) : "")
                     + (stores.FirstOrDefault(s => s.Kind == Producer.None) is { } other
                         ? AsmDeclineDetail(body, intrinsics, other.ProducerIndex, target, other.StoreIndex)
                         : ""));
@@ -949,6 +985,8 @@ public static class SlotWitnessPropagation
                 var producer = instructions[store.ProducerIndex];
                 producer.OpCode = CilOpCodes.Ldnull;
                 producer.Operand = null;
+                if (store.IdentityNops is not null)
+                    foreach (var j in store.IdentityNops) Nop(instructions[j]);
                 for (var j = store.ProducerIndex + 1; j < store.StoreIndex; j++)
                     Nop(instructions[j]);
             }
@@ -957,6 +995,8 @@ public static class SlotWitnessPropagation
                 // A numeric conversion between a reference producer
                 // and the store is a lifter artifact over the same
                 // bits; the proven reference needs no conversion.
+                if (store.IdentityNops is not null)
+                    foreach (var j in store.IdentityNops) Nop(instructions[j]);
                 for (var j = store.ProducerIndex + 1; j < store.StoreIndex; j++)
                     Nop(instructions[j]);
                 if (!SignatureComparer.Default.Equals(store.Source, target))
@@ -980,14 +1020,14 @@ public static class SlotWitnessPropagation
             Nop(box);
             Nop(call);
         }
-        foreach (var (zero, conversion) in compareLoads)
+        foreach (var (zero, identity) in compareLoads)
         {
             if (zero is not null)
             {
                 zero.OpCode = CilOpCodes.Ldnull;
                 zero.Operand = null;
             }
-            Nop(conversion);
+            foreach (var ins in identity) Nop(ins);
         }
         local.VariableType = target;
         if (unresolved > 0)
@@ -1051,6 +1091,25 @@ public static class SlotWitnessPropagation
                 parameters, isStatic, jumpTargets, graph, provenZero, out source, depth);
         if (kind != Producer.None)
             return new StoreInfo(i, storeIndex, kind, source, "", null);
+        // Identity arithmetic over a proven reference or zero is
+        // that value: the mask/addend and operation nop out at the
+        // store rewrite, leaving the proven push.
+        if (TryMatchIdentityArithmetic(body, i, jumpTargets,
+                out var identityProven, out var identityNops))
+        {
+            var identityKind = ProducerKind(body, instructions[identityProven],
+                module, parameters, isStatic, provenZero, out var identitySource);
+            if (identityKind == Producer.None
+                && LoadLocalOf(body, instructions[identityProven]) is { } identitySpill
+                && IsIntegerLocal(identitySpill)
+                && !ReferenceEquals(identitySpill, local))
+                identityKind = DominatingStoreKind(body, intrinsics, identityProven,
+                    identitySpill, module, parameters, isStatic, jumpTargets, graph,
+                    provenZero, out identitySource, depth);
+            if (identityKind is Producer.Reference or Producer.Zero)
+                return new StoreInfo(identityProven, storeIndex, identityKind,
+                    identitySource, "", null, identityNops);
+        }
         if (IsUnresolvedCallProducer(body, intrinsics, producer, local, out var boxType)
             && TryBoxTypeAfterConversions(body, i, storeIndex, module, boxType, out var storeBoxType))
             return new StoreInfo(i, storeIndex, Producer.Unresolved, null, "", storeBoxType);
@@ -1293,7 +1352,12 @@ public static class SlotWitnessPropagation
                 }
                 return Decline("store-"
                     + (store.Form.Length > 0 ? store.Form
-                        : store.Kind.ToString().ToLowerInvariant()));
+                        : store.Kind.ToString().ToLowerInvariant())
+                    + (store.Kind == Producer.Unresolved && store.Form.Length == 0
+                        ? ":callname=" + CallNameClass(
+                            CallNativeName(body, intrinsics, store.ProducerIndex))
+                        : OperandDetail(body, store.ProducerIndex))
+                    + AsmDeclineDetail(body, intrinsics, store.ProducerIndex, null, i));
             }
             if (graph.UnknownEntry.Contains(i)) return Decline("handler-entry");
             if (graph.Predecessors[i].Count == 0)
@@ -1498,42 +1562,123 @@ public static class SlotWitnessPropagation
         return proven;
     }
 
+    // Sub-shape of a consumer behind a declined reinterpretation,
+    // counters only: the next opcode forms and, when the consumer
+    // pushes a constant, its value class. This ranks which
+    // comparison or mask shapes a proof could ever cover (a zero
+    // constant behind a branch form, a nonzero sentinel, a mask)
+    // without any identifier entering a counter key.
+    private static string ConsumerDetail(CilMethodBody body, int consumerIndex)
+    {
+        var instructions = body.Instructions;
+        if (consumerIndex >= instructions.Count) return "";
+        var forms = string.Join("-", Enumerable.Range(consumerIndex, 4)
+            .Where(k => k < instructions.Count)
+            .Select(k => instructions[k].OpCode.Code.ToString().ToLowerInvariant()));
+        var detail = $":following={forms}";
+        if (ConstantValue(instructions[consumerIndex]) is { } value)
+            detail += ":const=" + (value == 0 ? "zero"
+                : value == -1 ? "neg1"
+                : value is > 0 and <= 0x100 ? $"small{value:x}"
+                : value is < 0 and >= -0x100 ? $"negsmall{-value:x}"
+                : (value & (value - 1)) == 0 ? "pow2"
+                : (value & (value + 1)) == 0 ? "mask"
+                : value > 0 ? "large" : "neglarge");
+        return detail;
+    }
+
+    // Comparison forms whose result against zero depends only on
+    // whether the bits are zero: equality and unsigned order, in
+    // both the value (ceq/clt.un/cgt.un) and branch (beq/bne.un/
+    // bgt.un/ble.un) spellings. Signed order tests the sign bit
+    // and is not a null test.
+    private static bool IsNullCompareOpcode(CilCode code) => code is
+        CilCode.Ceq or CilCode.Clt_Un or CilCode.Cgt_Un
+        or CilCode.Beq or CilCode.Beq_S or CilCode.Bne_Un or CilCode.Bne_Un_S
+        or CilCode.Bgt_Un or CilCode.Bgt_Un_S or CilCode.Ble_Un or CilCode.Ble_Un_S;
+
     // A reference whose bits are only tested against zero (branch
     // truthiness, equality, unsigned order) is exactly a null test:
     // the reinterpretation to an integer kind carries no identity
-    // the comparison uses. Signed order tests the sign bit and
-    // declines, as does any arithmetic consumer.
-    private static bool TryCompareWitness(CilMethodBody body, int callIndex,
-        HashSet<CilInstruction> jumpTargets)
+    // the comparison uses. A width-preserving conversion or an
+    // all-ones mask in between changes no bit the test reads.
+    // Signed order, a nonzero constant, and any other mask or
+    // arithmetic consumer decline. On a match, the identity
+    // instructions to nop and the zero constant to respell as
+    // ldnull (when the test pushes one) are returned; nothing is
+    // rewritten here, so a join load can record the same match and
+    // apply it only when the whole local retypes.
+    private static bool TryMatchNullTest(CilMethodBody body, int start,
+        HashSet<CilInstruction> jumpTargets, bool allowNarrowTruthiness,
+        out CilInstruction? zero, out List<CilInstruction> identity)
     {
+        zero = null;
+        identity = [];
         var instructions = body.Instructions;
-        var next = callIndex + 1;
-        if (next >= instructions.Count) return false;
-        var consumer = instructions[next];
+        if (start >= instructions.Count) return false;
+        var consumer = instructions[start];
         if (consumer.OpCode.Code is CilCode.Brtrue or CilCode.Brtrue_S
             or CilCode.Brfalse or CilCode.Brfalse_S)
             return true;
-        if (consumer.OpCode.Code is CilCode.Conv_I4 or CilCode.Conv_I8
-            or CilCode.Conv_I or CilCode.Conv_U4 or CilCode.Conv_U8 or CilCode.Conv_U
+        var test = start;
+        if (consumer.OpCode.Code is CilCode.Conv_I8 or CilCode.Conv_U8
+                or CilCode.Conv_I or CilCode.Conv_U
+            && !jumpTargets.Contains(consumer))
+        {
+            identity.Add(consumer);
+            test = start + 1;
+        }
+        else if (allowNarrowTruthiness
+            && consumer.OpCode.Code is CilCode.Conv_I4 or CilCode.Conv_U4
             && !jumpTargets.Contains(consumer)
-            && next + 1 < instructions.Count
-            && instructions[next + 1].OpCode.Code is CilCode.Brtrue or CilCode.Brtrue_S
+            && start + 1 < instructions.Count
+            && instructions[start + 1].OpCode.Code is CilCode.Brtrue or CilCode.Brtrue_S
                 or CilCode.Brfalse or CilCode.Brfalse_S)
         {
-            Nop(consumer);
+            identity.Add(consumer);
             return true;
         }
-        if (IsZeroConstant(consumer) && consumer.OpCode.Code != CilCode.Ldnull
+        else if (IsAllOnesConstant(consumer)
             && !jumpTargets.Contains(consumer)
-            && next + 1 < instructions.Count
-            && instructions[next + 1].OpCode.Code is CilCode.Ceq or CilCode.Clt_Un or CilCode.Cgt_Un
-            && !jumpTargets.Contains(instructions[next + 1]))
+            && start + 1 < instructions.Count
+            && instructions[start + 1].OpCode.Code == CilCode.And
+            && !jumpTargets.Contains(instructions[start + 1]))
         {
-            consumer.OpCode = CilOpCodes.Ldnull;
-            consumer.Operand = null;
+            identity.Add(consumer);
+            identity.Add(instructions[start + 1]);
+            test = start + 2;
+        }
+        if (test < instructions.Count
+            && instructions[test].OpCode.Code is CilCode.Brtrue or CilCode.Brtrue_S
+                or CilCode.Brfalse or CilCode.Brfalse_S)
+            return true;
+        if (test + 1 < instructions.Count
+            && IsZeroConstant(instructions[test])
+            && instructions[test].OpCode.Code != CilCode.Ldnull
+            && !jumpTargets.Contains(instructions[test])
+            && IsNullCompareOpcode(instructions[test + 1].OpCode.Code)
+            && !jumpTargets.Contains(instructions[test + 1]))
+        {
+            zero = instructions[test];
             return true;
         }
+        identity = [];
         return false;
+    }
+
+    private static bool TryCompareWitness(CilMethodBody body, int callIndex,
+        HashSet<CilInstruction> jumpTargets)
+    {
+        if (!TryMatchNullTest(body, callIndex + 1, jumpTargets,
+                allowNarrowTruthiness: true, out var zero, out var identity))
+            return false;
+        foreach (var ins in identity) Nop(ins);
+        if (zero is not null)
+        {
+            zero.OpCode = CilOpCodes.Ldnull;
+            zero.Operand = null;
+        }
+        return true;
     }
 
     // Proven-zero loads consumed directly by a reference slot other
@@ -1834,7 +1979,8 @@ public static class SlotWitnessPropagation
             && target is not null && payload[26..^1] == target.FullName;
         return $":asm={AsmPayloadClass(payload)}"
             + (namesTarget ? ":names-target=yes" : "")
-            + AsmPayloadDetail(payload, target)
+            + AsmPayloadDetail(body, payload, target)
+            + $":prev={(producerIndex >= 2 ? ProducerForm(body, instructions[producerIndex - 2]) : "start")}"
             + $":consumer={consumer}"
             + FollowingForms(body, intrinsics, payload, consumerIndex);
     }
@@ -1863,7 +2009,7 @@ public static class SlotWitnessPropagation
     // abstract and interface allocations have no uninitialized-object
     // form, a concrete one does), a dereference by the form of its
     // base and offset class, and a register read by register class.
-    private static string AsmPayloadDetail(string payload, TypeSignature? target)
+    private static string AsmPayloadDetail(CilMethodBody body, string payload, TypeSignature? target)
     {
         switch (AsmPayloadClass(payload))
         {
@@ -1899,8 +2045,15 @@ public static class SlotWitnessPropagation
                     : baseForm.Contains("TypeInfo", StringComparison.Ordinal)
                         || baseForm.Contains("static_fields", StringComparison.Ordinal) ? "marker"
                     : AsmPayloadClass(baseForm);
+                var localType = baseClass == "local"
+                        && int.TryParse(baseForm[2..], out var localIndex)
+                        && body.LocalVariables.FirstOrDefault(
+                            l => l.Index == localIndex) is { } derefLocal
+                    ? $":deref-localtype={derefLocal.VariableType.ElementType}"
+                    : baseClass == "local" ? ":deref-localtype=unresolved" : "";
                 return $":deref-base={baseClass}"
-                    + $":deref-offset={(offset < 0 ? "none" : offset == 0 ? "zero" : offset <= 0x40 ? "small" : "large")}";
+                    + $":deref-offset={(offset < 0 ? "none" : offset == 0 ? "zero" : offset <= 0x40 ? "small" : "large")}"
+                    + localType;
             }
             case "register":
             {
@@ -1909,7 +2062,9 @@ public static class SlotWitnessPropagation
                     : number <= 7 ? "arg"
                     : number is >= 19 and <= 28 ? "callee-saved"
                     : "caller-saved";
-                return $":register={registerClass}";
+                return $":register={registerClass}"
+                    + (payload[0] == 'x' && number >= 0
+                        ? $":regnum={Math.Min(number, 30)}" : "");
             }
             default:
                 return "";
