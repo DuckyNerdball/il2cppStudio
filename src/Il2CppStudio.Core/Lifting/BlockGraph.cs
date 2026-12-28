@@ -321,6 +321,14 @@ public sealed class BlockGraph
                 continue;
             }
             if (br.Mnemonic != Mnemonic.Jne) continue;
+            if (ArgumentLocations.Abi == NativeAbi.Win32
+                && _indexOfVa.TryGetValue(br.NearBranchTarget, out var w32SkipEnd)
+                && w32SkipEnd > brIndex + 3
+                && TryElideWin32MetadataGuard(reg, i, brIndex, w32SkipEnd, flag))
+            {
+                ElidedGuards++;
+                continue;
+            }
             var limit = Math.Min(Instructions.Count, brIndex + 64);
             if (_indexOfVa.TryGetValue(br.NearBranchTarget, out var skipEnd) && skipEnd > brIndex)
                 limit = Math.Min(limit, skipEnd);
@@ -1785,12 +1793,133 @@ public sealed class BlockGraph
             or (>= Register.R12 and <= Register.R15);
     }
 
+    private bool TryElideWin32MetadataGuard(Il2CppRegistration reg, int cmpIdx, int brIndex, int skipEnd, ulong flag)
+    {
+        var store = Instructions[skipEnd - 1];
+        if (store.Mnemonic != Mnemonic.Mov || store.Op0Kind != OpKind.Memory
+            || store.MemorySize != MemorySize.UInt8 || DirectGlobalAddr(store) != flag
+            || store.Op1Kind != OpKind.Immediate8 || store.Immediate8 != 1)
+            return false;
+
+        var usageRegs = new HashSet<Register>();
+        var initCalls = 0;
+        for (var k = brIndex + 1; k < skipEnd - 1; k++)
+        {
+            var x = Instructions[k];
+            if (IsMemoryFenceOrNop(x)) continue;
+            if (x.Mnemonic == Mnemonic.Push)
+            {
+                if (x.Op0Kind is OpKind.Immediate32 or OpKind.Immediate8to32
+                    && reg.MetadataUsages.ContainsKey(unchecked((uint)x.GetImmediate(0))))
+                    continue;
+                if (x.Op0Kind == OpKind.Register && usageRegs.Contains(Normalize(x.Op0Register)))
+                    continue;
+                return false;
+            }
+            if (x.Mnemonic == Mnemonic.Mov && x.Op0Kind == OpKind.Register
+                && x.Op1Kind is OpKind.Immediate32 or OpKind.Immediate8to32
+                && reg.MetadataUsages.ContainsKey(unchecked((uint)x.GetImmediate(1))))
+            {
+                usageRegs.Add(Normalize(x.Op0Register));
+                continue;
+            }
+            if (x.Mnemonic == Mnemonic.Add && x.Op0Kind == OpKind.Register && x.Op0Register == Register.ESP
+                && x.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32)
+                continue;
+            if (x.FlowControl == FlowControl.Call && CallKind(x) == Runtime.RuntimeHelperKind.MetadataInit)
+            {
+                initCalls++;
+                usageRegs.Remove(Register.RAX);
+                usageRegs.Remove(Register.RCX);
+                usageRegs.Remove(Register.RDX);
+                continue;
+            }
+            return false;
+        }
+        if (initCalls == 0) return false;
+        Elided.Add(cmpIdx);
+        Elided.Add(brIndex);
+        for (var k = brIndex + 1; k < skipEnd; k++) Elided.Add(k);
+        return true;
+    }
+
+    /// <summary>
+    /// Detects MSVC Win32 x86 dummy 1-byte <c>push ecx/eax/edx</c> instructions used as a shorter
+    /// encoding of <c>sub esp, 4</c> either immediately after the frame setup or right before a
+    /// 4-byte store overwrites <c>[esp]</c> without reading the pushed value.
+    /// </summary>
+    internal bool IsWin32DummySlotPush(int index)
+    {
+        if (ArgumentLocations.Abi != NativeAbi.Win32) return false;
+        var ins = Instructions[index];
+        if (ins.Mnemonic != Mnemonic.Push || ins.Op0Kind != OpKind.Register
+            || ins.Op0Register is not (Register.ECX or Register.EAX or Register.EDX))
+            return false;
+        var pushedFull = Normalize(ins.Op0Register);
+
+        // Case (a): prologue dummy push right after `mov ebp, esp` (with only optional prior dummy pushes).
+        if (index <= 4)
+        {
+            var sawMovEbpEsp = false;
+            var clean = true;
+            for (var k = index - 1; k >= 0; k--)
+            {
+                if (Elided.Contains(k)) continue;
+                var prev = Instructions[k];
+                if (prev.Mnemonic == Mnemonic.Mov && prev.Op0Kind == OpKind.Register && prev.Op0Register == Register.EBP
+                    && prev.Op1Kind == OpKind.Register && prev.Op1Register == Register.ESP)
+                {
+                    sawMovEbpEsp = true;
+                    break;
+                }
+                if (prev.Mnemonic == Mnemonic.Push && prev.Op0Kind == OpKind.Register
+                    && prev.Op0Register is Register.ECX or Register.EAX or Register.EDX)
+                    continue;
+                clean = false;
+                break;
+            }
+            if (sawMovEbpEsp && clean) return true;
+        }
+
+        // Case (b): followed within 1..4 straight-line instructions by a 4-byte overwrite of [esp].
+        var steps = 0;
+        for (var k = index + 1; k < Instructions.Count && steps < 4; k++)
+        {
+            if (Elided.Contains(k)) continue;
+            steps++;
+            var next = Instructions[k];
+            if (next.FlowControl != FlowControl.Next) return false;
+
+            if (next.Op0Kind == OpKind.Memory
+                && next.MemoryBase == Register.ESP
+                && next.MemoryIndex == Register.None
+                && next.MemoryDisplacement64 == 0
+                && next.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Fstp or Mnemonic.Fst or Mnemonic.Movd
+                && next.MemorySize is MemorySize.UInt32 or MemorySize.Int32 or MemorySize.Float32)
+            {
+                // Reject if the stored value reads the pushed register itself.
+                if (next.OpCount >= 2 && next.Op1Kind == OpKind.Register && Normalize(next.Op1Register) == pushedFull)
+                    return false;
+                return true;
+            }
+
+            // Reject if any intervening instruction changes esp or accesses [esp].
+            if (next.Mnemonic is Mnemonic.Push or Mnemonic.Pop) return false;
+            if (next.OpCount > 0 && next.Op0Kind == OpKind.Register && Normalize(next.Op0Register) == Register.RSP)
+                return false;
+            if (next.Op0Kind == OpKind.Memory && next.MemoryBase == Register.ESP) return false;
+            if (next.OpCount >= 2 && next.Op1Kind == OpKind.Memory && next.MemoryBase == Register.ESP) return false;
+        }
+        return false;
+    }
+
     private void RecordInstructionRegisters(int index, in Instruction ins, InstructionInfo info, NativeBlock block)
     {
         _reads ??= new Register[Instructions.Count][];
         _writes ??= new Register[Instructions.Count][];
         var zeroIdiom = ins.Mnemonic is Mnemonic.Xor or Mnemonic.Xorps or Mnemonic.Pxor or Mnemonic.Xorpd or Mnemonic.Sbb
             && ins.OpCount == 2 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register;
+        var dummyPushReg = IsWin32DummySlotPush(index) ? Normalize(ins.Op0Register) : Register.None;
         var jumpTable = ins.FlowControl == FlowControl.IndirectBranch ? JumpTables.GetValueOrDefault(index) : null;
         var reads = new List<Register>();
         var writes = new List<Register>();
@@ -1798,7 +1927,7 @@ public sealed class BlockGraph
         {
             var r = Normalize(u.Register);
             if (!IsTracked(r)) continue;
-            if (jumpTable is null && !zeroIdiom && u.Access is OpAccess.Read or OpAccess.ReadWrite or OpAccess.CondRead or OpAccess.ReadCondWrite)
+            if (r != dummyPushReg && jumpTable is null && !zeroIdiom && u.Access is OpAccess.Read or OpAccess.ReadWrite or OpAccess.CondRead or OpAccess.ReadCondWrite)
                 reads.Add(r);
             if (u.Access is OpAccess.Write or OpAccess.ReadWrite) writes.Add(r);
         }

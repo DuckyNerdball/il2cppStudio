@@ -353,4 +353,268 @@ public static class InlineCopyMatcher
                && BlockGraph.Normalize(i.MemoryBase) is Register.RSP or Register.RBP
                && i.MemorySegment == Register.None;
     }
+
+    private enum W32ValKind { Unknown, FramePtr, ArgSlice, TempBufPtr, SretPtr, ReturnBufPtr }
+
+    private readonly record struct W32Val(W32ValKind Kind, int Offset, int Width);
+
+    /// <summary>
+    /// Detects MSVC Win32 cdecl argument-forwarding wrappers that establish an <c>ebp</c> frame,
+    /// copy incoming stack arguments verbatim to an outgoing call to <paramref name="target"/>
+    /// (optionally via a temporary hidden struct-return buffer copied back into <c>[ebp+8]</c>),
+    /// restore the frame, and return with zero other observable side effects.
+    /// </summary>
+    internal static bool IsWin32ForwardingWrapper(
+        IReadOnlyList<Instruction> ins, ulong start, ulong end, out ulong target)
+    {
+        target = 0;
+        if (ins.Count < 4) return false;
+        var pos = 0;
+        while (pos < ins.Count && ins[pos].Mnemonic == Mnemonic.Nop) pos++;
+        if (pos + 2 >= ins.Count) return false;
+        if (ins[pos] is not { Mnemonic: Mnemonic.Push, Op0Kind: OpKind.Register, Op0Register: Register.EBP })
+            return false;
+        if (ins[pos + 1] is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op0Register: Register.EBP, Op1Kind: OpKind.Register, Op1Register: Register.ESP })
+            return false;
+        pos += 2;
+
+        var gpr = new Dictionary<Register, W32Val>();
+        var xmm = new Dictionary<Register, W32Val>();
+        // Map of outgoing stack byte offset (measured from esp at the call site) to source incoming arg byte offset
+        // (relative to ebp+8), or the temporary sret buffer pointer.
+        var tempSretSize = 0;
+        var sretCopiedBytes = new HashSet<int>();
+        var espOff = 0; // relative to ebp (grows negative)
+        var callEspOff = 0;
+        var totalArgBytes = 0;
+        var usesTempSret = false;
+        var transferred = false;
+        var terminated = false;
+
+        // Track stack writes using ebp-relative offsets first, then rebase to espAtCall once we hit `call`.
+        var ebpWriteBytes = new Dictionary<int, int>();
+        var ebpWriteTempPtr = new HashSet<int>();
+
+        void WriteStackSlice(int ebpDisp, W32Val val)
+        {
+            if (val.Kind == W32ValKind.ArgSlice)
+            {
+                for (var b = 0; b < val.Width; b++)
+                    ebpWriteBytes[ebpDisp + b] = val.Offset + b;
+            }
+            else if (val.Kind == W32ValKind.TempBufPtr && val.Width == 4)
+            {
+                for (var b = 0; b < 4; b++)
+                    ebpWriteTempPtr.Add(ebpDisp + b);
+            }
+        }
+
+        int WidthOfMem(in Instruction i) => i.Mnemonic switch
+        {
+            Mnemonic.Movups or Mnemonic.Movaps or Mnemonic.Movdqu or Mnemonic.Movdqa => 16,
+            Mnemonic.Movq or Mnemonic.Movsd or Mnemonic.Movlpd => 8,
+            Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movd => 4,
+            _ => 0,
+        };
+
+        bool IsIncomingArg(in Instruction i, out int argOff)
+        {
+            argOff = 0;
+            if (i.MemoryBase != Register.EBP || i.MemoryIndex != Register.None || i.SegmentPrefix != Register.None)
+                return false;
+            var disp = unchecked((int)i.MemoryDisplacement32);
+            if (disp < 8 || disp > 0x100) return false;
+            argOff = disp - 8;
+            return true;
+        }
+
+        bool IsLocalFramePtr(Register r, int disp, out int ebpDisp)
+        {
+            ebpDisp = 0;
+            if (r == Register.ESP) { ebpDisp = espOff + disp; return true; }
+            if (r == Register.EBP) { ebpDisp = disp; return true; }
+            if (gpr.TryGetValue(BlockGraph.Normalize(r), out var v) && v.Kind == W32ValKind.FramePtr)
+            {
+                ebpDisp = v.Offset + disp;
+                return true;
+            }
+            return false;
+        }
+
+        for (var idx = pos; idx < ins.Count; idx++)
+        {
+            var i = ins[idx];
+            if (i.Mnemonic == Mnemonic.Int3)
+            {
+                if (!terminated) return false;
+                continue;
+            }
+            if (terminated) return false;
+            if (i.Mnemonic == Mnemonic.Nop) continue;
+            if (i.FlowControl is FlowControl.ConditionalBranch or FlowControl.IndirectBranch or FlowControl.IndirectCall)
+                return false;
+
+            if (!transferred)
+            {
+                switch (i.Mnemonic)
+                {
+                    case Mnemonic.Sub when i.Op0Kind == OpKind.Register && i.Op0Register == Register.ESP
+                        && i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32:
+                    {
+                        var amt = unchecked((int)i.GetImmediate(1));
+                        if (amt <= 0 || amt > 0x100 || (amt & 3) != 0) return false;
+                        espOff -= amt;
+                        break;
+                    }
+                    case Mnemonic.Push when i.Op0Kind == OpKind.Memory && IsIncomingArg(i, out var argOff):
+                        espOff -= 4;
+                        WriteStackSlice(espOff, new W32Val(W32ValKind.ArgSlice, argOff, 4));
+                        break;
+                    case Mnemonic.Push when i.Op0Kind == OpKind.Register
+                        && gpr.TryGetValue(BlockGraph.Normalize(i.Op0Register), out var pv)
+                        && pv.Kind is W32ValKind.ArgSlice or W32ValKind.TempBufPtr && pv.Width == 4:
+                        espOff -= 4;
+                        WriteStackSlice(espOff, pv);
+                        break;
+                    case Mnemonic.Lea when i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Memory
+                        && i.MemoryBase == Register.EBP && i.MemoryIndex == Register.None:
+                    {
+                        var disp = unchecked((int)i.MemoryDisplacement32);
+                        if (disp >= 0 || -disp > 64 || (-disp & 3) != 0 || espOff > disp) return false;
+                        tempSretSize = -disp;
+                        gpr[BlockGraph.Normalize(i.Op0Register)] = new W32Val(W32ValKind.TempBufPtr, disp, 4);
+                        break;
+                    }
+                    case Mnemonic.Mov when i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register
+                        && i.Op1Register == Register.ESP:
+                        gpr[BlockGraph.Normalize(i.Op0Register)] = new W32Val(W32ValKind.FramePtr, espOff, 4);
+                        break;
+                    case Mnemonic.Mov or Mnemonic.Movups or Mnemonic.Movaps or Mnemonic.Movdqu or Mnemonic.Movdqa
+                        or Mnemonic.Movq or Mnemonic.Movsd or Mnemonic.Movss or Mnemonic.Movd:
+                    {
+                        var w = WidthOfMem(i);
+                        if (w == 0) return false;
+                        var isXmm = i.Mnemonic is Mnemonic.Movups or Mnemonic.Movaps or Mnemonic.Movdqu or Mnemonic.Movdqa
+                            or Mnemonic.Movq or Mnemonic.Movsd or Mnemonic.Movss or Mnemonic.Movd;
+                        var dict = isXmm ? xmm : gpr;
+                        if (i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Memory && IsIncomingArg(i, out var srcOff))
+                        {
+                            dict[BlockGraph.Normalize(i.Op0Register)] = new W32Val(W32ValKind.ArgSlice, srcOff, w);
+                        }
+                        else if (i.Op0Kind == OpKind.Memory && i.Op1Kind == OpKind.Register
+                            && i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None
+                            && IsLocalFramePtr(i.MemoryBase, unchecked((int)i.MemoryDisplacement32), out var dstDisp)
+                            && dstDisp < 0 && dstDisp >= espOff
+                            && dict.TryGetValue(BlockGraph.Normalize(i.Op1Register), out var sv)
+                            && sv.Kind == W32ValKind.ArgSlice && sv.Width == w)
+                        {
+                            WriteStackSlice(dstDisp, sv);
+                        }
+                        else return false;
+                        break;
+                    }
+                    case Mnemonic.Call when i.Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64:
+                    {
+                        var t = i.NearBranchTarget;
+                        if (t >= start && t < end) return false;
+                        callEspOff = espOff;
+                        totalArgBytes = -espOff;
+                        if (tempSretSize > 0)
+                        {
+                            // Case 2: hidden sret temp buffer at [ebp - tempSretSize]
+                            totalArgBytes -= tempSretSize;
+                            if (totalArgBytes < 8 || (totalArgBytes & 3) != 0) return false;
+                            for (var b = 0; b < 4; b++)
+                                if (!ebpWriteTempPtr.Contains(callEspOff + b)) return false;
+                            for (var b = 4; b < totalArgBytes; b++)
+                            {
+                                if (!ebpWriteBytes.TryGetValue(callEspOff + b, out var src) || src != b)
+                                    return false;
+                            }
+                            usesTempSret = true;
+                            gpr.Clear();
+                            xmm.Clear();
+                            gpr[Register.RAX] = new W32Val(W32ValKind.ReturnBufPtr, 0, 4);
+                        }
+                        else
+                        {
+                            // Case 1: verbatim stack-arg forwarding
+                            if (totalArgBytes <= 0 || totalArgBytes > 128 || (totalArgBytes & 3) != 0) return false;
+                            for (var b = 0; b < totalArgBytes; b++)
+                            {
+                                if (!ebpWriteBytes.TryGetValue(callEspOff + b, out var src) || src != b)
+                                    return false;
+                            }
+                        }
+                        transferred = true;
+                        target = t;
+                        break;
+                    }
+                    default:
+                        return false;
+                }
+            }
+            else
+            {
+                switch (i.Mnemonic)
+                {
+                    case Mnemonic.Add when i.Op0Kind == OpKind.Register && i.Op0Register == Register.ESP
+                        && i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32:
+                        espOff += unchecked((int)i.GetImmediate(1));
+                        break;
+                    case Mnemonic.Mov when i.Op0Kind == OpKind.Register && i.Op0Register == Register.ESP
+                        && i.Op1Kind == OpKind.Register && i.Op1Register == Register.EBP:
+                        espOff = 0;
+                        break;
+                    case Mnemonic.Mov when usesTempSret && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Memory
+                        && IsIncomingArg(i, out var sretArgOff) && sretArgOff == 0:
+                        gpr[BlockGraph.Normalize(i.Op0Register)] = new W32Val(W32ValKind.SretPtr, 0, 4);
+                        break;
+                    case Mnemonic.Mov or Mnemonic.Movups or Mnemonic.Movaps or Mnemonic.Movdqu or Mnemonic.Movdqa
+                        or Mnemonic.Movq or Mnemonic.Movsd or Mnemonic.Movss or Mnemonic.Movd when usesTempSret:
+                    {
+                        var w = WidthOfMem(i);
+                        if (w == 0) return false;
+                        var isXmm = i.Mnemonic is Mnemonic.Movups or Mnemonic.Movaps or Mnemonic.Movdqu or Mnemonic.Movdqa
+                            or Mnemonic.Movq or Mnemonic.Movsd or Mnemonic.Movss or Mnemonic.Movd;
+                        var dict = isXmm ? xmm : gpr;
+                        if (i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Memory
+                            && i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None
+                            && gpr.TryGetValue(BlockGraph.Normalize(i.MemoryBase), out var bv)
+                            && bv.Kind == W32ValKind.ReturnBufPtr)
+                        {
+                            dict[BlockGraph.Normalize(i.Op0Register)] = new W32Val(W32ValKind.ReturnBufPtr, unchecked((int)i.MemoryDisplacement32), w);
+                        }
+                        else if (i.Op0Kind == OpKind.Memory && i.Op1Kind == OpKind.Register
+                            && i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None
+                            && gpr.TryGetValue(BlockGraph.Normalize(i.MemoryBase), out var dv)
+                            && dv.Kind == W32ValKind.SretPtr
+                            && dict.TryGetValue(BlockGraph.Normalize(i.Op1Register), out var sv)
+                            && sv.Kind == W32ValKind.ReturnBufPtr && sv.Width == w
+                            && sv.Offset == unchecked((int)i.MemoryDisplacement32))
+                        {
+                            for (var b = 0; b < w; b++)
+                                sretCopiedBytes.Add(sv.Offset + b);
+                        }
+                        else return false;
+                        break;
+                    }
+                    case Mnemonic.Pop when i.Op0Kind == OpKind.Register && i.Op0Register == Register.EBP:
+                        if (espOff != 0) return false;
+                        if (usesTempSret)
+                        {
+                            for (var b = 0; b < tempSretSize; b++)
+                                if (!sretCopiedBytes.Contains(b)) return false;
+                        }
+                        break;
+                    case Mnemonic.Ret:
+                        terminated = true;
+                        break;
+                    default:
+                        return false;
+                }
+            }
+        }
+        return transferred && terminated;
+    }
 }

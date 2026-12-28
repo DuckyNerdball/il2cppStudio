@@ -72,7 +72,8 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                 var candidates = sym.Map.CandidatesAt(target);
                 // Generic bodies can fold across declaring types. The address map retains only one display symbol
                 // for those bodies, but the hidden MethodInfo argument identifies the exact managed instantiation.
-                for (var pos = 0; pos <= 3; pos++)
+                var maxMethodInfoPos = ArgumentLocations.Abi == NativeAbi.Win32 ? 12 : 3;
+                for (var pos = 0; pos <= maxMethodInfoPos; pos++)
                 {
                     if (!ArgumentLocations.TryReadHelperArg(regs, pos, out var arg)
                         || arg is not MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { Kind: Registration.MetadataUsageKind.MethodRef } usage }
@@ -90,7 +91,10 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                         && MatchesGenericBody(methodIndex, usage.Index, target);
                     if (!exactBody && !existingCandidate && !genericBody) continue;
                     var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module, methodIndex, usage.Index);
-                    if (pos == shape.FirstParameterPosition + shape.Parameters.Count
+                    var expectedPos = ArgumentLocations.Abi == NativeAbi.Win32
+                        ? shape.Win32Layout(emitter.Mem)[^1]
+                        : shape.FirstParameterPosition + shape.Parameters.Count;
+                    if (pos == expectedPos
                         && (existingCandidate || HasCompatibleReceiver(shape)
                             || (exactBody || genericBody) && ArgumentLocations.ReadHelperArg(regs, shape.ThisPosition) is StackAddrPlaceholder)
                         && emitter.Emit(ctx, methodIndex, usage.Index, null)) return false;

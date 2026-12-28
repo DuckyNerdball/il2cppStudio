@@ -130,6 +130,8 @@ public sealed partial class CallDispatcher
         return fieldDef == declaringDef || emitter.Mem.IsStrictDerivedFrom(fieldDef, declaringDef);
     }
 
+    private Dictionary<ulong, ulong>? _win32ForwardCache;
+
     /// <summary>
     /// A <c>jmp</c>-only thunk (adjustor thunk, ICF stub, generic-share wrapper) hides the real callee: the call target
     /// itself has no metadata method, its implementation does. Resolve the chain before deciding the call is native.
@@ -138,7 +140,32 @@ public sealed partial class CallDispatcher
     {
         if (sym.Map.SymbolAt(target) is not null) return target;
         var impl = Runtime.RuntimeHelperAnchors.ResolveImplementation(sym.Registration.Reader, target);
-        return impl != target && sym.Map.SymbolAt(impl) is not null ? impl : target;
+        if (impl != target && sym.Map.SymbolAt(impl) is not null) return impl;
+        if (ArgumentLocations.Abi == NativeAbi.Win32)
+        {
+            _win32ForwardCache ??= new Dictionary<ulong, ulong>();
+            if (_win32ForwardCache.TryGetValue(target, out var cached)) return cached;
+            var resolved = target;
+            var mem = sym.Registration.Reader.SliceMemory(target, 0x80);
+            if (!mem.IsEmpty)
+            {
+                var decoder = Iced.Intel.Decoder.Create(32, new Disassembly.MemoryCodeReader(mem), target);
+                var list = new List<Instruction>(24);
+                for (var k = 0; k < 32; k++)
+                {
+                    decoder.Decode(out var ins);
+                    if (ins.IsInvalid) break;
+                    list.Add(ins);
+                    if (ins.Mnemonic == Mnemonic.Ret) break;
+                }
+                if (Runtime.InlineCopyMatcher.IsWin32ForwardingWrapper(list, target, target + (ulong)mem.Length, out var forwarded)
+                    && sym.Map.SymbolAt(forwarded) is not null)
+                    resolved = forwarded;
+            }
+            _win32ForwardCache[target] = resolved;
+            return resolved;
+        }
+        return target;
     }
 
     /// <summary>
@@ -164,7 +191,7 @@ public sealed partial class CallDispatcher
 
     private bool TryEmitDelegateCtorFusion(EmitContext ctx, ulong target)
     {
-        if (ArgumentLocations.Abi != NativeAbi.Win64) return false;
+        if (ArgumentLocations.Abi is not (NativeAbi.Win64 or NativeAbi.Win32)) return false;
         var candidates = sym.Map.CandidatesAt(target);
         if (candidates.Count == 0
             || !candidates.All(c => CallEmitter.IsDelegateConstructor(emitter.Stubs.GetMethodDef(c.MethodIndex))))

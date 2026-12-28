@@ -577,6 +577,14 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
             }
             if (ins.Mnemonic == Mnemonic.Sbb && branch.EmitSbb(ctx, ins)) continue;
             if (ins.Mnemonic == Mnemonic.Adc && branch.EmitAdc(ctx, ins, arith.Writer)) continue;
+            if (graph.IsWin32DummySlotPush(i))
+            {
+                regs.RspDelta += ArgumentLocations.PointerSize;
+                var dummyKey = regs.SlotKey(0);
+                arith.Writer.ForgetSlot(dummyKey);
+                regs.ClearSlot(dummyKey, "dummy-slot-push");
+                continue;
+            }
             if (arith.Translate(ctx, ins))
             {
                 if ((ins.RflagsModified & IntegerFlags) != 0) branch.NoteResult(ins.OpCount > 0 && ins.Op0Kind == OpKind.Register ? ins.Op0Register : Register.None);
@@ -601,7 +609,12 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
             ConversionLog.Record(ctx, $"unsupported instruction at 0x{ins.IP:X}: {ins}");
             if (ins.Op0Kind == OpKind.Register && ins.OpCount > 0) regs.Set(ins.Op0Register, new NativeExpr(ins.ToString()) { Producer = "unhandled-instruction" });
         }
-        if (!DisableInlineDuplication && next is not null && !next.IsTrap && depth < 2 && inlineJoinBlocks is not null && inlineJoinBlocks.Contains(next))
+        if (!DisableInlineDuplication && next is not null && !next.IsTrap && depth < 2
+            && ((inlineJoinBlocks is not null && inlineJoinBlocks.Contains(next))
+                || (next.Predecessors.Count > 1 && next.End - next.Start <= 25
+                    && !next.Predecessors.Any(p => p.Start >= next.Start)
+                    && !graph.HasIncomingStoresToSameScalarSlot(next)
+                    && next.LiveIn.Any(r => r is not (Register.RSP or Register.RBP) && regs.TryGet(r, out var v) && v is MarkerExpr { Marker: MarkerKind.VTableEntry }))))
         {
             var afterNext = graph.BlockAt(graph.Instructions[next.End - 1].NextIP);
             var nextFirst = ctx.IL.Count;

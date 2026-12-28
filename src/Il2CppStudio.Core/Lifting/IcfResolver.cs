@@ -627,6 +627,7 @@ public static class IcfResolver
         ("UnityEngine.GameObject", "FindGameObjectWithTag", "FindWithTag"),
         ("UnityEngine.Renderer", "set_material", "set_sharedMaterial"),
         ("UnityEngine.Transform", "get_parent", "get_parentInternal"),
+        ("UnityEngine.Transform", "SetParent", "set_parentInternal"),
         ("UnityEngine.Rect", "get_x", "get_xMin"),
         ("UnityEngine.Rect", "get_y", "get_yMin"),
     ];
