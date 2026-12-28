@@ -4494,6 +4494,61 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void DefiniteAssignment_HoistsDeconstructionBypassedByGoto()
+    {
+        // A goto jumps over the deconstruction to a label whose code reads
+        // the deconstructed local (CS0165): the bypassed path's value is
+        // lost, so the hoisted declaration carries a visible placeholder,
+        // never a fabricated default. Without the bypass the deconstruction
+        // is untouched.
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        // A tuple-typed local annotates as TupleType, not the
+        // parameterized ValueTuple type.
+        var tupleType = new TupleType(compilation,
+            [compilation.FindType(KnownTypeCode.Int32), compilation.FindType(KnownTypeCode.String)], default);
+
+        ExpressionStatement Deconstruction()
+        {
+            var rhs = new IdentifierExpression("result");
+            rhs.AddAnnotation(new ResolveResult(tupleType));
+            return new ExpressionStatement(new AssignmentExpression(
+                new DeclarationExpression
+                {
+                    Type = new SimpleType("var"),
+                    Designation = new ParenthesizedVariableDesignation
+                    {
+                        VariableDesignations =
+                        {
+                            new SingleVariableDesignation { Identifier = "status" },
+                            new SingleVariableDesignation { Identifier = "_" },
+                        },
+                    },
+                },
+                rhs));
+        }
+        static ExpressionStatement UseStatus() => new(new InvocationExpression(
+            new IdentifierExpression("Use"), new IdentifierExpression("status")));
+
+        var bypassed = Tree(
+            new GotoStatement("done"),
+            Deconstruction(),
+            new LabelStatement("done"),
+            UseStatus());
+        DefiniteAssignment.Apply(bypassed);
+        var output = Render(bypassed);
+        Assert.Contains("int status = Il2CppStudio.Native.NativeIntrinsics.Reinterpret<int>(", output);
+        Assert.Contains("Asm(\"status\")", output);
+        Assert.Contains("status = result.Item1;", output);
+        Assert.DoesNotContain("var (status", output);
+
+        var plain = Tree(Deconstruction(), UseStatus());
+        DefiniteAssignment.Apply(plain);
+        Assert.Contains("var (status, _) = result;", Render(plain));
+    }
+
+    [Fact]
     public void CompileFixups_HandlesFloatPointerZeroIndexerThrowThisAndFloatToInt()
     {
         var fpPtrZero = new ExpressionStatement(new AssignmentExpression(
