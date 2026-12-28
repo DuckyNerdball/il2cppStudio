@@ -328,6 +328,89 @@ public sealed class DeclarationTransformTests
     }
 
     [Fact]
+    public void QualifiesVectorNamesWhenNumericsAndEngineUsingsClash()
+    {
+        // An erased placeholder spelled from System.Numerics imports that namespace
+        // beside UnityEngine; every bare Vector3 is then ambiguous (CS0104). The
+        // engine type is the intended binding. Without the numerics using the
+        // bare name already binds and stays bare.
+        static SyntaxTree Build(bool withNumerics)
+        {
+            var tree = new SyntaxTree();
+            tree.Members.Add(new UsingDeclaration("System"));
+            if (withNumerics) tree.Members.Add(new UsingDeclaration("System.Numerics"));
+            tree.Members.Add(new UsingDeclaration("UnityEngine"));
+            var body = new BlockStatement();
+            body.Add(new VariableDeclarationStatement(new SimpleType("Vector3"), "pos",
+                new ObjectCreateExpression(new SimpleType("Vector3"),
+                    new PrimitiveExpression(1f), new PrimitiveExpression(2f), new PrimitiveExpression(0f))));
+            body.Add(new VariableDeclarationStatement(new SimpleType("Vector2"), "uv",
+                new DefaultValueExpression(new SimpleType("Vector2"))));
+            var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+            type.Members.Add(new MethodDeclaration
+            {
+                Name = "Run", ReturnType = new PrimitiveType("void"), Body = body,
+            });
+            tree.Members.Add(type);
+            return tree;
+        }
+
+        var clash = Build(withNumerics: true);
+        CompileHygiene.Apply(clash);
+        var clashOutput = Render(clash);
+        Assert.Contains("UnityEngine.Vector3 pos = new UnityEngine.Vector3(1f, 2f, 0f)", clashOutput);
+        Assert.Contains("UnityEngine.Vector2 uv = default(UnityEngine.Vector2)", clashOutput);
+
+        var clean = Build(withNumerics: false);
+        CompileHygiene.Apply(clean);
+        Assert.Contains("Vector3 pos = new Vector3(1f, 2f, 0f)", Render(clean));
+    }
+
+    [Fact]
+    public void QualifiesTopLevelTypeShadowedByNestedType()
+    {
+        // A private nested struct Color shadows UnityEngine.Color inside the type:
+        // `new Color(0f, 0f, 0f, 0.5f)` binds to the nested struct, which has no
+        // four-argument constructor (CS1729). The qualified field spelling in the
+        // same tree proves the intended type. A parameterless create still binds
+        // to the nested struct and stays bare.
+        var tree = new SyntaxTree();
+        tree.Members.Add(new UsingDeclaration("System"));
+        tree.Members.Add(new UsingDeclaration("UnityEngine"));
+        var nested = new TypeDeclaration { Name = "Color", ClassType = ClassType.Struct };
+        var nestedField = new FieldDeclaration { ReturnType = new PrimitiveType("byte") };
+        nestedField.Variables.Add(new VariableInitializer("r"));
+        nested.Members.Add(nestedField);
+        var body = new BlockStatement();
+        body.Add(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("back"),
+            new ObjectCreateExpression(new SimpleType("Color"),
+                new PrimitiveExpression(0f), new PrimitiveExpression(0f),
+                new PrimitiveExpression(0f), new PrimitiveExpression(0.5f)))));
+        body.Add(new VariableDeclarationStatement(new SimpleType("Color"), "local",
+            new ObjectCreateExpression(new SimpleType("Color"))));
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(nested);
+        var field = new FieldDeclaration
+        {
+            ReturnType = new MemberType(new SimpleType("UnityEngine"), "Color"),
+        };
+        field.Variables.Add(new VariableInitializer("back"));
+        type.Members.Add(field);
+        type.Members.Add(new MethodDeclaration
+        {
+            Name = "Run", ReturnType = new PrimitiveType("void"), Body = body,
+        });
+        tree.Members.Add(type);
+
+        CompileHygiene.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("back = new UnityEngine.Color(0f, 0f, 0f, 0.5f)", output);
+        Assert.Contains("Color local = new Color()", output);
+    }
+
+    [Fact]
     public void NestedNamespacePreferenceOnlyForSingleNestedModelCandidate()
     {
         // Model candidate nested under the enclosing namespace; the reference-only competitor is outside it.

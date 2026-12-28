@@ -284,6 +284,26 @@ public static class CompileHygiene
             }
         }
 
+        // Qualified spellings already in the tree (`UnityEngine.Color` on a field)
+        // prove which same-named top-level type a bare name means when a nested
+        // type of the enclosing type shadows it.
+        var qualifiedCandidates = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var mt in AstWalk.Collect<MemberType>(tree))
+        {
+            var segments = new List<string>();
+            AstType? cursor = mt;
+            while (cursor is MemberType member) { segments.Add(member.MemberName); cursor = member.Target; }
+            if (cursor is not SimpleType { Identifier.Length: > 0 } root) continue;
+            segments.Add(root.Identifier);
+            segments.Reverse();
+            if (segments.Count < 2) continue;
+            var candidateNs = string.Join('.', segments.Take(segments.Count - 1));
+            if (!nsSet.Contains(candidateNs)) continue;
+            if (!qualifiedCandidates.TryGetValue(segments[^1], out var set))
+                qualifiedCandidates[segments[^1]] = set = new HashSet<string>(StringComparer.Ordinal);
+            set.Add(candidateNs);
+        }
+
         foreach (var st in simpleTypes)
         {
             var resolved = st.Annotation<TypeResolveResult>()?.Type
@@ -303,6 +323,39 @@ public static class CompileHygiene
                 ?? (st.Parent is DefaultValueExpression dve && dve.Type == st ? dve.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type : null)
                 ?? (st.Parent is CastExpression ce && ce.Type == st ? ce.Annotation<ICSharpCode.Decompiler.Semantics.ResolveResult>()?.Type : null)
                 ?? (st.Parent is TypeOfExpression toe && toe.Type == st ? toe.Type.Annotation<TypeResolveResult>()?.Type : null);
+            // A nested type of the enclosing type shadows the top-level type of the
+            // same name: `new Color(0f, 0f, 0f, 0.5f)` inside a type declaring a
+            // private struct Color binds to the nested type, which has no such
+            // constructor (CS1729). Qualify when resolution proves the top-level
+            // type, or when the nested type cannot take the constructor arguments
+            // and exactly one qualified spelling of the name exists in the tree.
+            if (!string.IsNullOrEmpty(st.Identifier)
+                && st.Ancestors.OfType<TypeDeclaration>().FirstOrDefault() is { } enclosingType
+                && enclosingType.Members.OfType<TypeDeclaration>().FirstOrDefault(n => n.Name == st.Identifier) is { } nestedShadow)
+            {
+                string? shadowNs = null;
+                if (resolved is { } shadowResolved
+                    && shadowResolved.GetDefinition() is { DeclaringTypeDefinition: null } shadowDef
+                    && shadowDef.Name == st.Identifier
+                    && nsSet.Contains(shadowDef.Namespace))
+                    shadowNs = shadowDef.Namespace;
+                else if (resolved is null
+                    && st.Parent is ObjectCreateExpression shadowCreate && shadowCreate.Type == st
+                    && !nestedShadow.Members.OfType<ConstructorDeclaration>()
+                        .Any(c => c.Parameters.Count == shadowCreate.Arguments.Count)
+                    && !(shadowCreate.Arguments.Count == 0
+                        && !nestedShadow.Members.OfType<ConstructorDeclaration>().Any())
+                    && qualifiedCandidates.TryGetValue(st.Identifier, out var shadowCandidates)
+                    && shadowCandidates.Count == 1)
+                    shadowNs = shadowCandidates.Single();
+                if (shadowNs is not null)
+                {
+                    var shadowQualified = new MemberType(QualifierFor(shadowNs), st.Identifier);
+                    foreach (var arg in st.TypeArguments.ToList()) shadowQualified.TypeArguments.Add(arg.Detach());
+                    st.ReplaceWith(shadowQualified);
+                    continue;
+                }
+            }
             if (!string.IsNullOrEmpty(st.Identifier) && KnownClashes.TryGetValue(st.Identifier, out var clash)
                 && nsSet.Contains(clash.Namespace) && nsSet.Contains(clash.Other)
                 && (resolved is null || resolved.Namespace == clash.Namespace))
@@ -341,10 +394,21 @@ public static class CompileHygiene
         }
     }
 
+    // Names declared by both an engine namespace and a BCL namespace that a
+    // placeholder type can drag into the usings (an erased type spelled as a
+    // numerics placeholder imports System.Numerics beside UnityEngine, making
+    // every bare Vector3 ambiguous, CS0104). The engine type is the intended
+    // binding unless resolution proves the BCL one.
     private static readonly Dictionary<string, (string Namespace, string Other)> KnownClashes = new()
     {
         ["Random"] = ("UnityEngine", "System"),
         ["ThreadPriority"] = ("UnityEngine", "System.Threading"),
+        ["Vector2"] = ("UnityEngine", "System.Numerics"),
+        ["Vector3"] = ("UnityEngine", "System.Numerics"),
+        ["Vector4"] = ("UnityEngine", "System.Numerics"),
+        ["Quaternion"] = ("UnityEngine", "System.Numerics"),
+        ["Matrix4x4"] = ("UnityEngine", "System.Numerics"),
+        ["Plane"] = ("UnityEngine", "System.Numerics"),
     };
 
     private static AstType QualifierFor(string ns)
