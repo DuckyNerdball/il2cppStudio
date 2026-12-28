@@ -208,7 +208,9 @@ internal sealed partial class Arm64BlockTranslator
                 && _stubs.ToSig(_module, uu.Index) is { IsValueType: true } sigFromDescriptor
                 ? sigFromDescriptor
                 : null;
-            var consumerSig = descriptorSig ?? UnboxReturnConsumerType();
+            string? unboxCallForm = null;
+            var consumerSig = descriptorSig ?? UnboxReturnConsumerType()
+                ?? UnboxCallConsumerType(out unboxCallForm);
             if (consumerSig is not null)
             {
                 Elided++;
@@ -218,7 +220,7 @@ internal sealed partial class Arm64BlockTranslator
                 ctx.IL.Add(CilOpCodes.Stloc, unboxedLoc);
                 ClobberVolatiles();
                 _regs[0] = new AddressExpr(new LocalExpr(unboxedLoc));
-                Counter($"arm64-call:unbox-consumer:{(consumerSig == descriptorSig ? "descriptor" : "return")}");
+                Counter($"arm64-call:unbox-consumer:{(consumerSig == descriptorSig ? "descriptor" : unboxCallForm ?? "return")}");
                 return;
             }
             Counter($"arm64-call:unbox-decline:x0{ExprForm(GetRegRaw(0))}"
@@ -716,35 +718,85 @@ internal sealed partial class Arm64BlockTranslator
         bool v0ScalarRead, bool x0ReadFirst, bool packedRead) =>
         v0ScalarRead && !x0ReadFirst && !packedRead;
 
+    // A scalar float read of v0 before any redefinition proves the
+    // unresolved call returned a float in v0, provided x0 was not
+    // read first (both registers read is a struct return shape, not
+    // a scalar float) and the read is not packed. The consumer may
+    // sit behind branches: following an edge into a block whose
+    // only predecessor is the block being scanned keeps the value
+    // identity exact, while a join block could carry v0 from
+    // another predecessor, so joins, loops and indirect branches
+    // decline. A following managed call whose every candidate
+    // takes a float parameter in v0 and does not consume x0 is the
+    // same proof through the call argument.
     private ValueKind? FloatReturnConsumer(out string form)
     {
         form = "none";
-        if (_curInsns is null) return null;
-        var end = Math.Min(_currentBlock?.End ?? _curInsns.Count, _curInsnIdx + 25);
+        if (_curInsns is null || _currentBlock is null) return null;
+        var visited = new HashSet<Arm64Block> { _currentBlock };
+        var result = ScanFloatConsumer(_currentBlock, _curInsnIdx + 1,
+            x0Read: false, depth: 0, visited, out form);
+        return result;
+    }
+
+    private ValueKind? ScanFloatConsumer(Arm64Block block, int start,
+        bool x0Read, int depth, HashSet<Arm64Block> visited, out string form)
+    {
+        form = "end";
         var defs = new List<int>();
         var reads = new List<int>();
-        var x0Read = false;
-        for (var i = _curInsnIdx + 1; i < end; i++)
+        var budget = 40;
+        for (var i = start; i < block.End && budget-- > 0; i++)
         {
-            var ins = _curInsns[i].Ins;
+            var item = _curInsns![i];
+            var ins = item.Ins;
             if (ins.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR)
             {
-                form = x0Read ? "x0-then-call" : "call";
+                if (!x0Read)
+                {
+                    var argKind = ins.Mnemonic == Arm64Mnemonic.BL
+                        ? ManagedFloatArgKind(Arm64Lifter.BranchTarget(item.Address, ins, 0))
+                        : IndirectFloatArgKind(ins);
+                    if (argKind is { } provenKind)
+                    {
+                        form = depth == 0 ? $"callarg-{provenKind}" : $"succ-callarg-{provenKind}";
+                        return provenKind;
+                    }
+                }
+                form = x0Read ? "x0-then-call"
+                    : ins.Mnemonic == Arm64Mnemonic.BL
+                        && _sym.Map.CandidatesAt(
+                            Arm64Lifter.BranchTarget(item.Address, ins, 0)).Count > 0
+                        ? "call-managed" : "call";
                 return null;
             }
             if (ins.Mnemonic is Arm64Mnemonic.B or Arm64Mnemonic.BR
                 or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ
                 or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ)
             {
-                form = x0Read ? "x0-then-branch" : "branch";
-                return null;
+                defs.Clear(); reads.Clear();
+                Arm64Lifter.ClassifyOperands(ins, defs, reads);
+                if (reads.Contains(32))
+                {
+                    form = "branch-v0";
+                    return null;
+                }
+                var branchX0 = x0Read || reads.Contains(0);
+                if (!branchX0 && ins.Mnemonic == Arm64Mnemonic.B
+                    && ManagedFloatArgKind(Arm64Lifter.BranchTarget(item.Address, ins, 0)) is { } tailKind)
+                {
+                    form = $"tailarg-{tailKind}";
+                    return tailKind;
+                }
+                return FollowFloatSuccessors(block, branchX0, depth, visited,
+                    out form, branch: true);
             }
             if (ins.Mnemonic == Arm64Mnemonic.RET)
             {
                 var retKind = Expr.KindOf(_shape.ReturnType);
                 if (retKind is ValueKind.R4 or ValueKind.R8 && !x0Read)
                 {
-                    form = $"ret-{retKind}";
+                    form = depth == 0 ? $"ret-{retKind}" : $"succ-ret-{retKind}";
                     return FloatReturnProven(true, false, false) ? retKind : null;
                 }
                 form = x0Read ? "x0-then-ret" : "ret-other";
@@ -752,8 +804,7 @@ internal sealed partial class Arm64BlockTranslator
             }
             defs.Clear(); reads.Clear();
             Arm64Lifter.ClassifyOperands(ins, defs, reads);
-            var v0Read = reads.Contains(32);
-            if (v0Read)
+            if (reads.Contains(32))
             {
                 var scalarKind = V0ScalarReadKind(ins);
                 if (scalarKind is null)
@@ -766,7 +817,7 @@ internal sealed partial class Arm64BlockTranslator
                     form = "both";
                     return null;
                 }
-                form = $"read-{scalarKind}";
+                form = depth == 0 ? $"read-{scalarKind}" : $"succ-read-{scalarKind}";
                 return FloatReturnProven(true, x0Read, false) ? scalarKind : null;
             }
             if (defs.Contains(32))
@@ -775,16 +826,128 @@ internal sealed partial class Arm64BlockTranslator
                 return null;
             }
             if (reads.Contains(0)) x0Read = true;
-            if (defs.Contains(0) && !x0Read)
-            {
-                // x0 result discarded; a later v0 read still
-                // proves the float return, so keep scanning with
-                // x0 marked consumed-by-redefinition.
-                x0Read = false;
-            }
         }
-        form = x0Read ? "x0-then-end" : "end";
-        return null;
+        return FollowFloatSuccessors(block, x0Read, depth, visited,
+            out form, branch: false);
+    }
+
+    private ValueKind? FollowFloatSuccessors(Arm64Block block, bool x0Read,
+        int depth, HashSet<Arm64Block> visited, out string form, bool branch)
+    {
+        form = x0Read ? (branch ? "x0-then-branch" : "x0-then-end")
+            : branch ? "branch" : "end";
+        if (x0Read || depth >= 3) return null;
+        ValueKind? proven = null;
+        var provenForm = form;
+        foreach (var succ in block.Successors.Distinct())
+        {
+            // A join successor may carry v0 from another
+            // predecessor; it proves the read value is this
+            // call's result only when every predecessor is a
+            // block already scanned untouched on a path from the
+            // call (the diamond shape: both arms converge with
+            // v0 unread and unredefined). A predecessor outside
+            // the scanned set declines.
+            if (succ.IsTrap || visited.Contains(succ)
+                || !succ.Predecessors.All(visited.Contains))
+            {
+                if (succ.Predecessors.Count > 1) form = "branch-join";
+                continue;
+            }
+            visited.Add(succ);
+            var kind = ScanFloatConsumer(succ, succ.Start, x0Read: false,
+                depth + 1, visited, out var succForm);
+            if (kind is null)
+            {
+                // A packed read or an x0-first read on another
+                // outgoing path contradicts the scalar-float
+                // reading; decline rather than seed one path.
+                if (succForm is "packed" or "both" or "branch-v0"
+                    || succForm.StartsWith("x0-then", StringComparison.Ordinal))
+                {
+                    form = $"succ-decline-{succForm}";
+                    return null;
+                }
+                continue;
+            }
+            if (proven is { } prior && prior != kind)
+            {
+                form = "succ-width-disagree";
+                return null;
+            }
+            proven = kind;
+            provenForm = succForm;
+        }
+        if (proven is not null) form = provenForm;
+        return proven;
+    }
+
+    // The float kind a managed call target takes in v0, when every
+    // candidate at the target agrees on a float parameter in v0
+    // and none consumes x0 (a receiver or integer parameter there
+    // would make the shape a both-registers return). Ambiguous or
+    // non-managed targets decline.
+    private ValueKind? IndirectFloatArgKind(in Arm64Instruction ins)
+    {
+        // An indirect call through a register carrying a
+        // method-info marker names its target exactly; the same
+        // float-parameter proof applies. Any other target form
+        // declines.
+        if (ins.OperandCount < 1
+            || ins.GetOperand(0).Kind != Arm64OperandKind.Register)
+            return null;
+        var key = Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0));
+        if (!_regs.TryGetValue(key, out var target)
+            || target is not MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { } usage })
+            return null;
+        return usage.Kind switch
+        {
+            MetadataUsageKind.MethodRef
+                when (uint)usage.Index < (uint)_sym.Registration.MethodSpecs.Count =>
+                ShapeFloatArgKind(
+                    _sym.Registration.MethodSpecs[usage.Index].MethodDefinitionIndex,
+                    usage.Index),
+            MetadataUsageKind.MethodDef => ShapeFloatArgKind(usage.Index, -1),
+            _ => null,
+        };
+    }
+
+    private ValueKind? ManagedFloatArgKind(ulong targetVa)
+    {
+        var candidates = _sym.Map.CandidatesAt(targetVa);
+        if (candidates.Count == 0 || candidates.Count > 8) return null;
+        ValueKind? kind = null;
+        foreach (var candidate in candidates)
+        {
+            var candidateKind = ShapeFloatArgKind(
+                candidate.MethodIndex, candidate.MethodSpecIndex);
+            if (candidateKind is null) return null;
+            if (kind is { } prior && prior != candidateKind) return null;
+            kind = candidateKind;
+        }
+        return kind;
+    }
+
+    private ValueKind? ShapeFloatArgKind(int methodIndex, int specIndex)
+    {
+        if ((uint)methodIndex >= (uint)_sym.Metadata.Methods.Length)
+            return null;
+        var shape = MethodShape.Create(_sym.Metadata, _sym.Registration,
+            _stubs, _mem, _module, methodIndex,
+            specIndex, forCallSite: true);
+        var layout = Arm64NamedCall.Layout(!shape.IsStatic,
+            shape.Parameters.Select(p => ArgShapeOf(p)).ToList());
+        ValueKind? candidateKind = null;
+        for (var i = 0; i < shape.Parameters.Count; i++)
+        {
+            var alloc = layout[(shape.IsStatic ? 0 : 1) + i];
+            if (alloc.Place == Arm64NamedCall.ArgPlace.VReg && alloc.Index == 0
+                && Expr.KindOf(shape.Parameters[i]) is ValueKind.R4 or ValueKind.R8)
+                candidateKind = Expr.KindOf(shape.Parameters[i]);
+        }
+        var consumesX0 = layout.Take(layout.Length - 1).Any(a =>
+            a.Place == Arm64NamedCall.ArgPlace.XReg && a.Index == 0);
+        return candidateKind is null || consumesX0 ? null : candidateKind;
     }
 
     // The scalar width a v0 read proves, or null for a packed or
@@ -2858,6 +3021,161 @@ internal sealed partial class Arm64BlockTranslator
             if (reads.Contains(0) || defs.Contains(0)) return null;
         }
         return null;
+    }
+
+    // The following managed call can also name the boxed type:
+    // the unbox result address passed as the receiver of a
+    // value-type instance method or as a by-reference value-type
+    // parameter, or a whole-value load at offset zero passed as a
+    // value-type parameter of exactly the load size and kind.
+    // Every candidate at the call target must agree on the type;
+    // a generic declaring type (whose instantiation the address
+    // alone cannot name), an ambiguous candidate set, any other
+    // read or redefinition of the address or loaded value, and a
+    // branch or call in between decline.
+    internal static bool UnboxCallLoadProven(
+        ValueKind paramKind, int paramSize, int loadSize, bool floatLoad) =>
+        loadSize == paramSize
+        && paramSize is 1 or 2 or 4 or 8
+        && (floatLoad
+            ? paramKind is ValueKind.R4 or ValueKind.R8
+            : paramKind is ValueKind.I4 or ValueKind.I8);
+
+    private TypeSignature? UnboxCallConsumerType(out string? form)
+    {
+        form = null;
+        if (_curInsns is null) return null;
+        var end = Math.Min(_currentBlock?.End ?? _curInsns.Count, _curInsnIdx + 16);
+        var addressReg = 0;
+        var loadDst = -1;
+        var loadSize = 0;
+        var floatLoad = false;
+        var defs = new List<int>();
+        var reads = new List<int>();
+        for (var i = _curInsnIdx + 1; i < end; i++)
+        {
+            var item = _curInsns[i];
+            var ins = item.Ins;
+            if (ins.Mnemonic == Arm64Mnemonic.BL)
+                return ManagedUnboxArgType(
+                    Arm64Lifter.BranchTarget(item.Address, ins, 0),
+                    addressReg, loadDst, loadSize, floatLoad, out form);
+            if (ins.Mnemonic is Arm64Mnemonic.BLR or Arm64Mnemonic.B
+                or Arm64Mnemonic.BR or Arm64Mnemonic.RET
+                or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ
+                or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ)
+                return null;
+            if (addressReg == 0 && loadDst < 0
+                && IsUnboxResultLoad(ins, out var dstKey, out var size, out var isFloat))
+            {
+                loadDst = dstKey;
+                loadSize = size;
+                floatLoad = isFloat;
+                if (dstKey == 0) addressReg = -1;
+                continue;
+            }
+            if (TryRegMove(ins, out var moveDst, out var moveSrc))
+            {
+                if (moveSrc == addressReg && addressReg >= 0) addressReg = moveDst;
+                else if (moveSrc == loadDst && loadDst >= 0) loadDst = moveDst;
+                else if (moveDst == addressReg || moveDst == loadDst) return null;
+                continue;
+            }
+            defs.Clear(); reads.Clear();
+            Arm64Lifter.ClassifyOperands(ins, defs, reads);
+            if (addressReg >= 0 && (reads.Contains(addressReg) || defs.Contains(addressReg)))
+                return null;
+            if (loadDst >= 0 && defs.Contains(loadDst)) return null;
+        }
+        return null;
+    }
+
+    private TypeSignature? ManagedUnboxArgType(ulong targetVa, int addressReg,
+        int loadDst, int loadSize, bool floatLoad, out string? form)
+    {
+        form = null;
+        var candidates = _sym.Map.CandidatesAt(targetVa);
+        if (candidates.Count == 0 || candidates.Count > 8) return null;
+        TypeSignature? agreed = null;
+        string? agreedForm = null;
+        foreach (var candidate in candidates)
+        {
+            if ((uint)candidate.MethodIndex >= (uint)_sym.Metadata.Methods.Length)
+                return null;
+            var shape = MethodShape.Create(_sym.Metadata, _sym.Registration,
+                _stubs, _mem, _module, candidate.MethodIndex,
+                candidate.MethodSpecIndex, forCallSite: true);
+            var layout = Arm64NamedCall.Layout(!shape.IsStatic,
+                shape.Parameters.Select(p => ArgShapeOf(p)).ToList());
+            TypeSignature? sig = null;
+            string? sigForm = null;
+            var conflict = false;
+            void Offer(TypeSignature? offered, string offeredForm)
+            {
+                if (offered is null || conflict) return;
+                if (sig is not null
+                    && !SignatureComparer.Default.Equals(sig, offered))
+                    conflict = true;
+                else { sig = offered; sigForm = offeredForm; }
+            }
+            if (!shape.IsStatic && shape.DeclaringIsValueType && addressReg == 0)
+            {
+                var declTd = _sym.Metadata.Methods[candidate.MethodIndex].DeclaringType;
+                if ((_stubs.GetTypeDef(declTd)?.GenericParameters.Count ?? 1) == 0)
+                    Offer(_stubs.TypeRefFor(_module, declTd)?.ToTypeSignature(true),
+                        "call-receiver");
+            }
+            for (var i = 0; i < shape.Parameters.Count; i++)
+            {
+                var alloc = layout[(shape.IsStatic ? 0 : 1) + i];
+                var param = shape.Parameters[i];
+                if (addressReg >= 0
+                    && alloc.Place == Arm64NamedCall.ArgPlace.XReg
+                    && alloc.Index == addressReg
+                    && param is ByReferenceTypeSignature { BaseType: { IsValueType: true } byRefBase })
+                    Offer(byRefBase, "call-byref");
+                var loadAlloc = loadDst >= 32
+                    ? alloc.Place == Arm64NamedCall.ArgPlace.VReg && alloc.Index == loadDst - 32
+                    : loadDst >= 0 && alloc.Place == Arm64NamedCall.ArgPlace.XReg
+                        && alloc.Index == loadDst;
+                if (loadAlloc && param.IsValueType
+                    && UnboxCallLoadProven(Expr.KindOf(param), _mem.ValueSize(param),
+                        loadSize, floatLoad))
+                    Offer(param, "call-loadarg");
+            }
+            if (sig is null || conflict) return null;
+            if (agreed is not null
+                && !SignatureComparer.Default.Equals(agreed, sig))
+                return null;
+            agreed = sig;
+            agreedForm = sigForm;
+        }
+        form = agreedForm;
+        return agreed;
+    }
+
+    private static bool TryRegMove(in Arm64Instruction ins, out int dstKey, out int srcKey)
+    {
+        dstKey = -1;
+        srcKey = -1;
+        if (ins.Mnemonic is not (Arm64Mnemonic.MOV or Arm64Mnemonic.ORR)
+            || ins.OperandCount < 2
+            || ins.GetOperand(0).Kind != Arm64OperandKind.Register)
+            return false;
+        dstKey = Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0));
+        if (ins.Mnemonic == Arm64Mnemonic.MOV)
+        {
+            if (ins.GetOperand(1).Kind != Arm64OperandKind.Register) return false;
+            srcKey = Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(1));
+            return dstKey >= 0 && srcKey >= 0;
+        }
+        if (ins.OperandCount < 3
+            || ins.GetOperand(1).Kind != Arm64OperandKind.Register
+            || !((Arm64RegisterOperand)ins.GetOperand(1)).IsZeroRegister
+            || ins.GetOperand(2).Kind != Arm64OperandKind.Register)
+            return false;
+        srcKey = Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(2));
+        return dstKey >= 0 && srcKey >= 0;
     }
 
     private static bool IsUnboxResultLoad(in Arm64Instruction ins,

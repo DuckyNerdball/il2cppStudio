@@ -160,6 +160,25 @@ public sealed class Arm64CallIdentityTests
         Assert.Equal(expected, Arm64BlockTranslator.FloatReturnProven(
             v0ScalarRead, x0ReadFirst, packedRead));
 
+    [Theory]
+    // Whole-value load passed as a parameter of the same size
+    // and kind proves the boxed type through the call argument.
+    [InlineData(ValueKind.I4, 4, 4, false, true)]
+    [InlineData(ValueKind.I4, 1, 1, false, true)]
+    [InlineData(ValueKind.I8, 8, 8, false, true)]
+    [InlineData(ValueKind.R4, 4, 4, true, true)]
+    [InlineData(ValueKind.R8, 8, 8, true, true)]
+    // Partial or wider load, or a kind mismatch, declines.
+    [InlineData(ValueKind.I4, 4, 1, false, false)]
+    [InlineData(ValueKind.I4, 1, 4, false, false)]
+    [InlineData(ValueKind.R4, 4, 4, false, false)]
+    [InlineData(ValueKind.I4, 4, 4, true, false)]
+    [InlineData(ValueKind.Ref, 8, 8, false, false)]
+    public void UnboxCallLoadProof(ValueKind paramKind, int paramSize,
+        int loadSize, bool floatLoad, bool expected) =>
+        Assert.Equal(expected, Arm64BlockTranslator.UnboxCallLoadProven(
+            paramKind, paramSize, loadSize, floatLoad));
+
     private static byte[] Words(params uint[] words)
     {
         var bytes = new byte[words.Length * 4];
