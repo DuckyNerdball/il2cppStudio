@@ -143,6 +143,29 @@ internal static class ReinterpretFixups
                 inv.ReplaceWith(value.Detach());
                 continue;
             }
+            // Initializer-position decomposition: the same carrier construction in a
+            // declaration (`ByReference<object> p = Reinterpret<ByReference<object>>(span._pointer._value)`)
+            // is CS9244 for the type argument alone. Spell it as a default carrier plus
+            // the pointer-lane store, which is exactly the native construction.
+            if (IsByRefLikeArgument(arg)
+                && inv.Parent is VariableInitializer initializer
+                && initializer.Parent is VariableDeclarationStatement { Variables.Count: 1 } declaration
+                && declaration.Parent is BlockStatement declarationBlock
+                && UnwrapParens(value) is { } initNumeric
+                && IsNumericCarrierExpression(initNumeric)
+                && CarrierFieldChain(arg, out var initLeafIsIntPtr) is { } initChain)
+            {
+                Expression initLhs = new IdentifierExpression(initializer.Name);
+                foreach (var fieldName in initChain)
+                    initLhs = new MemberReferenceExpression(initLhs, fieldName);
+                Expression initRhs = initNumeric.Detach();
+                if (initLeafIsIntPtr && initRhs is not CastExpression { Type: PrimitiveType { Keyword: "nint" } })
+                    initRhs = new CastExpression(new PrimitiveType("nint"), initRhs);
+                initializer.Initializer = new DefaultValueExpression(arg.Clone());
+                declarationBlock.Statements.InsertAfter(declaration,
+                    new ExpressionStatement(new AssignmentExpression(initLhs, initRhs)));
+                continue;
+            }
             // Assignment-position decomposition: `span = Reinterpret<Span<T>>((nint)span._pointer._value + k)`
             // is not C# (CS9244) and the late cleanup would fabricate `default(Span<T>)`, losing the pointer
             // update. The native code advanced only the pointer lane of the width-16 carrier, so spell the

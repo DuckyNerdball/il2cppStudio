@@ -55,6 +55,12 @@ public static partial class CompileFixups
         // late passes can mint a bare null against an ambiguous overload.
         FoldBaseConstructorStores(tree, compilation, model);
         CastAmbiguousNullArguments(tree);
+        // Late respells can mint a carrier construction in initializer position
+        // after the main pass list; decompose it on the printed tree too.
+        ReinterpretFixups.FixByRefLikeTypeArguments(tree);
+        // Erased generic collection casts are also minted late; the
+        // object-mediated respell gets the final word on the printed tree.
+        ErasedCollectionRepairs.CastIncompatibleCollectionMismatches(tree);
     }
 
     /// <summary>
@@ -1219,6 +1225,12 @@ public static partial class CompileFixups
             };
             if (printedArgs is null || printedArgs.Count == 0) continue;
             var parameterized = typeNode.Annotation<TypeResolveResult>()?.Type as ParameterizedType;
+            // A synthesized type node (the typeof(ref T) rewrite) can carry no
+            // annotation, or an unknown/type-parameter one; the printed name
+            // still resolves through the compilation and proves the constraint.
+            if (parameterized is null && compilation is not null)
+                parameterized = TypeFromPrinted(typeNode, compilation,
+                    typeNode.GetParent<NamespaceDeclaration>()?.Name ?? "") as ParameterizedType;
             var definition = parameterized?.GetDefinition();
             for (var i = 0; i < printedArgs.Count; i++)
             {
@@ -1230,6 +1242,10 @@ public static partial class CompileFixups
                 var annotatedArg = parameterized is not null && i < parameterized.TypeArguments.Count
                     ? parameterized.TypeArguments[i]
                     : null;
+                if ((annotatedArg is null || annotatedArg.Kind is TypeKind.Unknown or TypeKind.TypeParameter)
+                    && compilation is not null)
+                    annotatedArg = TypeFromPrinted(printed, compilation,
+                        typeNode.GetParent<NamespaceDeclaration>()?.Name ?? "") ?? annotatedArg;
                 var referenceConstrained = parameter?.HasReferenceTypeConstraint == true;
 
                 if (printed is ComposedType { PointerRank: > 0 } pointer)

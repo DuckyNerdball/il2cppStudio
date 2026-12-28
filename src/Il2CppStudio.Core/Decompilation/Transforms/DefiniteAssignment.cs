@@ -84,7 +84,8 @@ public static class DefiniteAssignment
                     && !(d.Variables.Count == 1
                         && d.Variables.Single().Initializer is InvocationExpression
                             { Target: MemberReferenceExpression { MemberName: "Reinterpret" } reinterpret }
-                        && NativeIntrinsicsAst.IsTarget(reinterpret.Target)))
+                        && NativeIntrinsicsAst.IsTarget(reinterpret.Target)
+                        && !IsBypassedByGoto(block, d)))
                 {
                     var hasShadow = false;
                     foreach (var dv in d.Variables)
@@ -177,7 +178,68 @@ public static class DefiniteAssignment
     {
         foreach (var block in AstWalk.Collect<BlockStatement>(tree))
             if (AstWalk.HasAny<LabelStatement>(block))
+            {
                 HoistBypassedDeconstructionsInBlock(block);
+                HoistBypassedPlaceholderDeclarationsInBlock(block);
+            }
+    }
+
+    /// <summary>
+    /// Proof that a declaration is bypassed: a <c>goto</c> before it targets a
+    /// label after it, and the declared local is read after that label. The
+    /// local is then in scope but not definitely assigned (CS0165); IL locals
+    /// are default-initialized, so hoisting a default declaration is exact.
+    /// </summary>
+    private static bool IsBypassedByGoto(BlockStatement block, VariableDeclarationStatement decl)
+    {
+        var statements = block.Statements.ToList();
+        var index = statements.IndexOf(decl);
+        if (index < 0 || decl.Variables.Count != 1) return false;
+        var name = decl.Variables.Single().Name;
+        for (var j = index + 1; j < statements.Count; j++)
+        {
+            if (statements[j] is not LabelStatement label) continue;
+            var targeted = statements.Take(index)
+                .Any(s => s is GotoStatement direct && direct.Label == label.Label
+                    || AstWalk.HasAny(s, n => n is GotoStatement g && g.Label == label.Label));
+            if (!targeted) continue;
+            var readAfter = statements.Skip(j + 1)
+                .Any(s => AstWalk.HasAny(s, n =>
+                    n is IdentifierExpression id && id.Identifier == name));
+            if (readAfter) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Late form of the bypass repair for a plain declaration whose initializer
+    /// is a visible native placeholder: coroutine reconstruction can mint the
+    /// bypass after <see cref="Apply"/> ran. Hoist a default declaration (the
+    /// IL local's initial value) and keep the placeholder as an assignment at
+    /// the original site, so the surviving path keeps its real value.
+    /// </summary>
+    private static void HoistBypassedPlaceholderDeclarationsInBlock(BlockStatement block)
+    {
+        foreach (var decl in block.Statements.OfType<VariableDeclarationStatement>().ToList())
+        {
+            if (decl.Parent is null || decl.Variables.Count != 1
+                || decl.Modifiers.HasFlag(Modifiers.Const)
+                || decl.Type is SimpleType { Identifier: "var" }
+                || decl.Type is ComposedType { HasRefSpecifier: true })
+                continue;
+            var variable = decl.Variables.Single();
+            if (variable.Initializer is not InvocationExpression
+                    { Target: MemberReferenceExpression { MemberName: "Reinterpret" } reinterpret }
+                || !NativeIntrinsicsAst.IsTarget(reinterpret.Target))
+                continue;
+            if (!IsBypassedByGoto(block, decl)) continue;
+            var init = variable.Initializer.Detach();
+            var hoisted = new VariableDeclarationStatement(
+                decl.Type.Clone(), variable.Name, new DefaultValueExpression(decl.Type.Clone()));
+            decl.ReplaceWith(new ExpressionStatement(
+                new AssignmentExpression(new IdentifierExpression(variable.Name), init)));
+            block.Statements.InsertBefore(block.Statements.First(), hoisted);
+        }
     }
 
     private static void HoistBypassedDeconstructionsInBlock(BlockStatement block)
