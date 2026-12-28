@@ -145,6 +145,10 @@ internal sealed partial class Arm64BlockTranslator
             + (baseExpr is LocalExpr provLocal
                 ? $":prov={(_gotLocalValues.ContainsKey(provLocal.Local) ? "got-marker" : _gotLocals.Contains(provLocal.Local) ? "got" : _derefedRefLocals.Contains(provLocal.Local) ? "derefed-ref" : _byRefOffsetBias.ContainsKey(provLocal.Local) ? "byref-bias" : "none")}"
                   + $":localorigin={LocalProvenance(provLocal.Local)}:stores={LocalStoreForm(provLocal.Local)}"
+                  + (_callNativeResultKind.TryGetValue(provLocal.Local, out var resultKind)
+                      ? $":callkind={resultKind}" : "")
+                  + (_joinLocalSources.TryGetValue(provLocal.Local, out var joinSources)
+                      ? $":joinsources={string.Join("+", joinSources.Order())}" : "")
                 : ""));
         if (baseExpr is LocalExpr otherLocal && LocalProvenance(otherLocal.Local) == "other")
             ShapeCounters.Hit(

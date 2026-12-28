@@ -55,12 +55,17 @@ internal sealed partial class Arm64BlockTranslator
             {
                 var regClass = key >= 40 && key <= 47 ? "vector-callee"
                     : key >= 32 ? "vector-volatile" : "arg0";
+                var regIndex = key == 32 ? "v0"
+                    : key is >= 33 and <= 35 ? "v1-3"
+                    : key is >= 36 and <= 39 ? "v4-7"
+                    : key is >= 40 and <= 47 ? "v8-15"
+                    : key >= 48 ? "v16-31" : "x0";
                 var predEvents = block.Predecessors.Count == 0 ? "entry"
                     : string.Join("+", block.Predecessors
                         .Select(p => LastRegEvent(p, key, int.MaxValue)
                             + (ReferenceEquals(p, _entryBlock) ? "-entrypred" : ""))
                         .Distinct().Order());
-                Counter($"arm64-unknown-origin:cls={regClass}:ctx={ctxClass}"
+                Counter($"arm64-unknown-origin:cls={regClass}:reg={regIndex}:ctx={ctxClass}"
                     + $":insn={useInsn.ToString().ToLowerInvariant()}"
                     + $":cur={LastRegEvent(block, key, _curInsnIdx)}:pred={predEvents}"
                     + $":lastcall={LastCallClass(block, _curInsnIdx)}"
@@ -991,6 +996,21 @@ internal sealed partial class Arm64BlockTranslator
         e.Kind == ValueKind.R4
         && e is FloatExpr or BinaryExpr or UnaryExpr or MathCallExpr
             or ConvExpr or CondSelectExpr;
+
+    // A scalar arm of a mixed packed/scalar vector join spills as
+    // the pair (value, 0) only when its upper lanes are proven
+    // zero (a computed scalar, or a spill local recorded as such)
+    // and a packed arm of the same join already created the pair
+    // locals. Converting a pure scalar join breaks consumers the
+    // scalar local served, and an unproven scalar's lane 1 is
+    // unknown, so both decline to the plain scalar spill.
+    internal static bool ScalarPairSpillProven(
+        Expr e, bool localUpperZero, bool packedArmSpilled) =>
+        packedArmSpilled
+        && e.Kind == ValueKind.R4
+        && e is not PackedFloatsExpr and not PackedFloat4Expr
+        && (ScalarFloatUpperZero(e)
+            || e is LocalExpr && localUpperZero);
 
     private Expr ReadVectorLane(in Arm64RegisterOperand rop)
     {

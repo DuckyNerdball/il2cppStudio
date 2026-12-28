@@ -121,6 +121,19 @@ internal sealed partial class Arm64BlockTranslator
     // identity the call never proved, so it stays residue; the
     // registration only names the provenance honestly.
     private readonly HashSet<CilLocalVariable> _callNativeResultLocals = [];
+    // Provenance for the join/address/vector queue: the generic
+    // source forms spilled into each join local, float spill locals
+    // whose scalar definition zeroed every lane above lane 0, and
+    // the call-target class behind each native-call result local.
+    // Identity is only ever read from these when every recorded
+    // source agrees; a missing or disagreeing source declines.
+    private readonly Dictionary<CilLocalVariable, HashSet<string>> _joinLocalSources = [];
+    private readonly HashSet<CilLocalVariable> _upperZeroFloatLocals = [];
+    // Join successors a packed arm already spilled pair lanes
+    // into, by register: a scalar arm of that same join may then
+    // spill as the pair (value, 0) instead of a scalar local.
+    private readonly HashSet<(Arm64Block Succ, int Reg)> _packedJoinSpills = [];
+    private readonly Dictionary<CilLocalVariable, string> _callNativeResultKind = [];
 
     internal static void Counter(string key)
     {

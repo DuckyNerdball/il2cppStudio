@@ -106,6 +106,43 @@ internal sealed partial class Arm64BlockTranslator
                 Counter("arm64-copy:buffer-address-join-local");
                 continue;
             }
+            // A scalar float definition zeroes every lane above
+            // lane 0, so a scalar arm of a vector join is exactly
+            // the pair (value, 0): spill it through the pair locals
+            // a packed arm uses, or the join entry can only carry
+            // lane 0 and a lane-1/pair read becomes residue. An
+            // argument, field or call-result scalar carries no
+            // upper-lane proof and keeps the plain scalar spill.
+            // Only when a packed arm already created the pair
+            // locals: converting every scalar join spill to a pair
+            // breaks consumers the scalar local served (measured
+            // Asm increases), so a scalar-first mixed join keeps
+            // the scalar spill and declines lane 1 honestly.
+            if (r >= 32 && hasJoinSucc
+                && ScalarPairSpillProven(e,
+                    e is LocalExpr upperZeroLocal
+                        && _upperZeroFloatLocals.Contains(upperZeroLocal.Local),
+                    block.Successors.Any(s => _packedJoinSpills.Contains((s, r)))))
+            {
+                var pair = block.Successors
+                    .Select(s => _entryFloatPairs.GetValueOrDefault(s) is { } m && m.TryGetValue(r, out var ep)
+                        ? ep : default((CilLocalVariable Lo, CilLocalVariable Hi)?))
+                    .FirstOrDefault(p => p is not null) ?? SpillFloatPairFor(r, _f.Single);
+                if (e is not LocalExpr scalarLocal || scalarLocal.Local != pair.Lo)
+                {
+                    Expr.EmitAs(ctx, e, pair.Lo.VariableType);
+                    ctx.IL.Add(CilOpCodes.Stloc, pair.Lo);
+                }
+                ctx.IL.Add(CilOpCodes.Ldc_R4, 0f);
+                ctx.IL.Add(CilOpCodes.Stloc, pair.Hi);
+                exit[r] = _regs[r] = new PackedFloatsExpr(
+                    new LocalExpr(pair.Lo), new LocalExpr(pair.Hi), _f.Single);
+                Counter($"arm64-vector-join:scalar-pair-spill:{e.GetType().Name}");
+                continue;
+            }
+            if (r >= 32 && hasJoinSucc && e.Kind == ValueKind.R4
+                && e is not PackedFloatsExpr and not PackedFloat4Expr)
+                Counter($"arm64-vector-join:scalar-spill-unproven:{ExprForm(e)}");
             if (e is PackedFloatsExpr pf)
             {
                 var single = pf.Type ?? _f.Single;
@@ -124,6 +161,9 @@ internal sealed partial class Arm64BlockTranslator
                     ctx.IL.Add(CilOpCodes.Stloc, pair.Hi);
                 }
                 exit[r] = _regs[r] = new PackedFloatsExpr(new LocalExpr(pair.Lo), new LocalExpr(pair.Hi), single);
+                foreach (var s in block.Successors)
+                    if (s.Predecessors.Count > 1 && s.LiveIn.Contains(r))
+                        _packedJoinSpills.Add((s, r));
                 continue;
             }
             if (e is PackedFloat4Expr pf4)
@@ -213,8 +253,16 @@ internal sealed partial class Arm64BlockTranslator
                     AddressExpr { Target: FieldExpr { Type: { } ft and not ByReferenceTypeSignature } } => ft,
                     AddressExpr { Target: ArrayElementExpr { Type: { } aet and not ByReferenceTypeSignature } } => aet,
                     AddressExpr { Target: LocalExpr { Local.VariableType: { } lt and not ByReferenceTypeSignature } } => lt,
+                    AddressExpr { Target: ThisStructExpr { Type: { } tt and not ByReferenceTypeSignature } } => tt,
+                    // Address of an argument or static field is not
+                    // spilled as a by-reference local: measured
+                    // intrinsic increases in consumers the integer
+                    // join local served, so those keep the plain
+                    // spill and decline here.
                     _ => null,
                 };
+                if (hasJoinSucc && e is AddressExpr addrDecline && addrElemType is null)
+                    Counter($"arm64-address-join-spill:decline:{ExprForm(addrDecline)}");
                 var needsBaseRebase = e is AddressExpr { Target: FieldExpr }
                     && block.Successors.Any(s => s.Predecessors.Count > 1 && s.LiveIn.Contains(r) && s.NonZeroDispRegs.Contains(r));
                 if (addrElemType is not null && hasJoinSucc && !needsBaseRebase)
@@ -264,6 +312,19 @@ internal sealed partial class Arm64BlockTranslator
             foreach (var s in block.Successors)
                 if (s.Predecessors.Count > 1 && s.LiveIn.Contains(r))
                     _joinLocals.TryAdd((s, r), local);
+            if (hasJoinSucc)
+            {
+                if (!_joinLocalSources.TryGetValue(local, out var sources))
+                    _joinLocalSources[local] = sources = [];
+                if (sources.Count < 8) sources.Add(ExprForm(e));
+            }
+            if (e.Kind == ValueKind.R4
+                && (ScalarFloatUpperZero(e)
+                    || e is LocalExpr upperSrc
+                        && _upperZeroFloatLocals.Contains(upperSrc.Local)))
+                _upperZeroFloatLocals.Add(local);
+            else if (e.Kind == ValueKind.R4)
+                _upperZeroFloatLocals.Remove(local);
             if (e is LocalExpr le && le.Local == local) continue;
 
             // Preserve `local` if any flag operand, branch register, or later live-out still reads it before we overwrite `local`.

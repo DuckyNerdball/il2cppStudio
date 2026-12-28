@@ -1,4 +1,6 @@
 using AsmArm64;
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.PE.DotNet.Cil;
 using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Lifting.Arm64;
@@ -84,6 +86,33 @@ public sealed class Arm64VectorImmediateTests
             new BinaryExpr(CilOpCodes.Add, one, one, ValueKind.R4)));
         Assert.True(Arm64BlockTranslator.ScalarFloatUpperZero(
             new UnaryExpr(CilOpCodes.Neg, one)));
+    }
+
+    [Fact]
+    public void MixedJoinScalarPairSpillNeedsPackedArmAndUpperZero()
+    {
+        var one = new FloatExpr(1, true);
+        var computed = new BinaryExpr(CilOpCodes.Add, one, one, ValueKind.R4);
+        // Packed arm already spilled + computed scalar: pair
+        // (value, 0) is exact.
+        Assert.True(Arm64BlockTranslator.ScalarPairSpillProven(
+            computed, localUpperZero: false, packedArmSpilled: true));
+        // Pure scalar join: converting breaks scalar consumers.
+        Assert.False(Arm64BlockTranslator.ScalarPairSpillProven(
+            computed, localUpperZero: false, packedArmSpilled: false));
+        // Unproven scalar form: lane 1 is unknown, never zero.
+        Assert.False(Arm64BlockTranslator.ScalarPairSpillProven(
+            new NativeExpr("v0", ValueKind.R4),
+            localUpperZero: true, packedArmSpilled: true));
+        // A spill local recorded upper-zero carries the proof; an
+        // unrecorded local does not.
+        var corlib = new ModuleDefinition(
+            "Synthetic", KnownCorLibs.SystemRuntime_v8_0_0_0).CorLibTypeFactory;
+        var local = new LocalExpr(new CilLocalVariable(corlib.Single));
+        Assert.True(Arm64BlockTranslator.ScalarPairSpillProven(
+            local, localUpperZero: true, packedArmSpilled: true));
+        Assert.False(Arm64BlockTranslator.ScalarPairSpillProven(
+            local, localUpperZero: false, packedArmSpilled: true));
     }
 
     [Fact]

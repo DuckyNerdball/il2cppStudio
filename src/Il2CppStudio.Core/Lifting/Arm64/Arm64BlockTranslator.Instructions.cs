@@ -1149,6 +1149,8 @@ internal sealed partial class Arm64BlockTranslator
                 ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.CallNative);
                 var tmp = NewLocal(_f.Int64);
                 _callNativeResultLocals.Add(tmp);
+                _callNativeResultKind[tmp] =
+                    $"indirect:x0={ExprForm(GetRegRaw(0))}:x1={ExprForm(GetRegRaw(1))}";
                 ctx.IL.Add(CilOpCodes.Stloc, tmp);
                 ClobberVolatiles();
                 _regs[0] = new LocalExpr(tmp);

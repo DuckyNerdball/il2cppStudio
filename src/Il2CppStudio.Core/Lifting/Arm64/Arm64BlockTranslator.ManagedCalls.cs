@@ -283,7 +283,12 @@ internal sealed partial class Arm64BlockTranslator
             if (value is null || value is NativeExpr or MarkerExpr
                 || value.Kind != Expr.KindOf(pt))
             {
-                Counter($"arm64-invoker-call:decline:param:{ExprForm(slot)}");
+                Counter($"arm64-invoker-call:decline:param:{ExprForm(slot)}"
+                    + $":param={Expr.KindOf(pt)}/{_mem.SpecialTypeCategory(pt)}"
+                    + (slot is LocalExpr slotLocal
+                        && _joinLocalSources.TryGetValue(slotLocal.Local, out var slotSources)
+                        ? $":sources={string.Join("+", slotSources.Order())}"
+                        : ":sources=none"));
                 return false;
             }
             paramValues.Add(value);

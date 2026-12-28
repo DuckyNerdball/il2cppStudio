@@ -201,7 +201,21 @@ internal sealed partial class Arm64BlockTranslator
         // descriptor argument; without it the allocation type is unknown
         // and the call stays residue rather than inventing a type.
         if (detectedKind == Arm64HelperKind.ObjectNew)
+        {
             Counter($"arm64-objectnew:x0={ExprForm(GetRegRaw(0))}");
+            var allocSig = GetRegRaw(0) is MarkerExpr
+                { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } allocUsage }
+                ? _stubs.ToSig(_module, allocUsage.Index) : null;
+            Counter($"arm64-objectnew-sig:{(allocSig is null ? "none"
+                : allocSig is SzArrayTypeSignature or ArrayTypeSignature ? "array"
+                : allocSig is GenericParameterSignature ? "typeparam"
+                : allocSig.IsValueType ? "value"
+                : _mem.SpecialTypeCategory(allocSig))}"
+                + $":outcome={(allocSig is null ? "decline-no-sig"
+                    : allocSig is SzArrayTypeSignature or ArrayTypeSignature ? "decline-array"
+                    : allocSig.IsValueType ? "decline-value" : "pending")}"
+                + $":x1={ExprForm(GetRegRaw(1))}");
+        }
         if (detectedKind == Arm64HelperKind.ObjectNew
             && GetRegRaw(0) is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } nu } nuExpr
             && _stubs.ToSig(_module, nu.Index) is { IsValueType: false } newSig
@@ -621,6 +635,12 @@ internal sealed partial class Arm64BlockTranslator
         ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.CallNative);
         var tmp = NewLocal(_f.Int64);
         _callNativeResultLocals.Add(tmp);
+        _callNativeResultKind[tmp] =
+            pltName is not null && pltName.StartsWith("il2cpp_", StringComparison.Ordinal)
+                ? pltName
+                : pltName is not null ? "other-export"
+                : $"sub:{ClassifyNativeHelper(targetVa)}"
+                  + $":x0={ExprForm(GetRegRaw(0))}:x1={ExprForm(GetRegRaw(1))}";
         ctx.IL.Add(CilOpCodes.Stloc, tmp);
         ClobberVolatiles();
         _regs[0] = new LocalExpr(tmp);
@@ -1959,6 +1979,9 @@ internal sealed partial class Arm64BlockTranslator
         if (expr is MarkerExpr marker)
             form += $"[marker:{marker.Marker}:base{(marker.Base is null ? "no" : marker.Base.GetType().Name)}"
                 + $":usage{(marker.Usage is { } usage ? usage.Kind.ToString() : "no")}]";
+        if (expr is NativeExpr nativeExpr)
+            form += $"[native:{nativeExpr.Producer ?? "untagged"}"
+                + $"{(nativeExpr.ProducerDetail is { } detail ? ":" + detail : "")}]";
         if (expr is LocalExpr localExpr)
             form += $"[local:{LocalProvenance(localExpr.Local)}:{LocalStoreForm(localExpr.Local)}]";
         if (expr is ArgExpr argExpr)
