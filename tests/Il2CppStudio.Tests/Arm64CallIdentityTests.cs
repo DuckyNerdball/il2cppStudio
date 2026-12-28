@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Lifting.Arm64;
 using Il2CppStudio.Core.Lifting.Runtime;
+using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Tests;
 
@@ -86,6 +87,24 @@ public sealed class Arm64CallIdentityTests
         ValueKind laneKind, int? laneTypeSize, bool laneIsReference, bool expected) =>
         Assert.Equal(expected, Arm64BlockTranslator.MarkerBoxLaneCompatible(
             targetKind, targetSize, laneKind, laneTypeSize, laneIsReference));
+
+    [Fact]
+    public void MethodPointerCallRequiresAgreeingMethodInfo()
+    {
+        var pointer = new MarkerExpr(MarkerKind.MethodPointer, 7, "ptr",
+            usage: new MetadataUsage(0, MetadataUsageKind.MethodRef, 7));
+        var agreeing = new MarkerExpr(MarkerKind.MethodInfo, 7, "info",
+            usage: new MetadataUsage(0, MetadataUsageKind.MethodRef, 7));
+        var otherSpec = new MarkerExpr(MarkerKind.MethodInfo, 8, "info",
+            usage: new MetadataUsage(0, MetadataUsageKind.MethodRef, 8));
+        var otherKind = new MarkerExpr(MarkerKind.MethodInfo, 7, "info",
+            usage: new MetadataUsage(0, MetadataUsageKind.MethodDef, 7));
+        Assert.True(Arm64BlockTranslator.MethodPointerAgrees(pointer, agreeing));
+        Assert.False(Arm64BlockTranslator.MethodPointerAgrees(pointer, otherSpec));
+        Assert.False(Arm64BlockTranslator.MethodPointerAgrees(pointer, otherKind));
+        Assert.False(Arm64BlockTranslator.MethodPointerAgrees(pointer, null));
+        Assert.False(Arm64BlockTranslator.MethodPointerAgrees(agreeing, agreeing));
+    }
 
     private static byte[] Words(params uint[] words)
     {

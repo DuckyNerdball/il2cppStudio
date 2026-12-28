@@ -1110,6 +1110,8 @@ internal sealed partial class Arm64BlockTranslator
                     return;
                 if (TryEmitInvokerCall(ctx, targetExpr))
                     return;
+                if (TryEmitMethodPointerCall(ctx, targetExpr))
+                    return;
                 if (_invokerCandidates.TryGetValue(targetExpr, out var invokerMarker))
                 {
                     Counter($"arm64-invoker-call:usage={(invokerMarker.Usage is { } iu ? iu.Kind.ToString() : "none")}"
@@ -1142,7 +1144,7 @@ internal sealed partial class Arm64BlockTranslator
                             + $":slots={string.Join(";", slotForms)}");
                     }
                 }
-                Counter($"arm64-call:indirect:unresolved:x0{GetRegRaw(0).GetType().Name}/{GetRegRaw(0).Kind}");
+                Counter($"arm64-call:indirect:unresolved:x0{GetRegRaw(0).GetType().Name}/{GetRegRaw(0).Kind}:target={ExprForm(targetExpr)}:x1={ExprForm(GetRegRaw(1))}:v0={ExprForm(GetRegRaw(32))}");
                 Unresolved++;
                 ctx.IL.Add(CilOpCodes.Ldstr, $"arm64_indirect@{pc - _sym.Registration.Reader.ImageBase:X}");
                 EmitFourCallNativeArgs(ctx);

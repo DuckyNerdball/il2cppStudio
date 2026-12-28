@@ -594,7 +594,8 @@ internal sealed partial class Arm64BlockTranslator
                     return;
                 }
                 if (TryEmitVTableCall(ctx, targetExpr, b.Predecessors.Count > 1)
-                    || TryEmitDelegateCall(ctx, targetExpr))
+                    || TryEmitDelegateCall(ctx, targetExpr)
+                    || TryEmitMethodPointerCall(ctx, targetExpr))
                 {
                     EmitReturn(ctx);
                     return;

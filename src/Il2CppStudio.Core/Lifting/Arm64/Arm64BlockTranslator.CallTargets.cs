@@ -139,7 +139,10 @@ internal sealed partial class Arm64BlockTranslator
                     _regs[0] = a0;
                 return;
             }
-            if (kind == Runtime.RuntimeHelperKind.ObjectNew && GetRegRaw(0) is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } ou } ouExpr && _stubs.ToSig(_module, ou.Index) is { } ot)
+            if (kind is Runtime.RuntimeHelperKind.ObjectNew or Runtime.RuntimeHelperKind.ArrayNew)
+                Counter($"arm64-helper-alloc:{kind}:x0={ExprForm(GetRegRaw(0))}:x1={ExprForm(GetRegRaw(1))}"
+                    + $":sig={(GetRegRaw(0) is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } hu } ? TypeFormForCounter(_stubs.ToSig(_module, hu.Index)) : "none")}");
+            if (kind == Runtime.RuntimeHelperKind.ObjectNew && GetRegRaw(0) is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } ou } ouExpr && _stubs.ToSig(_module, ou.Index) is { } ot && ot is not SzArrayTypeSignature and not ArrayTypeSignature)
             {
                 Elided++;
                 ClobberVolatiles();
@@ -195,14 +198,18 @@ internal sealed partial class Arm64BlockTranslator
                 return;
             }
             Counter($"arm64-call:unbox-decline:x0{ExprForm(GetRegRaw(0))}"
-                + $":x1{ExprForm(GetRegRaw(1))}");
+                + $":x1{ExprForm(GetRegRaw(1))}:next={NextInsnForms(4)}"
+                + $":ret={Expr.KindOf(_shape.ReturnType)}/{_mem.SpecialTypeCategory(_shape.ReturnType)}"
+                + $":retsize={(_shape.ReturnType is null ? 0 : _mem.ValueSize(_shape.ReturnType))}");
         }
         // Body-proven allocation identity: the type witness is the
         // descriptor argument; without it the allocation type is unknown
         // and the call stays residue rather than inventing a type.
         if (detectedKind == Arm64HelperKind.ObjectNew)
         {
-            Counter($"arm64-objectnew:x0={ExprForm(GetRegRaw(0))}");
+            Counter($"arm64-objectnew:x0={ExprForm(GetRegRaw(0))}:x1={ExprForm(GetRegRaw(1))}"
+                + $":static={(_shape.IsStatic ? "yes" : "no")}:params{Math.Min(_shape.Parameters.Count, 9)}"
+                + $":next={NextInsnForms(4)}");
             var allocSig = GetRegRaw(0) is MarkerExpr
                 { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } allocUsage }
                 ? _stubs.ToSig(_module, allocUsage.Index) : null;
@@ -508,6 +515,9 @@ internal sealed partial class Arm64BlockTranslator
         if (GetRegRaw(0) is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } u } uExpr
             && _stubs.ToSig(_module, u.Index) is { } sig)
         {
+            if (sig is SzArrayTypeSignature or ArrayTypeSignature)
+                Counter($"arm64-marker-array:sig={TypeFormForCounter(sig)}:x1={(_regs.TryGetValue(1, out var ax1) ? ExprForm(ax1) : "absent")}"
+                    + $":outcome={(sig is SzArrayTypeSignature && _regs.TryGetValue(1, out var alen) && !alen.IsMarker ? "newarr" : "decline")}");
             if (sig is SzArrayTypeSignature arrSig && _regs.TryGetValue(1, out var lenExpr) && !lenExpr.IsMarker)
             {
                 Elided++;
@@ -2611,6 +2621,15 @@ internal sealed partial class Arm64BlockTranslator
             && inner is not (ConstExpr or NativeExpr)
             ? inner : null;
 
+    private string NextInsnForms(int count)
+    {
+        if (_curInsns is not { } insns) return "none";
+        var forms = new List<string>();
+        for (var i = _curInsnIdx + 1; i < insns.Count && forms.Count < count; i++)
+            forms.Add(insns[i].Ins.Mnemonic.ToString().ToLowerInvariant());
+        return forms.Count == 0 ? "end" : string.Join("+", forms);
+    }
+
     private bool TryEmitNamedHelper(EmitContext ctx, string name)
     {
         if (IsStructCopyName(name))
@@ -2635,7 +2654,7 @@ internal sealed partial class Arm64BlockTranslator
             var td = ouExpr.Index >= 0 ? _stubs.GetTypeDef(ouExpr.Index)
                 : (_mem.TypeDefOf(ot) is >= 0 and var tdi ? _stubs.GetTypeDef(tdi) : null);
             _regs[0] = new NewObjExpr(ot, td, new RegisterTracker(_body, _f));
-            Counter("arm64-call:direct:plt-object-new");
+            Counter($"arm64-call:direct:plt-object-new:sig={TypeFormForCounter(ot)}:x1={ExprForm(GetRegRaw(1))}");
             return true;
         }
         if (name is "abort" or "__stack_chk_fail"
