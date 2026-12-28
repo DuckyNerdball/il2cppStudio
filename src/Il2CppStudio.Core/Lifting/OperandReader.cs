@@ -357,6 +357,11 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 return field;
             return mem.MakeChunk(holder, local.VariableType, (int)offset, size);
         }
+        if (size == 16 && !scalarFloat
+            && regs.GetSlot(key) is not null
+            && !HasSubFourByteSlot(key, 16)
+            && PackedFloatHelpers.TryLoadPackedFloatFromSlots(regs.SlotsRaw, key, size, corlib.Single) is { } packedFloat4)
+            return packedFloat4;
         if (size == 16 && !scalarFloat && TryReadPackedLanes(key, size) is { } packedLanes)
             return packedLanes;
         if (regs.GetSlot(key) is { } direct
@@ -373,7 +378,8 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 if (!scalarFloat)
                     return mem.MakeChunk(direct, structType, 0, size);
             }
-            if (PackedFloatHelpers.TryLoadPackedFloatFromSlots(regs.SlotsRaw, key, size, corlib.Single) is { } packedFloat)
+            if (!HasSubFourByteSlot(key, size)
+                && PackedFloatHelpers.TryLoadPackedFloatFromSlots(regs.SlotsRaw, key, size, corlib.Single) is { } packedFloat)
                 return packedFloat;
             if (size == 8 && regs.GetSlot(key + 4) is { } hi && direct.Kind == ValueKind.I4 && hi.Kind == ValueKind.I4)
                 return new PackedIntsExpr(direct, hi);
@@ -575,6 +581,14 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         source.Type is not null && mem.TypeDefOf(source.Type) is var td and >= 0
             ? (mem.Load(source, null, 1, offset, desiredSize) ?? mem.StructField(source, td, offset, desiredSize: desiredSize))
             : null;
+
+    private bool HasSubFourByteSlot(long baseKey, int size)
+    {
+        for (var off = 0; off < size; off++)
+            if ((off & 3) != 0 && regs.GetSlot(baseKey + off) is not null)
+                return true;
+        return false;
+    }
 
     private PackedLanesExpr? TryReadPackedLanes(long key, int size)
     {

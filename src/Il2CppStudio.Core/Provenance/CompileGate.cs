@@ -206,7 +206,7 @@ public static partial class CompileGate
             {
                 "/nologo",
                 "/target:library",
-                "/langversion:12",
+                "/langversion:latest",
                 "/nullable:enable",
                 "/unsafe",
                 "/nostdlib",

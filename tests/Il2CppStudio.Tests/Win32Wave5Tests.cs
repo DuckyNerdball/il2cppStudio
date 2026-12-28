@@ -625,16 +625,238 @@ public sealed class Win32Wave5Tests
         }
     }
 
-    private sealed class TestImage32 : IBinaryImage
+    [Fact]
+    public void ReadStack_SixteenByteFourFloatSlots_ReturnsPackedFloat4InsteadOfPackedLanes()
     {
+        var prevAbi = ArgumentLocations.Abi;
+        try
+        {
+            ArgumentLocations.Abi = NativeAbi.Win32;
+            var module = new ModuleDefinition("Win32ReadStackFloat4", KnownCorLibs.SystemRuntime_v8_0_0_0);
+            var corlib = module.CorLibTypeFactory;
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, corlib) { RspDelta = 40 };
+            var slots = new StructSlotTable(regs);
+            var reader = new OperandReader(regs, slots, null!, null!, corlib);
+
+            var qKey = regs.SlotKey(0);
+            regs.SetSlot(qKey, new FloatExpr(1f, single: true), 4);
+            regs.SetSlot(qKey + 4, new FloatExpr(2f, single: true), 4);
+            regs.SetSlot(qKey + 8, new FloatExpr(3f, single: true), 4);
+            regs.SetSlot(qKey + 12, new FloatExpr(4f, single: true), 4);
+            var pf4 = Assert.IsType<PackedFloat4Expr>(reader.ReadStack(qKey, 16));
+            Assert.Equal(1f, Assert.IsType<FloatExpr>(pf4.Lane0).Value);
+            Assert.Equal(4f, Assert.IsType<FloatExpr>(pf4.Lane3).Value);
+
+            // Sub-4-byte interior slot prevents misreading as PackedFloat4Expr.
+            regs.SetSlot(qKey + 2, new ConstExpr(7, ValueKind.I4), 2);
+            Assert.IsNotType<PackedFloat4Expr>(reader.ReadStack(qKey, 16));
+
+            // Non-float pointer + int + int still reads as PackedLanesExpr.
+            var pKey = regs.SlotKey(16);
+            var ptr = new LocalExpr(regs.NewLocal(new PointerTypeSignature(corlib.Byte)));
+            regs.SetSlot(pKey, ptr, 4);
+            regs.SetSlot(pKey + 4, new ConstExpr(12, ValueKind.I4), 4);
+            regs.SetSlot(pKey + 8, new ConstExpr(0, ValueKind.I4), 4);
+            Assert.IsType<PackedLanesExpr>(reader.ReadStack(pKey, 16));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
+    public void SpillLiveOut_PackedFloat4ToStructEntryLocal_StoresAllFourFields()
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        try
+        {
+            ArgumentLocations.Abi = NativeAbi.Win32;
+            var fNames = new[] { "x", "y", "z", "w" };
+
+            // Minimal v31 metadata with 1 ValueType (Quaternion) and 4 float fields.
+            var strMs = new MemoryStream();
+            int AddStr(string s)
+            {
+                var off = (int)strMs.Position;
+                strMs.Write(System.Text.Encoding.UTF8.GetBytes(s));
+                strMs.WriteByte(0);
+                return off;
+            }
+            AddStr("");
+            var qNameIdx = AddStr("Quaternion");
+            var qNsIdx = AddStr("UnityEngine");
+            var fNameIdxs = fNames.Select(AddStr).ToArray();
+            // Add 1 minimal image entry (40 bytes) so MetadataModel + StubAssemblyBuilder resolve Quaternion.
+            var imgNameIdx = AddStr("Test.dll");
+            var asmNameIdx = AddStr("Test");
+            var asmBytes = new byte[64];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(asmBytes.AsSpan(0, 4), 0); // imageIndex
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(asmBytes.AsSpan(4, 4), 0x20000001u); // token
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(asmBytes.AsSpan(16, 4), asmNameIdx);
+            var imgBytes = new byte[40];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(imgBytes.AsSpan(0, 4), imgNameIdx);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(imgBytes.AsSpan(4, 4), 0); // assemblyIndex
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(imgBytes.AsSpan(8, 4), 0); // typeStart
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(imgBytes.AsSpan(12, 4), 1); // typeCount
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(imgBytes.AsSpan(24, 4), 0x00000001u); // token
+
+            var strBytes = strMs.ToArray();
+
+            var fieldBytes = new byte[4 * 12];
+            for (var i = 0; i < 4; i++)
+            {
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(fieldBytes.AsSpan(i * 12, 4), fNameIdxs[i]);
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(fieldBytes.AsSpan(i * 12 + 4, 4), 0); // typeIndex (Single)
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(fieldBytes.AsSpan(i * 12 + 8, 4), (uint)(0x04000001 + i));
+            }
+            // v31 Il2CppTypeDefinition is 88 bytes.
+            var tdBytes = new byte[88];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(0, 4), qNameIdx);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(4, 4), qNsIdx);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(8, 4), 1); // byvalTypeIndex (Quaternion)
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(12, 4), -1); // declaringTypeIndex
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(16, 4), -1); // parentIndex
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(20, 4), -1); // elementTypeIndex
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(24, 4), -1); // genericContainerIndex
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(tdBytes.AsSpan(28, 4), 0x00100101u); // flags
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(32, 4), 0); // fieldStart
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(36, 4), -1); // methodStart
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(40, 4), -1); // eventStart
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(44, 4), -1); // propertyStart
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(48, 4), -1); // nestedTypesStart
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(52, 4), -1); // interfacesStart
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(56, 4), -1); // vtableStart
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tdBytes.AsSpan(60, 4), -1); // interfaceOffsetsStart
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(tdBytes.AsSpan(68, 2), 4); // fieldCount
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(tdBytes.AsSpan(80, 4), 1u); // bitfield: IsValueType
+
+            var hdr = new byte[256];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(hdr.AsSpan(0, 4), 0xFAB11BAFu);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(hdr.AsSpan(4, 4), 31);
+            var pos = hdr.Length;
+            void SetSec(int hdrOff, byte[] data)
+            {
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(hdr.AsSpan(hdrOff, 4), pos);
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(hdr.AsSpan(hdrOff + 4, 4), data.Length);
+                pos += data.Length;
+            }
+            SetSec(24, strBytes);      // string
+            SetSec(96, fieldBytes);    // fields
+            SetSec(160, tdBytes);      // typeDefinitions
+            SetSec(168, imgBytes);     // images
+            SetSec(176, asmBytes);     // assemblies
+            var mdBytes = new byte[pos];
+            hdr.CopyTo(mdBytes, 0);
+            var w = hdr.Length;
+            strBytes.CopyTo(mdBytes, w); w += strBytes.Length;
+            fieldBytes.CopyTo(mdBytes, w); w += fieldBytes.Length;
+            tdBytes.CopyTo(mdBytes, w); w += tdBytes.Length;
+            imgBytes.CopyTo(mdBytes, w); w += imgBytes.Length;
+            asmBytes.CopyTo(mdBytes, w);
+
+            // Synthetic 32-bit image containing:
+            //   0x1000: Il2CppType for Single (data=0, bits=(0x0C << 16))
+            //   0x1008: Il2CppType for Quaternion (data=0, bits=(0x11 << 16))
+            //   0x1010: field offsets array [8, 12, 16, 20] (includes 8-byte Win32 object header)
+            //   0x1020: Il2CppTypeDefinitionSizes.instance_size = 24 (8 + 16)
+            var imgMem = new byte[0x40];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(imgMem.AsSpan(0x04, 4), 0x0Cu << 16); // R4
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(imgMem.AsSpan(0x0C, 4), 0x11u << 16); // ValueType
+            for (var i = 0; i < 4; i++)
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(imgMem.AsSpan(0x10 + i * 4, 4), 8 + i * 4);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(imgMem.AsSpan(0x20, 4), 24);
+
+            var sink = new Il2CppStudio.Core.Diagnostics.DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+            using var md = Il2CppStudio.Core.Metadata.GlobalMetadata.Load(
+                Il2CppStudio.Core.IO.VirtualFileBuffer.FromArray("global-metadata.dat", mdBytes), sink);
+            var model = Il2CppStudio.Core.Metadata.MetadataModel.Build(md, sink);
+            using var image = new TestImage32(imgMem);
+            var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(image));
+            typeof(Il2CppRegistration).GetField("_md", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .SetValue(reg, md);
+            typeof(Il2CppRegistration).GetProperty(nameof(Il2CppRegistration.TypeVas))!
+                .SetValue(reg, (IReadOnlyList<ulong>)[0x10001000UL, 0x10001008UL]);
+            typeof(Il2CppRegistration).GetProperty(nameof(Il2CppRegistration.FieldOffsetTableVas))!
+                .SetValue(reg, (IReadOnlyList<ulong>)[0x10001010UL]);
+            typeof(Il2CppRegistration).GetProperty(nameof(Il2CppRegistration.TypeSizeTableVas))!
+                .SetValue(reg, (IReadOnlyList<ulong>)[0x10001020UL]);
+            var names = new Il2CppStudio.Core.Analysis.TypeNameService(md, model, reg);
+            var stubs = new StubAssemblyBuilder(md, model, reg, names, sink);
+            var stubMod = stubs.GetModule(0);
+            var module = stubMod.Module;
+            var corlib = module.CorLibTypeFactory;
+            var qSig = stubs.GetTypeDef(0)!.ToTypeSignature(isValueType: true);
+            var mem = new MemoryResolver(md, model, reg, names, stubs, module, MemoryResolver.BuildTypeIndex(model), pointerSize: 4);
+            Assert.Equal(0, mem.TypeDefOf(qSig));
+            Assert.Equal(16, mem.ValueSize(qSig));
+            Assert.Equal(4, mem.FieldsOf(0, qSig).Count);
+
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, corlib) { Mem = mem };
+            var ctx = new EmitContext(body.Instructions, module, stubMod.Intrinsics);
+            var qLocal = regs.NewLocal(qSig);
+
+            var pred = new NativeBlock { Start = 0, End = 1, Va = BaseVa };
+            var join = new NativeBlock { Start = 1, End = 2, Va = BaseVa + 4 };
+            pred.Successors.Add(join);
+            join.Predecessors.Add(pred);
+            pred.LiveOut.Add(Register.XMM0);
+            join.LiveIn.Add(Register.XMM0);
+
+            // Seed join's _entryLocals[XMM0] = qLocal (via a predecessor exiting with a Quaternion local).
+            var otherPred = new NativeBlock { Start = 2, End = 3, Va = BaseVa + 8 };
+            otherPred.Successors.Add(join);
+            join.Predecessors.Add(otherPred);
+            otherPred.LiveOut.Add(Register.XMM0);
+            regs.EnterBlock(otherPred, isEntry: false);
+            regs.Set(Register.XMM0, new LocalExpr(qLocal));
+            regs.SpillLiveOut(ctx, otherPred);
+            regs.EnterBlock(join, isEntry: false);
+            Assert.IsType<LocalExpr>(regs.Get(Register.XMM0));
+
+            // Now spill a PackedFloat4Expr from pred into join: must emit 4 stfld into qLocal.
+            var ilBefore = body.Instructions.Count;
+            regs.EnterBlock(pred, isEntry: false);
+            regs.Set(Register.XMM0, new PackedFloat4Expr(
+                new FloatExpr(1f, true), new FloatExpr(2f, true),
+                new FloatExpr(3f, true), new FloatExpr(4f, true), corlib.Single));
+            regs.SpillLiveOut(ctx, pred);
+
+            var stflds = body.Instructions.Skip(ilBefore).Where(i => i.OpCode == CilOpCodes.Stfld).ToList();
+            Assert.Equal(4, stflds.Count);
+            Assert.Equal(fNames, stflds.Select(i => ((IFieldDescriptor)i.Operand!).Name!.ToString()).ToArray());
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    private sealed class TestImage32(byte[]? data = null) : IBinaryImage
+    {
+        private readonly byte[] _data = data ?? [];
         public string Path => "empty32.dll";
         public BinaryFormat Format => BinaryFormat.PE;
         public CpuArchitecture Architecture => CpuArchitecture.X86;
         public bool Is64Bit => false;
         public ulong ImageBase => 0x10000000;
-        public IReadOnlyList<BinarySection> Sections => [];
-        public ReadOnlyMemory<byte> Data => ReadOnlyMemory<byte>.Empty;
-        public bool TryRvaToFileOffset(ulong rva, out long fileOffset) { fileOffset = 0; return false; }
+        public IReadOnlyList<BinarySection> Sections => _data.Length == 0
+            ? []
+            : [new BinarySection(".rdata", 0x1000, (ulong)_data.Length, 0, _data.Length,
+                IsExecutable: false, IsWritable: false, IsReadable: true)];
+        public ReadOnlyMemory<byte> Data => _data;
+        public bool TryRvaToFileOffset(ulong rva, out long fileOffset)
+        {
+            if (_data.Length > 0 && rva >= 0x1000 && rva - 0x1000 < (ulong)_data.Length)
+            {
+                fileOffset = (long)(rva - 0x1000);
+                return true;
+            }
+            fileOffset = 0;
+            return false;
+        }
         public bool TryFileOffsetToRva(long fileOffset, out ulong rva) { rva = 0; return false; }
         public void Dispose() { }
     }

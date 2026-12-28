@@ -313,4 +313,25 @@ public sealed class ExportSurfaceTests
         Assert.Equal(0, result.BindingErrors);
         Assert.True(result.Passed);
     }
+
+    [Fact]
+    public void CompileGate_AllowsRefStructConstraint_CompilesWithZeroErrors()
+    {
+        const string source = """
+            namespace Il2CppStudio.Native
+            {
+                internal static class NativeIntrinsics
+                {
+                    public static T Reinterpret<T>(object value) where T : allows ref struct => throw new System.NotSupportedException("reinterpret");
+                    public static ref T AsRef<T>(object value) where T : allows ref struct => throw new System.NotSupportedException("reinterpret");
+                }
+            }
+            """;
+        var result = CompileGate.Check(new Dictionary<string, string> { ["Native.cs"] = source });
+        if (!result.CompilerAvailable)
+            SdkCompilerGate.Unavailable(result.Note);
+        Assert.Equal(0, result.SyntaxErrors);
+        Assert.Equal(0, result.BindingErrors);
+        Assert.True(result.Passed);
+    }
 }
