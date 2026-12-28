@@ -1298,7 +1298,11 @@ public static partial class CompileFixups
     /// keep the destination type and the slot expression verbatim. The AsRef spelling is
     /// used only when the compilation proves that exact runtime method exists; anything
     /// else (a non-addressable slot, a by-ref-like or void destination, an unproven
-    /// target) is left visible rather than guessed.
+    /// target) is left visible rather than guessed. An identity instantiation
+    /// <c>Unsafe.As&lt;T, T&gt;(ref slot)</c> is the slot itself — shared generic code
+    /// spells it that way, and it is also the only spelling that binds when the slot
+    /// is a readonly (<c>in</c>) parameter, which cannot be taken by <c>ref</c>
+    /// (CS8329) but can be read and member-accessed directly.
     /// </summary>
     private static void RespellPointerUnsafeAsArguments(SyntaxTree tree, ICompilation? compilation)
     {
@@ -1315,12 +1319,23 @@ public static partial class CompileFixups
             var toType = target.TypeArguments.ElementAt(1);
             var fromPointer = fromType is ComposedType { PointerRank: > 0, ArraySpecifiers.Count: 0 };
             var toPointer = toType is ComposedType { PointerRank: > 0, ArraySpecifiers.Count: 0 };
-            if (!fromPointer && !toPointer) continue;
             if (call.Arguments.Single() is not DirectionExpression
                 { FieldDirection: FieldDirection.Ref, Expression: var slot })
                 continue;
             if (slot.Annotation<InlinedCallReconstructor.OutlinedReference>() is not null) continue;
             if (!IsAddressableSlot(slot)) continue;
+            if (!fromPointer && !toPointer)
+            {
+                // Identity only when the printed types match and the annotations,
+                // where both exist, agree — a same-named type from another scope
+                // is a genuine reinterpretation and stays visible.
+                var fromAnnotated = fromType.Annotation<TypeResolveResult>()?.Type;
+                var toAnnotated = toType.Annotation<TypeResolveResult>()?.Type;
+                if (fromType.ToString() == toType.ToString()
+                    && (fromAnnotated is null || toAnnotated is null || fromAnnotated.Equals(toAnnotated)))
+                    call.ReplaceWith(slot.Detach());
+                continue;
+            }
 
             if (toPointer)
             {

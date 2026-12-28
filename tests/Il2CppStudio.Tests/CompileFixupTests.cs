@@ -911,6 +911,40 @@ public sealed class CompileFixupTests
         Assert.DoesNotContain("AsRef<Holder>(pointer)", output);
     }
 
+    [Fact]
+    public void ApplyLateCleanups_IdentityUnsafeAsCollapsesToSlot()
+    {
+        var call = UnsafeAsCall(
+            new SimpleType("Holder"), new SimpleType("Holder"),
+            new IdentifierExpression("args"));
+        var tree = Tree(new ExpressionStatement(
+            new InvocationExpression(new MemberReferenceExpression(call, "Dispose"))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("args.Dispose()", output);
+        Assert.DoesNotContain("Unsafe.As<", output);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_SamePrintedUnsafeAsWithDisagreeingAnnotationsStaysVisible()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var fromType = new SimpleType("Holder");
+        fromType.AddAnnotation(new TypeResolveResult(compilation.FindType(KnownTypeCode.Int32)));
+        var toType = new SimpleType("Holder");
+        toType.AddAnnotation(new TypeResolveResult(compilation.FindType(KnownTypeCode.Int64)));
+        var call = UnsafeAsCall(fromType, toType, new IdentifierExpression("args"));
+        var tree = Tree(new ExpressionStatement(call));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation);
+
+        Assert.Contains("Unsafe.As<Holder, Holder>(ref args)", Render(tree));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
