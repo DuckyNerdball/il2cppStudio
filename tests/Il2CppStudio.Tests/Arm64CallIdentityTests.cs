@@ -106,6 +106,60 @@ public sealed class Arm64CallIdentityTests
         Assert.False(Arm64BlockTranslator.MethodPointerAgrees(agreeing, agreeing));
     }
 
+    [Theory]
+    // A method descriptor in a native-width parameter is a
+    // function pointer; type/field descriptors in their handle
+    // parameters are tokens. Every other pairing declines.
+    [InlineData(MarkerKind.MethodInfo, ValueKind.Native, "System.IntPtr", true, true)]
+    [InlineData(MarkerKind.MethodInfo, ValueKind.Native, "System.IntPtr", false, false)]
+    [InlineData(MarkerKind.MethodInfo, ValueKind.Ref, "System.Object", true, false)]
+    [InlineData(MarkerKind.MethodPointer, ValueKind.Native, "System.IntPtr", true, false)]
+    [InlineData(MarkerKind.TypeInfo, ValueKind.Native, "System.IntPtr", true, false)]
+    [InlineData(MarkerKind.Il2CppType, ValueKind.Struct, "System.RuntimeTypeHandle", true, true)]
+    [InlineData(MarkerKind.Il2CppType, ValueKind.Native, "System.IntPtr", true, false)]
+    [InlineData(MarkerKind.FieldInfo, ValueKind.Struct, "System.RuntimeFieldHandle", true, true)]
+    [InlineData(MarkerKind.FieldInfo, ValueKind.Struct, "System.RuntimeTypeHandle", true, false)]
+    public void MarkerParameterFormProof(MarkerKind marker, ValueKind parameterKind,
+        string parameterFullName, bool descriptorResolves, bool expected) =>
+        Assert.Equal(expected, Arm64BlockTranslator.MarkerParamFormProven(
+            marker, parameterKind, parameterFullName, descriptorResolves));
+
+    [Theory]
+    // Whole-value load returned exactly: size and register class
+    // match the return type, directly or by one move, epilogue
+    // then return.
+    [InlineData(ValueKind.I4, 4, 4, false, true, false, true, true)]
+    [InlineData(ValueKind.I4, 1, 1, false, false, true, true, true)]
+    [InlineData(ValueKind.I4, 2, 2, false, true, false, true, true)]
+    [InlineData(ValueKind.I8, 8, 8, false, true, false, true, true)]
+    [InlineData(ValueKind.R4, 4, 4, true, true, false, true, true)]
+    [InlineData(ValueKind.R8, 8, 8, true, false, true, true, true)]
+    // Partial or wider load, kind mismatch, no return reach, or
+    // a non-epilogue consumer declines.
+    [InlineData(ValueKind.I4, 4, 1, false, true, false, true, false)]
+    [InlineData(ValueKind.I4, 1, 4, false, true, false, true, false)]
+    [InlineData(ValueKind.R4, 4, 4, false, true, false, true, false)]
+    [InlineData(ValueKind.I4, 4, 4, true, true, false, true, false)]
+    [InlineData(ValueKind.Ref, 8, 8, false, true, false, true, false)]
+    [InlineData(ValueKind.I4, 4, 4, false, false, false, true, false)]
+    [InlineData(ValueKind.I4, 4, 4, false, true, false, false, false)]
+    public void UnboxReturnLoadProof(ValueKind returnKind, int returnSize,
+        int loadSize, bool floatLoad, bool dstIsReturn, bool movToReturn,
+        bool retAfterEpilogue, bool expected) =>
+        Assert.Equal(expected, Arm64BlockTranslator.UnboxReturnLoadProven(
+            returnKind, returnSize, loadSize, floatLoad, dstIsReturn,
+            movToReturn, retAfterEpilogue));
+
+    [Theory]
+    [InlineData(true, false, false, true)]
+    [InlineData(true, true, false, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, false, false, false)]
+    public void FloatReturnProof(bool v0ScalarRead, bool x0ReadFirst,
+        bool packedRead, bool expected) =>
+        Assert.Equal(expected, Arm64BlockTranslator.FloatReturnProven(
+            v0ScalarRead, x0ReadFirst, packedRead));
+
     private static byte[] Words(params uint[] words)
     {
         var bytes = new byte[words.Length * 4];

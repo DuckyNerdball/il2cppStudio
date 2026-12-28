@@ -14,6 +14,22 @@ namespace Il2CppStudio.Core.Lifting.Arm64;
 
 internal sealed partial class Arm64BlockTranslator
 {
+    private void EmitCallTargetCounted(EmitContext ctx, ulong targetVa, ulong pc)
+    {
+        var x0Before = _regs.TryGetValue(0, out var before) ? ExprForm(before) : "absent";
+        var x1Before = _regs.TryGetValue(1, out var before1) ? ExprForm(before1) : "absent";
+        EmitCallTarget(ctx, targetVa, pc);
+        if (!_regs.ContainsKey(0))
+            Counter($"arm64-call:x0-absent-after:detected={ClassifyNativeHelper(targetVa)}"
+                + $":helper={_helpers?.KindOf(targetVa) ?? Runtime.RuntimeHelperKind.Unknown}"
+                + $":symbol={(_sym.Map.SymbolAt(targetVa) is null ? "no" : "yes")}"
+                + $":x0before={x0Before}:x1before={x1Before}"
+                + $":next={NextInsnForms(4)}"
+                + $":static={(_shape.IsStatic ? "yes" : "no")}"
+                + $":params{Math.Min(_shape.Parameters.Count, 9)}"
+                + $":retkind={Expr.KindOf(_shape.ReturnType)}");
+    }
+
     private void EmitCallTarget(EmitContext ctx, ulong targetVa, ulong pc)
     {
         Counter($"arm64-call:direct:symbol{(_sym.Map.SymbolAt(targetVa) is null ? "no" : "yes")}:cands{Math.Min(_sym.Map.CandidatesAt(targetVa).Count, 9)}");
@@ -129,6 +145,9 @@ internal sealed partial class Arm64BlockTranslator
                 Elided++;
                 var a0 = GetRegRaw(0);
                 Counter($"arm64-helper-elide:{kind}:x0={ExprForm(a0)}");
+                if (kind is Runtime.RuntimeHelperKind.WriteBarrier or Runtime.RuntimeHelperKind.ScopeCleanup
+                    || a0 is not MarkerExpr and not StringExpr && a0.Kind != ValueKind.Ref)
+                    CounterElideDrop($"helper-{kind}");
                 ClobberVolatiles();
                 // The initialisation helpers return their descriptor
                 // argument; a reference form of it (a string object
@@ -185,20 +204,26 @@ internal sealed partial class Arm64BlockTranslator
                 ?? ((GetRegRaw(1) as MarkerExpr)?.Base as MarkerExpr)?.Usage
                 ?? (_flagRight as MarkerExpr)?.Usage
                 ?? ((_flagRight as MarkerExpr)?.Base as MarkerExpr)?.Usage;
-            if (unboxUsage is { Kind: MetadataUsageKind.TypeInfo } uu
-                && _stubs.ToSig(_module, uu.Index) is { IsValueType: true } unboxSig)
+            TypeSignature? descriptorSig = unboxUsage is { Kind: MetadataUsageKind.TypeInfo } uu
+                && _stubs.ToSig(_module, uu.Index) is { IsValueType: true } sigFromDescriptor
+                ? sigFromDescriptor
+                : null;
+            var consumerSig = descriptorSig ?? UnboxReturnConsumerType();
+            if (consumerSig is not null)
             {
                 Elided++;
                 Expr.EmitAs(ctx, GetRegRaw(0), _f.Object);
-                ctx.IL.Add(CilOpCodes.Unbox_Any, unboxSig.ToTypeDefOrRef());
-                var unboxedLoc = NewLocal(unboxSig);
+                ctx.IL.Add(CilOpCodes.Unbox_Any, consumerSig.ToTypeDefOrRef());
+                var unboxedLoc = NewLocal(consumerSig);
                 ctx.IL.Add(CilOpCodes.Stloc, unboxedLoc);
                 ClobberVolatiles();
                 _regs[0] = new AddressExpr(new LocalExpr(unboxedLoc));
+                Counter($"arm64-call:unbox-consumer:{(consumerSig == descriptorSig ? "descriptor" : "return")}");
                 return;
             }
             Counter($"arm64-call:unbox-decline:x0{ExprForm(GetRegRaw(0))}"
                 + $":x1{ExprForm(GetRegRaw(1))}:next={NextInsnForms(4)}"
+                + $":consumer={UnboxConsumerForm()}"
                 + $":ret={Expr.KindOf(_shape.ReturnType)}/{_mem.SpecialTypeCategory(_shape.ReturnType)}"
                 + $":retsize={(_shape.ReturnType is null ? 0 : _mem.ValueSize(_shape.ReturnType))}");
         }
@@ -345,6 +370,9 @@ internal sealed partial class Arm64BlockTranslator
             Elided++;
             var a0k = GetRegRaw(0);
             Counter($"arm64-helper-elide:detected-{detectedKind}:x0={ExprForm(a0k)}");
+            if (detectedKind != Arm64HelperKind.ClassInit
+                || a0k is not MarkerExpr and not StringExpr && a0k.Kind != ValueKind.Ref)
+                CounterElideDrop($"detected-{detectedKind}");
             ClobberVolatiles();
             if (detectedKind == Arm64HelperKind.ClassInit
                 && (a0k is MarkerExpr or StringExpr || a0k.Kind == ValueKind.Ref))
@@ -554,6 +582,7 @@ internal sealed partial class Arm64BlockTranslator
             if (sig.IsValueType && !_regs.ContainsKey(1))
             {
                 Elided++;
+                CounterElideDrop($"value-marker-{_mem.SpecialTypeCategory(sig)}");
                 ClobberVolatiles();
                 return;
             }
@@ -570,10 +599,18 @@ internal sealed partial class Arm64BlockTranslator
             _regs[0] = new LocalExpr(castLocal);
             return;
         }
-        if (GetRegRaw(0) is MarkerExpr { Marker: MarkerKind.MethodInfo or MarkerKind.Il2CppType or MarkerKind.StaticFields })
+        if (GetRegRaw(0) is MarkerExpr { Marker: MarkerKind.MethodInfo or MarkerKind.Il2CppType or MarkerKind.StaticFields } markerX0)
         {
+            // The generic-context initialisation boilerplate this
+            // elision recognises returns its descriptor argument,
+            // exactly as the class-initialisation helper does:
+            // the guard loads that follow read through the same
+            // descriptor. Dropping it left those loads reading an
+            // unknown register.
             Elided++;
+            Counter($"arm64-elide-marker-preserve:{markerX0.Marker}");
             ClobberVolatiles();
+            _regs[0] = markerX0;
             return;
         }
 
@@ -654,7 +691,124 @@ internal sealed partial class Arm64BlockTranslator
         ctx.IL.Add(CilOpCodes.Stloc, tmp);
         ClobberVolatiles();
         _regs[0] = new LocalExpr(tmp);
+        // A scalar float read of v0 before any redefinition, call
+        // or branch, with x0 unread, proves this unresolved call
+        // returned a float in v0: the CallNative placeholder is
+        // the call's one residue and its result bits carry the
+        // float, exactly as the x0 placeholder carries an integer
+        // or reference result. A packed read, an x0 read first, or
+        // a consumer behind a join declines, leaving the unknown
+        // register residue visible.
+        ModelFloatReturn(tmp, "unresolved");
         _ = pc;
+    }
+
+    private void ModelFloatReturn(CilLocalVariable resultLocal, string site)
+    {
+        var floatReturn = FloatReturnConsumer(out var floatForm);
+        Counter($"arm64-call:{site}-float-return:{floatForm}");
+        if (floatReturn is { } floatKind)
+            _regs[32] = new BitCastExpr(new LocalExpr(resultLocal),
+                floatKind == ValueKind.R8 ? _f.Double : _f.Single);
+    }
+
+    internal static bool FloatReturnProven(
+        bool v0ScalarRead, bool x0ReadFirst, bool packedRead) =>
+        v0ScalarRead && !x0ReadFirst && !packedRead;
+
+    private ValueKind? FloatReturnConsumer(out string form)
+    {
+        form = "none";
+        if (_curInsns is null) return null;
+        var end = Math.Min(_currentBlock?.End ?? _curInsns.Count, _curInsnIdx + 25);
+        var defs = new List<int>();
+        var reads = new List<int>();
+        var x0Read = false;
+        for (var i = _curInsnIdx + 1; i < end; i++)
+        {
+            var ins = _curInsns[i].Ins;
+            if (ins.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR)
+            {
+                form = x0Read ? "x0-then-call" : "call";
+                return null;
+            }
+            if (ins.Mnemonic is Arm64Mnemonic.B or Arm64Mnemonic.BR
+                or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ
+                or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ)
+            {
+                form = x0Read ? "x0-then-branch" : "branch";
+                return null;
+            }
+            if (ins.Mnemonic == Arm64Mnemonic.RET)
+            {
+                var retKind = Expr.KindOf(_shape.ReturnType);
+                if (retKind is ValueKind.R4 or ValueKind.R8 && !x0Read)
+                {
+                    form = $"ret-{retKind}";
+                    return FloatReturnProven(true, false, false) ? retKind : null;
+                }
+                form = x0Read ? "x0-then-ret" : "ret-other";
+                return null;
+            }
+            defs.Clear(); reads.Clear();
+            Arm64Lifter.ClassifyOperands(ins, defs, reads);
+            var v0Read = reads.Contains(32);
+            if (v0Read)
+            {
+                var scalarKind = V0ScalarReadKind(ins);
+                if (scalarKind is null)
+                {
+                    form = "packed";
+                    return null;
+                }
+                if (reads.Contains(0) || x0Read)
+                {
+                    form = "both";
+                    return null;
+                }
+                form = $"read-{scalarKind}";
+                return FloatReturnProven(true, x0Read, false) ? scalarKind : null;
+            }
+            if (defs.Contains(32))
+            {
+                form = x0Read ? "x0-then-v0-redefined" : "v0-redefined";
+                return null;
+            }
+            if (reads.Contains(0)) x0Read = true;
+            if (defs.Contains(0) && !x0Read)
+            {
+                // x0 result discarded; a later v0 read still
+                // proves the float return, so keep scanning with
+                // x0 marked consumed-by-redefinition.
+                x0Read = false;
+            }
+        }
+        form = x0Read ? "x0-then-end" : "end";
+        return null;
+    }
+
+    // The scalar width a v0 read proves, or null for a packed or
+    // vector read whose lanes a scalar float cannot name.
+    private static ValueKind? V0ScalarReadKind(in Arm64Instruction ins)
+    {
+        ValueKind? kind = null;
+        for (var oi = 0; oi < ins.OperandCount; oi++)
+        {
+            if (ins.GetOperand(oi).Kind != Arm64OperandKind.Register) continue;
+            var rop = (Arm64RegisterOperand)ins.GetOperand(oi);
+            if (Arm64Lifter.RegKey(rop) != 32) continue;
+            if (rop.Value.Kind < Arm64RegisterKind.VScalar) continue;
+            var readKind = rop.Value.VKind switch
+            {
+                Arm64RegisterVKind.S when rop.Value.ElementCount <= 1 => ValueKind.R4,
+                Arm64RegisterVKind.D when rop.Value.ElementCount <= 1 => ValueKind.R8,
+                _ => (ValueKind?)null,
+            };
+            if (readKind is null) return null;
+            if (kind is not null && kind != readKind) return null;
+            kind = readKind;
+        }
+        return kind;
     }
 
 
@@ -2620,6 +2774,205 @@ internal sealed partial class Arm64BlockTranslator
         expr is BinaryExpr { Op.Code: CilCode.Add, Left: var inner, Right: ConstExpr { Value: 32 } }
             && inner is not (ConstExpr or NativeExpr)
             ? inner : null;
+
+    // The unbox helper takes only the boxed object; the descriptor
+    // register at the call site is a leftover argument, so the
+    // type witness is the consumer. The one consumer that proves
+    // the boxed type exactly is a load of the whole value at
+    // offset zero whose result is this method's return value: the
+    // load size and register class must match the return type's
+    // size and kind, the loaded register must reach the return
+    // register (directly or by one move) with only epilogue
+    // instructions between it and the return, and nothing else may
+    // read the unbox result first. A partial load, a load feeding
+    // a call or an index, or a wider/narrower return declines:
+    // naming a boxed type from those would invent it.
+    internal static bool UnboxReturnLoadProven(
+        ValueKind returnKind, int returnSize, int loadSize, bool floatLoad,
+        bool dstIsReturn, bool movToReturn, bool retAfterEpilogue) =>
+        retAfterEpilogue
+        && (dstIsReturn || movToReturn)
+        && loadSize == returnSize
+        && returnSize is 1 or 2 or 4 or 8
+        && (floatLoad
+            ? returnKind is ValueKind.R4 or ValueKind.R8
+            : returnKind is ValueKind.I4 or ValueKind.I8);
+
+    private TypeSignature? UnboxReturnConsumerType()
+    {
+        var ret = _shape.ReturnType;
+        if (ret is null || !ret.IsValueType || _curInsns is null) return null;
+        var retKind = Expr.KindOf(ret);
+        if (retKind is not (ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8))
+            return null;
+        var retSize = _mem.ValueSize(ret);
+        var returnReg = retKind is ValueKind.R4 or ValueKind.R8 ? 32 : 0;
+        var end = Math.Min(_currentBlock?.End ?? _curInsns.Count, _curInsnIdx + 12);
+        var defs = new List<int>();
+        var reads = new List<int>();
+        for (var i = _curInsnIdx + 1; i < end; i++)
+        {
+            var ins = _curInsns[i].Ins;
+            if (ins.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR
+                or Arm64Mnemonic.B or Arm64Mnemonic.BR or Arm64Mnemonic.RET
+                or Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ
+                or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ)
+                return null;
+            if (IsUnboxResultLoad(ins, out var dstKey, out var loadSize, out var floatLoad))
+            {
+                var dstIsReturn = dstKey == returnReg;
+                var movToReturn = false;
+                var j = i + 1;
+                if (!dstIsReturn)
+                {
+                    // One move of the loaded register into the
+                    // return register, before anything redefines
+                    // either register or reads the unbox result.
+                    for (; j < end; j++)
+                    {
+                        var next = _curInsns[j].Ins;
+                        if (IsRegMove(next, returnReg, dstKey)) { movToReturn = true; j++; break; }
+                        defs.Clear(); reads.Clear();
+                        Arm64Lifter.ClassifyOperands(next, defs, reads);
+                        if (defs.Contains(dstKey) || defs.Contains(returnReg) || reads.Contains(0)
+                            || next.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR
+                                or Arm64Mnemonic.B or Arm64Mnemonic.BR or Arm64Mnemonic.RET)
+                            return null;
+                    }
+                    if (!movToReturn) return null;
+                }
+                var retAfter = false;
+                for (; j < Math.Min(_currentBlock?.End ?? _curInsns.Count, j + 8); j++)
+                {
+                    var next = _curInsns[j].Ins;
+                    if (next.Mnemonic == Arm64Mnemonic.RET) { retAfter = true; break; }
+                    if (!IsEpilogueInsn(next, returnReg)) return null;
+                }
+                return UnboxReturnLoadProven(retKind, retSize, loadSize, floatLoad,
+                        dstIsReturn, movToReturn, retAfter)
+                    ? ret
+                    : null;
+            }
+            defs.Clear(); reads.Clear();
+            Arm64Lifter.ClassifyOperands(ins, defs, reads);
+            if (reads.Contains(0) || defs.Contains(0)) return null;
+        }
+        return null;
+    }
+
+    private static bool IsUnboxResultLoad(in Arm64Instruction ins,
+        out int dstKey, out int loadSize, out bool floatLoad)
+    {
+        dstKey = -1;
+        loadSize = 0;
+        floatLoad = false;
+        if (ins.Mnemonic is not (Arm64Mnemonic.LDR or Arm64Mnemonic.LDRB or Arm64Mnemonic.LDRH
+                or Arm64Mnemonic.LDRSB or Arm64Mnemonic.LDRSH or Arm64Mnemonic.LDRSW
+                or Arm64Mnemonic.LDUR or Arm64Mnemonic.LDURB or Arm64Mnemonic.LDURH
+                or Arm64Mnemonic.LDURSB or Arm64Mnemonic.LDURSH or Arm64Mnemonic.LDURSW)
+            || ins.OperandCount != 2
+            || ins.GetOperand(0).Kind != Arm64OperandKind.Register
+            || ins.GetOperand(1).Kind != Arm64OperandKind.Memory)
+            return false;
+        var acc = ((Arm64MemoryOperand)ins.GetOperand(1)).Accessor;
+        if (Arm64Lifter.RawRegKey(acc.BaseRegister) != 0 || acc.Immediate != 0
+            || acc.HasIndexRegister || acc.IsPreIncrement)
+            return false;
+        var dst = (Arm64RegisterOperand)ins.GetOperand(0);
+        dstKey = Arm64Lifter.RegKey(dst);
+        floatLoad = dst.Value.Kind >= Arm64RegisterKind.VScalar;
+        if (floatLoad && dst.Value.VKind is not (Arm64RegisterVKind.S or Arm64RegisterVKind.D))
+            return false;
+        loadSize = LoadStoreSize(ins.Mnemonic, dst);
+        return dstKey >= 0;
+    }
+
+    private static bool IsRegMove(in Arm64Instruction ins, int dstKey, int srcKey)
+    {
+        if (ins.Mnemonic is not (Arm64Mnemonic.MOV or Arm64Mnemonic.ORR)
+            || ins.OperandCount < 2
+            || ins.GetOperand(0).Kind != Arm64OperandKind.Register
+            || Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0)) != dstKey)
+            return false;
+        if (ins.Mnemonic == Arm64Mnemonic.MOV)
+            return ins.GetOperand(1).Kind == Arm64OperandKind.Register
+                && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(1)) == srcKey;
+        // mov rd, rm encodes as orr rd, xzr, rm.
+        return ins.OperandCount >= 3
+            && ins.GetOperand(1).Kind == Arm64OperandKind.Register
+            && ((Arm64RegisterOperand)ins.GetOperand(1)).IsZeroRegister
+            && ins.GetOperand(2).Kind == Arm64OperandKind.Register
+            && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(2)) == srcKey;
+    }
+
+    private static bool HasStackMemoryOperand(in Arm64Instruction ins)
+    {
+        for (var oi = 0; oi < ins.OperandCount; oi++)
+            if (ins.GetOperand(oi).Kind == Arm64OperandKind.Memory
+                && ((Arm64MemoryOperand)ins.GetOperand(oi)).Accessor
+                    .BaseRegister.Kind == Arm64RegisterKind.SP)
+                return true;
+        return false;
+    }
+
+    private static bool IsEpilogueInsn(in Arm64Instruction ins, int returnReg)
+    {
+        if (ins.Mnemonic is Arm64Mnemonic.NOP or Arm64Mnemonic.HINT or Arm64Mnemonic.BTI)
+            return true;
+        var defs = new List<int>();
+        var reads = new List<int>();
+        Arm64Lifter.ClassifyOperands(ins, defs, reads);
+        if (defs.Contains(returnReg)) return false;
+        return ins.Mnemonic switch
+        {
+            // Callee-save restores and stack teardown.
+            Arm64Mnemonic.LDP or Arm64Mnemonic.LDR or Arm64Mnemonic.LDUR =>
+                HasStackMemoryOperand(ins),
+            Arm64Mnemonic.ADD or Arm64Mnemonic.SUB =>
+                ins.OperandCount >= 2
+                && ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                && ((Arm64RegisterOperand)ins.GetOperand(0)).Value.Kind == Arm64RegisterKind.SP,
+            Arm64Mnemonic.MOV or Arm64Mnemonic.ORR => true,
+            _ => false,
+        };
+    }
+
+    // Generic form of the first consumer of an unbox result, for
+    // ranking the decline pool: a load at a displacement and size,
+    // a call, a return, or another first read.
+    private string UnboxConsumerForm()
+    {
+        if (_curInsns is null) return "none";
+        var end = Math.Min(_currentBlock?.End ?? _curInsns.Count, _curInsnIdx + 9);
+        var defs = new List<int>();
+        var reads = new List<int>();
+        for (var i = _curInsnIdx + 1; i < end; i++)
+        {
+            var ins = _curInsns[i].Ins;
+            if (IsUnboxResultLoad(ins, out var dstKey, out var loadSize, out var floatLoad))
+                return $"load-dst{(dstKey == 0 ? "x0" : dstKey == 32 ? "v0" : "other")}"
+                    + $"-size{loadSize}{(floatLoad ? "-float" : "")}";
+            if (ins.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR) return "call";
+            if (ins.Mnemonic == Arm64Mnemonic.RET) return "ret";
+            defs.Clear(); reads.Clear();
+            Arm64Lifter.ClassifyOperands(ins, defs, reads);
+            if (reads.Contains(0))
+                return $"read-{ins.Mnemonic.ToString().ToLowerInvariant()}";
+            if (defs.Contains(0)) return "redefined";
+        }
+        return "none";
+    }
+
+    // An elided call that does not model its x0 result: if a later
+    // instruction reads x0, that read is unknown-register residue,
+    // so rank these paths by argument forms and what follows.
+    private void CounterElideDrop(string path) =>
+        Counter($"arm64-elide-drop:{path}:x0={ExprForm(GetRegRaw(0))}"
+            + $":x1={(_regs.TryGetValue(1, out var x1) ? ExprForm(x1) : "absent")}"
+            + $":next={NextInsnForms(4)}"
+            + $":static={(_shape.IsStatic ? "yes" : "no")}"
+            + $":params{Math.Min(_shape.Parameters.Count, 9)}"
+            + $":retkind={Expr.KindOf(_shape.ReturnType)}");
 
     private string NextInsnForms(int count)
     {

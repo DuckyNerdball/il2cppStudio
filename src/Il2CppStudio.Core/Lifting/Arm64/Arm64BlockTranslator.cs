@@ -525,7 +525,7 @@ internal sealed partial class Arm64BlockTranslator
                 if (target < _funcStart || target >= _funcEnd)
                 {
                     Counter($"arm64-call:tail-b:spDelta{_spDelta}:symbol{(_sym.Map.SymbolAt(target) is null ? "no" : "yes")}");
-                    EmitCallTarget(ctx, target, pc);
+                    EmitCallTargetCounted(ctx, target, pc);
                     EmitReturn(ctx);
                     return;
                 }

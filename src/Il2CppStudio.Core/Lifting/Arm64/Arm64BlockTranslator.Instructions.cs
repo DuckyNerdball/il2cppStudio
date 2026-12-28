@@ -1091,7 +1091,7 @@ internal sealed partial class Arm64BlockTranslator
             {
                 _inPrologue = false;
                 var target = Arm64Lifter.BranchTarget(pc, ins, 0);
-                EmitCallTarget(ctx, target, pc);
+                EmitCallTargetCounted(ctx, target, pc);
                 SetFlagUnknown();
                 return;
             }
@@ -1156,6 +1156,7 @@ internal sealed partial class Arm64BlockTranslator
                 ctx.IL.Add(CilOpCodes.Stloc, tmp);
                 ClobberVolatiles();
                 _regs[0] = new LocalExpr(tmp);
+                ModelFloatReturn(tmp, "indirect");
                 return;
             }
             case var atomicMnemonic when Arm64PlaceAccess.ClassifyAtomic(atomicMnemonic) != Arm64AtomicForm.None:

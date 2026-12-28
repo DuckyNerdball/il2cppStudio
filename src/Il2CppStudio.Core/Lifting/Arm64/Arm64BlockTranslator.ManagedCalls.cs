@@ -341,6 +341,39 @@ internal sealed partial class Arm64BlockTranslator
         && methodInfo is MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { } miUsage }
         && miUsage.Kind == pointerUsage.Kind && miUsage.Index == pointerUsage.Index;
 
+    // A marker in a parameter register is proven only when the
+    // parameter type itself names the marker's managed form: a
+    // native-width parameter taking a method descriptor is a
+    // function pointer (ldftn), a runtime type handle taking a
+    // type descriptor is a type token, and a runtime field handle
+    // taking a field descriptor is a field token. EmitCallParam
+    // emits exactly those forms; every other marker/parameter
+    // pairing would need a reinterpretation to express, so it
+    // declines to the visible native-call residue.
+    private bool MarkerParamProven(MarkerExpr marker, TypeSignature parameter) =>
+        MarkerParamFormProven(marker.Marker, Expr.KindOf(parameter), parameter.FullName,
+            marker switch
+            {
+                { Marker: MarkerKind.MethodInfo, Usage: { } methodUsage } =>
+                    FunctionPointer(methodUsage) is not null,
+                { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } typeUsage } =>
+                    _stubs.ToSig(_module, typeUsage.Index) is not null,
+                { Marker: MarkerKind.FieldInfo, Usage: { Kind: MetadataUsageKind.FieldInfo or MetadataUsageKind.FieldRva } fieldUsage } =>
+                    _mem.ResolveFieldRefDescriptor(fieldUsage.Index) is not null,
+                _ => false,
+            });
+
+    // The marker/parameter pairing classification above, as a pure
+    // predicate over the proven forms so synthetic fixtures can pin
+    // the decline side without a binary.
+    internal static bool MarkerParamFormProven(
+        MarkerKind marker, ValueKind parameterKind, string? parameterFullName,
+        bool descriptorResolves) =>
+        descriptorResolves
+        && ((parameterKind == ValueKind.Native && marker == MarkerKind.MethodInfo)
+            || (parameterFullName == "System.RuntimeTypeHandle" && marker == MarkerKind.Il2CppType)
+            || (parameterFullName == "System.RuntimeFieldHandle" && marker == MarkerKind.FieldInfo));
+
     private bool TryEmitMethodPointerCall(EmitContext ctx, Expr targetExpr)
     {
         if (targetExpr is not MarkerExpr { Marker: MarkerKind.MethodPointer } pointer)
@@ -408,7 +441,8 @@ internal sealed partial class Arm64BlockTranslator
                 Arm64NamedCall.ArgPlace.Stack => _slots.GetValueOrDefault(alloc.Index - _spDelta),
                 _ => null,
             };
-            if (value is MarkerExpr)
+            if (value is MarkerExpr markerValue
+                && !MarkerParamProven(markerValue, shape.Parameters[i]))
             {
                 Counter($"arm64-methodpointer-call:decline:param-marker:{i}:{ExprForm(value)}:param={Expr.KindOf(shape.Parameters[i])}/{_mem.SpecialTypeCategory(shape.Parameters[i])}");
                 return false;
