@@ -1299,11 +1299,20 @@ public static partial class CompileFixups
     /// reinterprets the slot's address, and C# spells exactly that two ways: when the
     /// destination is not a pointer, <c>Unsafe.AsRef&lt;TTo&gt;(&amp;slot)</c> returns the
     /// same managed reference with the same aliasing; when the destination is a pointer,
-    /// dereferencing the cast address <c>*(TTo*)(&amp;slot)</c> is the same lvalue. Both
-    /// keep the destination type and the slot expression verbatim. The AsRef spelling is
-    /// used only when the compilation proves that exact runtime method exists; anything
-    /// else (a non-addressable slot, a by-ref-like or void destination, an unproven
-    /// target) is left visible rather than guessed. An identity instantiation
+    /// dereferencing the cast address <c>*(TTo*)(&amp;slot)</c> is the same lvalue. The
+    /// address-of spelling is only legal for a fixed or local slot, though: taking the
+    /// address of a field chain rooted in a managed object is CS0212. Two legal
+    /// spellings cover that shape. When the slot is a chain of proven offset-zero
+    /// fields from a value whose type is exactly the destination, the reinterpreted
+    /// reference is that value itself, so the call collapses to the parent lvalue
+    /// (the same storage, no pinning, no copy). Otherwise the enclosing statement is
+    /// wrapped in a <c>fixed</c> block pinning the slot and the call reads the pinned
+    /// pointer — only for statement shapes where pinning before the statement cannot
+    /// change evaluation (no short-circuit, await, yield, or other side-effecting
+    /// subexpression). The AsRef spelling is used only when the compilation proves
+    /// that exact runtime method exists; anything else (a non-addressable slot, a
+    /// by-ref-like or void destination, an unproven target, a statement shape that
+    /// cannot be pinned safely) is left visible rather than guessed. An identity instantiation
     /// <c>Unsafe.As&lt;T, T&gt;(ref slot)</c> is the slot itself — shared generic code
     /// spells it that way, and it is also the only spelling that binds when the slot
     /// is a readonly (<c>in</c>) parameter, which cannot be taken by <c>ref</c>
@@ -1342,26 +1351,322 @@ public static partial class CompileFixups
                 continue;
             }
 
-            if (toPointer)
-            {
-                var castType = new ComposedType { BaseType = toType.Clone(), PointerRank = 1 };
-                var address = new UnaryOperatorExpression(UnaryOperatorType.AddressOf, slot.Detach());
-                call.ReplaceWith(new UnaryOperatorExpression(
-                    UnaryOperatorType.Dereference, new CastExpression(castType, address)));
-                continue;
-            }
-
             if (toType is PrimitiveType { Keyword: "void" }
                 || toType is ComposedType { HasRefSpecifier: true })
                 continue;
             if (toType.Annotation<TypeResolveResult>()?.Type.GetDefinition() is { IsByRefLike: true })
                 continue;
-            if (compilation is null || !CanCallRuntimeAsRef(compilation)) continue;
-            var asRef = new MemberReferenceExpression(target.Target.Clone(), "AsRef");
-            asRef.TypeArguments.Add(toType.Clone());
-            call.ReplaceWith(new InvocationExpression(
-                asRef, new UnaryOperatorExpression(UnaryOperatorType.AddressOf, slot.Detach())));
+
+            // Offset-zero parent collapse needs no address-of at all and is
+            // exact for a non-pointer destination; a pointer destination is
+            // an lvalue of pointer type, which the parent value is not.
+            if (!toPointer
+                && TryCollapseOffsetZeroParent(call, slot, toType, tree, compilation) is { } collapsed)
+            {
+                call.ReplaceWith(collapsed);
+                continue;
+            }
+
+            if (!toPointer && (compilation is null || !CanCallRuntimeAsRef(compilation)))
+                continue;
+
+            Expression Replacement(Expression address) => toPointer
+                ? new UnaryOperatorExpression(
+                    UnaryOperatorType.Dereference,
+                    new CastExpression(
+                        new ComposedType { BaseType = toType.Clone(), PointerRank = 1 }, address))
+                : new InvocationExpression(
+                    AsRefTarget(target, toType), address);
+
+            // A slot whose address may legally be taken in place (a local
+            // value-type chain, a dereferenced pointer) keeps the direct
+            // spelling; anything else must be pinned by a fixed block.
+            if (IsFixedOrLocalSlot(slot))
+            {
+                call.ReplaceWith(Replacement(
+                    new UnaryOperatorExpression(UnaryOperatorType.AddressOf, slot.Detach())));
+                continue;
+            }
+            TryPinSlotInFixedBlock(call, slot, fromType, tree, Replacement);
         }
+    }
+
+    private static MemberReferenceExpression AsRefTarget(
+        MemberReferenceExpression target, AstType toType)
+    {
+        var asRef = new MemberReferenceExpression(target.Target.Clone(), "AsRef");
+        asRef.TypeArguments.Add(toType.Clone());
+        return asRef;
+    }
+
+    /// <summary>
+    /// True when <c>&amp;slot</c> is legal without a fixed block: a chain of
+    /// field accesses rooted in a plain local variable (value-type storage on
+    /// the stack), a dereferenced pointer, or a pointer member access. A ref
+    /// local, a parameter, a field of a managed object, and an array element
+    /// are all unfixed (CS0212) and must be pinned or collapsed instead.
+    /// </summary>
+    private static bool IsFixedOrLocalSlot(Expression slot)
+    {
+        var current = UnwrapParens(slot);
+        var memberDepth = 0;
+        while (current is MemberReferenceExpression member)
+        {
+            if (member.Annotation<MemberResolveResult>()?.Member is IProperty)
+                return false;
+            memberDepth++;
+            current = UnwrapParens(member.Target);
+        }
+        switch (current)
+        {
+            case PointerReferenceExpression:
+            case UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference }:
+                return true;
+            case IdentifierExpression id:
+                // Only a plain (non-ref) local declared in the enclosing body
+                // is stack storage; parameters and fields are not proven so.
+                // A field chain additionally needs the local itself to be a
+                // value type: a field of a managed object stays unfixed even
+                // when the reference sits in a local.
+                var body = id.Ancestors.OfType<BlockStatement>().LastOrDefault();
+                if (body is null) return false;
+                var decls = AstWalk.Collect<VariableDeclarationStatement>(body)
+                    .Where(d => d.Variables.Any(v => v.Name == id.Identifier))
+                    .ToList();
+                if (decls.Count != 1
+                    || decls[0].Type is ComposedType { HasRefSpecifier: true })
+                    return false;
+                var declType = decls[0].Type;
+                if (memberDepth == 0)
+                    return declType is ComposedType { PointerRank: > 0 }
+                        || declType is PrimitiveType { Keyword: not ("object" or "string") }
+                        || declType.Annotation<TypeResolveResult>()?.Type.Kind
+                            is TypeKind.Struct or TypeKind.Enum or TypeKind.Pointer;
+                return declType.Annotation<TypeResolveResult>()?.Type.Kind
+                    is TypeKind.Struct or TypeKind.Enum;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// When the slot is a chain of proven offset-zero instance fields from a
+    /// value whose type is exactly the destination struct type, the
+    /// reinterpreted reference aliases that value's storage, so the call is
+    /// the parent lvalue itself. A ref local whose single declaration binds
+    /// it to such a chain collapses the same way, provided nothing rebinds
+    /// it. Every link must be proven: field identity, struct declaring
+    /// type, layout, and parent type equality; any gap declines.
+    /// </summary>
+    private static Expression? TryCollapseOffsetZeroParent(
+        InvocationExpression call, Expression slot, AstType toType,
+        SyntaxTree tree, ICompilation? compilation)
+    {
+        if (compilation is null) return null;
+        var enclosingNs = tree.Descendants.OfType<NamespaceDeclaration>()
+            .FirstOrDefault()?.Name ?? "";
+        var toIType = toType.Annotation<TypeResolveResult>()?.Type
+            ?? TypeFromPrinted(toType, compilation, enclosingNs);
+        if (toIType is null || toIType.Kind != TypeKind.Struct) return null;
+        var usings = AstWalk.Collect<UsingDeclaration>(tree);
+
+        var chain = UnwrapParens(slot);
+        if (chain is IdentifierExpression id)
+        {
+            // A ref local stands for the storage its declaration bound it to.
+            var body = id.Ancestors.OfType<BlockStatement>().LastOrDefault();
+            if (body is null) return null;
+            var decls = AstWalk.Collect<VariableDeclarationStatement>(body)
+                .Where(d => d.Variables.Any(v => v.Name == id.Identifier))
+                .ToList();
+            if (decls.Count != 1
+                || decls[0].Type is not ComposedType { HasRefSpecifier: true }
+                || decls[0].Variables.Single(v => v.Name == id.Identifier).Initializer
+                    is not DirectionExpression { FieldDirection: FieldDirection.Ref } bound)
+                return null;
+            // A ref reassignment would rebind the local to other storage.
+            if (AstWalk.Collect<AssignmentExpression>(body).Any(a =>
+                    UnwrapParens(a.Left) is IdentifierExpression left
+                    && left.Identifier == id.Identifier))
+                return null;
+            chain = UnwrapParens(bound.Expression);
+        }
+
+        var current = chain;
+        while (current is MemberReferenceExpression member)
+        {
+            var parent = UnwrapParens(member.Target);
+            var parentType = StaticTypeOfExpr(parent)
+                ?? ExpressionType(call, parent, compilation, enclosingNs, usings);
+            if (parentType is null) return null;
+            var field = member.Annotation<MemberResolveResult>()?.Member as IField
+                ?? parentType.GetMembers(m => m.Name == member.MemberName)
+                    .OfType<IField>().FirstOrDefault();
+            if (field is null || !IsOffsetZeroField(field, parentType)) return null;
+            if (parentType.Equals(toIType)
+                && IsPlainLvalue(parent)
+                && !IsReadonlyParameterRoot(parent)
+                && !AstWalk.Collect<InvocationExpression>(parent).Any())
+                // Clone, not detach: the chain may sit in a ref local's
+                // declaration initializer, which must stay intact.
+                return parent.Clone();
+            current = parent;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// True when the expression is rooted in a readonly (<c>in</c>) parameter:
+    /// a receiver use of the collapsed parent could defensively copy, and a
+    /// fixed initializer cannot take its address, so both spellings decline.
+    /// </summary>
+    private static bool IsReadonlyParameterRoot(Expression expr)
+    {
+        var current = UnwrapParens(expr);
+        while (current is MemberReferenceExpression member)
+            current = UnwrapParens(member.Target);
+        if (current is not IdentifierExpression id) return false;
+        var parameters = id.Ancestors.OfType<MethodDeclaration>()
+                .FirstOrDefault()?.Parameters
+            ?? id.Ancestors.OfType<ConstructorDeclaration>()
+                .FirstOrDefault()?.Parameters
+            ?? id.Ancestors.OfType<LocalFunctionDeclarationStatement>()
+                .FirstOrDefault()?.Declaration.Parameters;
+        return parameters?.Any(p => p.Name == id.Identifier
+            && p.ParameterModifier == ReferenceKind.In) == true;
+    }
+
+    private static bool IsPlainLvalue(Expression expr) => UnwrapParens(expr) switch
+    {
+        IdentifierExpression => true,
+        MemberReferenceExpression member =>
+            member.Annotation<MemberResolveResult>()?.Member is not IProperty,
+        ThisReferenceExpression => true,
+        PointerReferenceExpression => true,
+        UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference } => true,
+        _ => false,
+    };
+
+    /// <summary>
+    /// Proves a field sits at offset zero of its declaring struct: an
+    /// explicit <c>[FieldOffset(0)]</c>, or the first instance field of a
+    /// sequential-layout struct (the default), or the only instance field
+    /// of an auto-layout struct. Explicit layout without a field offset,
+    /// auto layout with several fields, a class declaring type (object
+    /// header), and readonly fields (a receiver use could defensively
+    /// copy) all decline.
+    /// </summary>
+    private static bool IsOffsetZeroField(IField field, IType parentType)
+    {
+        if (field.IsStatic || field.IsConst || field.IsReadOnly) return false;
+        var definition = parentType.GetDefinition();
+        if (definition is null || definition.Kind != TypeKind.Struct) return false;
+        if (!Equals(field.DeclaringTypeDefinition, definition)) return false;
+        var instanceFields = definition.Fields
+            .Where(f => !f.IsStatic && !f.IsConst).ToList();
+        static int? AttributeInt(IEntity entity, string fullName)
+        {
+            var attribute = entity.GetAttributes()
+                .FirstOrDefault(a => a.AttributeType.FullName == fullName);
+            if (attribute is null || !attribute.FixedArguments.Any()) return null;
+            var value = attribute.FixedArguments.First().Value;
+            return value is null or string ? null : Convert.ToInt32(value);
+        }
+        if (AttributeInt(field, "System.Runtime.InteropServices.FieldOffsetAttribute")
+            is { } fieldOffset)
+            return fieldOffset == 0;
+        if (instanceFields.Any(f => AttributeInt(
+                f, "System.Runtime.InteropServices.FieldOffsetAttribute") is not null))
+            return false;
+        var layoutKind = AttributeInt(
+            definition, "System.Runtime.InteropServices.StructLayoutAttribute");
+        return layoutKind switch
+        {
+            2 => false, // Explicit: no field offset proven above.
+            3 => instanceFields.Count == 1
+                && instanceFields[0].Name == field.Name, // Auto may reorder.
+            _ => instanceFields.Count > 0
+                && instanceFields[0].Name == field.Name, // Sequential.
+        };
+    }
+
+    /// <summary>
+    /// Pins the slot with a <c>fixed</c> block around the enclosing
+    /// statement and rewrites the call to read the pinned pointer. Only
+    /// expression and return statements qualify, and only when pinning
+    /// before the statement cannot change evaluation: the call must not sit
+    /// under a conditional, short-circuit, lambda, await, or yield, and the
+    /// statement must contain no other invocation, assignment, or increment
+    /// besides the call's own ancestors. Anything else stays visible.
+    /// </summary>
+    private static void TryPinSlotInFixedBlock(
+        InvocationExpression call, Expression slot, AstType fromType,
+        SyntaxTree tree, Func<Expression, Expression> replacement)
+    {
+        if (fromType is ComposedType { ArraySpecifiers.Count: > 0 }
+            or ComposedType { HasRefSpecifier: true })
+            return;
+        var statement = call.Ancestors.OfType<Statement>().FirstOrDefault();
+        if (statement is not (ExpressionStatement or ReturnStatement)) return;
+        for (AstNode? node = call; node is not null && node != statement; node = node.Parent)
+        {
+            if (node is ConditionalExpression or LambdaExpression
+                or AnonymousMethodExpression
+                or UnaryOperatorExpression { Operator: UnaryOperatorType.Await }
+                or BinaryOperatorExpression
+                {
+                    Operator: BinaryOperatorType.ConditionalAnd
+                        or BinaryOperatorType.ConditionalOr
+                        or BinaryOperatorType.NullCoalescing
+                })
+                return;
+        }
+        bool SideEffectOutsideCall(AstNode node) =>
+            node is InvocationExpression or AssignmentExpression
+                or UnaryOperatorExpression
+                {
+                    Operator: UnaryOperatorType.Increment
+                        or UnaryOperatorType.Decrement
+                        or UnaryOperatorType.PostIncrement
+                        or UnaryOperatorType.PostDecrement
+                }
+            && node != call
+            && !call.Ancestors.Contains(node)
+            && !call.Descendants.Contains(node);
+        if (statement.Descendants.Any(SideEffectOutsideCall)) return;
+        if (statement.Descendants.Any(n => n is YieldReturnStatement
+                or YieldBreakStatement
+                or UnaryOperatorExpression { Operator: UnaryOperatorType.Await }))
+            return;
+        if (AstWalk.Collect<InvocationExpression>(slot).Any()
+            || AstWalk.Collect<AssignmentExpression>(slot).Any()
+            || IsReadonlyParameterRoot(slot))
+            return;
+
+        var usedNames = new HashSet<string>(
+            AstWalk.Collect<IdentifierExpression>(tree).Select(i => i.Identifier),
+            StringComparer.Ordinal);
+        var pinnedName = "__pinnedSlot";
+        for (var i = 2; usedNames.Contains(pinnedName); i++)
+            pinnedName = $"__pinnedSlot{i}";
+        var pinnedType = fromType is ComposedType composed
+            ? new ComposedType
+            {
+                BaseType = composed.BaseType.Clone(),
+                PointerRank = composed.PointerRank + 1,
+            }
+            : new ComposedType { BaseType = fromType.Clone(), PointerRank = 1 };
+        var address = new UnaryOperatorExpression(
+            UnaryOperatorType.AddressOf, slot.Detach());
+        call.ReplaceWith(replacement(new IdentifierExpression(pinnedName)));
+        var fixedStatement = new FixedStatement
+        {
+            Type = pinnedType,
+            EmbeddedStatement = new BlockStatement(),
+        };
+        fixedStatement.Variables.Add(new VariableInitializer(pinnedName, address));
+        statement.ReplaceWith(fixedStatement);
+        ((BlockStatement)fixedStatement.EmbeddedStatement).Add(statement);
     }
 
     private static bool IsAddressableSlot(Expression slot) => UnwrapParens(slot) switch

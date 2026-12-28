@@ -848,7 +848,9 @@ public sealed class CompileFixupTests
         CompileFixups.ApplyLateCleanups(tree, compilation);
 
         var output = Render(tree);
-        Assert.Contains("Unsafe.AsRef<Holder>(&owner.slot).Dispose()", output);
+        Assert.Contains("fixed (void** __pinnedSlot = &owner.slot)", output);
+        Assert.Contains("Unsafe.AsRef<Holder>(__pinnedSlot).Dispose()", output);
+        Assert.DoesNotContain("&owner.slot).Dispose()", output);
         Assert.DoesNotContain("As<void*", output);
     }
 
@@ -863,9 +865,131 @@ public sealed class CompileFixupTests
         CompileFixups.ApplyLateCleanups(tree);
 
         var output = Render(tree);
-        Assert.Contains("*(void**)", output);
-        Assert.Contains("&owner.slot", output);
+        Assert.Contains("fixed (Holder* __pinnedSlot = &owner.slot)", output);
+        Assert.Contains("result = *(void**)__pinnedSlot;", output);
         Assert.DoesNotContain("Unsafe.As<", output);
+    }
+
+    private static (MemberReferenceExpression Slot, SimpleType ToType) OffsetZeroSlot(
+        DecompilerTypeSystem compilation, Type holderType, string fieldName)
+    {
+        var holder = compilation.FindType(holderType);
+        var parent = new MemberReferenceExpression(
+            new IdentifierExpression("owner"), "holder");
+        parent.AddAnnotation(new ResolveResult(holder));
+        var slot = new MemberReferenceExpression(parent, fieldName);
+        var field = holder.GetMembers(m => m.Name == fieldName).OfType<IField>().Single();
+        slot.AddAnnotation(new MemberResolveResult(null, field));
+        var toType = new SimpleType(holderType.Name);
+        toType.AddAnnotation(new TypeResolveResult(holder));
+        return (slot, toType);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_OffsetZeroFieldChainCollapsesToParentValue()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var (slot, toType) = OffsetZeroSlot(
+            compilation, typeof(OffsetZeroHolderFixture), "slot");
+        var call = UnsafeAsCall(PointerTo(new PrimitiveType("void")), toType, slot);
+        var tree = Tree(new ExpressionStatement(
+            new InvocationExpression(new MemberReferenceExpression(call, "Dispose"))));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("owner.holder.Dispose()", output);
+        Assert.DoesNotContain("AsRef", output);
+        Assert.DoesNotContain("fixed", output);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_SecondFieldDoesNotCollapseToParentValue()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var (slot, toType) = OffsetZeroSlot(
+            compilation, typeof(SecondFieldHolderFixture), "slot");
+        var call = UnsafeAsCall(PointerTo(new PrimitiveType("void")), toType, slot);
+        var tree = Tree(new ExpressionStatement(
+            new InvocationExpression(new MemberReferenceExpression(call, "Dispose"))));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("owner.holder.Dispose()", output);
+        Assert.Contains("fixed (void** __pinnedSlot = &owner.holder.slot)", output);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_RefLocalBoundToOffsetZeroChainCollapses()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var (slot, toType) = OffsetZeroSlot(
+            compilation, typeof(OffsetZeroHolderFixture), "slot");
+        var refType = new ComposedType
+        {
+            BaseType = new PrimitiveType("void"),
+            PointerRank = 1,
+            HasRefSpecifier = true,
+        };
+        var decl = new VariableDeclarationStatement(refType, "buffer",
+            new DirectionExpression(FieldDirection.Ref, slot));
+        var call = UnsafeAsCall(
+            PointerTo(new PrimitiveType("void")), toType,
+            new IdentifierExpression("buffer"));
+        var tree = Tree(decl, new ExpressionStatement(
+            new InvocationExpression(new MemberReferenceExpression(call, "Dispose"))));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("owner.holder.Dispose()", output);
+        Assert.DoesNotContain("AsRef", output);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_LocalPointerSlotKeepsDirectAddressOf()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var decl = new VariableDeclarationStatement(
+            PointerTo(new PrimitiveType("void")), "local");
+        var call = UnsafeAsCall(
+            PointerTo(new PrimitiveType("void")), new SimpleType("Holder"),
+            new IdentifierExpression("local"));
+        var tree = Tree(decl, new ExpressionStatement(
+            new InvocationExpression(new MemberReferenceExpression(call, "Dispose"))));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("Unsafe.AsRef<Holder>(&local).Dispose()", output);
+        Assert.DoesNotContain("fixed", output);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_ConditionalPointerUnsafeAsStaysVisible()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var call = UnsafeAsCall(
+            PointerTo(new PrimitiveType("void")), new SimpleType("Holder"), SlotAccess());
+        var tree = Tree(new ExpressionStatement(new ConditionalExpression(
+            new IdentifierExpression("flag"), call, new IdentifierExpression("fallback"))));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("Unsafe.As<void*, Holder>(ref owner.slot)", output);
+        Assert.DoesNotContain("fixed", output);
     }
 
     [Fact]
@@ -5267,4 +5391,19 @@ internal struct ScopeFixture<TCollection, TItem> where TCollection : class
     public TCollection Collection;
     public TItem Item;
     public ScopeFixture() { Collection = null!; Item = default!; }
+}
+
+internal struct OffsetZeroHolderFixture
+{
+    public IntPtr slot;
+    public OffsetZeroHolderFixture() { slot = IntPtr.Zero; }
+    public void Dispose() { }
+}
+
+internal struct SecondFieldHolderFixture
+{
+    public int first;
+    public IntPtr slot;
+    public SecondFieldHolderFixture() { first = 0; slot = IntPtr.Zero; }
+    public void Dispose() { }
 }
