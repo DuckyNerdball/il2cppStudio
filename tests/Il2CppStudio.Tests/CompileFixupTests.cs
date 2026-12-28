@@ -77,6 +77,41 @@ public sealed class CompileFixupTests
         public void SetResult(System.Threading.Tasks.Task<string> task) => _ = task;
     }
 
+    private class RefBase { }
+    private sealed class RefDerived : RefBase { }
+    private sealed class RefConsumer
+    {
+        public void Take(ref RefBase value) => _ = value;
+    }
+
+    [Fact]
+    public void UnwrapRefArguments_DerivedStorageRespellsAsBaseReference()
+    {
+        // Ref identity is exact in C#: storage of a derived type cannot bind
+        // to a ref parameter of its base (CS1503), even though the IL local
+        // was declared with the base type. Unsafe.As spells the same slot.
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var consumer = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(RefConsumer));
+        var take = consumer.GetMethods(m => m.Name == "Take").Single();
+        var target = new MemberReferenceExpression(new IdentifierExpression("consumer"), "Take");
+        target.AddAnnotation(new MemberResolveResult(null, take));
+        var slot = new IdentifierExpression("slot");
+        var derived = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(RefDerived));
+        slot.AddAnnotation(new ResolveResult(new ByReferenceType(derived)));
+        var call = new InvocationExpression(target,
+            new DirectionExpression(FieldDirection.Ref, slot));
+        var tree = Tree(new ExpressionStatement(call));
+
+        CompileFixups.UnwrapRefArgumentsToValueParameters(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("consumer.Take(ref global::System.Runtime.CompilerServices.Unsafe.As<", output);
+        Assert.Contains("RefDerived", output);
+        Assert.Contains("RefBase>(ref slot))", output);
+    }
+
     [Fact]
     public void StringHashMemberCallIsNotRewrittenToGetHashCode()
     {
@@ -1123,6 +1158,49 @@ public sealed class CompileFixupTests
         CompileFixups.ApplyLateCleanups(tree, compilation);
 
         Assert.Contains("Nullable<int> value;", Render(tree));
+    }
+
+    [Fact]
+    public void ReinterpretFixups_ByReferenceInitializerDecomposesToPointerStore()
+    {
+        // A ref-struct type argument is CS9244 in the initializer spelling;
+        // the native construction is a default carrier plus its pointer lane.
+        var carrierType = new MemberType(
+            new SimpleType("System"), "ByReference", new PrimitiveType("object"));
+        var numeric = new MemberReferenceExpression(
+            new MemberReferenceExpression(new IdentifierExpression("span"), "_pointer"), "_value");
+        var tree = Tree(
+            new VariableDeclarationStatement(carrierType.Clone(), "pointer2",
+                NativeIntrinsicsAst.Reinterpret(carrierType.Clone(), numeric)),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("pointer"), "_value"),
+                new MemberReferenceExpression(new IdentifierExpression("pointer2"), "_value"))));
+
+        ReinterpretFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("System.ByReference<object> pointer2 = default(System.ByReference<object>);", output);
+        Assert.Contains("pointer2._value = (nint)span._pointer._value;", output);
+        Assert.DoesNotContain("Reinterpret<System.ByReference<object>>", output);
+    }
+
+    [Fact]
+    public void ApplyLateCleanups_UnannotatedValueTypeArgumentResolvesThroughCompilation()
+    {
+        // A synthesized type node can carry no annotation; the printed name
+        // still resolves and proves the value-type constraint (CS0453).
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var printed = new MemberType(new SimpleType("System"), "Nullable")
+        {
+            TypeArguments = { new MemberType(new SimpleType("System"), "ValueType") },
+        };
+        var tree = Tree(new VariableDeclarationStatement(printed, "value"));
+
+        CompileFixups.ApplyLateCleanups(tree, compilation);
+
+        Assert.Contains("System.Nullable<int> value;", Render(tree));
     }
 
     [Theory]
@@ -2779,6 +2857,66 @@ public sealed class CompileFixupTests
         Assert.Contains("return (List<object>)((object)dictionary2);", output);
         Assert.Contains("list2 = list2;", output);
         Assert.Contains("plain = dictionary2;", output);
+    }
+
+    [Fact]
+    public void CastsErasedGenericCollectionMismatchAndNativeLongThroughPlaceholder()
+    {
+        // Same collection shape with the generic argument erased to object
+        // on one side and kept as T on the other does not convert implicitly;
+        // a native long placeholder assigned to a collection is its pointer
+        // bits, spelled as a visible reinterpretation.
+        var tree = Tree(
+            new VariableDeclarationStatement(
+                CollectionType("Dictionary", new PrimitiveType("string"), new PrimitiveType("object")),
+                "dictionary2", new NullReferenceExpression()),
+            new VariableDeclarationStatement(
+                CollectionType("Dictionary", new PrimitiveType("string"), new SimpleType("T")),
+                "typed", new IdentifierExpression("dictionary2")),
+            new VariableDeclarationStatement(
+                CollectionType("List", new PrimitiveType("object")), "list2",
+                new InvocationExpression(NativeIntrinsicsAst.Member("Asm"),
+                    new PrimitiveExpression("chunk"))),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("dictionary2"),
+                AssignmentOperatorType.Assign, new IdentifierExpression("typed"))));
+
+        ErasedCollectionRepairs.CastIncompatibleCollectionMismatches(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Dictionary<string, T> typed = (Dictionary<string, T>)((object)dictionary2);", output);
+        Assert.Contains("dictionary2 = (Dictionary<string, object>)((object)typed);", output);
+        Assert.Contains("List<object> list2 = Il2CppStudio.Native.NativeIntrinsics.Reinterpret<List<object>>(", output);
+        Assert.Contains("Asm(\"chunk\")", output);
+    }
+
+    [Fact]
+    public void MaterializeRefArguments_OutAsRefOverObjectLocalSpellsLocal()
+    {
+        // out AsRef<T>(value) over an object local aliases that local; the
+        // callee parameter is out object, so the local itself binds and the
+        // erased receiver cast unwraps to its declared instantiation.
+        var receiverCast = new CastExpression(
+            CollectionType("Dictionary", new PrimitiveType("string"), new SimpleType("T")),
+            new CastExpression(new PrimitiveType("object"), new IdentifierExpression("dic")));
+        var tryGet = new InvocationExpression(
+            new MemberReferenceExpression(receiverCast, "TryGetValue"),
+            new PrimitiveExpression("size"),
+            new DirectionExpression(FieldDirection.Out,
+                NativeIntrinsicsAst.AsRef(new SimpleType("T"), new IdentifierExpression("value"))));
+        var tree = Tree(
+            new VariableDeclarationStatement(
+                CollectionType("Dictionary", new PrimitiveType("string"), new PrimitiveType("object")),
+                "dic", new NullReferenceExpression()),
+            new VariableDeclarationStatement(new PrimitiveType("object"), "value", new NullReferenceExpression()),
+            new ExpressionStatement(tryGet));
+
+        CompileFixups.MaterializeRefArguments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("dic.TryGetValue(\"size\", out value)", output);
+        Assert.DoesNotContain("__ref", output);
+        Assert.DoesNotContain("AsRef<T>", output);
     }
 
     [Fact]
@@ -4931,6 +5069,33 @@ public sealed class CompileFixupTests
         var plain = Tree(Deconstruction(), UseStatus());
         DefiniteAssignment.Apply(plain);
         Assert.Contains("var (status, _) = result;", Render(plain));
+    }
+
+    [Fact]
+    public void DefiniteAssignment_HoistsPlaceholderDeclarationBypassedByGoto()
+    {
+        // A goto jumps over the placeholder declaration to a label reading
+        // the local (CS0165). IL locals are default-initialized, so hoisting
+        // a default declaration is exact; the placeholder stays as the
+        // assignment on the surviving path. Without the bypass it is kept.
+        static VariableDeclarationStatement Decl() => new(
+            new SimpleType("Holder"), "result",
+            NativeIntrinsicsAst.Reinterpret(new SimpleType("Holder"),
+                new InvocationExpression(NativeIntrinsicsAst.Member("Asm"),
+                    new PrimitiveExpression("slot"))));
+        static ExpressionStatement Use() => new(new InvocationExpression(
+            new IdentifierExpression("Use"), new IdentifierExpression("result")));
+
+        var bypassed = Tree(
+            new GotoStatement("done"), Decl(), new LabelStatement("done"), Use());
+        DefiniteAssignment.Apply(bypassed);
+        var output = Render(bypassed);
+        Assert.Contains("Holder result = default(Holder);", output);
+        Assert.Contains("result = Il2CppStudio.Native.NativeIntrinsics.Reinterpret<Holder>(", output);
+
+        var plain = Tree(Decl(), Use());
+        DefiniteAssignment.Apply(plain);
+        Assert.Contains("Holder result = Il2CppStudio.Native.NativeIntrinsics.Reinterpret<Holder>(", Render(plain));
     }
 
     [Fact]
