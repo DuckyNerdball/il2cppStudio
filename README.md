@@ -22,16 +22,27 @@ Designed to replace juggling 4,000 different unpackers, dumpers, and Python scri
 
 ## Quick Start
 
-- **Desktop & Android GUI:** Launch Il2CppStudio, then drag and drop a game folder or archive (`.apk`, `.xapk`, `.ipa`, `.nsp`, `.pkg`, WebGL, etc.) onto the window—or use **File → Load File** (selecting a standalone binary or `global-metadata.dat` will automatically prompt for its companion file if it isn't auto-detected; on Android, use **File → Open Installed App…**).
+- **Desktop & Android GUI:** Launch Il2CppStudio, then drag and drop a game folder or archive (`.apk`, `.xapk`, `.ipa`, `.appx`, `.msix`, `.nsp`, `.pkg`, WebGL, etc.) onto the window—or use **File → Load File** (selecting a standalone binary or `global-metadata.dat` will automatically prompt for its companion file if it isn't auto-detected; on Android, use **File → Open Installed App…**).
 - **Headless CLI:**
   ```bash
   # Export decompiled C# from a game folder or archive
-  il2cppstudio load "path/to/game" --export "path/to/output"
-  il2cppstudio load "path/to/game.nsp" --keyset "path/to/prod.keys" --export "path/to/output"
-  il2cppstudio load "path/to/game.pkg" --passcode "00000000000000000000000000000000"
+  il2cppstudio load "path/to/game" --export-all "path/to/output" --substitute-bcl
+  il2cppstudio load "path/to/game" --export-all "path/to/output" --assembly Assembly-CSharp --substitute-bcl --no-backup --no-il
+  il2cppstudio load "path/to/game.nsp" --keyset "path/to/prod.keys" --export-all "path/to/output"
+  il2cppstudio load "path/to/game.pkg" --passcode "00000000000000000000000000000000" --export-all "path/to/output"
+  il2cppstudio load "path/to/obfuscated" --metadata-xor-key "DEADBEEF" --export-all "path/to/output"
+
+  # Inspect a single type/method or compile-check an exported C# tree
+  il2cppstudio inspect "path/to/game" --type PlayerScript --view csharp --json
+  il2cppstudio validate "path/to/output" --strict --json
+
+  # Optional warm-workspace background daemon for fast repeat CLI queries
+  il2cppstudio daemon start
   ```
 - **MCP Server (AI Agents):**
   ```bash
+  il2cppstudio mcp
+  # or
   il2cppstudio --mcp
   ```
 
@@ -51,25 +62,24 @@ Designed to replace juggling 4,000 different unpackers, dumpers, and Python scri
 
 | Target / Area | Status | Details |
 | :--- | :--- | :--- |
-| **Windows (`x64` / `x86` / `arm64`) & Linux (`x64`)** | Supported | Fast metadata loading, native-to-C# lifting (including Win32 `x86` cdecl/x87/SSE and Windows ARM64 PE), and 0-error `Assembly-CSharp` compilation across Unity 5.3–7000.0. |
+| **Windows (`x64` / `x86` / `arm64`) & Linux (`x64` / `arm64`)** | Supported | Fast metadata loading, native-to-C# lifting (including Win32 `x86` cdecl/x87/SSE, Windows ARM64 PE, and Xbox UWP/GDK `.appx`/`.msix`/unpacked GDK packages), and 0-error `Assembly-CSharp` compilation across Unity 5.3–7000.0. |
 | **Android & Chrome OS (`.apk` / `.xapk` / Split APKs / Installed Apps)** | Supported | Zero-copy archive streaming, Split-APK bundle support, Unity 7000 `lib/<abi>/libil2cpp-global-metadata.dat.so` discovery, on-device installed-app picker, pure-C# ARMv7/Thumb-2, ARM64, x86 & x64 lifting on all 7 host platforms, and 0-error `Assembly-CSharp` compilation. |
 | **WebGL (`.wasm` & Legacy `asm.js`)** | Supported | Modern `.wasm` + `unitywebdata` (`.br`, `.gz`, `.unityweb`, uncompressed) **and** legacy Unity 5.3–5.5 `asm.js` (`*.jsgz`, `*.js.memgz`, `*.datagz`, plus Unity 5.5 Brotli `*.asm.jsbr`, `*.membr`, `*.databr`) with full type recovery and `AsmJsLifter` method-body decompilation. |
 | **PlayStation 4 (`.pkg` & `.prx`)** | Supported | Native C# `.pkg`/PFS extraction, FSELF-to-ELF64 unpacking (`Il2CppUserAssemblies.prx`), Orbis relocations, SysV AMD64 lifting, and 0-error `Assembly-CSharp` compilation. |
 | **Nintendo Switch (`main` NSO & `.nsp`)** | Supported | Commercial Switch `Assembly-CSharp` builds (67,000+ methods) compile with **0 errors**, with direct `.nsp` loading via user-supplied `prod.keys` (`title.keys` + embedded `.tik` fallback). |
-| **iOS (`.ipa`) & macOS (`.app` / Mach-O)** | Experimental | Mach-O64 (`arm64`/`x86_64`, Universal/Fat, chained fixups) and zero-copy `.ipa` loading work on decrypted test samples (FairPlay-encrypted App Store IPAs cannot be decrypted off-device); needs more testing against custom-compiled Apple builds before full release. |
+| **iOS (`.ipa`) & macOS (`.app` / Mach-O)** | Experimental | Mach-O64 (`arm64`/`x86_64`, Universal/Fat, chained fixups) and zero-copy `.ipa` loading (including legacy `Payload/<App>.app/<AppName>` main-bundle executable fallback when `UnityFramework` is absent) work on decrypted test samples (FairPlay-encrypted App Store IPAs cannot be decrypted off-device); needs more testing against custom-compiled Apple builds before full release. |
 | **Metadata Versions** | v16 – v112 | Full support from **Unity 5.3 (`v16`)** through **Unity 6000.3 (`v39`)**, **Unity 6000.6 (`v108`)**, **Unity 6000.7 (`v112`)**, and **Unity 7000.0 (`v112`)** (including `Il2CppSectionMetadata`, compact `v112` `methodSigs`/token reconstruction, and metadata-embedded generic/RGCTX tables). |
-| **Performance & UI** | Active / Polishing | Zero-copy memory-mapped archive slicing for `Stored` `.apk`/`.xapk`/`.ipa`/`.data` entries (with `*-resources.dat` parity). Cold `--export-all --substitute-bcl` runs finish in ~38s (~10.5s warm via Brotli `.dcache`). Includes GUI drag-and-drop, two-step companion-file prompts (`GameAssembly` ↔ `global-metadata.dat`), debounced/virtualized search, and a pure-C# VS Code Dark+ syntax highlighter for Android & IL views. |
+| **Performance & UI** | Active / Polishing | Zero-copy memory-mapped archive slicing for `Stored` `.apk`/`.xapk`/`.ipa`/`.data` entries (with `*-resources.dat` parity). **NativeAOT** single-assembly cold exports (`--assembly Assembly-CSharp --substitute-bcl --no-backup --no-il`) finish in **~6.7s wall (~6.1s export)** on commercial Unity 6000 x86 builds (~3× faster than JIT); full multi-assembly `--export-all --substitute-bcl` runs finish in ~38s cold (~10.5s warm via Brotli `.dcache`), with an optional warm-workspace `daemon` (`il2cppstudio daemon start`) for instant repeat CLI queries. Includes GUI drag-and-drop, two-step companion-file prompts (`GameAssembly` ↔ `global-metadata.dat`), debounced/virtualized search, and a pure-C# VS Code Dark+ syntax highlighter for Android & IL views. |
 
 ---
 
-## What's New in v2.5.0
+## What's New in v2.6
 
-- **Metadata `v112` & Unity 6000.7 / 7000.0 Support:** Added full `v112` 45-section header parsing, compact `methodSigs` & per-image ECMA-335 token reconstruction, Unity 7000 Android APK `lib/<abi>/libil2cpp-global-metadata.dat.so` extraction, and Unity 7000+ `Il2CppClass.vtable` (`0x138`) layout handling.
-- **Unity 5.3 (`v16`) & Legacy WebGL Parity:** Added synthetic ECMA-335 token generation, `v16` RGCTX/32-bit `< v21` offsets, full ARMv7/Thumb-2 & ELF32 x86 PLT/EH/helper lifting, Unity 5.5 Brotli WebGL (`.databr`/`.asm.jsbr`/`.membr`), and legacy Mono BCL directory resolution (`Mono\lib\mono\unity`, `2.0`).
-- **WebAssembly (`Wasm32`) Modern Unity 6000.5–7000.0 Support (Pass 3):** Extended `WasmDisassembler` (`WasmMnemonic : ushort`), `WasmBinaryImage` (`DataCount`/`Tag` sections), and `WasmLifter` with sign-extension ops (`0xC0`–`0xC4`), reference types (`0xD0`–`0xD6`), legacy Wasm exception handling (`try`/`catch`/`catch_all`/`delegate`/`throw`/`rethrow`), bit/float ops (`rotl`/`rotr`/`clz`/`ctz`/`popcnt`/`copysign`), `0xFC` saturating truncations & bulk-memory (`memory.copy`/`memory.fill`), and `0xFD` `v128` SIMD lifting—cutting Unity `6000.5`–`7000.0` WebGL `Assembly-CSharp` lift failures from `90–98` down to `12–14`.
-- **Win32 (`x86`) Lifter & FairPlay Mach-O Guard (Pass 2):** Added clean-room x86 runtime helper classification (`_ftol2`, `_aullshr`/`_allshr`/`_allshl`, `CastClass`, `CompareExchange`, `_chkstk`/`__alloca_probe`) and SIMD/bit-op lifting (`andps`, `shufps`, `psrldq`, `unpckhpd`, `shrd`/`shld`, `btr`/`bts`, `adc`), plus a FairPlay-encrypted Mach-O (`cryptid != 0`) `IS2001` range guard with clean metadata-only fallback.
-- **Lifter & C# Decompilation Upgrades (PR #2, #3, #4, #6, #7):** Added Win64 interface-slot tail-call proving, `Interlocked.CompareExchange<T>` atomic helper recovery, closed `Nullable<T>` / `KeyValuePair<K, V>` / anonymous-type field layouts, P/Invoke `[DllImport]` recovery, spilled-argument preservation across joins, resolved-member rewrite protection, all-zero reinterpretation folding (`null`/`default(T)`) with named local/binary `Asm` addresses, Win64 single-field pointer-sized struct reference carrier recovery, getter-sugar write-position blocking, publicized reference-assembly pre-warming, `ExportService` thread-pool deadlock fix, and `InlinedCallReconstructor` match budgets.
-- **GUI & Dependency Maintenance:** Updated to **Avalonia `12.2.1`**, refreshed Load File dialogs/filters across all supported targets, and added two-step companion-file pickers when opening standalone binaries or `global-metadata.dat` files.
+- **NativeAOT Desktop Releases & Allocation Tuning (CLI + GUI):** Speed-tuned `PublishAot=true` across all 6 desktop platforms (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`) plus Android `arm64-v8a` APK—zero .NET runtime dependency, ~2–3× faster cold exports vs. JIT, and recent zero-behavior-change allocation/GC optimizations (`X64Disassembler` scratch buffers, `GenericSpecCopyMatcher` hash prefiltering, scoped `EnvSwitches`, zero-alloc AST walks) cutting cold export allocations by 48% and GC pause time by 62%.
+- **Win32 (`x86`) Lifter & Decompilation Overhaul:** Major x86 lifting improvements (vtable dispatch, `castclass`/`isinst`/SEH, struct phi-copy, 4-float stack spill, array cursors, implicit conversions, ICF disambiguation, delegate ctors, forwarding wrappers) pushing commercial Unity 6000 x86 `Assembly-CSharp` to **91.5% clean methods / 90.3% clean files** with **0 compile errors** in strict `--no-backup` mode, and 0-error `validate` across Unity 2018.4–7000.0 `win/32` templates.
+- **Honest Reconstruction, Provenance Ledger & Quality Gates:** Added strict per-instruction provenance tracking, export cleanliness & Unity-readiness reporting, byte-identical deterministic cold export verification (`census`, `census-gate`), and `validate` (`CompileGate` with `@csc.rsp` response-file support and `/langversion:latest` for C# 13+ / `allows ref struct`).
+- **ARM64, x64 & WebGL (`Wasm32`) Recovery Upgrades:** Expanded proven value/identity/join recovery, ARM64 guard/struct-copy/SIMD/RGCTX-guard recovery, WebGL (`Wasm32`) Pass 2 & 3 cleanliness upgrades, coroutine reconstruction fixes, and pre-2021.2 corlib polyfills (`BitConverter` & `RuntimeHelpers.GetUninitializedObject`).
+- **Platform, Daemon & Ecosystem Additions:** Added Xbox UWP/GDK support (`.appx`, `.msix`, `.appxbundle`, `.msixbundle`, unpacked GDK, plus clear encrypted `.xvc`/`.msixvc` diagnostics), legacy iOS `.ipa` main-bundle executable fallback, local warm-workspace `daemon` (`daemon start|stop|status`) & incremental `cache`, `decls`/`interop`/`diff-split`/`switches` CLI verbs, auto-applied `il2cpp.h` function signatures in `ghidra_il2cpp.py`/`ida_il2cpp.py`, and **20 MCP tools** with root-path confinement (`IL2CPPSTUDIO_MCP_ALLOWED_ROOTS`).
 
 ## Scope, Limitations & Responsible Use
 
@@ -112,7 +122,9 @@ In the desktop GUI, click **Copy MCP Config** in the status bar (or **Tools → 
 
 Use the full path to `il2cppstudio.exe` (Windows) or `il2cppstudio` (Linux/macOS) if it is not on your `PATH`.
 
-**Exposed tools (14):** `load_workspace`, `list_assemblies`, `search_types`, `search_methods`, `search_strings`, `inspect_type`, `decompile_type`, `decompile_method`, `disassemble_method`, `export_assembly`, `find_callers`, `find_field_refs`, `find_string_refs`, and `export_scripts`.
+**Exposed tools (20):** `load_workspace`, `list_assemblies`, `search_types`, `search_methods`, `search_strings`, `inspect_type`, `decompile_type`, `decompile_method`, `disassemble_method`, `export_assembly`, `find_callers`, `find_field_refs`, `find_string_refs`, `export_scripts`, `census`, `evidence_cards`, `helpers`, `validate`, `apply_write`, and `list_switches`.
+
+`validate` and `apply_write` enforce root-path confinement via `IL2CPPSTUDIO_MCP_ALLOWED_ROOTS` (and `apply_write` defaults to `dry_run: true`).
 
 ---
 
@@ -136,32 +148,31 @@ Run the desktop GUI directly:
 dotnet run --project src/Il2CppStudio.Gui -c Release
 ```
 
-Build self-contained release packages for all 7 targets (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`, and `android-arm64`) into `dist/` on Windows `cmd` (pass `--aot` to also emit Native AOT `win-x64` CLI in `dist/win-x64-aot`):
+Build self-contained desktop & Android packages for all 7 targets (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`, and `android-arm64`) into `dist/` on Windows `cmd` (pass `--aot` to also emit a NativeAOT `win-x64` CLI in `dist/win-x64-aot`):
 ```cmd
 release.cmd
 release.cmd --aot
 ```
 
-Publish the **Native AOT** CLI / `--mcp` binary (zero .NET runtime dependency, near-instant cold startup; requires matching native C++/linker toolchain on the host OS, e.g. `win-x64`, `linux-x64`, or `osx-arm64`):
+Both `Il2CppStudio.Cli` and `Il2CppStudio.Gui` default to **NativeAOT** (`PublishAot=true`, speed-optimized, zero .NET runtime dependency; AVX2 enabled on `*-x64` RIDs—opt out with `-p:Il2CppCpuBaseline=generic`). GitHub Actions release workflows publish NativeAOT CLI and GUI binaries across all 6 desktop targets plus the `android-arm64` APK. NativeAOT publishing requires the matching native C++/linker toolchain on the host OS (pass `-p:PublishAot=false --self-contained` for standard self-contained builds):
 ```bash
-dotnet publish src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -o dist/win-x64-aot
-```
+# CLI / MCP server (replace RID with win-x64, win-arm64, linux-x64, linux-arm64, osx-arm64, or osx-x64)
+dotnet publish src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -o dist/win-x64-cli
 
-Or publish an individual desktop target manually:
-```bash
-dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r win-x64 --self-contained -o dist/win-x64
-dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r win-arm64 --self-contained -o dist/win-arm64
-dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r linux-x64 --self-contained -o dist/linux-x64
-dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r linux-arm64 --self-contained -o dist/linux-arm64
-dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r osx-arm64 --self-contained -o dist/osx-arm64
-dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r osx-x64 --self-contained -o dist/osx-x64
+# Desktop GUI
+dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r win-x64 -p:PublishAot=true -o dist/win-x64
+dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r win-arm64 -p:PublishAot=true -o dist/win-arm64
+dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r linux-x64 -p:PublishAot=true -o dist/linux-x64
+dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r linux-arm64 -p:PublishAot=true -o dist/linux-arm64
+dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r osx-arm64 -p:PublishAot=true -o dist/osx-arm64
+dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj -c Release -r osx-x64 -p:PublishAot=true -o dist/osx-x64
 ```
 
 ---
 
 ## Testing & Validation
 
-Il2CppStudio includes an automated suite of **350+ tests** covering unit and cross-platform integration scenarios (`tests/Il2CppStudio.Tests`) guarding against regressions across Windows (`x64`/`x86`/`arm64`), Linux, Android & Chrome OS (`arm64-v8a`/`armeabi-v7a`/`x86`/`x64`/Split APKs), WebGL (`.wasm`/`asm.js`, Brotli/Gzip/uncompressed), PS4, Switch, iOS/Mach-O, and **Unity `5.3` through `7000.0`** (`v16`–`v112`).
+Il2CppStudio includes an automated suite of **3,300+ tests** (`3,362` tests as of `v2.6`) covering unit and cross-platform integration scenarios (`tests/Il2CppStudio.Tests`) guarding against regressions across Windows (`x64`/`x86`/`arm64`), Linux (`x64`/`arm64`), Android & Chrome OS (`arm64-v8a`/`armeabi-v7a`/`x86`/`x64`/Split APKs), WebGL (`.wasm`/`asm.js`, Brotli/Gzip/uncompressed), PS4, Switch, iOS/Mach-O, and **Unity `5.3` through `7000.0`** (`v16`–`v112`).
 
 ```bash
 dotnet test -c Release
@@ -171,6 +182,13 @@ Or via PowerShell:
 ```powershell
 .\test.ps1
 ```
+
+You can also validate exported C# trees and deterministic cold exports directly with the CLI:
+```bash
+il2cppstudio validate "path/to/output" --strict
+il2cppstudio census-gate "path/to/game" --assembly Assembly-CSharp
+```
+`validate` runs `CompileGate` using a Roslyn `@csc.rsp` response file and `/langversion:latest`, while `census-gate` verifies byte-identical deterministic reconstruction across repeated cold runs.
 
 ---
 
