@@ -699,7 +699,10 @@ public static partial class CompileFixups
                 }
                 if ((unwrappedArg.Annotation<ResolveResult>()?.Type ?? unwrappedArg.Annotation<LocalResolveResult>()?.Type)?.Kind == TypeKind.Pointer)
                 {
-                    rawArg.ReplaceWith(new CastExpression(new PrimitiveType("long"), unwrappedArg.Detach()));
+                    // Lambda form: when the argument is not parenthesized the unwrapped
+                    // node is the argument itself, so detaching it into a new cast first
+                    // would make ReplaceWith insert that cast into itself.
+                    rawArg.ReplaceWith(e => new CastExpression(new PrimitiveType("long"), (Expression)e));
                     continue;
                 }
             }

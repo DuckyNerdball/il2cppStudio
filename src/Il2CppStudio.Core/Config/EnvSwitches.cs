@@ -58,6 +58,7 @@ public static class EnvSwitches
     public const string CaptureFirstChance = "IL2CPPSTUDIO_CAPTURE_FIRST_CHANCE";
     public const string CensusTrace = "IL2CPPSTUDIO_CENSUS_TRACE";
     public const string DaemonIdleSeconds = "IL2CPPSTUDIO_DAEMON_IDLE_SECONDS";
+    public const string DecompileFailureTrace = "IL2CPPSTUDIO_DECOMPILE_FAILURE_TRACE";
     public const string DisabledPasses = "IL2CPPSTUDIO_DISABLED_PASSES";
     public const string ExportDegree = "IL2CPPSTUDIO_EXPORT_DEGREE";
     public const string Hxd = "IL2CPPSTUDIO_HXD";
@@ -136,6 +137,7 @@ public static class EnvSwitches
         new(CaptureFirstChance, EnvSwitchKind.Trace, "Capture first-chance exceptions into the diagnostics log.", "trace off", "Diagnostics", "pre-registry", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
         new(CensusTrace, EnvSwitchKind.Trace, "Trace census checkpoint decisions to stderr.", "trace off", "Provenance census", "pre-registry", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
         new(DaemonIdleSeconds, EnvSwitchKind.Operational, "Default idle auto-shutdown timeout in seconds for the background daemon.", "600", "CLI daemon", "v2.6.0", null, true),
+        new(DecompileFailureTrace, EnvSwitchKind.Trace, "Print the full stack of a guarded decompilation failure to stderr.", "trace off", "Decompilation", "declaration-shell fallback", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
         new(DisabledPasses, EnvSwitchKind.Operational, "Comma-separated AST pass keys (Class.Method) to skip, for pass-interaction bisection.", "every pass runs", "Decompilation transforms", "pre-registry", null, true),
         new(ExportDegree, EnvSwitchKind.Operational, "Override export parallelism degree.", "processor count", "Decompilation export", "pre-registry", null, true),
         new(Hxd, EnvSwitchKind.Operational, "Path to the hex editor executable used by the open-hex command.", "well-known install paths", "Workspace tools", "pre-registry", null, true),

@@ -623,7 +623,8 @@ public sealed class DecompilerService : IDisposable
         ct.ThrowIfCancellationRequested();
         var provider = new TemplateProvider(this, image, GetOrCreateTypeSystem(image, file, isPristine: false), ct);
         var dc = NewDecompiler(image, file, isPristine: false, ct);
-        return Guard(() => Header(image, false) + Finish(DecompileTopLevelType(dc, file, TopLevelOf(type)), image, annotate: true, templateProvider: provider, declaringTypeFullName: type.FullName, compilation: dc.TypeSystem), type.FullName);
+        return Guard(() => Header(image, false) + Finish(DecompileTopLevelType(dc, file, TopLevelOf(type)), image, annotate: true, templateProvider: provider, declaringTypeFullName: type.FullName, compilation: dc.TypeSystem), type.FullName,
+            ex => DeclarationShell(image, file, TopLevelOf(type), dc.TypeSystem, ex));
     }
 
     public string DecompileMethod(TypeModel type, MethodModel method, CancellationToken ct = default)
@@ -849,7 +850,7 @@ public sealed class DecompilerService : IDisposable
                 var syntax = DecompileTopLevelType(decompiler, file, t);
                 ExportProfiler.RecordIlspyNative(tNat);
                 return Finish(syntax, imageIndex, annotate: true, crossTypeTokens: crossTypeTokens, noAstTransforms: noAstTransforms, templateProvider: templateProvider, declaringTypeFullName: t.FullName, compilation: decompiler.TypeSystem);
-            }, t.FullName);
+            }, t.FullName, ex => DeclarationShell(imageIndex, file, t, decompiler.TypeSystem, ex, decompiler));
         }
 
         var il = includeIl && !isPristine ? Guard(() =>
@@ -1276,7 +1277,8 @@ public sealed class DecompilerService : IDisposable
                 catch (Exception ex)
                 {
                     prepared[i] = (null, default, false,
-                        Guard(() => throw ex, t.FullName));
+                        Guard(() => throw ex, t.FullName,
+                            cause => DeclarationShell(imageIndex, file, t, decompiler.TypeSystem, cause, decompiler)));
                 }
                 return decompiler;
             },
@@ -1324,7 +1326,8 @@ public sealed class DecompilerService : IDisposable
             var t = types[i];
             var (tree, flags, skip, errorCs) = prepared[i];
             var cs = errorCs ?? Guard(() => FinishPrepared(tree!, imageIndex, annotate: true, in flags, skip,
-                select: null, crossTypeTokens, templateProvider, t.FullName, typeSystem), t.FullName);
+                select: null, crossTypeTokens, templateProvider, t.FullName, typeSystem), t.FullName,
+                cause => DeclarationShell(imageIndex, file, t, typeSystem, cause));
             var il = includeIl ? Guard(() =>
             {
                 var tIl = ExportProfiler.Start();
@@ -1724,16 +1727,138 @@ public sealed class DecompilerService : IDisposable
         return (dis, writer);
     }
 
-    private string Guard(Func<string> action, string what)
+    private string Guard(Func<string> action, string what, Func<Exception, string?>? fallback = null)
     {
         try { return action(); }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
+            if (EnvSwitches.IsOn(EnvSwitches.DecompileFailureTrace))
+                Console.Error.WriteLine($"Decompilation of {what} failed: {ex}");
             _sink.Warn(DiagnosticCategory.Decompilation, DiagnosticCodes.DecompilationFailed, $"Decompiling {what} failed: {ex.Message}", new() { TypeName = what }, ex);
-            ErrorLog.Add("(decompiler)", "DecompilationFailure", what, null, ex.ToString(), "Member output replaced by a failure comment.");
+            ErrorLog.Add("(decompiler)", "DecompilationFailure", what, null, ex.ToString(),
+                fallback is null
+                    ? "Member output replaced by a failure comment."
+                    : "Type output replaced by a declaration shell with visible failure residue per body.");
+            if (fallback is not null)
+            {
+                try
+                {
+                    if (fallback(ex) is { } shell) return shell;
+                }
+                catch (OperationCanceledException) { throw; }
+                catch
+                {
+                    // The shell is best-effort; the failure comment below still names the cause.
+                }
+            }
             return $"// Decompilation of {what} failed: {ex.GetType().Name}: {ex.Message}";
         }
+    }
+
+    /// <summary>
+    /// Declaration shell for a type whose transform pipeline threw: a fresh decompile with
+    /// every body replaced by visible failure residue (a native-intrinsic marker statement
+    /// plus a throw), so references to the type and its members still bind downstream
+    /// instead of cascading into missing-type errors, and no body can be counted as
+    /// reconstructed. Declarations, signatures and enum values are kept as decompiled;
+    /// field/property initializers are dropped because they are body-shaped code that may
+    /// carry the shape that failed. Returns null when even the fresh decompile fails.
+    /// </summary>
+    private string? DeclarationShell(int image, MetadataFile file, TypeModel type,
+        IDecompilerTypeSystem typeSystem, Exception cause, CSharpDecompiler? decompiler = null)
+    {
+        var dc = decompiler ?? new CSharpDecompiler(typeSystem, CreateSettings());
+        var tree = DecompileTopLevelType(dc, file, type);
+        if (!Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.TypeDeclaration>(tree).Any())
+            return null;
+
+        StripBodiesToFailureResidue(tree, cause);
+
+        var writer = new StringWriter();
+        tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(
+            new ICSharpCode.Decompiler.CSharp.OutputVisitor.TextWriterTokenWriter(writer), SharedFormattingOptions));
+        return Header(image, pristine: false)
+            + $"// Decompilation of {type.FullName} failed: {cause.GetType().Name}: {cause.Message}\n"
+            + "// Declaration shell only: every body below is visible failure residue, not reconstructed code.\n"
+            + OutputScrubber.Scrub(writer.ToString(), _stubs.ImageName(image), ErrorLog);
+    }
+
+    /// <summary>Replaces every body in <paramref name="tree"/> with visible failure residue; see <see cref="DeclarationShell"/>.</summary>
+    internal static void StripBodiesToFailureResidue(
+        ICSharpCode.Decompiler.CSharp.Syntax.SyntaxTree tree, Exception cause)
+    {
+        ICSharpCode.Decompiler.CSharp.Syntax.BlockStatement FailureBody() => new()
+        {
+            Statements =
+            {
+                new ICSharpCode.Decompiler.CSharp.Syntax.ExpressionStatement(
+                    new ICSharpCode.Decompiler.CSharp.Syntax.InvocationExpression(
+                        Transforms.NativeIntrinsicsAst.Member("Stmt"),
+                        new ICSharpCode.Decompiler.CSharp.Syntax.PrimitiveExpression(
+                            $"decompilation failed: {cause.GetType().Name}: {cause.Message}"))),
+                new ICSharpCode.Decompiler.CSharp.Syntax.ThrowStatement(
+                    new ICSharpCode.Decompiler.CSharp.Syntax.ObjectCreateExpression(
+                        new ICSharpCode.Decompiler.CSharp.Syntax.MemberType(
+                            new ICSharpCode.Decompiler.CSharp.Syntax.SimpleType("System"), "NotImplementedException"),
+                        new ICSharpCode.Decompiler.CSharp.Syntax.PrimitiveExpression(
+                            "Decompilation failed; see the preceding marker."))),
+            },
+        };
+
+        foreach (var method in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.MethodDeclaration>(tree))
+        {
+            if (method.Body is null) continue;
+            method.Body = FailureBody();
+        }
+        foreach (var ctor in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.ConstructorDeclaration>(tree))
+        {
+            if (ctor.Body is null) continue;
+            ctor.Body = FailureBody();
+        }
+        foreach (var accessor in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.Accessor>(tree))
+        {
+            if (accessor.Body is null) continue;
+            accessor.Body = FailureBody();
+        }
+        foreach (var op in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.OperatorDeclaration>(tree))
+        {
+            if (op.Body is null) continue;
+            op.Body = FailureBody();
+        }
+        foreach (var dtor in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.DestructorDeclaration>(tree))
+        {
+            if (dtor.Body is null) continue;
+            dtor.Body = FailureBody();
+        }
+        foreach (var field in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.FieldDeclaration>(tree))
+        {
+            // Enum member values are declarations, not bodies; keep them.
+            if (field.Parent is ICSharpCode.Decompiler.CSharp.Syntax.TypeDeclaration { ClassType: ICSharpCode.Decompiler.CSharp.Syntax.ClassType.Enum })
+                continue;
+            foreach (var variable in field.Variables)
+                variable.Initializer = null;
+        }
+        foreach (var property in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.PropertyDeclaration>(tree))
+        {
+            property.Initializer = null;
+            if (property.ExpressionBody is not null)
+            {
+                property.ExpressionBody = null;
+                property.Getter = new ICSharpCode.Decompiler.CSharp.Syntax.Accessor { Body = FailureBody() };
+            }
+        }
+        foreach (var indexer in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.IndexerDeclaration>(tree))
+        {
+            if (indexer.ExpressionBody is not null)
+            {
+                indexer.ExpressionBody = null;
+                indexer.Getter = new ICSharpCode.Decompiler.CSharp.Syntax.Accessor { Body = FailureBody() };
+            }
+        }
+        foreach (var ev in Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.EventDeclaration>(tree))
+            foreach (var variable in ev.Variables)
+                variable.Initializer = null;
     }
 
     private static Dictionary<string, TypeDefinitionHandle> TypeMapFor(MetadataFile file) =>
