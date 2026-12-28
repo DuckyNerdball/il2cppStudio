@@ -33,6 +33,7 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
   DOTNET_NOLOGO: "1"
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+  DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER: "1"
 
 jobs:
   prepare:
@@ -92,6 +93,7 @@ jobs:
     name: Build portable (${{ matrix.rid }})
     needs: prepare
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -146,7 +148,15 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release --nologo
+          mac_args=()
+          if [ "${RUNNER_OS:-}" = "macOS" ]; then
+            mac_args=(-m:1)
+          fi
+          dotnet build tests/Il2CppStudio.Tests/Il2CppStudio.Tests.csproj -c Release --nologo \
+            -p:PublishAot=false \
+            -p:UseSharedCompilation=false \
+            --disable-build-servers \
+            ${mac_args[@]+"${mac_args[@]}"}
           dotnet tests/Il2CppStudio.Tests/bin/Release/net11.0/Il2CppStudio.Tests.dll -noColor -xml test-results.xml
 
       - name: Census gate
@@ -169,6 +179,7 @@ jobs:
           $tag = "${{ needs.prepare.outputs.tag }}"
           $rid = "${{ matrix.rid }}"
           $stageCli = "stage/il2cppstudio-cli-$tag-$rid"
+          [string[]]$macArgs = @(); if ($IsMacOS) { $macArgs = @('-m:1') }
           $output = dotnet publish src/Il2CppStudio.Cli/Il2CppStudio.Cli.csproj `
             -c Release `
             -r $rid `
@@ -176,6 +187,9 @@ jobs:
             -p:NativeDebugSymbols=false `
             -p:DebugType=none `
             -p:DebugSymbols=false `
+            -p:UseSharedCompilation=false `
+            --disable-build-servers `
+            @macArgs `
             -o $stageCli 2>&1
           $exit = $LASTEXITCODE
           $output | ForEach-Object { Write-Host $_ }
@@ -196,6 +210,7 @@ jobs:
           $tag = "${{ needs.prepare.outputs.tag }}"
           $rid = "${{ matrix.rid }}"
           $stageGui = "stage/il2cppstudio-gui-$tag-$rid"
+          [string[]]$macArgs = @(); if ($IsMacOS) { $macArgs = @('-m:1') }
           $output = dotnet publish src/Il2CppStudio.Gui/Il2CppStudio.Gui.csproj `
             -c Release `
             -r $rid `
@@ -203,6 +218,9 @@ jobs:
             -p:NativeDebugSymbols=false `
             -p:DebugType=none `
             -p:DebugSymbols=false `
+            -p:UseSharedCompilation=false `
+            --disable-build-servers `
+            @macArgs `
             -o $stageGui 2>&1
           $exit = $LASTEXITCODE
           $output | ForEach-Object { Write-Host $_ }
