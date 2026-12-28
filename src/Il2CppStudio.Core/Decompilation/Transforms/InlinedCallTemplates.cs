@@ -45,6 +45,10 @@ public sealed class CalleeTemplate
     public required bool IsUniquePublicZeroArgConstantSetter { get; init; }
     public required int Weight { get; init; }
     public required string CalleeSignatureKey { get; init; }
+    /// <summary>Method type parameter names, when the callee is generic. A reconstruction
+    /// may only spell the bare name when every one is inferable from the bound arguments;
+    /// otherwise the call does not bind (CS0411) and the inlined body stays.</summary>
+    public IReadOnlyList<string> TypeParameterNames { get; init; } = [];
 }
 
 /// <summary>
@@ -127,7 +131,8 @@ public static class TemplateExtractor
                     {
                         AddPureExprTemplate(
                             results, fullName, td.Name, baseTypes, md.Name, isPropertyGetter: false,
-                            isStatic, retFullName, acc, parameters, pureExpr, accessesPrivate, sigKey);
+                            isStatic, retFullName, acc, parameters, pureExpr, accessesPrivate, sigKey,
+                            md.TypeParameters.Select(tp => tp.Name).ToList());
 
                         // If the pure expression invokes a pure same-type 1-stmt helper (e.g., `GetActionKey(action)` inside `GetActionKeyDown`),
                         // also emit its expanded form so callers match whether the inner call was inlined or not.
@@ -139,7 +144,8 @@ public static class TemplateExtractor
                                     && typeMemberAccess.NonPublicNames.Contains(mr.MemberName));
                             AddPureExprTemplate(
                                 results, fullName, td.Name, baseTypes, md.Name, isPropertyGetter: false,
-                                isStatic, retFullName, acc, parameters, expandedPureExpr, expandedPrivate, sigKey);
+                                isStatic, retFullName, acc, parameters, expandedPureExpr, expandedPrivate, sigKey,
+                                md.TypeParameters.Select(tp => tp.Name).ToList());
                         }
                     }
 
@@ -245,6 +251,7 @@ public static class TemplateExtractor
                         IsUniquePublicZeroArgConstantSetter = true,
                         Weight = tmpl.Weight,
                         CalleeSignatureKey = tmpl.CalleeSignatureKey,
+                        TypeParameterNames = tmpl.TypeParameterNames,
                     });
                 }
                 else
@@ -274,7 +281,8 @@ public static class TemplateExtractor
     {
         var baseTmpl = BuildStatementTemplate(
             fullName, shortName, baseTypes, md.Name, acc, isStatic, retFullName,
-            parameters, qualStmts, fixedArgs: null, accessesPrivate, sigKey);
+            parameters, qualStmts, fixedArgs: null, accessesPrivate, sigKey,
+            md.TypeParameters.Select(tp => tp.Name).ToList());
 
         if (qualStmts.Count == 1
             && parameters.Count == 0
@@ -304,7 +312,7 @@ public static class TemplateExtractor
                     results.Add(BuildStatementTemplate(
                         fullName, shortName, baseTypes, md.Name, acc, isStatic, retFullName,
                         parameters, pruned, new Dictionary<int, Expression> { [bp.Index] = new PrimitiveExpression(val) },
-                        prunedPrivate, sigKey));
+                        prunedPrivate, sigKey, md.TypeParameters.Select(tp => tp.Name).ToList()));
                 }
             }
         }
@@ -317,7 +325,8 @@ public static class TemplateExtractor
             results.Add(BuildStatementTemplate(
                 fullName, shortName, baseTypes, md.Name, acc, isStatic, retFullName,
                 parameters, prunedStmts, new Dictionary<int, Expression> { [p.Index] = defaultConst },
-                accessesPrivate || baseTmpl.AccessesPrivateMembers, sigKey));
+                accessesPrivate || baseTmpl.AccessesPrivateMembers, sigKey,
+                md.TypeParameters.Select(tp => tp.Name).ToList()));
         }
     }
 
@@ -333,7 +342,8 @@ public static class TemplateExtractor
         List<Statement> stmts,
         IReadOnlyDictionary<int, Expression>? fixedArgs,
         bool accessesPrivate,
-        string sigKey)
+        string sigKey,
+        IReadOnlyList<string>? typeParameterNames = null)
     {
         var holder = new BlockStatement();
         foreach (var s in stmts) holder.Statements.Add(s);
@@ -365,6 +375,7 @@ public static class TemplateExtractor
             IsUniquePublicZeroArgConstantSetter = false,
             Weight = weight,
             CalleeSignatureKey = sigKey,
+            TypeParameterNames = typeParameterNames ?? [],
         };
     }
 
@@ -939,7 +950,8 @@ public static class TemplateExtractor
         IReadOnlyList<TemplateParam> parameters,
         Expression pureExpr,
         bool accessesPrivate,
-        string sigKey)
+        string sigKey,
+        IReadOnlyList<string>? typeParameterNames = null)
     {
         results.Add(new CalleeTemplate
         {
@@ -963,6 +975,7 @@ public static class TemplateExtractor
             IsUniquePublicZeroArgConstantSetter = false,
             Weight = CountNodes(pureExpr),
             CalleeSignatureKey = sigKey,
+            TypeParameterNames = typeParameterNames ?? [],
         });
     }
 

@@ -33,6 +33,16 @@ public static partial class InlinedCallReconstructor
         int CurIdx,
         HashSet<string>? HoistedMatchedLocals = null);
 
+    /// <summary>True when a template type argument names a type parameter — the callee's own,
+    /// or a short uppercase name in the shape decompiled type parameters take — so it may bind
+    /// to the caller's concrete argument instead of having to spell it identically.</summary>
+    private static bool IsTypeParameterName(AstType type, CalleeTemplate tmpl) =>
+        type is SimpleType { TypeArguments.Count: 0 } simple
+        && (tmpl.TypeParameterNames.Contains(simple.Identifier)
+            || simple.Identifier is { Length: >= 1 and <= 2 } identifier
+                && char.IsUpper(identifier[0])
+                && identifier.All(char.IsLetterOrDigit));
+
     private static bool MatchStatement(
         Statement tStmt,
         Statement cStmt,
@@ -341,7 +351,20 @@ public static partial class InlinedCallReconstructor
                     return MatchReceiverMember(tm.MemberName, cm, tmpl, caller, aliases, ref receiver, ref recvThis);
                 if (!MatchExpr(tm.Target, cm.Target, tmpl, caller, aliases, bindings, ref receiver, ref recvThis))
                     return false;
-                return tm.TypeArguments.Count == cm.TypeArguments.Count;
+                // Type arguments are part of the call's identity: matching a
+                // different instantiation rebuilds a call with the wrong
+                // result type (CS1503). A template argument that is itself a
+                // type parameter may bind to the caller's concrete argument.
+                if (tm.TypeArguments.Count != cm.TypeArguments.Count) return false;
+                for (var i = 0; i < tm.TypeArguments.Count; i++)
+                {
+                    var templateArg = tm.TypeArguments.ElementAt(i);
+                    var callerArg = cm.TypeArguments.ElementAt(i);
+                    if (templateArg.ToString() == callerArg.ToString()) continue;
+                    if (IsTypeParameterName(templateArg, tmpl)) continue;
+                    return false;
+                }
+                return true;
 
             case (IndexerExpression tidx, IndexerExpression cidx):
                 if (tidx.Arguments.Count != cidx.Arguments.Count) return false;

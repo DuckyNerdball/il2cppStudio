@@ -166,7 +166,7 @@ public static partial class InlinedCallReconstructor
         if (string.IsNullOrEmpty(returnType) || tmpl.IsVoid) return true;
         // A numeric cast may be the only conversion consumed by the caller.
         // A template whose declared return widens that cast cannot replace it.
-        if (Unparen(node) is CastExpression cast && ExpressionTypeFullName(cast) is null
+        if (Unparen(node is NamedArgumentExpression namedNode ? namedNode.Expression : node) is CastExpression cast && ExpressionTypeFullName(cast) is null
             && tmpl.PureReturnExpression is CastExpression)
             return false;
         var nodeType = ExpressionTypeFullName(node);
@@ -184,6 +184,10 @@ public static partial class InlinedCallReconstructor
     /// </summary>
     private static string? ExpressionTypeFullName(Expression expr)
     {
+        // A named argument's wrapper carries no symbol of its own; the
+        // value inside is what the reconstructed call must match, or an
+        // incompatible result slips into the argument slot (CS1503).
+        if (expr is NamedArgumentExpression named) expr = named.Expression;
         if (OutlinedType.TryGetValue(expr, out var recorded)) return recorded;
         try
         {
@@ -235,6 +239,22 @@ public static partial class InlinedCallReconstructor
         ["Matrix4x4"] = "UnityEngine.Matrix4x4",
     };
 
+    /// <summary>True when a printed type name mentions <paramref name="name"/> as a whole
+    /// identifier (<c>T</c>, <c>List&lt;T&gt;</c>), not as part of a longer type name.</summary>
+    private static bool MentionsTypeParameter(string typeName, string name)
+    {
+        for (var i = typeName.IndexOf(name, StringComparison.Ordinal); i >= 0;
+             i = typeName.IndexOf(name, i + 1, StringComparison.Ordinal))
+        {
+            var before = i == 0 || !(char.IsLetterOrDigit(typeName[i - 1]) || typeName[i - 1] == '_');
+            var afterIndex = i + name.Length;
+            var after = afterIndex == typeName.Length
+                || !(char.IsLetterOrDigit(typeName[afterIndex]) || typeName[afterIndex] == '_');
+            if (before && after) return true;
+        }
+        return false;
+    }
+
     private static Expression? BuildCallOrPropertyExpr(
         CalleeTemplate tmpl,
         CallerContext caller,
@@ -242,6 +262,15 @@ public static partial class InlinedCallReconstructor
         bool recvThis,
         MatchBindings bindings)
     {
+        // A generic callee spelled bare binds only when every type
+        // parameter is inferable from a parameter type (CS0411 otherwise;
+        // the return context never infers). Without that proof the
+        // inlined body stays rather than a call that cannot bind.
+        if (tmpl.TypeParameterNames.Count > 0
+            && tmpl.TypeParameterNames.Any(name => !tmpl.Parameters.Any(p =>
+                MentionsTypeParameter(p.TypeFullName, name) || MentionsTypeParameter(p.ShortTypeName, name))))
+            return null;
+
         Expression target;
         if (tmpl.IsStatic)
         {

@@ -5560,6 +5560,66 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void InlinedCallReconstructor_GenericCalleeWithoutInferableTypeArgumentStaysInlined()
+    {
+        // A generic callee whose type parameter appears in no parameter
+        // cannot be spelled bare (CS0411: type arguments cannot be
+        // inferred), so its inlined body stays. The same body behind a
+        // non-generic callee outlines as before, and extraction records
+        // the type parameter names either way.
+        SyntaxTree Build(bool generic)
+        {
+            var type = new TypeDeclaration { Name = "Holder", ClassType = ClassType.Class };
+            foreach (var (fieldType, fieldName) in new[] { ("int", "count"), ("int", "limit"), ("bool", "flag") })
+            {
+                type.Members.Add(new FieldDeclaration
+                {
+                    Modifiers = Modifiers.Private,
+                    ReturnType = new PrimitiveType(fieldType),
+                    Variables = { new VariableInitializer(fieldName) },
+                });
+            }
+            Statement Assign(string name, object value) => new ExpressionStatement(
+                new AssignmentExpression(new IdentifierExpression(name), new PrimitiveExpression(value)));
+            var reset = new MethodDeclaration
+            {
+                Name = "Reset",
+                Modifiers = Modifiers.Public,
+                ReturnType = new PrimitiveType("void"),
+                Body = new BlockStatement { Statements = { Assign("count", 0), Assign("limit", 100) } },
+            };
+            if (generic) reset.TypeParameters.Add(new TypeParameterDeclaration { Name = "T" });
+            type.Members.Add(reset);
+            type.Members.Add(new MethodDeclaration
+            {
+                Name = "Clear",
+                Modifiers = Modifiers.Public,
+                ReturnType = new PrimitiveType("void"),
+                Body = new BlockStatement
+                {
+                    Statements = { Assign("count", 0), Assign("limit", 100), Assign("flag", true) },
+                },
+            });
+            var tree = new SyntaxTree();
+            tree.Members.Add(type);
+            return tree;
+        }
+
+        var genericTree = Build(generic: true);
+        var templates = TemplateExtractor.ExtractFromType(genericTree, "Holder");
+        Assert.Contains(templates, t => t.Name == "Reset" && t.TypeParameterNames.SequenceEqual(["T"]));
+
+        InlinedCallReconstructor.Apply(genericTree);
+        var genericOutput = Render(genericTree);
+        Assert.DoesNotContain("Reset();", genericOutput);
+        Assert.Contains("flag = true;", genericOutput);
+
+        var plainTree = Build(generic: false);
+        InlinedCallReconstructor.Apply(plainTree);
+        Assert.Contains("Reset();", Render(plainTree));
+    }
+
+    [Fact]
     public void RewriteUnresolvedDelegateCreations_HandlesReinterpretIntPtrAfterCastFixups()
     {
         // new Action((object)(int)NativeIntrinsics.Asm("a"), (IntPtr)(int)NativeIntrinsics.Asm("b"))
