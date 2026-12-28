@@ -128,8 +128,15 @@ internal sealed partial class Arm64BlockTranslator
             {
                 Elided++;
                 var a0 = GetRegRaw(0);
+                Counter($"arm64-helper-elide:{kind}:x0={ExprForm(a0)}");
                 ClobberVolatiles();
-                if (kind == Runtime.RuntimeHelperKind.MetadataInit && a0 is MarkerExpr or StringExpr) _regs[0] = a0;
+                // The initialisation helpers return their descriptor
+                // argument; a reference form of it (a string object
+                // or a join local holding one) keeps its identity
+                // exactly as the marker and literal forms do.
+                if (kind is Runtime.RuntimeHelperKind.MetadataInit or Runtime.RuntimeHelperKind.ClassInit
+                    && (a0 is MarkerExpr or StringExpr || a0.Kind == ValueKind.Ref))
+                    _regs[0] = a0;
                 return;
             }
             if (kind == Runtime.RuntimeHelperKind.ObjectNew && GetRegRaw(0) is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } ou } ouExpr && _stubs.ToSig(_module, ou.Index) is { } ot)
@@ -193,6 +200,8 @@ internal sealed partial class Arm64BlockTranslator
         // Body-proven allocation identity: the type witness is the
         // descriptor argument; without it the allocation type is unknown
         // and the call stays residue rather than inventing a type.
+        if (detectedKind == Arm64HelperKind.ObjectNew)
+            Counter($"arm64-objectnew:x0={ExprForm(GetRegRaw(0))}");
         if (detectedKind == Arm64HelperKind.ObjectNew
             && GetRegRaw(0) is MarkerExpr { Marker: MarkerKind.TypeInfo, Usage: { Kind: MetadataUsageKind.TypeInfo } nu } nuExpr
             && _stubs.ToSig(_module, nu.Index) is { IsValueType: false } newSig
@@ -314,8 +323,10 @@ internal sealed partial class Arm64BlockTranslator
         {
             Elided++;
             var a0k = GetRegRaw(0);
+            Counter($"arm64-helper-elide:detected-{detectedKind}:x0={ExprForm(a0k)}");
             ClobberVolatiles();
-            if (detectedKind == Arm64HelperKind.ClassInit && a0k is MarkerExpr or StringExpr)
+            if (detectedKind == Arm64HelperKind.ClassInit
+                && (a0k is MarkerExpr or StringExpr || a0k.Kind == ValueKind.Ref))
                 _regs[0] = a0k;
             return;
         }
@@ -609,6 +620,7 @@ internal sealed partial class Arm64BlockTranslator
         EmitFourCallNativeArgs(ctx);
         ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.CallNative);
         var tmp = NewLocal(_f.Int64);
+        _callNativeResultLocals.Add(tmp);
         ctx.IL.Add(CilOpCodes.Stloc, tmp);
         ClobberVolatiles();
         _regs[0] = new LocalExpr(tmp);
@@ -2005,6 +2017,17 @@ internal sealed partial class Arm64BlockTranslator
         if (_byRefOffsetBias.ContainsKey(local)) return "byref-bias";
         if (_gotLocals.Contains(local)) return "got";
         if (_stackStructs.Values.Any(e => e.Local == local)) return "stack-struct";
+        if (_flagJoinLocals.Values.Contains(local)) return "flag-join";
+        if (_bufferAddressLocals.Values.Contains(local)) return "buffer-address";
+        if (_dynamicBuffers.Values.Any(e => e.Local == local)) return "dynamic-buffer";
+        if (_spillFloatPairs.Values.Any(p => p.Lo == local || p.Hi == local)
+            || _entryFloatPairs.Values.Any(m => m.Values.Any(p => p.Lo == local || p.Hi == local)))
+            return "float-pair";
+        if (_spillFloat4s.Values.Any(q => q.L0 == local || q.L1 == local || q.L2 == local || q.L3 == local)
+            || _entryFloat4s.Values.Any(m => m.Values.Any(q => q.L0 == local || q.L1 == local || q.L2 == local || q.L3 == local)))
+            return "float-quad";
+        if (_retBuf == local) return "retbuf";
+        if (_callNativeResultLocals.Contains(local)) return "callnative-result";
         return "other";
     }
 
@@ -2050,6 +2073,31 @@ internal sealed partial class Arm64BlockTranslator
         }
         return $"stores-c{consts}{(constValue is { } cv && cv is > 0 and <= 0x400 ? cv.ToString() : "")}"
             + $"{(agree ? "" : "-disagree")}-s{self}-o{other}-a{addrTaken}";
+    }
+
+    // The opcode classes producing the stores to a local emitted
+    // so far (conversions skipped): whether an unregistered local
+    // holds a call result, a field load, another local, or an
+    // arithmetic value decides which provenance proof could ever
+    // name it. Opcodes only, never operand names.
+    private string LocalStoreProducerForm(CilLocalVariable local)
+    {
+        var forms = new SortedSet<string>();
+        var instructions = _body.Instructions;
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            var ins = instructions[i];
+            if (ins.Operand is not CilLocalVariable operand || operand != local
+                || ins.OpCode.Code != CilCode.Stloc)
+                continue;
+            var j = i - 1;
+            while (j >= 0 && instructions[j].OpCode.Code is CilCode.Conv_I8 or CilCode.Conv_U8
+                   or CilCode.Conv_I4 or CilCode.Conv_U4 or CilCode.Conv_I or CilCode.Conv_U
+                   or CilCode.Conv_R4 or CilCode.Conv_R8)
+                j--;
+            forms.Add(j < 0 ? "none" : instructions[j].OpCode.Code.ToString().ToLowerInvariant());
+        }
+        return forms.Count == 0 ? "nostore" : string.Join("+", forms);
     }
 
     /// <summary>

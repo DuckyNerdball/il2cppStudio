@@ -42,6 +42,34 @@ internal sealed partial class Arm64BlockTranslator
             Counter($"arm64-unknown-reg:cls={(key >= 32 ? "vector" : key <= 7 ? $"arg{key}" : key is >= 19 and <= 28 ? "callee-saved" : "other")}"
                 + $":ctx={ctxClass}:preds{(block?.Predecessors.Count ?? 0)}:exitvals{exitVals}"
                 + $":insn={(_curInsns is { } ci && (uint)_curInsnIdx < (uint)ci.Count ? ci[_curInsnIdx].Ins.Mnemonic.ToString().ToLowerInvariant() : "none")}");
+            // Origin ranking for the vector/arg0 residue: the last
+            // native event that could have defined the register in
+            // this block and in each predecessor (a call clobber, a
+            // definition the translator did not model, or nothing
+            // at all, which points at entry seeding). Prologue
+            // callee-save stores are boilerplate noise and skipped.
+            var useInsn = _curInsns is { } ci3 && (uint)_curInsnIdx < (uint)ci3.Count
+                ? ci3[_curInsnIdx].Ins.Mnemonic : Arm64Mnemonic.Invalid;
+            if ((key >= 32 || key == 0) && block is not null
+                && useInsn is not (Arm64Mnemonic.STP or Arm64Mnemonic.STR or Arm64Mnemonic.STUR))
+            {
+                var regClass = key >= 40 && key <= 47 ? "vector-callee"
+                    : key >= 32 ? "vector-volatile" : "arg0";
+                var predEvents = block.Predecessors.Count == 0 ? "entry"
+                    : string.Join("+", block.Predecessors
+                        .Select(p => LastRegEvent(p, key, int.MaxValue)
+                            + (ReferenceEquals(p, _entryBlock) ? "-entrypred" : ""))
+                        .Distinct().Order());
+                Counter($"arm64-unknown-origin:cls={regClass}:ctx={ctxClass}"
+                    + $":insn={useInsn.ToString().ToLowerInvariant()}"
+                    + $":cur={LastRegEvent(block, key, _curInsnIdx)}:pred={predEvents}"
+                    + $":lastcall={LastCallClass(block, _curInsnIdx)}"
+                    + (key == 0 && ctxClass == "entry"
+                        ? $":static={(_shape.IsStatic ? "yes" : "no")}:params{Math.Min(_shape.Parameters.Count, 9)}"
+                          + $":retbuf={(_shape.HasReturnBuffer ? "yes" : "no")}:retkind={Expr.KindOf(_shape.ReturnType)}"
+                          + $":valuedecl={(_shape.DeclaringIsValueType ? "yes" : "no")}"
+                        : ""));
+            }
             return new NativeExpr(key >= 32 ? $"v{key - 32}" : $"x{key}")
             {
                 Producer = "unknown-register",
@@ -66,6 +94,67 @@ internal sealed partial class Arm64BlockTranslator
                 : key == 30 ? "link"
                 : "caller-saved",
         };
+    }
+
+    // The last native event in a block that defines or clobbers a
+    // register, as a generic class: a call clobber for volatile
+    // registers, the defining mnemonic otherwise, or none when the
+    // block never writes it (the value, if any, came from entry
+    // seeding or an earlier block).
+    private string LastRegEvent(Arm64Block block, int key, int beforeIdx)
+    {
+        if (_curInsns is not { } insns) return "noinsns";
+        var volatileReg = key <= 18 || (key >= 32 && key <= 39) || key >= 48;
+        var last = "none";
+        var defs = new List<int>(2);
+        var reads = new List<int>(4);
+        for (var i = block.Start; i < Math.Min(block.End, beforeIdx); i++)
+        {
+            var ins = insns[i].Ins;
+            if (ins.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR)
+            {
+                if (volatileReg) last = "call";
+                continue;
+            }
+            defs.Clear();
+            reads.Clear();
+            Arm64Lifter.ClassifyOperands(ins, defs, reads);
+            if (defs.Contains(key))
+                last = "def-" + ins.Mnemonic.ToString().ToLowerInvariant();
+        }
+        return last;
+    }
+
+    // Identity class of the last call in a block before an index:
+    // a proven helper kind, a runtime export name, another export,
+    // an unnamed direct target, or an indirect call. Whether the
+    // call was elided boilerplate that preserves its argument
+    // register or a real call whose return the model dropped
+    // decides if an unknown register after it can be recovered.
+    private string LastCallClass(Arm64Block block, int beforeIdx)
+    {
+        if (_curInsns is not { } insns) return "noinsns";
+        for (var i = Math.Min(block.End, beforeIdx) - 1; i >= block.Start; i--)
+        {
+            var ins = insns[i].Ins;
+            if (ins.Mnemonic == Arm64Mnemonic.BLR) return "indirect";
+            if (ins.Mnemonic != Arm64Mnemonic.BL) continue;
+            var targetVa = Arm64Lifter.BranchTarget(insns[i].Address, ins, 0);
+            var helperKind = _helpers?.KindOf(targetVa);
+            if (helperKind is { } hk && hk != Runtime.RuntimeHelperKind.Unknown)
+                return "helper-" + hk;
+            var detected = ClassifyNativeHelper(targetVa);
+            if (detected != Arm64HelperKind.Unknown)
+                return "detected-" + detected;
+            if (ClassifyGuardHelper(targetVa) == Arm64HelperKind.ClassInit)
+                return "detected-ClassInit";
+            var name = _symbolNames?.GetValueOrDefault(targetVa)
+                ?? _helpers?.ExportNames.GetValueOrDefault(targetVa);
+            return name is null ? "sub"
+                : name.StartsWith("il2cpp_", StringComparison.Ordinal) ? name
+                : "other-export";
+        }
+        return "none";
     }
 
     private Expr NarrowIfW(in Arm64RegisterOperand rop, Expr e)
@@ -893,6 +982,16 @@ internal sealed partial class Arm64BlockTranslator
         return true;
     }
 
+    // A computed scalar float result was written by a scalar
+    // instruction, which zeroes every lane above lane 0; a lane-1
+    // read of it is exactly zero. An argument, local, field or
+    // call result carries no such proof (its upper lanes are the
+    // caller's or a join's), so those decline to residue.
+    internal static bool ScalarFloatUpperZero(Expr e) =>
+        e.Kind == ValueKind.R4
+        && e is FloatExpr or BinaryExpr or UnaryExpr or MathCallExpr
+            or ConvExpr or CondSelectExpr;
+
     private Expr ReadVectorLane(in Arm64RegisterOperand rop)
     {
         var key = Arm64Lifter.RegKey(rop);
@@ -903,6 +1002,7 @@ internal sealed partial class Arm64BlockTranslator
         if (v is StructChunkExpr sc && _mem.TypeDefOf(sc.Source.Type) is >= 0 and var td
             && _mem.StructField(sc.Source, td, sc.Offset + lane * 4) is { } fe)
             return fe;
+        if (lane > 0 && ScalarFloatUpperZero(v)) return new FloatExpr(0, true);
         return lane == 0 ? v : new NativeExpr($"v{key - 32}.s[{lane}]", ValueKind.R4);
     }
 
@@ -928,6 +1028,7 @@ internal sealed partial class Arm64BlockTranslator
             var f1 = _mem.StructField(sc.Source, td, sc.Offset + 4) ?? new FloatExpr(0, true);
             return (f0, f1);
         }
+        if (ScalarFloatUpperZero(v)) return (v, new FloatExpr(0, true));
         return (v, new NativeExpr($"{v.Describe()}.y", ValueKind.R4));
     }
 

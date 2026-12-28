@@ -803,6 +803,22 @@ internal sealed partial class Arm64BlockTranslator
     private static bool IsRematerializable(Expr e) =>
         e is AddressExpr or StackAddrPlaceholder or MarkerExpr or ConstExpr or FloatExpr or StringExpr or ArgExpr or StructChunkExpr { Source: LocalExpr };
 
+    // Generic form of a predecessor exit value for join ranking:
+    // expression class and kind, plus the identity class that
+    // decides whether the join can carry it (marker kind, chunk
+    // source class, packed lane count). No names or values.
+    internal static string JoinValueForm(Expr e) => e switch
+    {
+        MarkerExpr m => $"Marker/{m.Marker}",
+        StructChunkExpr sc => $"Chunk/{sc.Source.GetType().Name}/{sc.Kind}",
+        PackedFloatsExpr => "Packed2",
+        PackedFloat4Expr => "Packed4",
+        VectorConstExpr => "VectorConst",
+        LocalExpr l => $"Local/{l.Kind}",
+        ArgExpr a => $"Arg/{a.Kind}",
+        _ => $"{e.GetType().Name}/{e.Kind}",
+    };
+
     // Marker identity carried by a value: the marker itself, or a
     // spill local whose provenance is a proven marker. Anything
     // else carries none, so a join over it declines.

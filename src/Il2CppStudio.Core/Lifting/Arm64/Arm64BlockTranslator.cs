@@ -109,6 +109,18 @@ internal sealed partial class Arm64BlockTranslator
     // proof at the testing branch may promote one to boilerplate.
     private readonly Dictionary<Expr, (Expr Base, int BaseReg)> _initFlagCandidates =
         new(ReferenceEqualityComparer.Instance);
+    // Candidate invoker loads: the +0x10 word of a method descriptor
+    // is its invoker function pointer (v29+ layout), keyed by the
+    // residue value itself so the indirect call that consumes it
+    // can re-prove the whole dispatch shape. Any other consumer
+    // keeps the visible residue.
+    private readonly Dictionary<Expr, MarkerExpr> _invokerCandidates =
+        new(ReferenceEqualityComparer.Instance);
+    // Locals holding an unresolved native call's integer result:
+    // dereferencing one is a field load through a pointer whose
+    // identity the call never proved, so it stays residue; the
+    // registration only names the provenance honestly.
+    private readonly HashSet<CilLocalVariable> _callNativeResultLocals = [];
 
     internal static void Counter(string key)
     {
@@ -249,6 +261,10 @@ internal sealed partial class Arm64BlockTranslator
                 ? preds.Select(p => _exitMarkers[p][r]).ToList()
                 : null;
             var agreedMarker = predMarkers is null ? null : JoinMarkerDecision(predMarkers);
+            if ((r >= 32 || r == 0) && values.Count > 0)
+                Counter($"arm64-{(r >= 32 ? "vector" : "arg0")}-join:preds{preds.Count}:values{values.Count}"
+                    + $":alldone={(allDone ? "yes" : "no")}"
+                    + $":forms={string.Join("+", values.Select(v => JoinValueForm(v!)).Order())}");
             if (values.Count > 0 && values.All(v => v is PackedFloatsExpr))
             {
                 var pairs = values.Cast<PackedFloatsExpr>().ToList();

@@ -146,6 +146,15 @@ internal sealed partial class Arm64BlockTranslator
                 ? $":prov={(_gotLocalValues.ContainsKey(provLocal.Local) ? "got-marker" : _gotLocals.Contains(provLocal.Local) ? "got" : _derefedRefLocals.Contains(provLocal.Local) ? "derefed-ref" : _byRefOffsetBias.ContainsKey(provLocal.Local) ? "byref-bias" : "none")}"
                   + $":localorigin={LocalProvenance(provLocal.Local)}:stores={LocalStoreForm(provLocal.Local)}"
                 : ""));
+        if (baseExpr is LocalExpr otherLocal && LocalProvenance(otherLocal.Local) == "other")
+            ShapeCounters.Hit(
+                $"arm64-deref-other-local:kind={otherLocal.Kind}"
+                + $":localtype={_mem.SpecialTypeCategory(otherLocal.Local.VariableType)}"
+                + $":disp{(disp == 0 ? "zero" : disp is > 0 and <= 0x40 ? "small" : disp > 0 ? "large" : "neg")}"
+                + $":size{size}:float={(isFloat ? "yes" : "no")}"
+                + $":reg={(bk >= 32 ? "vector" : bk <= 7 ? $"arg{bk}" : bk is >= 19 and <= 28 ? "callee-saved" : "other")}"
+                + $":producer={LocalStoreProducerForm(otherLocal.Local)}"
+                + $":stores={LocalStoreForm(otherLocal.Local)}");
         // Descriptor-place residue: what the following instructions
         // do with the value ranks whether a consumer proof (guard,
         // type test, walk) could ever consume this half alone.
@@ -193,6 +202,35 @@ internal sealed partial class Arm64BlockTranslator
                     $"arm64-marker-deref-call:base={markerBase.Marker}:disp{flatDisp:X}:size{size}"
                     + $":dst{(dstReg is >= 0 and <= 30 ? dstReg.ToString() : "other")}:call={callClass}"
                     + $":origin={(markerBase.Origin is { } om2 ? om2.Marker.ToString() : "none")}");
+                // The +0x10 descriptor word: whether the loaded value
+                // is itself the indirect-call target, an arithmetic
+                // operand feeding one, or a plain argument decides
+                // if it is a method pointer, a name pointer, or a
+                // second context slot. Register roles only.
+                if (flatDisp == 0x10 && markerBase.Marker is MarkerKind.MethodInfo or MarkerKind.RgctxData)
+                {
+                    var roles = new List<string>();
+                    for (var k = _curInsnIdx + 1; k < Math.Min(followingInsns.Count, _curInsnIdx + 5); k++)
+                    {
+                        var nextIns = followingInsns[k].Ins;
+                        var defs = new List<int>(2);
+                        var reads = new List<int>(4);
+                        Arm64Lifter.ClassifyOperands(nextIns, defs, reads);
+                        var role = nextIns.Mnemonic is Arm64Mnemonic.BLR && reads.Contains(dstReg) ? "calltarget"
+                            : defs.Contains(dstReg) && reads.Contains(dstReg) ? "readwrite"
+                            : defs.Contains(dstReg) ? "redef"
+                            : reads.Contains(dstReg) ? "read"
+                            : "none";
+                        roles.Add(nextIns.Mnemonic.ToString().ToLowerInvariant() + ":" + role);
+                        if (role is "redef" or "calltarget") break;
+                    }
+                    ShapeCounters.Hit(
+                        $"arm64-marker-disp10:base={markerBase.Marker}:dst{(dstReg is >= 0 and <= 30 ? dstReg.ToString() : "other")}"
+                        + $":usage={(markerBase.Usage is { } u10 ? u10.Kind.ToString() : "none")}"
+                        + $":origin={(markerBase.Origin is { } om10 ? om10.Marker.ToString() : "none")}"
+                        + $":baseform={(markerBase.Base is MarkerExpr mb10 ? mb10.Marker.ToString() : markerBase.Base?.GetType().Name ?? "none")}"
+                        + $":roles={string.Join("+", roles)}");
+                }
             }
         }
         var residue = new NativeExpr($"*({baseExpr.Describe()}+0x{disp:X})",
@@ -206,7 +244,11 @@ internal sealed partial class Arm64BlockTranslator
             ProducerDetail = $"base={baseExpr.GetType().Name}/{baseExpr.Kind}"
                 + $":basetype={_mem.SpecialTypeCategory(baseExpr.Type)}"
                 + $":disp{(disp == 0 ? "zero" : disp is > 0 and <= 0x40 ? "small" : disp > 0 ? "large" : "neg")}"
-                + $":size{size}:idx={(indexExpr is null ? "none" : indexExpr.GetType().Name)}",
+                + $":size{size}:idx={(indexExpr is null ? "none" : indexExpr.GetType().Name)}"
+                + (baseExpr is MarkerExpr dispMarker
+                    ? $":marker={dispMarker.Marker}:markerdisp{(disp is >= 0 and <= 0x400 ? disp.ToString("X") : "other")}"
+                      + $":usage={(dispMarker.Usage is { } du ? du.Kind.ToString() : "none")}"
+                    : ""),
         };
         // A 32-bit load at a class-initialisation flag offset through
         // an unproven base is only a candidate guard test: the offset
@@ -215,6 +257,9 @@ internal sealed partial class Arm64BlockTranslator
         // branch that tests it also proves the guard shape — the
         // zero edge calling the class-initialisation helper with
         // this same base. Record the provenance for that proof.
+        if (!isFloat && indexExpr is null && size == 8 && disp == 0x10
+            && baseExpr is MarkerExpr { Marker: MarkerKind.MethodInfo } invokerMarker)
+            _invokerCandidates[residue] = invokerMarker;
         if (!isFloat && indexExpr is null && IsInitFlagLoad(disp, size)
             && baseExpr is NativeExpr or LocalExpr or BinaryExpr)
             _initFlagCandidates[residue] = (baseExpr,

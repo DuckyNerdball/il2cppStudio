@@ -62,20 +62,49 @@ internal sealed partial class Arm64BlockTranslator
                 SetReg(RegOp(ins, 0), new ConstExpr(imm, dst.Value.Kind == Arm64RegisterKind.W ? ValueKind.I4 : ValueKind.I8));
                 return;
             }
-            case Arm64Mnemonic.MOVI:
+            case Arm64Mnemonic.MOVI or Arm64Mnemonic.MVNI:
             {
                 var dst = (Arm64RegisterOperand)ins.GetOperand(0);
                 var imm = ins.OperandCount >= 2 && ins.GetOperand(1).Kind == Arm64OperandKind.Immediate ? ImmOp(ins, 1) : 0;
-                if (imm == 0)
+                Counter($"arm64-vector-imm:{m.ToString().ToLowerInvariant()}"
+                    + $":vkind={dst.Value.VKind}:count{dst.Value.ElementCount}"
+                    + $":imm{(imm == 0 ? "zero" : imm is > 0 and <= 0xFF ? "byte" : $"other-pop{System.Numerics.BitOperations.PopCount((ulong)imm)}-bytes{Enumerable.Range(0, 8).Select(b => (imm >> (b * 8)) & 0xFF).Distinct().Count()}")}"
+                    + $":ops{ins.OperandCount}"
+                    + (ins.OperandCount >= 3
+                        ? $":op2={ins.GetOperand(2).Kind}"
+                          + (ins.GetOperand(2).Kind == Arm64OperandKind.Shift
+                              ? $"-{((Arm64ShiftOperand)ins.GetOperand(2)).ShiftKind}-{((Arm64ShiftOperand)ins.GetOperand(2)).Amount}"
+                              : "")
+                        : ""));
+                // A vector immediate is an exact constant: the
+                // byte immediate shifted into each lane (inverted
+                // for MVNI), or the decoder-expanded 64-bit pattern
+                // for the D forms. Any form the lane proof does
+                // not cover declines to visible residue instead of
+                // silently dropping the definition, which would
+                // leave later lane reads unknown or stale.
+                var shift = 0;
+                var shiftOk = true;
+                if (ins.OperandCount >= 3)
                 {
-                    var zero = new FloatExpr(0, true);
-                    Expr val = dst.Value.VKind == Arm64RegisterVKind.S && dst.Value.ElementCount == 2
-                        ? new PackedFloatsExpr(zero, zero, _f.Single)
-                        : new VectorConstExpr([0u, 0u, 0u, 0u], _f.Single);
-                    SetReg(Arm64Lifter.RegKey(dst), val);
-                    return;
+                    if (ins.GetOperand(2).Kind == Arm64OperandKind.Shift
+                        && ((Arm64ShiftOperand)ins.GetOperand(2)).ShiftKind == Arm64ShiftKind.LSL)
+                        shift = ((Arm64ShiftOperand)ins.GetOperand(2)).Amount;
+                    else
+                        shiftOk = false;
                 }
-                break;
+                var words = shiftOk
+                    ? VectorImmediateWords(dst.Value.VKind, dst.Value.ElementCount, imm, shift,
+                        invert: m == Arm64Mnemonic.MVNI)
+                    : null;
+                if (words is null) goto default;
+                Expr val = dst.Value.VKind == Arm64RegisterVKind.S && dst.Value.ElementCount == 2
+                    ? new PackedFloatsExpr(
+                        new FloatExpr(BitConverter.UInt32BitsToSingle(words[0]), true),
+                        new FloatExpr(BitConverter.UInt32BitsToSingle(words[1]), true), _f.Single)
+                    : new VectorConstExpr(words, _f.Single);
+                SetReg(Arm64Lifter.RegKey(dst), val);
+                return;
             }
             case Arm64Mnemonic.DUP:
             {
@@ -1079,12 +1108,47 @@ internal sealed partial class Arm64BlockTranslator
                     return;
                 if (TryEmitDelegateCall(ctx, targetExpr))
                     return;
+                if (TryEmitInvokerCall(ctx, targetExpr))
+                    return;
+                if (_invokerCandidates.TryGetValue(targetExpr, out var invokerMarker))
+                {
+                    Counter($"arm64-invoker-call:usage={(invokerMarker.Usage is { } iu ? iu.Kind.ToString() : "none")}"
+                        + $":index={(invokerMarker.Index >= 0 ? "yes" : "no")}"
+                        + $":x0={ExprForm(GetRegRaw(0))}:x1={ExprForm(GetRegRaw(1))}"
+                        + $":x2={ExprForm(GetRegRaw(2))}:x3={ExprForm(GetRegRaw(3))}"
+                        + $":x8={ExprForm(GetRegRaw(8))}");
+                    // The argument array the invoker reads: each
+                    // parameter's slot form decides whether the
+                    // managed call can be emitted from the array
+                    // (a stored value, an address of a place, or an
+                    // unbound stack slot whose content is tracked).
+                    if (invokerMarker.Usage is { Kind: MetadataUsageKind.MethodRef } specUsage
+                        && (uint)specUsage.Index < (uint)_sym.Registration.MethodSpecs.Count
+                        && GetRegRaw(3) is StackAddrPlaceholder argsArray)
+                    {
+                        var specDef = _sym.Registration.MethodSpecs[specUsage.Index].MethodDefinitionIndex;
+                        var specShape = MethodShape.Create(_sym.Metadata, _sym.Registration, _stubs, _mem, _module,
+                            specDef, specUsage.Index, forCallSite: true);
+                        var slotForms = new List<string>();
+                        for (var ai = 0; ai < specShape.Parameters.Count; ai++)
+                        {
+                            var pt = specShape.Parameters[ai];
+                            var slot = _slots.GetValueOrDefault(argsArray.Key + ai * 8);
+                            slotForms.Add($"{Expr.KindOf(pt)}/{(pt.IsValueType ? "value" : "ref")}"
+                                + $":{(slot is null ? "noslot" : ExprForm(slot))}");
+                        }
+                        Counter($"arm64-invoker-slots:static={(specShape.IsStatic ? "yes" : "no")}"
+                            + $":params{specShape.Parameters.Count}:ret={Expr.KindOf(specShape.ReturnType)}"
+                            + $":slots={string.Join(";", slotForms)}");
+                    }
+                }
                 Counter($"arm64-call:indirect:unresolved:x0{GetRegRaw(0).GetType().Name}/{GetRegRaw(0).Kind}");
                 Unresolved++;
                 ctx.IL.Add(CilOpCodes.Ldstr, $"arm64_indirect@{pc - _sym.Registration.Reader.ImageBase:X}");
                 EmitFourCallNativeArgs(ctx);
                 ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.CallNative);
                 var tmp = NewLocal(_f.Int64);
+                _callNativeResultLocals.Add(tmp);
                 ctx.IL.Add(CilOpCodes.Stloc, tmp);
                 ClobberVolatiles();
                 _regs[0] = new LocalExpr(tmp);
@@ -1128,6 +1192,56 @@ internal sealed partial class Arm64BlockTranslator
                 SetFlagUnknown();
                 return;
             }
+        }
+    }
+
+    /// <summary>
+    /// The four 32-bit words a MOVI/MVNI vector immediate defines,
+    /// or null for a form this proof does not cover. Byte, halfword
+    /// and word lanes take the byte immediate shifted by the lane
+    /// shift (inverted within the lane for MVNI, which has no byte
+    /// or 64-bit form); the D forms carry the decoder-expanded
+    /// 64-bit pattern, duplicated for the two-lane form and with
+    /// the upper half zeroed for the scalar form. A 64-bit
+    /// arrangement zeroes the upper words exactly as the native
+    /// write does.
+    /// </summary>
+    internal static uint[]? VectorImmediateWords(
+        Arm64RegisterVKind vkind, int elementCount, long imm, int shift, bool invert)
+    {
+        switch (vkind)
+        {
+            case Arm64RegisterVKind.B when !invert && shift == 0
+                && elementCount is 8 or 16 && imm is >= 0 and <= 0xFF:
+            {
+                var word = (uint)imm * 0x01010101u;
+                return elementCount == 8 ? [word, word, 0, 0] : [word, word, word, word];
+            }
+            case Arm64RegisterVKind.H when elementCount is 4 or 8
+                && shift is 0 or 8 && imm is >= 0 and <= 0xFF:
+            {
+                var half = (uint)(imm << shift);
+                if (invert) half = ~half & 0xFFFFu;
+                var word = half | (half << 16);
+                return elementCount == 4 ? [word, word, 0, 0] : [word, word, word, word];
+            }
+            case Arm64RegisterVKind.S when elementCount is 2 or 4
+                && shift is 0 or 8 or 16 or 24 && imm is >= 0 and <= 0xFF:
+            {
+                var word = (uint)(imm << shift);
+                if (invert) word = ~word;
+                return elementCount == 2 ? [word, word, 0, 0] : [word, word, word, word];
+            }
+            case Arm64RegisterVKind.D when !invert && shift == 0 && elementCount == 2:
+            {
+                var lo = unchecked((uint)imm);
+                var hi = unchecked((uint)(imm >> 32));
+                return [lo, hi, lo, hi];
+            }
+            case Arm64RegisterVKind.D when !invert && shift == 0 && elementCount == 0:
+                return [unchecked((uint)imm), unchecked((uint)(imm >> 32)), 0, 0];
+            default:
+                return null;
         }
     }
 
