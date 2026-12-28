@@ -44,7 +44,26 @@ internal sealed partial class Arm64BlockTranslator
             FlagKind.ConditionalAdd => FlagKind.ResultSignZero,
             _ => FlagKind.FloatCompare,
         };
-        var inner = Arm64Condition(innerKind, left, right, c);
+        // An inner exact descriptor equality is retained as the
+        // isinst result: the equality condition holds exactly when
+        // the test passes, but descriptor-address ordering is not
+        // determined by the type test and stays residue.
+        Expr inner;
+        if (left is IsInstExpr)
+        {
+            if (c is not (Arm64ConditionalKind.EQ or Arm64ConditionalKind.NE))
+            {
+                ShapeCounters.Hit($"arm64-cond-residue:kind={kind}:cond={c}:exact-klass-order");
+                return new NativeExpr($"arm64_cond_{c.ToString().ToLowerInvariant()}", ValueKind.I4);
+            }
+            inner = new CompareExpr(
+                c == Arm64ConditionalKind.EQ ? Condition.Ne : Condition.Eq,
+                left, new ConstExpr(0, ValueKind.I4));
+        }
+        else
+        {
+            inner = Arm64Condition(innerKind, left, right, c);
+        }
         if (inner is NativeExpr) return inner;
         if (inner is ConstExpr innerConst)
             return NzcvCondition(nzcv, c) == (innerConst.Value != 0)
@@ -130,6 +149,7 @@ internal sealed partial class Arm64BlockTranslator
         FieldExpr field => IsStableFlagOperand(field.Instance),
         BinaryExpr binary => IsStableFlagOperand(binary.Left) && IsStableFlagOperand(binary.Right),
         CompareExpr compare => IsStableFlagOperand(compare.Left) && IsStableFlagOperand(compare.Right),
+        IsInstExpr isInst => IsStableFlagOperand(isInst.Operand),
         UnaryExpr unary => IsStableFlagOperand(unary.Operand),
         ConvExpr conv => IsStableFlagOperand(conv.Operand),
         _ => false,
@@ -143,6 +163,8 @@ internal sealed partial class Arm64BlockTranslator
                 && SameFlagOperand(x.Left, y.Left) && SameFlagOperand(x.Right, y.Right),
             (CompareExpr x, CompareExpr y) => x.Condition == y.Condition
                 && SameFlagOperand(x.Left, y.Left) && SameFlagOperand(x.Right, y.Right),
+            (IsInstExpr x, IsInstExpr y) => SignatureComparer.Default.Equals(x.Type, y.Type)
+                && SameFlagOperand(x.Operand, y.Operand),
             (UnaryExpr x, UnaryExpr y) => x.Op.Code == y.Op.Code
                 && SameFlagOperand(x.Operand, y.Operand),
             (ConvExpr x, ConvExpr y) => SignatureComparer.Default.Equals(x.Type, y.Type)
@@ -518,6 +540,31 @@ internal sealed partial class Arm64BlockTranslator
         Arm64ConditionalKind priorCond, int nzcv)
     {
         var prior = BuildFlagCompare(priorCond);
+        // An exact descriptor equality against a sealed type is
+        // isinst, so a conditional-compare chain of such tests (the
+        // inline form of `obj is A || obj is B`) composes over the
+        // isinst booleans instead of declining on the descriptor
+        // markers. Each side is rewritten only on its own exact
+        // proof; a non-sealed or unproven side keeps its markers
+        // and declines below as before.
+        if (ContainsFlagResidue(prior)
+            && prior is CompareExpr priorCompare
+            && TryExactKlassBool(priorCompare, out var priorBool))
+        {
+            prior = priorBool;
+            Counter("arm64-ccmp:exact-klass-prior");
+        }
+        if (kind == FlagKind.ConditionalCompare
+            && (ContainsFlagResidue(left) || ContainsFlagResidue(right))
+            && _mem.TryResolveExactKlassCast(
+                new CompareExpr(Condition.Eq, left, right), ProvenanceMarkerOf,
+                out var castObj, out var castTarget, out _)
+            && !ContainsFlagResidue(castObj))
+        {
+            left = new IsInstExpr(castObj, castTarget);
+            right = new ConstExpr(0, ValueKind.I4);
+            Counter("arm64-ccmp:exact-klass-inner");
+        }
         // Composition re-emits the prior and inner operands; a
         // residue operand would be duplicated where the unknown
         // flag form emitted one condition residue, so decline.
@@ -525,6 +572,9 @@ internal sealed partial class Arm64BlockTranslator
             || ContainsFlagResidue(prior) || ContainsFlagResidue(left)
             || ContainsFlagResidue(right))
         {
+            Counter($"arm64-ccmp-decline:{kind}:prior={priorCond}"
+                + $":priorform={prior.GetType().Name}"
+                + $":leftform={left.GetType().Name}:rightform={right.GetType().Name}");
             SetFlagUnknown();
             return;
         }
@@ -534,6 +584,23 @@ internal sealed partial class Arm64BlockTranslator
         _flagPrior = prior;
         _flagNzcv = nzcv;
         Counter($"arm64-ccmp:{kind}:prior={priorCond}:nzcv{nzcv}");
+    }
+
+    /// <summary>
+    /// An exact descriptor equality compare as the boolean
+    /// <c>obj is T</c> (or its negation), on the same sealed-target
+    /// proof as the single-compare form.
+    /// </summary>
+    private bool TryExactKlassBool(CompareExpr compare, out Expr boolean)
+    {
+        boolean = null!;
+        if (!_mem.TryResolveExactKlassCast(compare, ProvenanceMarkerOf,
+                out var obj, out var target, out var equal)
+            || ContainsFlagResidue(obj))
+            return false;
+        boolean = new CompareExpr(equal ? Condition.Ne : Condition.Eq,
+            new IsInstExpr(obj, target), new ConstExpr(0, ValueKind.I4));
+        return true;
     }
 
     private static bool ContainsFlagResidue(Expr expr) => expr switch

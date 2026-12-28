@@ -1,4 +1,5 @@
 using AsmArm64;
+using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.PE.DotNet.Cil;
 using Il2CppStudio.Core.Lifting;
@@ -221,6 +222,58 @@ public class ArmConditionTests
 
         Assert.Equal(CilCode.And, expr.Op.Code);
         Assert.Same(prior, expr.Left);
+    }
+
+    [Fact]
+    public void Arm64ConditionalCompareExactKlassOrChainIsExact()
+    {
+        // cmp klass, A; ccmp klass, B, #4, ne; b.eq is the inline
+        // form of `obj is A || obj is B`: the prior retained is
+        // klass != A as (obj as A) == null, the inner retained is
+        // the isinst result, and the immediate (Z set) satisfies
+        // equality, so equality is !prior || inner-pass.
+        var module = new ModuleDefinition("Scratch.dll");
+        var obj = new ConstExpr(0, ValueKind.Ref);
+        var prior = new CompareExpr(Condition.Eq,
+            new IsInstExpr(obj, module.CorLibTypeFactory.String),
+            new ConstExpr(0, ValueKind.I4));
+        var inner = new IsInstExpr(obj, module.CorLibTypeFactory.Object);
+        var expr = Assert.IsType<BinaryExpr>(Arm64BlockTranslator.ConditionalFlagCondition(
+            prior, Arm64BlockTranslator.FlagKind.ConditionalCompare,
+            inner, new ConstExpr(0, ValueKind.I4), 4, Arm64ConditionalKind.EQ));
+
+        Assert.Equal(CilCode.Or, expr.Op.Code);
+        var innerTest = Assert.IsType<CompareExpr>(expr.Right);
+        Assert.Equal(Condition.Ne, innerTest.Condition);
+        Assert.Same(inner, innerTest.Left);
+
+        // The not-equal consumer is prior && inner-fail: the
+        // immediate does not satisfy it.
+        var neExpr = Assert.IsType<BinaryExpr>(Arm64BlockTranslator.ConditionalFlagCondition(
+            prior, Arm64BlockTranslator.FlagKind.ConditionalCompare,
+            inner, new ConstExpr(0, ValueKind.I4), 4, Arm64ConditionalKind.NE));
+        Assert.Equal(CilCode.And, neExpr.Op.Code);
+        Assert.Equal(Condition.Eq,
+            Assert.IsType<CompareExpr>(neExpr.Right).Condition);
+    }
+
+    [Fact]
+    public void Arm64ConditionalCompareExactKlassOrderingIsResidue()
+    {
+        // Descriptor-address ordering is not determined by the type
+        // test, so an ordering consumer stays visible residue.
+        var module = new ModuleDefinition("Scratch.dll");
+        var prior = new CompareExpr(Condition.Eq,
+            new IsInstExpr(new ConstExpr(0, ValueKind.Ref),
+                module.CorLibTypeFactory.String),
+            new ConstExpr(0, ValueKind.I4));
+        var expr = Arm64BlockTranslator.ConditionalFlagCondition(
+            prior, Arm64BlockTranslator.FlagKind.ConditionalCompare,
+            new IsInstExpr(new ConstExpr(0, ValueKind.Ref),
+                module.CorLibTypeFactory.Object),
+            new ConstExpr(0, ValueKind.I4), 0, Arm64ConditionalKind.GT);
+
+        Assert.IsType<NativeExpr>(expr);
     }
 
     [Fact]
