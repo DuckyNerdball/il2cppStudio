@@ -259,12 +259,27 @@ public static partial class CompileFixups
             IdentifierExpression or MemberReferenceExpression or IndexerExpression
             or ThisReferenceExpression;
 
+        // A by-reference carrier source cannot be the shim's object argument
+        // (a ref struct does not box, CS1503); its single native-pointer leaf
+        // is exactly the address being reinterpreted and it boxes.
+        static Expression ReinterpretArgument(Expression expr, IType? sourceType)
+        {
+            if (sourceType?.Name is "ByReference" or "ByReference`1")
+            {
+                var fields = sourceType.GetDefinition()?.Fields.Where(f => !f.IsStatic).ToArray();
+                return new MemberReferenceExpression(
+                    expr.Detach(), fields is { Length: 1 } ? fields[0].Name : "_value");
+            }
+            return expr.Detach();
+        }
+
         foreach (var cast in AstWalk.Collect<CastExpression>(tree))
         {
             if (cast.Parent is null || !IsValueRead(cast.Expression)) continue;
-            if (!Unconvertible(ExprType(cast.Expression), Printed(cast.Type))) continue;
+            var sourceType = ExprType(cast.Expression);
+            if (!Unconvertible(sourceType, Printed(cast.Type))) continue;
             cast.ReplaceWith(NativeIntrinsicsAst.Reinterpret(
-                cast.Type.Clone(), cast.Expression.Detach()));
+                cast.Type.Clone(), ReinterpretArgument(cast.Expression, sourceType)));
         }
 
         foreach (var assign in AstWalk.Collect<AssignmentExpression>(tree))
@@ -272,12 +287,14 @@ public static partial class CompileFixups
             if (assign.Parent is null || assign.Operator != AssignmentOperatorType.Assign) continue;
             if (!IsValueRead(assign.Right)) continue;
             var leftType = ExprType(assign.Left);
-            if (!Unconvertible(ExprType(assign.Right), leftType)) continue;
+            var sourceType = ExprType(assign.Right);
+            if (!Unconvertible(sourceType, leftType)) continue;
             var leftAst = UnwrapParens(assign.Left) is IdentifierExpression leftId
                 ? InScopeLocals(leftId).FirstOrDefault(l => l.Name == leftId.Identifier).Type?.Clone()
                 : null;
             leftAst ??= new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(leftType!);
-            assign.Right = NativeIntrinsicsAst.Reinterpret(leftAst, assign.Right.Detach());
+            assign.Right = NativeIntrinsicsAst.Reinterpret(
+                leftAst, ReinterpretArgument(assign.Right, sourceType));
         }
 
         foreach (var vds in AstWalk.Collect<VariableDeclarationStatement>(tree))
@@ -288,9 +305,10 @@ public static partial class CompileFixups
             foreach (var variable in vds.Variables)
             {
                 if (variable.Initializer is not { } initializer || !IsValueRead(initializer)) continue;
-                if (!Unconvertible(ExprType(initializer), declaredType)) continue;
+                var sourceType = ExprType(initializer);
+                if (!Unconvertible(sourceType, declaredType)) continue;
                 variable.Initializer = NativeIntrinsicsAst.Reinterpret(
-                    vds.Type.Clone(), initializer.Detach());
+                    vds.Type.Clone(), ReinterpretArgument(initializer, sourceType));
             }
         }
     }

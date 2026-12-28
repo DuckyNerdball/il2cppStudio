@@ -894,6 +894,23 @@ public sealed class CompileFixupTests
         Assert.Contains("Unsafe.As<int, Holder>(ref owner.slot)", Render(tree));
     }
 
+    [Fact]
+    public void ApplyLateCleanups_ByReferenceCarrierArgumentSpellsPointerLeaf()
+    {
+        var carrierType = new MemberType(
+            new SimpleType("System"), "ByReference", new PrimitiveType("byte"));
+        var tree = Tree(
+            new VariableDeclarationStatement(carrierType, "pointer"),
+            new ExpressionStatement(NativeIntrinsicsAst.AsRef(
+                new SimpleType("Holder"), new IdentifierExpression("pointer"))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("AsRef<Holder>(pointer._value)", output);
+        Assert.DoesNotContain("AsRef<Holder>(pointer)", output);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -1401,6 +1401,18 @@ public static partial class CompileFixups
                     continue;
                 }
             }
+            // A by-reference carrier argument cannot convert to the shim's
+            // <c>object</c> parameter (CS1503): a ref struct does not box. The
+            // carrier's single native-pointer leaf is exactly the address the
+            // reinterpretation consumes, and it boxes, so spell the leaf and
+            // keep the visible Reinterpret/AsRef residue around it.
+            if (NativeIntrinsicsAst.IsTarget(mr.Target)
+                && CarrierLeafField(unwrappedArg) is { } leafField)
+            {
+                // Lambda form: the unwrapped node may be the argument itself.
+                rawArg.ReplaceWith(e => new MemberReferenceExpression((Expression)e, leafField));
+                continue;
+            }
             if (mr.MemberName != "Reinterpret") continue;
             var arg = unwrappedArg;
             if (arg is CastExpression { Type: PrimitiveType { Keyword: "object" } } objCast)
@@ -1423,6 +1435,33 @@ public static partial class CompileFixups
             if (isByRefLike && !inCarrierAssignment)
                 call.ReplaceWith(new DefaultValueExpression(mr.TypeArguments.First().Clone()));
         }
+    }
+
+    /// <summary>
+    /// The native-pointer leaf field of a proven <c>System.ByReference&lt;T&gt;</c>
+    /// carrier expression, or null when the expression is not proven to be one.
+    /// Proof comes from the resolution annotation, the member symbol, or the
+    /// printed local declaration — never from the member name alone.
+    /// </summary>
+    private static string? CarrierLeafField(Expression expr)
+    {
+        var type = expr.Annotation<ResolveResult>()?.Type
+            ?? expr.Annotation<LocalResolveResult>()?.Type;
+        if (type is null && expr is MemberReferenceExpression member)
+            type = (member.GetSymbol() as IField)?.ReturnType
+                ?? (member.GetSymbol() as IProperty)?.ReturnType
+                ?? (member.Annotation<MemberResolveResult>()?.Member as IField)?.ReturnType;
+        if (type is not null)
+        {
+            if (type.Name is not ("ByReference" or "ByReference`1")) return null;
+            var fields = type.GetDefinition()?.Fields.Where(f => !f.IsStatic).ToArray();
+            return fields is { Length: 1 } ? fields[0].Name : "_value";
+        }
+        if (expr is IdentifierExpression id
+            && InScopeLocals(id).FirstOrDefault(l => l.Name == id.Identifier).Type is { } printed
+            && printed.ToString().Contains("ByReference<", StringComparison.Ordinal))
+            return "_value";
+        return null;
     }
 
     private static bool TryRewriteIntrinsicCall(InvocationExpression call)
