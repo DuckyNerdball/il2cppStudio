@@ -149,6 +149,75 @@ public sealed class BindingAndSignatureTests
     }
 
     [Fact]
+    public void StubCorlibDeclaringDefaultInterfaceImplementationsUnmasksBodyErrors()
+    {
+        // A default interface implementation against a corlib stub without
+        // the RuntimeFeature marker is a declaration-phase CS8701, which
+        // masks every body diagnostic. When the model proves such
+        // implementations exist, the stub declares the capability and the
+        // body errors surface instead.
+        var module = new ModuleDefinition("mscorlib.dll");
+        var assembly = new AssemblyDefinition("mscorlib", new Version(4, 0, 0, 0));
+        assembly.Modules.Add(module);
+        var f = module.CorLibTypeFactory;
+        module.TopLevelTypes.Add(new TypeDefinition("System", "Object",
+            TypeAttributes.Public | TypeAttributes.BeforeFieldInit));
+        module.TopLevelTypes.Add(new TypeDefinition("System", "ValueType",
+            TypeAttributes.Public | TypeAttributes.BeforeFieldInit)
+        {
+            BaseType = f.Object.ToTypeDefOrRef(),
+        });
+        module.TopLevelTypes.Add(new TypeDefinition("System", "Enum",
+            TypeAttributes.Public | TypeAttributes.BeforeFieldInit)
+        {
+            BaseType = new TypeReference(module, f.CorLibScope, "System", "ValueType"),
+        });
+        module.TopLevelTypes.Add(new TypeDefinition("System", "String",
+            TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit)
+        {
+            BaseType = f.Object.ToTypeDefOrRef(),
+        });
+        foreach (var predefined in new[] { "Void", "Boolean", "Char", "SByte", "Byte",
+                     "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64",
+                     "Single", "Double", "IntPtr", "UIntPtr", "TypedReference" })
+            module.TopLevelTypes.Add(new TypeDefinition("System", predefined,
+                TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit)
+            {
+                BaseType = new TypeReference(module, f.CorLibScope, "System", "ValueType"),
+            });
+        StubAssemblyBuilder.EnsureCompilerBclMembers(
+            module, declareDefaultInterfaceImplementations: true);
+        var feature = module.TopLevelTypes.Single(
+            t => t.Namespace == "System.Runtime.CompilerServices" && t.Name == "RuntimeFeature");
+        Assert.Contains(feature.Fields,
+            field => field.Name == "DefaultImplementationsOfInterfaces");
+        using var ms = new MemoryStream();
+        module.Write(ms);
+
+        var dir = TempDir();
+        try
+        {
+            var corlibPath = Path.Combine(dir, "mscorlib.dll");
+            File.WriteAllBytes(corlibPath, ReferencePublicizer.Publicize(ms.ToArray()));
+            var result = CompileGate.Check(
+                new Dictionary<string, string>
+                {
+                    ["Widget.cs"] =
+                        "namespace Ns { public interface IWidget { int Size() { return \"wide\"; } } " +
+                        "public class Widget : IWidget { } }\n",
+                },
+                [corlibPath]);
+            if (!result.CompilerAvailable)
+                SdkCompilerGate.Unavailable(result.Note);
+            Assert.False(result.ErrorsByCode.ContainsKey("CS8701"),
+                string.Join("\n", result.Diagnostics));
+            // The body error is reported, not masked by the declaration.
+            Assert.True(result.BindingErrors > 0, string.Join("\n", result.Diagnostics));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
     public void ProjectFileWriter_KeepsOneCorlibIdentity()
     {
         var dir = TempDir();

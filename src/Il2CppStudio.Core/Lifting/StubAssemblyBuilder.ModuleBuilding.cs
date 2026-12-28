@@ -81,7 +81,8 @@ public sealed partial class StubAssemblyBuilder
 
         // Pass 2: base types, interfaces, members.
         for (var t = start; t < end; t++) PopulateType(module, t, attrTargets);
-        if (asmName == _corlibName) EnsureCompilerBclMembers(module);
+        if (asmName == _corlibName)
+            EnsureCompilerBclMembers(module, HasDefaultInterfaceImplementations());
         // Accessibility is a declaration property of the stub itself: a public/protected member whose
         // signature names a private nested type would be CS0050/CS0052 after ILSpy prints it. Widen
         // here so the decompilation tree never has to recover it from printed C# type names.
@@ -115,6 +116,41 @@ public sealed partial class StubAssemblyBuilder
         return stub;
     }
 
+    private bool? _hasDefaultInterfaceImplementations;
+
+    /// <summary>
+    /// True when any interface in the model carries a non-abstract method: the
+    /// binary itself then proves the runtime executes default interface
+    /// implementations, so the corlib stub may declare that capability (see
+    /// <see cref="EnsureCompilerBclMembers"/>). Without such proof nothing is
+    /// declared and a default implementation in the output stays an honest
+    /// CS8701 instead of a capability invented for the reference set.
+    /// </summary>
+    private bool HasDefaultInterfaceImplementations()
+    {
+        if (_hasDefaultInterfaceImplementations is { } cached) return cached;
+        var found = false;
+        for (var t = 0; t < _md.TypeDefinitions.Length && !found; t++)
+        {
+            var def = _md.TypeDefinitions[t];
+            if (!def.IsInterface) continue;
+            for (var m = def.MethodStart; m < def.MethodStart + def.MethodCount; m++)
+            {
+                if ((uint)m >= (uint)_md.Methods.Length) break;
+                var method = _md.Methods[m];
+                // MethodAttributes.Abstract; a static constructor on an
+                // interface needs no default-implementation support.
+                if ((method.Flags & 0x0400) != 0) continue;
+                var name = _md.GetString(method.NameIndex);
+                if (name is ".ctor" or ".cctor") continue;
+                found = true;
+                break;
+            }
+        }
+        _hasDefaultInterfaceImplementations = found;
+        return found;
+    }
+
     /// <summary>
     /// IL2CPP metadata strips compiler-only BCL members that reconstructed code
     /// still names: <c>MethodImplAttribute</c>/<c>MethodImplOptions</c> (printed
@@ -126,8 +162,15 @@ public sealed partial class StubAssemblyBuilder
     /// diagnostics in csc, hiding the true count. The exact BCL shapes are
     /// restored on the corlib stub only when the model lacks them; a pristine
     /// BCL reference that already defines them is untouched.
+    /// When the model proves default interface implementations exist,
+    /// <c>RuntimeFeature.DefaultImplementationsOfInterfaces</c> is restored the
+    /// same way: csc reads that marker off the corlib to decide whether the
+    /// target runtime supports them, and without it every default
+    /// implementation is a declaration-phase CS8701 that masks all body
+    /// diagnostics in the exported project and in validation.
     /// </summary>
-    internal static void EnsureCompilerBclMembers(ModuleDefinition module)
+    internal static void EnsureCompilerBclMembers(
+        ModuleDefinition module, bool declareDefaultInterfaceImplementations = false)
     {
         const string ns = "System.Runtime.CompilerServices";
         TypeDefinition? Find(string name) => module.TopLevelTypes.FirstOrDefault(
@@ -215,6 +258,39 @@ public sealed partial class StubAssemblyBuilder
                     | FieldAttributes.Literal | FieldAttributes.HasDefault,
                     new FieldSignature(module.CorLibTypeFactory.Double))
                 { Constant = AsmResolver.DotNet.Constant.FromValue(value) });
+            }
+        }
+
+        if (declareDefaultInterfaceImplementations)
+        {
+            var feature = Find("RuntimeFeature");
+            if (feature is null)
+            {
+                feature = new TypeDefinition(ns, "RuntimeFeature",
+                    TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed)
+                {
+                    BaseType = module.CorLibTypeFactory.CorLibScope
+                        .CreateTypeReference("System", "Object"),
+                };
+                module.TopLevelTypes.Add(feature);
+            }
+            else
+            {
+                // csc only honours the marker on the public static BCL shape;
+                // a stripped stub copy may have lost either property.
+                feature.Attributes = (feature.Attributes & ~TypeAttributes.VisibilityMask)
+                    | TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed;
+            }
+            if (!feature.Fields.Any(f => f.Name == "DefaultImplementationsOfInterfaces"))
+            {
+                feature.Fields.Add(new FieldDefinition("DefaultImplementationsOfInterfaces",
+                    FieldAttributes.Public | FieldAttributes.Static
+                    | FieldAttributes.Literal | FieldAttributes.HasDefault,
+                    new FieldSignature(module.CorLibTypeFactory.String))
+                {
+                    Constant = AsmResolver.DotNet.Constant.FromValue(
+                        "DefaultImplementationsOfInterfaces"),
+                });
             }
         }
 
