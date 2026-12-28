@@ -28,6 +28,7 @@ public static partial class CompileFixups
         CastFixups.RetargetArrayStoreCasts(tree);
         DeclareUndeclaredAssignedLocals(tree);
         LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, compilation);
+        LocalTypeNarrowing.WidenEnumeratorLocals(tree);
         LocalTypeNarrowing.RewriteStateMachineBackPointerReads(tree, compilation);
         SpellStructNegationAsUnaryMinus(tree);
         RetargetKeyValuePairCasts(tree);

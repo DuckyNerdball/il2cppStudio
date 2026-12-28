@@ -92,6 +92,44 @@ public sealed class DeclarationTransformTests
     }
 
     [Fact]
+    public void WidensStateMachineLocalWithCastWrappedFactoryStore()
+    {
+        // One factory store bare, one wrapped in the lifter's narrowing cast to
+        // the machine type, declaration default-initialized as the machine:
+        // the slot held the interface, so widening drops both machine spellings.
+        var tree = Tree(
+            Declare("_OpenUI_d__12", "routine", new DefaultValueExpression(new SimpleType("_OpenUI_d__12"))),
+            Assign("routine", Call("OpenUI")),
+            Assign("routine", new CastExpression(new SimpleType("_OpenUI_d__12"), Call("OpenUI"))),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("StartRoutine"), new IdentifierExpression("routine"))));
+
+        LocalTypeNarrowing.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("IEnumerator routine = default(IEnumerator);", output);
+        Assert.DoesNotContain("_OpenUI_d__12", output);
+        Assert.Contains("StartRoutine(routine);", output);
+    }
+
+    [Fact]
+    public void LateCleanupsWidenStateMachineLocalMintedAfterFirstPass()
+    {
+        // Hoisting/cast repair can leave the machine-typed declaration and a
+        // bare factory store only after the first widening ran; the late
+        // cleanup re-run is the final word before printing.
+        var tree = Tree(
+            Declare("_OpenUI_d__12", "routine", new DefaultValueExpression(new SimpleType("_OpenUI_d__12"))),
+            Assign("routine", Call("OpenUI")));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("IEnumerator routine", output);
+        Assert.DoesNotContain("_OpenUI_d__12", output);
+    }
+
+    [Fact]
     public void QualifiesNestedTypeThroughItsDeclaringType()
     {
         // Mono names `Event2D_Controller/CgEffectParam/Type`; `Type.SX` alone binds to System.Type (CS0117).

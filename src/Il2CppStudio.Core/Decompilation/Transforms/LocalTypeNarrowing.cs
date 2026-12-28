@@ -74,8 +74,26 @@ public static class LocalTypeNarrowing
         (name.StartsWith('_') || name.StartsWith('<')) && name.Contains("d__");
 
     /// <summary>
+    /// Late re-run of the enumerator widening below: hoisting, definite-assignment
+    /// and cast-repair passes after <see cref="Apply"/> can mint the machine-typed
+    /// declaration (or strip the narrowing cast from one factory store, leaving a
+    /// bare <c>IEnumerator</c> store into a machine local, CS0266) after the first
+    /// widening already ran.
+    /// </summary>
+    internal static void WidenEnumeratorLocals(SyntaxTree tree)
+    {
+        var enumeratorMachines = EnumeratorMachineTypes(tree);
+        foreach (var type in AstWalk.Collect<TypeDeclaration>(tree))
+            foreach (var method in AstWalk.Collect<EntityDeclaration>(type))
+                if (method is MethodDeclaration or ConstructorDeclaration or DestructorDeclaration)
+                    WidenEnumeratorLocals(method, enumeratorMachines);
+    }
+
+    /// <summary>
     /// Widens such a local to <c>IEnumerator</c> when a store into it is a call (the caller's real shape) and it is
     /// never used as a member receiver or a cast operand — the two uses that need the machine type itself.
+    /// A factory store wrapped in a cast to the machine type itself counts too: the cast is the
+    /// lifter narrowing the interface value to the slot it typed, and widening drops it.
     /// </summary>
     private static void WidenEnumeratorLocals(EntityDeclaration method, HashSet<string> machines)
     {
@@ -91,11 +109,15 @@ public static class LocalTypeNarrowing
             foreach (var variable in statement.Variables)
             {
                 var name = variable.Name;
-                var storesCall = false;
+                bool IsFactoryStore(Expression? value) => value is InvocationExpression
+                    || value is CastExpression cast
+                        && TypeName(cast.Type) == declared
+                        && UnwrapLocal(cast.Expression) is InvocationExpression;
+                var storesCall = IsFactoryStore(variable.Initializer);
                 foreach (var assignment in AstWalk.Collect<AssignmentExpression>(body))
                     if (assignment.Operator == AssignmentOperatorType.Assign
                         && assignment.Left is IdentifierExpression { Identifier: var left } && left == name
-                        && assignment.Right is InvocationExpression)
+                        && IsFactoryStore(assignment.Right))
                     {
                         storesCall = true;
                         break;
@@ -114,6 +136,23 @@ public static class LocalTypeNarrowing
                 if (needsMachine) continue;
 
                 statement.Type = new SimpleType("IEnumerator");
+                // The narrowing cast on a factory store and a default(machine)
+                // initializer name the slot type the lifter chose, not the value:
+                // both go with the widening so no machine spelling remains.
+                if (variable.Initializer is CastExpression initCast
+                    && TypeName(initCast.Type) == declared
+                    && UnwrapLocal(initCast.Expression) is InvocationExpression)
+                    variable.Initializer = initCast.Expression.Detach();
+                else if (variable.Initializer is DefaultValueExpression defaultInit
+                    && defaultInit.Type is not null && TypeName(defaultInit.Type) == declared)
+                    defaultInit.Type = new SimpleType("IEnumerator");
+                foreach (var assignment in AstWalk.Collect<AssignmentExpression>(body))
+                    if (assignment.Operator == AssignmentOperatorType.Assign
+                        && assignment.Left is IdentifierExpression { Identifier: var target } && target == name
+                        && assignment.Right is CastExpression storeCast
+                        && TypeName(storeCast.Type) == declared
+                        && UnwrapLocal(storeCast.Expression) is InvocationExpression)
+                        assignment.Right = storeCast.Expression.Detach();
                 break;
             }
         }
