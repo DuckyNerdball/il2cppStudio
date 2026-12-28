@@ -218,6 +218,110 @@ public sealed class BindingAndSignatureTests
     }
 
     [Fact]
+    public void StubCorlibLayoutTypesBindExplicitLayoutAndProtectedInterfaceMembers()
+    {
+        // Explicit-layout types print [StructLayout(LayoutKind.Explicit)]
+        // beside [FieldOffset] members; without the interop layout types in
+        // the corlib stub that is CS0246 + CS0636, a declaration-phase mask
+        // over every body diagnostic. The restored exact BCL shapes bind,
+        // and the default-interface-implementation marker also covers
+        // protected interface members (no CS8707).
+        var module = new ModuleDefinition("mscorlib.dll");
+        var assembly = new AssemblyDefinition("mscorlib", new Version(4, 0, 0, 0));
+        assembly.Modules.Add(module);
+        var f = module.CorLibTypeFactory;
+        module.TopLevelTypes.Add(new TypeDefinition("System", "Object",
+            TypeAttributes.Public | TypeAttributes.BeforeFieldInit));
+        module.TopLevelTypes.Add(new TypeDefinition("System", "ValueType",
+            TypeAttributes.Public | TypeAttributes.BeforeFieldInit)
+        {
+            BaseType = f.Object.ToTypeDefOrRef(),
+        });
+        module.TopLevelTypes.Add(new TypeDefinition("System", "Enum",
+            TypeAttributes.Public | TypeAttributes.BeforeFieldInit)
+        {
+            BaseType = new TypeReference(module, f.CorLibScope, "System", "ValueType"),
+        });
+        module.TopLevelTypes.Add(new TypeDefinition("System", "Attribute",
+            TypeAttributes.Public | TypeAttributes.BeforeFieldInit)
+        {
+            BaseType = f.Object.ToTypeDefOrRef(),
+        });
+        module.TopLevelTypes.Add(new TypeDefinition("System", "String",
+            TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit)
+        {
+            BaseType = f.Object.ToTypeDefOrRef(),
+        });
+        foreach (var predefined in new[] { "Void", "Boolean", "Char", "SByte", "Byte",
+                     "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64",
+                     "Single", "Double", "IntPtr", "UIntPtr", "TypedReference" })
+            module.TopLevelTypes.Add(new TypeDefinition("System", predefined,
+                TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit)
+            {
+                BaseType = new TypeReference(module, f.CorLibScope, "System", "ValueType"),
+            });
+        foreach (var stripped in new[] { "BitConverter", "Math" })
+            module.TopLevelTypes.Add(new TypeDefinition("System", stripped,
+                TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed
+                | TypeAttributes.BeforeFieldInit)
+            {
+                BaseType = f.Object.ToTypeDefOrRef(),
+            });
+        // Constructors: present in a model-derived corlib stub, needed here
+        // so attribute application itself binds.
+        foreach (var ownerName in new[] { "Object", "Attribute" })
+        {
+            var owner = module.TopLevelTypes.Single(t => t.Name == ownerName);
+            var ctor = new MethodDefinition(".ctor",
+                MethodAttributes.Public | MethodAttributes.HideBySig
+                | MethodAttributes.SpecialName,
+                MethodSignature.CreateInstance(f.Void));
+            StubAssemblyBuilder.SetPlaceholderBody(ctor);
+            owner.Methods.Add(ctor);
+        }
+        StubAssemblyBuilder.EnsureCompilerBclMembers(
+            module, declareDefaultInterfaceImplementations: true);
+        using var ms = new MemoryStream();
+        module.Write(ms);
+
+        var dir = TempDir();
+        try
+        {
+            var corlibPath = Path.Combine(dir, "mscorlib.dll");
+            File.WriteAllBytes(corlibPath, ReferencePublicizer.Publicize(ms.ToArray()));
+            var result = CompileGate.Check(
+                new Dictionary<string, string>
+                {
+                    ["Widget.cs"] =
+                        "using System; using System.Runtime.InteropServices;\n" +
+                        "namespace Ns {\n" +
+                        "[StructLayout(LayoutKind.Explicit)]\n" +
+                        "public struct Union { [FieldOffset(0)] public int I; " +
+                        "[FieldOffset(0)] public float F; }\n" +
+                        "public interface IWidget { protected int Hidden() { return 1; } " +
+                        "int Size() { return Hidden(); } }\n" +
+                        "public class Widget : IWidget {\n" +
+                        "public double Bits() { return BitConverter.Int64BitsToDouble(1L) " +
+                        "+ Math.Truncate(1.5); } } }\n",
+                },
+                [corlibPath]);
+            if (!result.CompilerAvailable)
+                SdkCompilerGate.Unavailable(result.Note);
+            foreach (var code in new[] { "CS0246", "CS0636", "CS8701", "CS8707", "CS0117" })
+                Assert.False(result.ErrorsByCode.ContainsKey(code),
+                    code + ": " + string.Join("\n", result.Diagnostics));
+            // The synthetic corlib is intentionally incomplete; the only
+            // tolerated residue is csc's AttributeUsageAttribute well-known
+            // member probe (CS0656), which a model-derived stub satisfies
+            // from its own metadata. Every layout/interface/BCL-member code
+            // above must be absent.
+            Assert.True(result.Diagnostics.All(d => d.Contains("CS0656")),
+                string.Join("\n", result.Diagnostics));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
     public void ProjectFileWriter_KeepsOneCorlibIdentity()
     {
         var dir = TempDir();
