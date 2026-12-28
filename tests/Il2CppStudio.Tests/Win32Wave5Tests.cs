@@ -834,6 +834,173 @@ public sealed class Win32Wave5Tests
         }
     }
 
+    [Fact]
+    public void IcfResolver_NativeArgumentExactTypeBeatsBaseAssignable()
+    {
+        var strMs = new MemoryStream();
+        int AddStr(string s)
+        {
+            var off = (int)strMs.Position;
+            strMs.Write(System.Text.Encoding.UTF8.GetBytes(s));
+            strMs.WriteByte(0);
+            return off;
+        }
+        AddStr("");
+        var baseNameIdx = AddStr("Base");
+        var derivedNameIdx = AddStr("Derived");
+        var targetNameIdx = AddStr("Target");
+        var acceptDerivedIdx = AddStr("AcceptDerived");
+        var acceptBaseIdx = AddStr("AcceptBase");
+        var paramNameIdx = AddStr("arg");
+        var imgNameIdx = AddStr("Test.dll");
+        var asmNameIdx = AddStr("Test");
+        var strBytes = strMs.ToArray();
+
+        // 2 Il2CppMethodDefinition records (v31 = 36 bytes each).
+        var methodBytes = new byte[2 * 36];
+        void WriteMethod(int idx, int nameIdx, int paramStart, uint token)
+        {
+            var s = methodBytes.AsSpan(idx * 36, 36);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[0..4], nameIdx);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[4..8], 2); // declaring = Target
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[8..12], 0); // returnType = Void
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(s[12..16], 0x08000001u); // returnParameterToken
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[16..20], paramStart);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[20..24], -1); // genericContainerIndex
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(s[24..28], token);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(s[28..30], 0x0006); // Public
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(s[32..34], 0xFFFF); // Slot (non-virtual)
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(s[34..36], 1); // ParameterCount
+        }
+        WriteMethod(0, acceptDerivedIdx, 0, 0x06000001u);
+        WriteMethod(1, acceptBaseIdx, 1, 0x06000002u);
+
+        // 2 Il2CppParameterDefinition records (v31 = 12 bytes each).
+        var paramBytes = new byte[2 * 12];
+        void WriteParam(int idx, uint token, int typeIndex)
+        {
+            var s = paramBytes.AsSpan(idx * 12, 12);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[0..4], paramNameIdx);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(s[4..8], token);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[8..12], typeIndex);
+        }
+        WriteParam(0, 0x08000002u, 2); // Derived
+        WriteParam(1, 0x08000003u, 1); // Base
+
+        // 3 Il2CppTypeDefinition records (v31 = 88 bytes each): Base (0), Derived (1), Target (2).
+        var tdBytes = new byte[3 * 88];
+        void WriteTypeDef(int idx, int nameIdx, int byval, int parent, int methodStart, ushort methodCount, uint token)
+        {
+            var s = tdBytes.AsSpan(idx * 88, 88);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[0..4], nameIdx);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[4..8], 0); // namespace ""
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[8..12], byval);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[12..16], -1); // declaring
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[16..20], parent);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[20..24], -1); // element
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[24..28], -1); // genericContainer
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(s[28..32], 0x00100001u); // Public | Class
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[32..36], -1); // fieldStart
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[36..40], methodStart);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[40..44], -1); // eventStart
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[44..48], -1); // propertyStart
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[48..52], -1); // nestedTypesStart
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[52..56], -1); // interfacesStart
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[56..60], -1); // vtableStart
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(s[60..64], -1); // interfaceOffsetsStart
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(s[64..66], methodCount);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(s[84..88], token);
+        }
+        WriteTypeDef(0, baseNameIdx, 1, -1, -1, 0, 0x02000001u);
+        WriteTypeDef(1, derivedNameIdx, 2, 1, -1, 0, 0x02000002u);
+        WriteTypeDef(2, targetNameIdx, 3, -1, 0, 2, 0x02000003u);
+
+        var asmBytes = new byte[64];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(asmBytes.AsSpan(0, 4), 0); // imageIndex
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(asmBytes.AsSpan(4, 4), 0x20000001u);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(asmBytes.AsSpan(16, 4), asmNameIdx);
+        var imgBytes = new byte[40];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(imgBytes.AsSpan(0, 4), imgNameIdx);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(imgBytes.AsSpan(4, 4), 0);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(imgBytes.AsSpan(8, 4), 0); // typeStart
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(imgBytes.AsSpan(12, 4), 3); // typeCount
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(imgBytes.AsSpan(24, 4), 0x00000001u);
+
+        var hdr = new byte[256];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(hdr.AsSpan(0, 4), 0xFAB11BAFu);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(hdr.AsSpan(4, 4), 31);
+        var pos = hdr.Length;
+        void SetSec(int hdrOff, byte[] data)
+        {
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(hdr.AsSpan(hdrOff, 4), pos);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(hdr.AsSpan(hdrOff + 4, 4), data.Length);
+            pos += data.Length;
+        }
+        SetSec(24, strBytes);      // string
+        SetSec(48, methodBytes);   // methods
+        SetSec(88, paramBytes);    // parameters
+        SetSec(160, tdBytes);      // typeDefinitions
+        SetSec(168, imgBytes);     // images
+        SetSec(176, asmBytes);     // assemblies
+        var mdBytes = new byte[pos];
+        hdr.CopyTo(mdBytes, 0);
+        var w = hdr.Length;
+        strBytes.CopyTo(mdBytes, w); w += strBytes.Length;
+        methodBytes.CopyTo(mdBytes, w); w += methodBytes.Length;
+        paramBytes.CopyTo(mdBytes, w); w += paramBytes.Length;
+        tdBytes.CopyTo(mdBytes, w); w += tdBytes.Length;
+        imgBytes.CopyTo(mdBytes, w); w += imgBytes.Length;
+        asmBytes.CopyTo(mdBytes, w);
+
+        // 4 Il2CppType records (8 bytes each on 32-bit):
+        //   0x1000: Void (data=0, bits=(0x01 << 16))
+        //   0x1008: Class Base (data=0, bits=(0x12 << 16))
+        //   0x1010: Class Derived (data=1, bits=(0x12 << 16))
+        //   0x1018: Class Target (data=2, bits=(0x12 << 16))
+        var imgMem = new byte[0x20];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(imgMem.AsSpan(0x04, 4), 0x01u << 16);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(imgMem.AsSpan(0x08, 4), 0);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(imgMem.AsSpan(0x0C, 4), 0x12u << 16);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(imgMem.AsSpan(0x10, 4), 1);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(imgMem.AsSpan(0x14, 4), 0x12u << 16);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(imgMem.AsSpan(0x18, 4), 2);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(imgMem.AsSpan(0x1C, 4), 0x12u << 16);
+
+        var sink = new Il2CppStudio.Core.Diagnostics.DiagnosticCollector(new Serilog.LoggerConfiguration().CreateLogger());
+        using var md = Il2CppStudio.Core.Metadata.GlobalMetadata.Load(
+            Il2CppStudio.Core.IO.VirtualFileBuffer.FromArray("global-metadata.dat", mdBytes), sink);
+        var model = Il2CppStudio.Core.Metadata.MetadataModel.Build(md, sink);
+        using var image = new TestImage32(imgMem);
+        var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(image));
+        typeof(Il2CppRegistration).GetField("_md", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(reg, md);
+        typeof(Il2CppRegistration).GetProperty(nameof(Il2CppRegistration.TypeVas))!
+            .SetValue(reg, (IReadOnlyList<ulong>)[0x10001000UL, 0x10001008UL, 0x10001010UL, 0x10001018UL]);
+        var names = new Il2CppStudio.Core.Analysis.TypeNameService(md, model, reg);
+
+        var module = new ModuleDefinition("synthetic");
+        var derivedSig = new TypeReference(module, "", "Derived").ToTypeSignature(isValueType: false);
+        var baseSig = new TypeReference(module, "", "Base").ToTypeSignature(isValueType: false);
+        var fakeVa = 0x10002000UL;
+        var cExact = new Il2CppStudio.Core.Analysis.NativeSymbol(fakeVa, 0, -1, "Target::AcceptDerived", null);
+        var cBase = new Il2CppStudio.Core.Analysis.NativeSymbol(fakeVa, 1, -1, "Target::AcceptBase", null);
+
+        var derivedCtx = new IcfCallContext(NativeArguments:
+        [
+            new IcfNativeArgument(Kind: ValueKind.Ref, TypeDef: 2),
+            new IcfNativeArgument(derivedSig, ValueKind.Ref, 1),
+        ]);
+        Assert.Equal(0, IcfResolver.Choose([cBase, cExact], receiverTypeDef: 2, md, reg, names, context: derivedCtx)!.MethodIndex);
+        Assert.Equal(0, IcfResolver.Choose([cExact, cBase], receiverTypeDef: 2, md, reg, names, context: derivedCtx)!.MethodIndex);
+
+        var baseCtx = new IcfCallContext(NativeArguments:
+        [
+            new IcfNativeArgument(Kind: ValueKind.Ref, TypeDef: 2),
+            new IcfNativeArgument(baseSig, ValueKind.Ref, 0),
+        ]);
+        Assert.Equal(1, IcfResolver.Choose([cBase, cExact], receiverTypeDef: 2, md, reg, names, context: baseCtx)!.MethodIndex);
+    }
+
     private sealed class TestImage32(byte[]? data = null) : IBinaryImage
     {
         private readonly byte[] _data = data ?? [];
