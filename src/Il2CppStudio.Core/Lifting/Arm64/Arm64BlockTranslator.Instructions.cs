@@ -1281,7 +1281,7 @@ internal sealed partial class Arm64BlockTranslator
             {
                 if (arm is not StackAddrPlaceholder sp) return arm;
                 if (Expr.KindOf(type) is ValueKind.I4 or ValueKind.I8 or ValueKind.Native
-                    && ResolveBoundStackAddr(arm) is { } bound)
+                    && ResolveBoundStackAddr(ctx, arm, allowContent: false) is { } bound)
                     return bound;
                 if (_slots.TryGetValue(sp.Key, out var held)
                     && held is ArgExpr or LocalExpr

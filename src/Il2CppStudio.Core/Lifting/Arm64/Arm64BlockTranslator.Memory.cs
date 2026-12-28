@@ -380,7 +380,7 @@ internal sealed partial class Arm64BlockTranslator
                 + $":idx={(indexExpr is null ? "none" : indexExpr.GetType().Name)}");
             // A bound slot's address stored as a value is the bound
             // local's address; an unbound slot declines in place.
-            if (ResolveBoundStackAddr(value) is { } boundValue)
+            if (ResolveBoundStackAddr(ctx, value, allowContent: false) is { } boundValue)
                 value = boundValue;
         }
         if (_mem.Store(ctx, baseExpr, indexExpr, scale, disp, size, value)) return true;
@@ -476,7 +476,7 @@ internal sealed partial class Arm64BlockTranslator
 
     private void StoreStackSlot(EmitContext ctx, long key, int size, Expr value)
     {
-        if (value is StackAddrPlaceholder valueSp)
+        if (value is StackAddrPlaceholder valueSp && valueSp.Key != key)
         {
             // A stack address stored into a stack slot (often a
             // field of a bound struct local): rank by the value
@@ -484,7 +484,24 @@ internal sealed partial class Arm64BlockTranslator
             // substitute the proven bound address when there is one.
             Counter($"arm64-stackaddr-store-slot:value={StackAddrSlotForm(valueSp.Key)}"
                 + $":dst={StackAddrSlotForm(key)}:size{size}");
-            if (ResolveBoundStackAddr(value) is { } boundValue)
+            Counter($"arm64-stackaddr-store-layout:value={StackAddrSlotLayout(valueSp.Key)}"
+                + $":dst={StackAddrSlotLayout(key)}");
+            if (TryFindStackStruct(key, out var dstStart, out var dstEntry)
+                && _mem.TypeDefOf(dstEntry.Type) is >= 0 and var dstTd)
+            {
+                var dstOff = (int)(key - dstStart);
+                var dstFields = _mem.FieldsOf(dstTd, dstEntry.Type)
+                    .Where(f => !f.IsStatic && f.Offset <= dstOff
+                        && dstOff < f.Offset + Math.Max(1, _mem.ValueSize(_mem.FieldType(f, dstEntry.Type))))
+                    .Select(f => $"+{dstOff - f.Offset}:{_mem.SpecialTypeCategory(_mem.FieldType(f, dstEntry.Type))}"
+                        + $":size{_mem.ValueSize(_mem.FieldType(f, dstEntry.Type))}")
+                    .ToList();
+                Counter($"arm64-stackaddr-store-dstfield:off{dstOff}:"
+                    + (dstFields.Count == 0 ? "none" : string.Join(",", dstFields)));
+                Counter($"arm64-stackaddr-store-x:value={StackAddrSlotLayout(valueSp.Key)}"
+                    + $":dstfield={(dstFields.Count == 0 ? "none" : string.Join(",", dstFields))}");
+            }
+            if (ResolveBoundStackAddr(ctx, value, allowContent: false) is { } boundValue)
                 value = boundValue;
         }
         if (value is MarkerExpr { Marker: MarkerKind.TypeInfo })
@@ -693,47 +710,115 @@ internal sealed partial class Arm64BlockTranslator
             + $":type={_mem.SpecialTypeCategory(first.Value.Type)}";
     }
 
+    // Neighbouring slot content around an unbound stack address:
+    // whether the slot is one typed value or the head of a larger
+    // aggregate the lifter tracked lane by lane. Generic forms only.
+    private string StackAddrSlotLayout(long key)
+    {
+        if (TryFindStackStruct(key, out _, out _)) return "bound";
+        var held = _slots.Where(kv => kv.Key >= key && kv.Key < key + 64)
+            .OrderBy(kv => kv.Key).Take(10)
+            .Select(kv => $"+{kv.Key - key}:{kv.Value.GetType().Name}/{kv.Value.Kind}"
+                + $"/{_mem.SpecialTypeCategory(kv.Value.Type)}");
+        var layout = string.Join(",", held);
+        return layout.Length == 0 ? "empty" : layout;
+    }
+
     private void CountStackAddrConsumer(string consumer, Expr expr, TypeSignature? target)
     {
         if (expr is not StackAddrPlaceholder sp) return;
         Counter($"arm64-stackaddr:{consumer}:slot={StackAddrSlotForm(sp.Key)}"
             + $":target={(target is null ? "none" : Expr.KindOf(target) + "/" + target.ElementType)}");
+        Counter($"arm64-stackaddr-layout:{consumer}:{StackAddrSlotLayout(sp.Key)}");
     }
 
     // A stack address whose slot is already bound to a typed local
     // is that local's address: emitting the placeholder instead
     // throws away a binding the lifter already proved. An interior
     // address is the local address plus the exact byte offset.
-    // Unbound slots decline — the consumer alone does not prove
-    // what the slot holds, and inventing a local type from it
-    // would be a wrong-role guess.
     // The proven address value of a bound stack slot, or null when
-    // the slot is unbound. Consumers that emit the address as a
-    // value (a store, a conditional select) substitute this for
-    // the placeholder; the placeholder itself stays residue.
-    private BoundStackAddressExpr? ResolveBoundStackAddr(Expr expr)
+    // the slot is unbound and its content does not prove a binding.
+    // Consumers that emit the address as a value (a store, a
+    // conditional select) substitute this for the placeholder; the
+    // placeholder itself stays residue.
+    private BoundStackAddressExpr? ResolveBoundStackAddr(EmitContext ctx, Expr expr, bool allowContent = true)
     {
         if (expr is not StackAddrPlaceholder sp) return null;
-        if (!TryFindStackStruct(sp.Key, out var start, out var entry)) return null;
-        Counter($"arm64-stackaddr-bound-value:{(sp.Key == start ? "exact" : "interior")}"
-            + $":type={_mem.SpecialTypeCategory(entry.Type)}");
-        return new BoundStackAddressExpr(entry.Local, sp.Key - start);
+        if (TryFindStackStruct(sp.Key, out var start, out var entry))
+        {
+            Counter($"arm64-stackaddr-bound-value:{(sp.Key == start ? "exact" : "interior")}"
+                + $":type={_mem.SpecialTypeCategory(entry.Type)}");
+            return new BoundStackAddressExpr(entry.Local, sp.Key - start);
+        }
+        return allowContent ? TryBindSlotContent(ctx, sp) : null;
     }
 
-    private bool TryEmitBoundStackAddr(EmitContext ctx, Expr expr)
+    /// <summary>
+    /// True when tracked slot offsets around a value of
+    /// <paramref name="size"/> bytes at offset zero prove the slot
+    /// holds that one value alone: no lane inside it, no lane
+    /// immediately after it (the head of an argument buffer or a
+    /// larger aggregate the lifter tracked lane by lane), and no
+    /// lane close enough before it to overlap its head. Anything
+    /// else declines — binding the first lane of an aggregate as a
+    /// lone local would drop every following field a consumer
+    /// reading through the address would see.
+    /// </summary>
+    internal static bool IsIsolatedSlotContent(int size, IEnumerable<long> slotOffsets)
+    {
+        if (size is < 1 or > 64) return false;
+        foreach (var offset in slotOffsets)
+        {
+            if (offset == 0) continue;
+            if (offset > 0 && offset <= size) return false;
+            if (offset < 0 && offset > -8) return false;
+        }
+        return true;
+    }
+
+    // An unbound slot whose tracked content is exactly one typed
+    // value, isolated from neighbouring lanes, binds to a local of
+    // that content type: the store that filled the slot is the
+    // proof, not the consumer demanding the address. Aggregate
+    // heads (argument buffers, lane-built structs), untyped or
+    // marker content, and overlapping lanes decline in place.
+    private BoundStackAddressExpr? TryBindSlotContent(EmitContext ctx, StackAddrPlaceholder sp)
+    {
+        if (!_slots.TryGetValue(sp.Key, out var content))
+        {
+            Counter("arm64-stackaddr-content-decline:empty");
+            return null;
+        }
+        if (content is not (LocalExpr or ArgExpr or FieldExpr
+                or StaticFieldExpr or ArrayElementExpr)
+            || content.Type is not { } contentType)
+        {
+            Counter($"arm64-stackaddr-content-decline:form:{content.GetType().Name}"
+                + $":type={_mem.SpecialTypeCategory(content.Type)}");
+            return null;
+        }
+        var size = Math.Max(1, _mem.ValueSize(contentType));
+        var offsets = _slots.Keys
+            .Where(k => k >= sp.Key - 64 && k < sp.Key + 128)
+            .Select(k => k - sp.Key).ToList();
+        if (!IsIsolatedSlotContent(size, offsets))
+        {
+            Counter($"arm64-stackaddr-content-decline:neighbour"
+                + $":type={_mem.SpecialTypeCategory(contentType)}:size{size}");
+            return null;
+        }
+        var local = BindStackStruct(ctx, sp.Key, contentType);
+        Counter($"arm64-stackaddr-content-bound:{content.GetType().Name}"
+            + $":type={_mem.SpecialTypeCategory(contentType)}:size{size}");
+        return new BoundStackAddressExpr(local, 0);
+    }
+
+    private bool TryEmitBoundStackAddr(EmitContext ctx, Expr expr, bool allowContent = false)
     {
         if (expr is not StackAddrPlaceholder sp) return false;
-        if (!TryFindStackStruct(sp.Key, out var start, out var entry)) return false;
-        ctx.IL.Add(CilOpCodes.Ldloca, entry.Local);
-        var offset = sp.Key - start;
-        if (offset != 0)
-        {
-            ctx.IL.Add(CilOpCodes.Ldc_I8, offset);
-            ctx.IL.Add(CilOpCodes.Add);
-        }
-        ctx.IL.Add(CilOpCodes.Conv_I);
-        Counter($"arm64-stackaddr-bound:{(offset == 0 ? "exact" : "interior")}"
-            + $":type={_mem.SpecialTypeCategory(entry.Type)}");
+        if (ResolveBoundStackAddr(ctx, expr, allowContent) is not { } bound) return false;
+        bound.Emit(ctx);
+        Counter($"arm64-stackaddr-bound:{(bound.Offset == 0 ? "exact" : "interior")}");
         return true;
     }
 

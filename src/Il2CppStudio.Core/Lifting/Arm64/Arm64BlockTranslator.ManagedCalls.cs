@@ -403,12 +403,19 @@ internal sealed partial class Arm64BlockTranslator
 
     private void EmitFourCallNativeArgs(EmitContext ctx)
     {
+        if (Enumerable.Range(0, 4).Any(i => _regs.TryGetValue(i, out var a) && a is StackAddrPlaceholder))
+            Counter("arm64-stackaddr-callnative-args:"
+                + string.Join(",", Enumerable.Range(0, 4).Select(i =>
+                    _regs.TryGetValue(i, out var a)
+                        ? $"{a.GetType().Name}/{a.Kind}/{_mem.SpecialTypeCategory(a.Type)}"
+                            + (a is MarkerExpr am ? $"/{am.Marker}" : "")
+                        : "none")));
         for (var i = 0; i < 4; i++)
         {
             if (_regs.TryGetValue(i, out var e) && !e.IsMarker)
             {
                 CountStackAddrConsumer($"callnative-arg{i}", e, _f.Int64);
-                if (!TryEmitBoundStackAddr(ctx, e))
+                if (!TryEmitBoundStackAddr(ctx, e, allowContent: true))
                     Expr.EmitAs(ctx, e, _f.Int64);
             }
             else ctx.IL.Add(CilOpCodes.Ldc_I8, 0L);

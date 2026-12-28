@@ -2,6 +2,7 @@ using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.PE.DotNet.Cil;
 using Il2CppStudio.Core.Lifting;
+using Il2CppStudio.Core.Lifting.Arm64;
 
 namespace Il2CppStudio.Tests;
 
@@ -65,5 +66,30 @@ public sealed class Arm64BoundStackAddressTests
         Assert.Equal(
             [CilCode.Ldstr, CilCode.Call, CilCode.Conv_I],
             body.Instructions.Select(i => i.OpCode.Code).ToArray());
+    }
+
+    [Theory]
+    [InlineData(8, new long[] { 0 })]
+    [InlineData(8, new long[] { 0, 16, -8, 64 })]
+    [InlineData(4, new long[] { 0, 8 })]
+    [InlineData(40, new long[] { 0, 48 })]
+    public void IsolatedSlotContent_Binds(int size, long[] offsets)
+    {
+        Assert.True(Arm64BlockTranslator.IsIsolatedSlotContent(size, offsets));
+    }
+
+    [Theory]
+    // Argument-buffer head: a second lane immediately after the first.
+    [InlineData(8, new long[] { 0, 8 })]
+    // Lane inside the value.
+    [InlineData(8, new long[] { 0, 4 })]
+    [InlineData(40, new long[] { 0, 4, 8, 12 })]
+    // Lane close enough before to overlap the head.
+    [InlineData(8, new long[] { 0, -4 })]
+    [InlineData(0, new long[] { 0 })]
+    [InlineData(128, new long[] { 0 })]
+    public void AggregateOrOverlappingSlotContent_Declines(int size, long[] offsets)
+    {
+        Assert.False(Arm64BlockTranslator.IsIsolatedSlotContent(size, offsets));
     }
 }
