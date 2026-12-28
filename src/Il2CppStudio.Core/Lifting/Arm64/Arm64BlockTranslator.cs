@@ -44,7 +44,7 @@ internal sealed partial class Arm64BlockTranslator
     // disagreeing join poisons the local's provenance instead of
     // inheriting whichever predecessor spilled last.
     private readonly Dictionary<Arm64Block, Dictionary<int, MarkerExpr?>> _exitMarkers = [];
-    private readonly Dictionary<Arm64Block, (FlagKind Kind, Expr? Left, Expr? Right)> _exitFlags = [];
+    private readonly Dictionary<Arm64Block, (FlagKind Kind, Expr? Left, Expr? Right, Expr? Prior, int Nzcv)> _exitFlags = [];
     // Shared snapshot locals for a flag-consuming successor, and the
     // blocks already entered (a back-edge predecessor cannot snapshot
     // for its header).
@@ -85,9 +85,14 @@ internal sealed partial class Arm64BlockTranslator
     /// <summary>What the current NZCV flags were computed from. Only the conditions each source
     /// determines exactly are modeled; the rest become visible residue instead of a fabricated
     /// unconditional/constant condition.</summary>
-    internal enum FlagKind { Unknown, Compare, FloatCompare, Test, ResultSignZero, ResultLogical }
+    internal enum FlagKind { Unknown, Compare, FloatCompare, Test, ResultSignZero, ResultLogical,
+        ConditionalCompare, ConditionalAdd, ConditionalFloatCompare }
     private FlagKind _flagKind;
     private Expr? _flagLeft, _flagRight;
+    // Conditional-compare state: the exact prior condition and the
+    // NZCV immediate installed when it does not hold.
+    private Expr? _flagPrior;
+    private int _flagNzcv;
     private ulong[]? _curBlockLiveAfter;
     private int _curBlockStart, _curInsnIdx;
     private List<Arm64Insn>? _curInsns;

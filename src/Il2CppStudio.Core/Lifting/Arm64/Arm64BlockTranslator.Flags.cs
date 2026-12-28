@@ -15,7 +15,73 @@ namespace Il2CppStudio.Core.Lifting.Arm64;
 internal sealed partial class Arm64BlockTranslator
 {
     private Expr BuildFlagCompare(Arm64ConditionalKind c) =>
-        Arm64Condition(_flagKind, _flagLeft, _flagRight, c);
+        _flagKind is FlagKind.ConditionalCompare or FlagKind.ConditionalAdd
+                or FlagKind.ConditionalFloatCompare
+            ? ConditionalFlagCondition(_flagPrior, _flagKind, _flagLeft, _flagRight, _flagNzcv, c)
+            : Arm64Condition(_flagKind, _flagLeft, _flagRight, c);
+
+    /// <summary>
+    /// Exact condition after a conditional compare: when the prior
+    /// condition held, the flags are the new compare's; when it did
+    /// not, the flags are the NZCV immediate. So a consumer
+    /// condition the immediate satisfies is <c>!prior || new</c>,
+    /// and one it does not is <c>prior &amp;&amp; new</c>. An unknown
+    /// prior or a new condition the inner compare does not
+    /// determine stays visible residue.
+    /// </summary>
+    internal static Expr ConditionalFlagCondition(Expr? prior, FlagKind kind,
+        Expr? left, Expr? right, int nzcv, Arm64ConditionalKind c)
+    {
+        if (c == Arm64ConditionalKind.AL) return new ConstExpr(1, ValueKind.I4);
+        if (prior is null || prior is NativeExpr || left is null)
+        {
+            ShapeCounters.Hit($"arm64-cond-residue:kind={kind}:cond={c}");
+            return new NativeExpr($"arm64_cond_{c.ToString().ToLowerInvariant()}", ValueKind.I4);
+        }
+        var innerKind = kind switch
+        {
+            FlagKind.ConditionalCompare => FlagKind.Compare,
+            FlagKind.ConditionalAdd => FlagKind.ResultSignZero,
+            _ => FlagKind.FloatCompare,
+        };
+        var inner = Arm64Condition(innerKind, left, right, c);
+        if (inner is NativeExpr) return inner;
+        if (inner is ConstExpr innerConst)
+            return NzcvCondition(nzcv, c) == (innerConst.Value != 0)
+                ? innerConst
+                : NzcvCondition(nzcv, c) ? BoolNot(prior) : prior;
+        return NzcvCondition(nzcv, c)
+            ? BoolOr(BoolNot(prior), inner)
+            : BoolAnd(prior, inner);
+    }
+
+    /// <summary>Whether an NZCV immediate (N=8, Z=4, C=2, V=1)
+    /// satisfies a condition code, by the architecture definition.</summary>
+    internal static bool NzcvCondition(int nzcv, Arm64ConditionalKind c)
+    {
+        var n = (nzcv & 8) != 0;
+        var z = (nzcv & 4) != 0;
+        var carry = (nzcv & 2) != 0;
+        var v = (nzcv & 1) != 0;
+        return c switch
+        {
+            Arm64ConditionalKind.EQ => z,
+            Arm64ConditionalKind.NE => !z,
+            Arm64ConditionalKind.HS => carry,
+            Arm64ConditionalKind.LO => !carry,
+            Arm64ConditionalKind.MI => n,
+            Arm64ConditionalKind.PL => !n,
+            Arm64ConditionalKind.VS => v,
+            Arm64ConditionalKind.VC => !v,
+            Arm64ConditionalKind.HI => carry && !z,
+            Arm64ConditionalKind.LS => !carry || z,
+            Arm64ConditionalKind.GE => n == v,
+            Arm64ConditionalKind.LT => n != v,
+            Arm64ConditionalKind.GT => !z && n == v,
+            Arm64ConditionalKind.LE => z || n != v,
+            _ => true,
+        };
+    }
 
     /// <summary>
     /// Carry the flag producer across a block edge. A conditional
@@ -36,19 +102,24 @@ internal sealed partial class Arm64BlockTranslator
         var first = _exitFlags[preds[0]];
         if (first.Kind == FlagKind.Unknown || first.Left is null) return;
         if (!IsStableFlagOperand(first.Left)
-            || first.Right is not null && !IsStableFlagOperand(first.Right))
+            || first.Right is not null && !IsStableFlagOperand(first.Right)
+            || first.Prior is not null && !IsStableFlagOperand(first.Prior))
             return;
         foreach (var pred in preds.Skip(1))
         {
             var other = _exitFlags[pred];
             if (other.Kind != first.Kind
                 || !SameFlagOperand(first.Left, other.Left)
-                || !SameFlagOperand(first.Right, other.Right))
+                || !SameFlagOperand(first.Right, other.Right)
+                || !SameFlagOperand(first.Prior, other.Prior)
+                || other.Nzcv != first.Nzcv)
                 return;
         }
         _flagKind = first.Kind;
         _flagLeft = first.Left;
         _flagRight = first.Right;
+        _flagPrior = first.Prior;
+        _flagNzcv = first.Nzcv;
         Counter($"arm64-flag-carry:{first.Kind}:preds{Math.Min(preds.Count, 8)}");
     }
 
@@ -301,7 +372,7 @@ internal sealed partial class Arm64BlockTranslator
                 case Arm64Mnemonic.CSET or Arm64Mnemonic.CSEL or Arm64Mnemonic.CSINC
                     or Arm64Mnemonic.CSINV or Arm64Mnemonic.CSNEG or Arm64Mnemonic.FCSEL
                     or Arm64Mnemonic.CINC or Arm64Mnemonic.CINV or Arm64Mnemonic.CNEG
-                    or Arm64Mnemonic.CCMP or Arm64Mnemonic.FCCMP:
+                    or Arm64Mnemonic.CCMP or Arm64Mnemonic.CCMN or Arm64Mnemonic.FCCMP:
                     return true;
                 case Arm64Mnemonic.B when ins.OperandCount == 2:
                     return true;
@@ -363,7 +434,7 @@ internal sealed partial class Arm64BlockTranslator
     {
         if (_flagKind == FlagKind.Unknown || _flagLeft is null)
         {
-            _exitFlags[block] = (FlagKind.Unknown, null, null);
+            _exitFlags[block] = (FlagKind.Unknown, null, null, null, 0);
             return;
         }
         var consuming = _curInsns is { } insns
@@ -372,16 +443,17 @@ internal sealed partial class Arm64BlockTranslator
             : [];
         if (consuming.Count == 0)
         {
-            _exitFlags[block] = (_flagKind, _flagLeft, _flagRight);
+            _exitFlags[block] = (_flagKind, _flagLeft, _flagRight, _flagPrior, _flagNzcv);
             return;
         }
         if (!IsSnapshotableFlagOperand(_flagLeft)
             || _flagLeft.Kind is ValueKind.Struct
             || (_flagRight is not null && (!IsSnapshotableFlagOperand(_flagRight)
-                || _flagRight.Kind is ValueKind.Struct)))
+                || _flagRight.Kind is ValueKind.Struct))
+            || (_flagPrior is not null && !IsSnapshotableFlagOperand(_flagPrior)))
         {
             ShapeCounters.Hit($"arm64-flag-inherit:decline:operand-form:kind={_flagKind}");
-            _exitFlags[block] = (FlagKind.Unknown, null, null);
+            _exitFlags[block] = (FlagKind.Unknown, null, null, null, 0);
             return;
         }
         // A join local created by another predecessor must hold this
@@ -396,10 +468,10 @@ internal sealed partial class Arm64BlockTranslator
         if (kindMismatch)
         {
             ShapeCounters.Hit($"arm64-flag-inherit:decline:operand-kind:kind={_flagKind}");
-            _exitFlags[block] = (FlagKind.Unknown, null, null);
+            _exitFlags[block] = (FlagKind.Unknown, null, null, null, 0);
             return;
         }
-        Expr? snapLeft = null, snapRight = null;
+        Expr? snapLeft = null, snapRight = null, snapPrior = null;
         foreach (var succ in consuming)
         {
             var leftLocal = _flagJoinLocals.TryGetValue((succ, 0), out var existingLeft)
@@ -417,9 +489,18 @@ internal sealed partial class Arm64BlockTranslator
                 ctx.IL.Add(CilOpCodes.Stloc, rightLocal);
                 snapRight ??= new LocalExpr(rightLocal);
             }
+            if (_flagPrior is not null)
+            {
+                var priorLocal = _flagJoinLocals.TryGetValue((succ, 2), out var existingPrior)
+                    ? existingPrior
+                    : _flagJoinLocals[(succ, 2)] = NewLocal(_f.Int32);
+                Expr.EmitAs(ctx, _flagPrior, priorLocal.VariableType);
+                ctx.IL.Add(CilOpCodes.Stloc, priorLocal);
+                snapPrior ??= new LocalExpr(priorLocal);
+            }
         }
         ShapeCounters.Hit($"arm64-flag-inherit:snapshot:kind={_flagKind}");
-        _exitFlags[block] = (_flagKind, snapLeft, snapRight);
+        _exitFlags[block] = (_flagKind, snapLeft, snapRight, snapPrior, _flagNzcv);
     }
 
     private void SetFlagCompare(Expr left, Expr right)
@@ -427,19 +508,62 @@ internal sealed partial class Arm64BlockTranslator
         _flagKind = FlagKind.Compare;
         _flagLeft = left;
         _flagRight = right;
+        _flagPrior = null;
     }
+
+    // Conditional compare: the prior condition must itself be exact
+    // (a residue prior declines to unknown flags), and the NZCV
+    // immediate is retained verbatim for the not-taken flags.
+    private void SetConditionalFlags(FlagKind kind, Expr left, Expr right,
+        Arm64ConditionalKind priorCond, int nzcv)
+    {
+        var prior = BuildFlagCompare(priorCond);
+        // Composition re-emits the prior and inner operands; a
+        // residue operand would be duplicated where the unknown
+        // flag form emitted one condition residue, so decline.
+        if (prior is NativeExpr || nzcv is < 0 or > 15
+            || ContainsFlagResidue(prior) || ContainsFlagResidue(left)
+            || ContainsFlagResidue(right))
+        {
+            SetFlagUnknown();
+            return;
+        }
+        _flagKind = kind;
+        _flagLeft = left;
+        _flagRight = right;
+        _flagPrior = prior;
+        _flagNzcv = nzcv;
+        Counter($"arm64-ccmp:{kind}:prior={priorCond}:nzcv{nzcv}");
+    }
+
+    private static bool ContainsFlagResidue(Expr expr) => expr switch
+    {
+        NativeExpr or StackAddrPlaceholder or MarkerExpr => true,
+        BinaryExpr b => ContainsFlagResidue(b.Left) || ContainsFlagResidue(b.Right),
+        CompareExpr c => ContainsFlagResidue(c.Left) || ContainsFlagResidue(c.Right),
+        UnaryExpr u => ContainsFlagResidue(u.Operand),
+        ConvExpr cv => ContainsFlagResidue(cv.Operand),
+        CondSelectExpr cs => ContainsFlagResidue(cs.Cond)
+            || ContainsFlagResidue(cs.TrueVal) || ContainsFlagResidue(cs.FalseVal),
+        FieldExpr f => ContainsFlagResidue(f.Instance),
+        ArrayElementExpr ae => ContainsFlagResidue(ae.Array) || ContainsFlagResidue(ae.Index),
+        AddressExpr ae => ContainsFlagResidue(ae.Target),
+        IsInstExpr ii => ContainsFlagResidue(ii.Operand),
+        _ => false,
+    };
 
     private void SetFlagResult(Expr res, bool logical)
     {
         _flagKind = logical ? FlagKind.ResultLogical : FlagKind.ResultSignZero;
         _flagLeft = res;
         _flagRight = ZeroLike(res);
+        _flagPrior = null;
     }
 
     private void SetFlagUnknown()
     {
         _flagKind = FlagKind.Unknown;
-        _flagLeft = _flagRight = null;
+        _flagLeft = _flagRight = _flagPrior = null;
     }
 
     private static CompareExpr SimplifyCompare(Condition cond, Expr left, Expr right)

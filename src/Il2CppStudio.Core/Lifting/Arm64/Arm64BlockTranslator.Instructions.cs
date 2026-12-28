@@ -356,6 +356,7 @@ internal sealed partial class Arm64BlockTranslator
                     _flagKind = FlagKind.Compare;
                     _flagLeft = GetReg(lhs);
                     _flagRight = ReadShifted(ins, 2);
+                    _flagPrior = null;
                     return;
                 }
                 var leftVal = GetReg(lhs);
@@ -387,6 +388,7 @@ internal sealed partial class Arm64BlockTranslator
                     _flagKind = FlagKind.Test;
                     _flagLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(1));
                     _flagRight = ReadShifted(ins, 2);
+                    _flagPrior = null;
                     return;
                 }
                 var l = GetReg((Arm64RegisterOperand)ins.GetOperand(1));
@@ -846,11 +848,28 @@ internal sealed partial class Arm64BlockTranslator
                 _flagKind = FlagKind.Compare;
                 _flagLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
                 _flagRight = ReadShifted(ins, 1);
+                _flagPrior = null;
                 return;
-            case Arm64Mnemonic.CCMP:
-                // Conditional compare: the flags depend on the prior condition, which is not modeled.
-                SetFlagUnknown();
+            case Arm64Mnemonic.CCMP or Arm64Mnemonic.CCMN:
+            {
+                // Conditional compare/add: flags are the new
+                // compare's when the prior condition holds, else
+                // the NZCV immediate. Both halves are retained
+                // exactly; an inexact prior declines to unknown.
+                var ccLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
+                var ccRight = ReadOpOrImm(ins, 1);
+                var ccNzcv = (int)ImmOp(ins, 2);
+                var ccCond = ((Arm64EnumOperand)ins.GetOperand(3)).AsConditional;
+                if (m == Arm64Mnemonic.CCMP)
+                    SetConditionalFlags(FlagKind.ConditionalCompare, ccLeft, ccRight, ccCond, ccNzcv);
+                else
+                {
+                    var ccSum = new BinaryExpr(CilOpCodes.Add, ccLeft, ccRight,
+                        ccLeft.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4);
+                    SetConditionalFlags(FlagKind.ConditionalAdd, ccSum, ZeroLike(ccSum), ccCond, ccNzcv);
+                }
                 return;
+            }
             case Arm64Mnemonic.CMN:
             {
                 // Flags come from the sum; only its sign/zero are modeled exactly.
@@ -864,15 +883,22 @@ internal sealed partial class Arm64BlockTranslator
                 _flagKind = FlagKind.Test;
                 _flagLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
                 _flagRight = ReadShifted(ins, 1);
+                _flagPrior = null;
                 return;
             case Arm64Mnemonic.FCMP or Arm64Mnemonic.FCMPE:
                 _flagKind = FlagKind.FloatCompare;
                 _flagLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
                 _flagRight = ReadOpOrImm(ins, 1);
+                _flagPrior = null;
                 return;
-            case Arm64Mnemonic.FCCMP:
-                SetFlagUnknown();
+            case Arm64Mnemonic.FCCMP or Arm64Mnemonic.FCCMPE:
+            {
+                var fcLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
+                var fcRight = ReadOpOrImm(ins, 1);
+                SetConditionalFlags(FlagKind.ConditionalFloatCompare, fcLeft, fcRight,
+                    ((Arm64EnumOperand)ins.GetOperand(3)).AsConditional, (int)ImmOp(ins, 2));
                 return;
+            }
             case Arm64Mnemonic.CSET:
             {
                 var dst = RegOp(ins, 0);

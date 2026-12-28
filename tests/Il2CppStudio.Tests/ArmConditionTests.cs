@@ -177,6 +177,63 @@ public class ArmConditionTests
         Assert.Equal(expected, expr.Value);
     }
 
+    [Theory]
+    // NZCV immediate bits are N=8, Z=4, C=2, V=1.
+    [InlineData(4, Arm64ConditionalKind.EQ, true)]
+    [InlineData(4, Arm64ConditionalKind.NE, false)]
+    [InlineData(4, Arm64ConditionalKind.GE, true)]
+    [InlineData(4, Arm64ConditionalKind.GT, false)]
+    [InlineData(8, Arm64ConditionalKind.MI, true)]
+    [InlineData(8, Arm64ConditionalKind.LT, true)]
+    [InlineData(2, Arm64ConditionalKind.HS, true)]
+    [InlineData(2, Arm64ConditionalKind.HI, true)]
+    [InlineData(1, Arm64ConditionalKind.VS, true)]
+    [InlineData(0, Arm64ConditionalKind.NE, true)]
+    [InlineData(0, Arm64ConditionalKind.EQ, false)]
+    public void Arm64NzcvImmediateConditions(int nzcv, Arm64ConditionalKind cond, bool expected) =>
+        Assert.Equal(expected, Arm64BlockTranslator.NzcvCondition(nzcv, cond));
+
+    [Fact]
+    public void Arm64ConditionalCompareOrChainIsExact()
+    {
+        // cmp value,#2 ; ccmp value,#6,#4,ne ; cset eq
+        // is value==2 || value==6: the immediate satisfies EQ, so
+        // the result is !prior || inner.
+        var prior = new CompareExpr(Condition.Ne, Value, new ConstExpr(2, ValueKind.I4));
+        var expr = Assert.IsType<BinaryExpr>(Arm64BlockTranslator.ConditionalFlagCondition(
+            prior, Arm64BlockTranslator.FlagKind.ConditionalCompare,
+            Value, new ConstExpr(6, ValueKind.I4), 4, Arm64ConditionalKind.EQ));
+
+        Assert.Equal(CilCode.Or, expr.Op.Code);
+        var inner = Assert.IsType<CompareExpr>(expr.Right);
+        Assert.Equal(Condition.Eq, inner.Condition);
+    }
+
+    [Fact]
+    public void Arm64ConditionalCompareAndChainIsExact()
+    {
+        // The immediate does not satisfy NE, so the result is
+        // prior && inner.
+        var prior = new CompareExpr(Condition.Ne, Value, new ConstExpr(2, ValueKind.I4));
+        var expr = Assert.IsType<BinaryExpr>(Arm64BlockTranslator.ConditionalFlagCondition(
+            prior, Arm64BlockTranslator.FlagKind.ConditionalCompare,
+            Value, new ConstExpr(6, ValueKind.I4), 4, Arm64ConditionalKind.NE));
+
+        Assert.Equal(CilCode.And, expr.Op.Code);
+        Assert.Same(prior, expr.Left);
+    }
+
+    [Fact]
+    public void Arm64ConditionalCompareUnknownPriorIsResidue()
+    {
+        var expr = Arm64BlockTranslator.ConditionalFlagCondition(
+            new NativeExpr("arm64_cond_ne", ValueKind.I4),
+            Arm64BlockTranslator.FlagKind.ConditionalCompare,
+            Value, Right, 4, Arm64ConditionalKind.EQ);
+
+        Assert.IsType<NativeExpr>(expr);
+    }
+
     [Fact]
     public void Arm64UnknownFlagsAreResidueNotUnconditional()
     {
