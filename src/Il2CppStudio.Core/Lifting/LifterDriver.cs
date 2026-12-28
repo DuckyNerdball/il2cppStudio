@@ -714,7 +714,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             // does not already prove.
             ProvenNullLocals.Apply(body, stub.Intrinsics);
             SlotWitnessPropagation.Apply(body, stub.Intrinsics, stub.Module,
-                shape.Parameters, shape.IsStatic, mem.FirstFieldOfType);
+                shape.Parameters, shape.IsStatic, mem.FirstFieldOfType, mem.FirstFieldPrimitive);
             body.Instructions.OptimizeMacros();
             if (donorSpec >= 0)
             {

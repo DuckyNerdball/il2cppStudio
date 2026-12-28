@@ -84,6 +84,11 @@ public sealed class SlotWitnessPropagationTests
             SlotWitnessPropagation.Apply(
                 Body, Intrinsics, Module, [], isStatic: true, firstField);
 
+        public int ApplyPrimitive(
+            Func<TypeSignature, (IFieldDescriptor Field, TypeSignature Type)?> firstFieldPrimitive) =>
+            SlotWitnessPropagation.Apply(
+                Body, Intrinsics, Module, [], isStatic: true, null, firstFieldPrimitive);
+
         public bool Has(CilCode code) => Body.Instructions.Any(i => i.OpCode.Code == code);
     }
 
@@ -1467,6 +1472,121 @@ public sealed class SlotWitnessPropagationTests
             && target.ElementType == ElementType.R4 ? first : null);
 
         Assert.Equal(0, applied);
+        Assert.True(f.Has(CilCode.Call));
+        Assert.False(f.Has(CilCode.Ldfld));
+    }
+
+    [Fact]
+    public void PrimitiveProducer_NarrowingBecomesConversion()
+    {
+        var f = NewFixture();
+        var local = f.AddLocal(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.Int32);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, f.Apply());
+        Assert.True(f.Has(CilCode.Conv_I4));
+        Assert.False(f.Has(CilCode.Box));
+    }
+
+    [Fact]
+    public void PrimitiveProducer_FloatWideningBecomesConversion()
+    {
+        var f = NewFixture();
+        var local = f.AddLocal(f.CorLib.Single);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.Double);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, f.Apply());
+        Assert.True(f.Has(CilCode.Conv_R8));
+        Assert.False(f.Has(CilCode.Box));
+    }
+
+    [Fact]
+    public void PrimitiveProducer_UnsignedWideningZeroExtends()
+    {
+        var f = NewFixture();
+        var local = f.AddLocal(f.CorLib.UInt32);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.Int64);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(1, f.Apply());
+        Assert.True(f.Has(CilCode.Conv_U8));
+        Assert.False(f.Has(CilCode.Box));
+    }
+
+    [Fact]
+    public void PrimitiveProducer_BooleanManufactureDeclines()
+    {
+        var f = NewFixture();
+        var local = f.AddLocal(f.CorLib.Int32);
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.Boolean);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
+        Assert.True(f.Has(CilCode.Call));
+    }
+
+    [Fact]
+    public void StructFirstFieldPrimitive_WideningBecomesFieldLoad()
+    {
+        // The offset-zero field is a proven float and the slot is
+        // the wider float: the field load plus the exact numeric
+        // conversion is the whole value.
+        var f = NewFixture();
+        var (pair, first) = AddPairStruct(f);
+        var local = f.AddLocal(pair.ToTypeSignature(true));
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.Double);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        var applied = f.ApplyPrimitive(source =>
+            source.FullName == pair.FullName
+                ? (first, f.CorLib.Single) : null);
+
+        Assert.Equal(1, applied);
+        Assert.True(f.Has(CilCode.Ldloca));
+        Assert.True(f.Has(CilCode.Ldfld));
+        Assert.True(f.Has(CilCode.Conv_R8));
+        Assert.False(f.Has(CilCode.Box));
+    }
+
+    [Fact]
+    public void StructFirstFieldPrimitive_FloatToIntegerDeclines()
+    {
+        // A float field into an integer slot is ambiguous between
+        // a bit cast and a numeric conversion; it stays residue.
+        var f = NewFixture();
+        var (pair, first) = AddPairStruct(f);
+        var local = f.AddLocal(pair.ToTypeSignature(true));
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.Int32);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        var applied = f.ApplyPrimitive(source =>
+            source.FullName == pair.FullName
+                ? (first, f.CorLib.Single) : null);
+
+        Assert.Equal(0, applied);
+        Assert.True(f.Has(CilCode.Call));
+        Assert.False(f.Has(CilCode.Ldfld));
+    }
+
+    [Fact]
+    public void StructFirstFieldPrimitive_WithoutResolverDeclines()
+    {
+        var f = NewFixture();
+        var (pair, _) = AddPairStruct(f);
+        var local = f.AddLocal(pair.ToTypeSignature(true));
+        f.Body.Instructions.Add(CilOpCodes.Ldloc, local);
+        f.EmitReinterpret(f.CorLib.Int32);
+        f.Body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.Equal(0, f.Apply());
         Assert.True(f.Has(CilCode.Call));
         Assert.False(f.Has(CilCode.Ldfld));
     }

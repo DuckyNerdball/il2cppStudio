@@ -508,7 +508,8 @@ public abstract class Expr
             };
             Diagnostics.ShapeCounters.Hit(
                 $"convert-reinterpret:from={from}:to={to}:src={Category(src)}:target={Category(reinterpTarget)}"
-                + $":same={(src is not null && SignatureComparer.Default.Equals(src, reinterpTarget) ? "yes" : "no")}");
+                + $":same={(src is not null && SignatureComparer.Default.Equals(src, reinterpTarget) ? "yes" : "no")}"
+                + $":producer={producer}");
         }
         if (from == ValueKind.Struct && to == ValueKind.Struct)
         {

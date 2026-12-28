@@ -89,7 +89,8 @@ public static class SlotWitnessPropagation
     /// </summary>
     public static int Apply(CilMethodBody body, NativeIntrinsics intrinsics,
         ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
-        Func<TypeSignature, TypeSignature, IFieldDescriptor?>? firstField = null)
+        Func<TypeSignature, TypeSignature, IFieldDescriptor?>? firstField = null,
+        Func<TypeSignature, (IFieldDescriptor Field, TypeSignature Type)?>? firstFieldPrimitive = null)
     {
         if (EnvSwitches.IsOn(EnvSwitches.NoSlotWitness))
             return 0;
@@ -110,7 +111,7 @@ public static class SlotWitnessPropagation
             jumpTargets = JumpTargets(body);
             graph = BodyGraph.Build(body);
             provenZero = ProvenZeroLocals(body, jumpTargets);
-            rewritten += RewriteDirectProducers(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero, firstField);
+            rewritten += RewriteDirectProducers(body, intrinsics, module, parameters, isStatic, jumpTargets, graph, provenZero, firstField, firstFieldPrimitive);
             jumpTargets = JumpTargets(body);
             graph = BodyGraph.Build(body);
             provenZero = ProvenZeroLocals(body, jumpTargets);
@@ -126,7 +127,8 @@ public static class SlotWitnessPropagation
     private static int RewriteDirectProducers(CilMethodBody body, NativeIntrinsics intrinsics,
         ModuleDefinition module, IReadOnlyList<TypeSignature> parameters, bool isStatic,
         HashSet<CilInstruction> jumpTargets, BodyGraph graph, HashSet<CilLocalVariable> provenZero,
-        Func<TypeSignature, TypeSignature, IFieldDescriptor?>? firstField)
+        Func<TypeSignature, TypeSignature, IFieldDescriptor?>? firstField,
+        Func<TypeSignature, (IFieldDescriptor Field, TypeSignature Type)?>? firstFieldPrimitive)
     {
         var instructions = body.Instructions;
         var rewritten = 0;
@@ -239,7 +241,8 @@ public static class SlotWitnessPropagation
                     || ProducerValueType(body, producer, module, parameters, isStatic)
                         is { IsValueType: true })
                 && TryRewriteValueProducer(body, intrinsics, module, parameters, isStatic,
-                    i, box, call, target, jumpTargets, graph, provenZero, firstField))
+                    i, box, call, target, jumpTargets, graph, provenZero, firstField,
+                    firstFieldPrimitive))
             {
                 rewritten++;
                 if (instructions.Count != countBefore)
@@ -304,6 +307,11 @@ public static class SlotWitnessPropagation
                     ShapeCounters.Hit($"slot-witness-castclass:target={target.ElementType}");
                 }
             }
+            if (kind == Producer.Reference && target.IsValueType && ShapeCounters.Enabled)
+                ShapeCounters.Hit(
+                    $"slot-witness-ref-primitive:producer={ProducerForm(body, producer)}"
+                    + $":target={target.ElementType}"
+                    + $":consumer={(i + (box is null ? 2 : 3) < instructions.Count ? instructions[i + (box is null ? 2 : 3)].OpCode.Code.ToString().ToLowerInvariant() : "end")}");
             // A reference producer into a value slot is pointer-bit
             // extraction (masking, native-call arguments), not
             // unboxing: without proof the slot holds a boxed value
@@ -327,7 +335,8 @@ public static class SlotWitnessPropagation
         int producerIndex, CilInstruction? box, CilInstruction call,
         TypeSignature target, HashSet<CilInstruction> jumpTargets,
         BodyGraph graph, HashSet<CilLocalVariable> provenZero,
-        Func<TypeSignature, TypeSignature, IFieldDescriptor?>? firstField)
+        Func<TypeSignature, TypeSignature, IFieldDescriptor?>? firstField,
+        Func<TypeSignature, (IFieldDescriptor Field, TypeSignature Type)?>? firstFieldPrimitive)
     {
         var instructions = body.Instructions;
         var producer = instructions[producerIndex];
@@ -416,48 +425,70 @@ public static class SlotWitnessPropagation
         // field identity comes from the layout resolver, never from
         // the slot alone: a union, an enum, or a first field of
         // another type declines and stays residue.
-        if (firstField is not null && sourceType.IsValueType
-            && !SignatureComparer.Default.Equals(sourceType, target)
-            && firstField(sourceType, target) is { } first)
+        int EmitFirstField(IFieldDescriptor first)
         {
             if (LoadLocalOf(body, producer) is { } structLocal)
             {
                 ReplaceWith(producer, CilOpCodes.Ldloca, structLocal);
                 ReplaceWith(box ?? call, CilOpCodes.Ldfld, first);
                 if (box is not null) Nop(call);
+                return producerIndex + (box is null ? 1 : 2);
             }
-            else if (producer.OpCode.Code is CilCode.Ldarg or CilCode.Ldarg_S
+            if (producer.OpCode.Code is CilCode.Ldarg or CilCode.Ldarg_S
                 or CilCode.Ldarg_0 or CilCode.Ldarg_1 or CilCode.Ldarg_2 or CilCode.Ldarg_3
                 && producer.Operand is AsmResolver.DotNet.Collections.Parameter parameter)
             {
                 ReplaceWith(producer, CilOpCodes.Ldarga, parameter);
                 ReplaceWith(box ?? call, CilOpCodes.Ldfld, first);
                 if (box is not null) Nop(call);
+                return producerIndex + (box is null ? 1 : 2);
             }
-            else
+            // Any other struct producer (field load, call result)
+            // materialises into a temp local first, so the field
+            // load reads the same value the reinterpretation did.
+            var temp = new CilLocalVariable(sourceType);
+            body.LocalVariables.Add(temp);
+            if (box is not null)
             {
-                // Any other struct producer (field load, call result)
-                // materialises into a temp local first, so the field
-                // load reads the same value the reinterpretation did.
-                var temp = new CilLocalVariable(sourceType);
-                body.LocalVariables.Add(temp);
-                if (box is not null)
-                {
-                    ReplaceWith(box, CilOpCodes.Stloc, temp);
-                    ReplaceWith(call, CilOpCodes.Ldloca, temp);
-                    instructions.Insert(producerIndex + 3,
-                        new CilInstruction(CilOpCodes.Ldfld, first));
-                }
-                else
-                {
-                    ReplaceWith(call, CilOpCodes.Ldfld, first);
-                    instructions.Insert(producerIndex + 1,
-                        new CilInstruction(CilOpCodes.Ldloca, temp));
-                    instructions.Insert(producerIndex + 1,
-                        new CilInstruction(CilOpCodes.Stloc, temp));
-                }
+                ReplaceWith(box, CilOpCodes.Stloc, temp);
+                ReplaceWith(call, CilOpCodes.Ldloca, temp);
+                instructions.Insert(producerIndex + 3,
+                    new CilInstruction(CilOpCodes.Ldfld, first));
+                return producerIndex + 3;
             }
+            ReplaceWith(call, CilOpCodes.Ldfld, first);
+            instructions.Insert(producerIndex + 1,
+                new CilInstruction(CilOpCodes.Ldloca, temp));
+            instructions.Insert(producerIndex + 1,
+                new CilInstruction(CilOpCodes.Stloc, temp));
+            return producerIndex + 3;
+        }
+        if (firstField is not null && sourceType.IsValueType
+            && !SignatureComparer.Default.Equals(sourceType, target)
+            && firstField(sourceType, target) is { } first)
+        {
+            EmitFirstField(first);
             ShapeCounters.Hit($"slot-witness-value:first-field:{target.ElementType}");
+            return true;
+        }
+        // First-field primitive extraction: the offset-zero field is
+        // a proven primitive and the slot is a primitive the field
+        // bits convert to exactly (integer narrowing or widening,
+        // float width change). The field load plus that
+        // exact conversion is the whole value; boolean manufacture
+        // declines.
+        if (firstFieldPrimitive is not null && sourceType.IsValueType
+            && IsPrimitive(target)
+            && firstFieldPrimitive(sourceType) is { } primitiveFirst
+            && TryPrimitiveConversion(module, primitiveFirst.Type, target,
+                out var fieldConversion))
+        {
+            var fieldIndex = EmitFirstField(primitiveFirst.Field);
+            if (fieldConversion is { } conversion)
+                instructions.Insert(fieldIndex + 1, conversion);
+            ShapeCounters.Hit(
+                $"slot-witness-value:first-field-primitive:{primitiveFirst.Type.ElementType}"
+                + $"->{target.ElementType}");
             return true;
         }
 
@@ -490,13 +521,135 @@ public static class SlotWitnessPropagation
             or (ElementType.Boolean, ElementType.I4) or (ElementType.Boolean, ElementType.U4)
             or (ElementType.Char, ElementType.I4) or (ElementType.Char, ElementType.U4);
         if (!sameType && !enumToUnderlying && !underlyingToEnum && !signedPair)
+        {
+            // A proven primitive producer into a primitive slot the
+            // bits convert to exactly: integer narrowing by
+            // truncation, widening by the proven type's own
+            // extension, float width change by numeric conversion.
+            // A manufactured boolean declines.
+            if (IsPrimitive(sourceType) && IsPrimitive(target)
+                && TryPrimitiveConversion(module, sourceType, target, out var conversion))
+            {
+                if (conversion is { } convert)
+                {
+                    var slot = box ?? call;
+                    slot.OpCode = convert.OpCode;
+                    slot.Operand = convert.Operand;
+                    if (box is not null) Nop(call);
+                }
+                else
+                {
+                    Nop(box);
+                    Nop(call);
+                }
+                ShapeCounters.Hit(
+                    $"slot-witness-value:primitive:{sourceType.ElementType}"
+                    + $"->{target.ElementType}");
+                return true;
+            }
+            if (ShapeCounters.Enabled)
+                ShapeCounters.Hit(
+                    $"slot-witness-value-decline:producer={ProducerForm(body, producer)}"
+                    + $":src={sourceType.ElementType}:target={target.ElementType}");
             return false;
+        }
         Nop(box);
         Nop(call);
         ShapeCounters.Hit("slot-witness-value:"
             + (sameType ? "same-type"
                 : enumToUnderlying ? "enum-underlying"
                 : underlyingToEnum ? "underlying-enum" : "signed-pair"));
+        return true;
+    }
+
+
+    private static bool IsPrimitive(TypeSignature type) => type.ElementType is
+        ElementType.Boolean or ElementType.Char or ElementType.I1 or ElementType.U1
+        or ElementType.I2 or ElementType.U2 or ElementType.I4 or ElementType.U4
+        or ElementType.I8 or ElementType.U8 or ElementType.R4 or ElementType.R8;
+
+    private static int PrimitiveWidth(ElementType type) => type switch
+    {
+        ElementType.Boolean or ElementType.I1 or ElementType.U1 => 1,
+        ElementType.Char or ElementType.I2 or ElementType.U2 => 2,
+        ElementType.I4 or ElementType.U4 or ElementType.R4 => 4,
+        _ => 8,
+    };
+
+    private static bool IsUnsignedPrimitive(ElementType type) => type is
+        ElementType.Boolean or ElementType.Char or ElementType.U1 or ElementType.U2
+        or ElementType.U4 or ElementType.U8;
+
+    private static bool IsFloatPrimitive(ElementType type) =>
+        type is ElementType.R4 or ElementType.R8;
+
+    /// <summary>
+    /// The exact conversion instruction carrying a proven primitive
+    /// value into a primitive slot; a null conversion means the
+    /// stack value already is the slot value. False declines:
+    /// boolean manufacture and any width the bits do not
+    /// determine.
+    /// </summary>
+    private static bool TryPrimitiveConversion(
+        ModuleDefinition module, TypeSignature source, TypeSignature target,
+        out CilInstruction? conversion)
+    {
+        conversion = null;
+        var src = source.ElementType;
+        var dst = target.ElementType;
+        if (src == dst) return true;
+        var srcWidth = PrimitiveWidth(src);
+        var dstWidth = PrimitiveWidth(dst);
+        if (IsFloatPrimitive(src) && IsFloatPrimitive(dst))
+        {
+            // A proven float into a float slot of another width is
+            // the numeric conversion; a bit reinterpretation across
+            // widths has no defined bits to preserve.
+            conversion = new CilInstruction(
+                dst == ElementType.R8 ? CilOpCodes.Conv_R8 : CilOpCodes.Conv_R4);
+            return true;
+        }
+        if (IsFloatPrimitive(src) || IsFloatPrimitive(dst))
+        {
+            // A float/integer slot change is ambiguous between a
+            // bit cast and a numeric conversion the stack did not
+            // perform; it declines and stays visible.
+            return false;
+        }
+        if (dst == ElementType.Boolean)
+        {
+            // A wider integer manufactured into a boolean invents
+            // the normalisation; only a byte-width value is exact.
+            return false;
+        }
+        if (srcWidth > dstWidth)
+        {
+            AsmResolver.PE.DotNet.Cil.CilOpCode? opcode = dst switch
+            {
+                ElementType.I1 => CilOpCodes.Conv_I1,
+                ElementType.U1 => CilOpCodes.Conv_U1,
+                ElementType.Char or ElementType.U2 => CilOpCodes.Conv_U2,
+                ElementType.I2 => CilOpCodes.Conv_I2,
+                ElementType.I4 => CilOpCodes.Conv_I4,
+                ElementType.U4 => CilOpCodes.Conv_U4,
+                _ => null,
+            };
+            if (opcode is null) return false;
+            conversion = new CilInstruction(opcode.Value);
+            return true;
+        }
+        if (srcWidth < dstWidth)
+        {
+            // The producer type is proven, so widening is that
+            // type's own conversion: unsigned, boolean and char
+            // zero-extend, signed sign-extends. The stack value
+            // already carries the extension at 32-bit width.
+            if (dstWidth <= 4) return true;
+            conversion = new CilInstruction(IsUnsignedPrimitive(src)
+                ? CilOpCodes.Conv_U8 : CilOpCodes.Conv_I8);
+            return true;
+        }
+        // Same width, signedness only: the stack value is unchanged.
         return true;
     }
 

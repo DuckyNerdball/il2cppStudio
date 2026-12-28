@@ -119,7 +119,12 @@ public sealed partial class MemoryResolver
     {
         if (value.Kind != ValueKind.Struct || value.Type is not { } sourceType
             || TypeDefOf(sourceType) is not (var td and >= 0))
+        {
+            Diagnostics.ShapeCounters.Hit(
+                $"struct-field-value-decline:kind={value.Kind}:typed={(value.Type is null ? "no" : "yes")}"
+                + $":producer={value.GetType().Name}:target={Expr.KindOf(target)}");
             return false;
+        }
         var size = ValueSize(sourceType);
         var targetSize = Expr.KindOf(target) switch
         {
@@ -127,7 +132,13 @@ public sealed partial class MemoryResolver
             ValueKind.I8 or ValueKind.R8 or ValueKind.Native => _ptr,
             _ => 0,
         };
-        if (targetSize == 0 || size is < 1 or > 16) return false;
+        if (targetSize == 0 || size is < 1 or > 16)
+        {
+            Diagnostics.ShapeCounters.Hit(
+                $"struct-field-value-decline:size{size}:producer={value.GetType().Name}"
+                + $":target={Expr.KindOf(target)}");
+            return false;
+        }
         // Place-typed primitive load from a struct place: a wider slot
         // zero-extends the struct's bytes (narrow register write), a
         // narrower slot reads exactly the low bytes. Bytes beyond the
