@@ -273,6 +273,13 @@ public static partial class CompileFixups
                 var type = svd.Ancestors.OfType<DeclarationExpression>().FirstOrDefault()?.Type;
                 Declare(svd.Identifier, type, EnclosingScope(svd));
             }
+            // The decompiler spells `out T x` / `out var x` as
+            // OutVarDeclarationExpression, not a designation. Missing it
+            // minted a same-named placeholder at body top for the out
+            // variable's own reads, colliding with the declaration
+            // (CS0128) or shadowing an enclosing local (CS0136).
+            foreach (var outVar in body.Descendants.OfType<OutVarDeclarationExpression>().Where(Own))
+                Declare(outVar.Variable.Name, outVar.Type, EnclosingScope(outVar));
             foreach (var f in body.Descendants.OfType<ForeachStatement>().Where(Own))
                 if (f.VariableDesignation is SingleVariableDesignation svd)
                     Declare(svd.Identifier, f.VariableType, f);
@@ -645,7 +652,9 @@ public static partial class CompileFixups
                     .SelectMany(other => other.Variables)
                     .Count(v => v.Name == variable.Name)
                     + body.Descendants.OfType<SingleVariableDesignation>()
-                        .Count(svd => Own(svd) && svd.Identifier == variable.Name);
+                        .Count(svd => Own(svd) && svd.Identifier == variable.Name)
+                    + body.Descendants.OfType<OutVarDeclarationExpression>()
+                        .Count(outVar => Own(outVar) && outVar.Variable.Name == variable.Name);
                 if (otherDeclarations > 0) continue;
 
                 var uses = body.Descendants.OfType<IdentifierExpression>()

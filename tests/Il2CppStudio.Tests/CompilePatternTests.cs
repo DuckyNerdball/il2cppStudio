@@ -1110,6 +1110,57 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void SiblingLocalDecompilerOutVariableIsNotRedeclared()
+    {
+        // The decompiler spells `out Vec value2` as
+        // OutVarDeclarationExpression, not a designation. Its reads are
+        // declared; minting a same-named placeholder at body top collides
+        // with the out declaration itself.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value3"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("TryGet"),
+                new OutVarDeclarationExpression(new SimpleType("Vec"), "value2"))),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"),
+                new MemberReferenceExpression(new IdentifierExpression("value2"), "x"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("out Vec value2", output);
+        Assert.DoesNotContain("value2 =", output);
+        Assert.DoesNotContain("_lost", output);
+    }
+
+    [Fact]
+    public void SiblingLocalDecompilerOutVariableReadOutsideScopeGetsFreshName()
+    {
+        // Same node form inside a branch: the read after the branch is
+        // lost, but a same-named placeholder at body top would make the
+        // out declaration shadow-illegal, so only that read moves.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value3"),
+            new IfElseStatement(new PrimitiveExpression(true), new BlockStatement
+            {
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("TryGet"),
+                    new OutVarDeclarationExpression(new SimpleType("Vec"), "value2"))),
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("Use"), new IdentifierExpression("value2"))),
+            }),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("value2"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("out Vec value2", output);
+        Assert.Contains("Vec value2_lost = ", output);
+        Assert.Contains("Use(value2_lost);", output);
+    }
+
+    [Fact]
     public void SiblingLocalDeclinesWhenObjectSiblingServesMemberRead()
     {
         // Siblings agree on object, but the lost read accesses a member
