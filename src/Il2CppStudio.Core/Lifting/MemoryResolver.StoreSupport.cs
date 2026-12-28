@@ -244,13 +244,36 @@ public sealed partial class MemoryResolver
             ShapeCounters.Hit($"struct-copychunk-decline:coverage={chunk.Coverage}:size{size}");
             return false;
         }
-        // Resolve every field before emitting any store, so a decline emits nothing.
+        // Resolve every leaf field before emitting any store, so a decline emits nothing.
         var plan = new List<(Expr Src, FieldExpr Dst)>();
-        foreach (var f in FieldsOf(targetTypeDef, target.Type).Where(f => !f.IsStatic && f.Offset >= offset && f.Offset < offset + size))
+        var leafTargets = new List<(int LeafOffset, FieldExpr DstField, int LeafSize)>();
+        void CollectTargetLeaves(Expr ownerExpr, int ownerTd, TypeSignature ownerType, int baseOff, int depth)
         {
-            var srcField = StructField(chunk.Source, srcTd, chunk.Offset + (f.Offset - offset));
-            var dstField = StructField(target, targetTypeDef, f.Offset);
-            if (srcField is null || dstField is not FieldExpr dfe)
+            if (depth > 6) return;
+            foreach (var f in FieldsOf(ownerTd, ownerType).Where(f => !f.IsStatic).OrderBy(f => f.Offset))
+            {
+                var ft = FieldType(f, ownerType);
+                var fsz = ValueSize(ft);
+                var fStart = baseOff + f.Offset;
+                var fEnd = fStart + Math.Max(1, fsz);
+                if (fEnd <= offset || fStart >= offset + size) continue;
+                if (FieldRef(f, ownerType) is not { } fr) continue;
+                var fe = new FieldExpr(ownerExpr, fr, ft);
+                if (Expr.KindOf(ft) == ValueKind.Struct && !IsEnumType(ft) && TypeDefOf(ft) is var subTd and >= 0)
+                {
+                    CollectTargetLeaves(fe, subTd, ft, fStart, depth + 1);
+                }
+                else if (fStart >= offset && fEnd <= offset + size)
+                {
+                    leafTargets.Add((fStart, fe, Math.Max(1, fsz)));
+                }
+            }
+        }
+        CollectTargetLeaves(target, targetTypeDef, targetType, 0, 0);
+        foreach (var (leafOffset, dfe, leafSize) in leafTargets)
+        {
+            var srcField = StructField(chunk.Source, srcTd, chunk.Offset + (leafOffset - offset), desiredSize: leafSize);
+            if (srcField is null)
             {
                 if (strict)
                 {

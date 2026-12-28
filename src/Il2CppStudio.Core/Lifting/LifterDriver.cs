@@ -272,7 +272,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var slots = new StructSlotTable(regs);
             var mem = new MemoryResolver(md, sym.Model, sym.Registration, sym.Names, stubs, stub.Module, _typeIndex, hasTypeObjectField: sym.HasTypeObjectField)
             {
-                RecoverStructMemory = abi is NativeAbi.Win64 or NativeAbi.SysV && !isIteratorMoveNext,
+                RecoverStructMemory = abi is NativeAbi.Win64 or NativeAbi.SysV or NativeAbi.Win32 && !isIteratorMoveNext,
                 CurrentMethodIndex = methodIndex,
             };
             ctx.NewLocal = regs.NewLocal;

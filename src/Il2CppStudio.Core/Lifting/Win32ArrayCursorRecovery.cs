@@ -122,7 +122,9 @@ internal sealed class Win32ArrayCursorRecovery(BlockGraph graph, RegisterTracker
             return null;
 
         var preheader = header.Predecessors.SingleOrDefault(b => b.Start <= seedIndex && b.End == headerIndex);
-        if (preheader is not { Predecessors.Count: <= 1, Successors.Count: 1 })
+        if (preheader is null)
+            return null;
+        if (preheader.Successors.Any(s => s != header && !graph.IsTrapTargetVa(s.Va)))
             return null;
         var latch = header.Predecessors[0] == preheader ? header.Predecessors[1] : header.Predecessors[0];
         if (latch.Start < headerIndex || latch.End - headerIndex > MaxLoopInstructions)
@@ -303,7 +305,7 @@ internal sealed class Win32ArrayCursorRecovery(BlockGraph graph, RegisterTracker
 
         // Verify the length-comparison index register was zero-initialized in the preheader (xor r, r / mov r, 0).
         var indexZeroed = false;
-        for (var idx = Math.Max(0, seedIndex - 6); idx < headerIndex; idx++)
+        for (var idx = Math.Max(preheader.Start, seedIndex - 12); idx < headerIndex; idx++)
         {
             if (graph.Elided.Contains(idx)) continue;
             var ins = instructions[idx];

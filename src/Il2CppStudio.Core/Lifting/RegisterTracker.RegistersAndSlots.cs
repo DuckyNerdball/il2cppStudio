@@ -494,8 +494,67 @@ public sealed partial class RegisterTracker
 
     internal IReadOnlyDictionary<long, Expr> SlotsRaw => _slots;
 
+    private readonly List<(long BaseKey, ArgExpr Arg, int Size)> _incomingStructs = [];
+    private readonly HashSet<long> _overwrittenIncomingKeys = [];
+
+    /// <summary>Registers an incoming by-value struct parameter stack span (Win32) without flattening nested fields.</summary>
+    internal void RegisterIncomingStruct(long baseKey, ArgExpr arg, int size)
+    {
+        if (size > 0) _incomingStructs.Add((baseKey, arg, size));
+    }
+
+    internal bool TryFindIncomingStruct(long key, int size, out ArgExpr arg, out long offset)
+    {
+        foreach (var s in _incomingStructs)
+        {
+            if (key >= s.BaseKey && key < s.BaseKey + s.Size)
+            {
+                var checkLen = Math.Max(1, size);
+                var overwritten = false;
+                for (var b = 0; b < checkLen; b++)
+                {
+                    if (_overwrittenIncomingKeys.Contains(key + b))
+                    {
+                        overwritten = true;
+                        break;
+                    }
+                }
+                if (!overwritten)
+                {
+                    arg = s.Arg;
+                    offset = key - s.BaseKey;
+                    return true;
+                }
+            }
+        }
+        arg = null!;
+        offset = 0;
+        return false;
+    }
+
+    private void MarkIncomingOverwritten(long key, int width)
+    {
+        if (_incomingStructs.Count == 0) return;
+        var span = Math.Max(1, width);
+        for (var off = 0; off < span; off++)
+        {
+            var k = key + off;
+            foreach (var s in _incomingStructs)
+            {
+                if (k >= s.BaseKey && k < s.BaseKey + s.Size)
+                {
+                    _overwrittenIncomingKeys.Add(k);
+                    break;
+                }
+            }
+        }
+    }
+
     public Expr? GetSlot(long key) => _slots.GetValueOrDefault(key)
-        ?? (_slotLocals.TryGetValue(key, out var l) ? new LocalExpr(l) : _slotArgs.TryGetValue(key, out var a) ? a : null);
+        ?? (_slotLocals.TryGetValue(key, out var l) ? new LocalExpr(l)
+            : _slotArgs.TryGetValue(key, out var a) ? a
+            : TryFindIncomingStruct(key, 1, out var paramArg, out var paramOff) && paramOff == 0 ? paramArg
+            : null);
 
     public int GetSlotWidth(long key) => _slotWidths.GetValueOrDefault(key);
 
@@ -513,6 +572,7 @@ public sealed partial class RegisterTracker
     {
         _slotLastClear[key] = reason;
         _slotClears.Add((key, reason));
+        MarkIncomingOverwritten(key, 1);
         _slots.Remove(key); _slotWidths.Remove(key); _slotLocals.Remove(key); _slotArgs.Remove(key); _slotProvenance.Remove(key); _slotWriteEpoch.Remove(key); _calleeSaveValues.Remove(key); }
 
     /// <summary>Remembers a prologue `mov [frame+disp], reg` that only saves a callee-saved register.</summary>
@@ -534,6 +594,7 @@ public sealed partial class RegisterTracker
     public void SetSlot(long key, Expr value, int width = 0)
     {
         GuardExprSize(value);
+        MarkIncomingOverwritten(key, width > 0 ? width : ArgumentLocations.PointerSize);
         // Overwriting a stack slot whose tracked local is guard-narrowed
         // reseats that local's slot value without a spill store: record it
         // as a killing store for the dominance no-store proof, unless the

@@ -71,14 +71,7 @@ public sealed class EntryState(MethodDefinition method, MethodShape shape, Regis
             {
                 var slots = ArgumentLocations.LocateAll(position++);
                 var baseKey = slots.Count > 0 ? ArgumentLocations.IncomingStackKey(slots[0].StackIndex) : 4;
-                regs.SetSlot(baseKey, arg);
-                var td = mem.TypeDefOf(type);
-                if (td >= 0)
-                {
-                    foreach (var f in mem.FieldsOf(td).Where(fl => !fl.IsStatic))
-                        if (mem.StructField(arg, td, f.Offset) is { } sf)
-                            regs.SetSlot(baseKey + f.Offset, sf);
-                }
+                regs.RegisterIncomingStruct(baseKey, (ArgExpr)arg, Math.Max(4, mem.ValueSize(type)));
             }
             else
                 Assign(position++, arg, MethodShape.IsFloat(type));

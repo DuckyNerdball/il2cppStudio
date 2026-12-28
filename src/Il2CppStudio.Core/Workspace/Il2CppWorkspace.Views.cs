@@ -36,7 +36,7 @@ public sealed partial class Il2CppWorkspace
             Model = Model,
             MethodLocation = m => (GetMethodRva(m), GetMethodFileOffset(m)),
             FieldOffset = (t, ordinal) => Registration is null ? -1
-                : Registration.GetFieldOffset(t.Index, ordinal) is var off and >= 0 && t.Raw.IsValueType && !IsStaticField(t, ordinal) ? off - 16 : Registration.GetFieldOffset(t.Index, ordinal),
+                : Registration.GetFieldOffset(t.Index, ordinal) is var off and >= 0 && t.Raw.IsValueType && !IsStaticField(t, ordinal) ? off - 2 * Registration.Ptr : Registration.GetFieldOffset(t.Index, ordinal),
             FallbackReason = m => d.BodyProvider switch
             {
                 Lifting.LiftingBodyProvider p => p.FallbackReason(m.Index),

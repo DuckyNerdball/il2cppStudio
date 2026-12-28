@@ -360,12 +360,17 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         if (regs.GetSlot(key) is { } direct
             && (size == ArgumentLocations.PointerSize || !RegisterTracker.IsPointerSlotValue(direct)))
         {
-            if (scalarFloat && direct is { Kind: ValueKind.Struct, Type: { } structType }
+            if (direct is { Kind: ValueKind.Struct, Type: { } structType }
                 && size < mem.ValueSize(structType)
-                && mem.TypeDefOf(structType) is var typeDef and >= 0
-                && mem.StructField(direct, typeDef, 0, desiredSize: size) is { Type: { } fieldType } first
-                && mem.ValueSize(fieldType) == size && first.Kind == (size == 4 ? ValueKind.R4 : ValueKind.R8))
-                return first;
+                && mem.TypeDefOf(structType) is var typeDef and >= 0)
+            {
+                if (mem.StructField(direct, typeDef, 0, desiredSize: size, desiredKind: floatFallbackKind) is { Type: { } fieldType } first
+                    && mem.FitsSingleField(typeDef, 0, size, first)
+                    && (!scalarFloat || first.Kind == (size == 4 ? ValueKind.R4 : ValueKind.R8)))
+                    return first;
+                if (!scalarFloat)
+                    return mem.MakeChunk(direct, structType, 0, size);
+            }
             if (PackedFloatHelpers.TryLoadPackedFloatFromSlots(regs.SlotsRaw, key, size, corlib.Single) is { } packedFloat)
                 return packedFloat;
             if (size == 8 && regs.GetSlot(key + 4) is { } hi && direct.Kind == ValueKind.I4 && hi.Kind == ValueKind.I4)
@@ -379,6 +384,18 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             if (size == 2 && direct.Kind == ValueKind.I4 && regs.GetSlot(key + 1) is { Kind: ValueKind.I4 } hiByte)
                 return new PackedBytesExpr(direct, hiByte);
             return direct;
+        }
+        if (regs.TryFindIncomingStruct(key, size, out var paramArg, out var paramOff))
+        {
+            var structSize = mem.ValueSize(paramArg.Type);
+            if (paramOff == 0 && size >= structSize) return paramArg;
+            if (size == 8 && mem.TryLoadFloatPair(new AddressExpr(paramArg), paramOff) is { } paramPair)
+                return new PackedFloatsExpr(paramPair.Lane0, paramPair.Lane1, corlib.Single) { UpperZero = true };
+            if (mem.TypeDefOf(paramArg.Type) is var ptd and >= 0
+                && mem.StructField(paramArg, ptd, paramOff, desiredSize: size, desiredKind: floatFallbackKind) is { } pField
+                && mem.FitsSingleField(ptd, paramOff, size, pField))
+                return pField;
+            return mem.MakeChunk(paramArg, paramArg.Type, (int)paramOff, size);
         }
         for (var d = 1; d < 16; d++)
         {

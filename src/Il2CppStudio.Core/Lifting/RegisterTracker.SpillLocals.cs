@@ -14,6 +14,7 @@ public sealed partial class RegisterTracker
 
     private readonly Dictionary<NativeBlock, Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)>> _entryFloatPairs = [];
 
+    private readonly Dictionary<(NativeBlock Block, Register Register), (EmitContext Ctx, CilInstruction? Anchor, PackedFloat4Expr Spilled, (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3) Quad)> _exitFloat4s = [];
     private readonly Dictionary<NativeBlock, Dictionary<Register, (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)>> _entryFloat4s = [];
 
     private readonly Dictionary<NativeBlock, Dictionary<Register, (CilLocalVariable Lo, CilLocalVariable Hi)>> _entryIntPairs = [];

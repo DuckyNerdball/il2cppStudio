@@ -43,6 +43,11 @@ public static partial class CompileFixups
             var rightType = right.Annotation<ResolveResult>()?.Type ?? right.Annotation<LocalResolveResult>()?.Type
                 ?? (right is InvocationExpression invocation ? (invocation.Target.GetSymbol() as IMethod)?.ReturnType : null);
             if (rightType is null || leftType.Equals(rightType)) return null;
+            if (HasUserDefinedImplicitConversion(rightType, leftType)
+                || right.Annotations.OfType<CallInstruction>().Any(ci =>
+                    ci.Method is { IsOperator: true, Name: "op_Implicit" }
+                    && ci.Method.ReturnType.Equals(leftType)))
+                return null;
             if (preferLayout && SameLayout(leftType, rightType)) return ReinterpretAs(leftType, value);
             var erased = rightType.IsKnownType(KnownTypeCode.Object);
             var floatToIntegral = (rightType.IsKnownType(KnownTypeCode.Single) || rightType.IsKnownType(KnownTypeCode.Double))
@@ -62,6 +67,27 @@ public static partial class CompileFixups
 
         static InvocationExpression ReinterpretAs(IType leftType, Expression right) =>
             NativeIntrinsicsAst.Reinterpret(new TypeSystemAstBuilder().ConvertType(leftType), right.Clone());
+
+        static bool HasUserDefinedImplicitConversion(IType source, IType target)
+        {
+            return DeclaresImplicit(source.GetDefinition(), source, target)
+                || DeclaresImplicit(target.GetDefinition(), source, target);
+
+            static bool DeclaresImplicit(ITypeDefinition? def, IType from, IType to)
+            {
+                if (def is null) return false;
+                foreach (var m in def.Methods)
+                {
+                    if (m.IsStatic && m.IsOperator && m.Name == "op_Implicit"
+                        && m.Accessibility == Accessibility.Public
+                        && m.Parameters.Count == 1
+                        && (m.Parameters[0].Type.Equals(from) || from.GetAllBaseTypes().Any(b => b.Equals(m.Parameters[0].Type)))
+                        && m.ReturnType.Equals(to))
+                        return true;
+                }
+                return false;
+            }
+        }
 
         static bool ContainsOutOfScopeTypeParameter(IType type, AstNode context)
         {

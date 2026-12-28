@@ -90,8 +90,36 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             case Mnemonic.Imul when ins.OpCount == 2: return Binary(ctx, ins, CilOpCodes.Mul);
             case Mnemonic.Imul when ins.OpCount == 3:
                 Write(ctx, ins, LastResult = new BinaryExpr(CilOpCodes.Mul, ops.Read(ins, 1), ops.Read(ins, 2), IntKind(ins))); return true;
-            case Mnemonic.And: return Binary(ctx, ins, CilOpCodes.And);
-            case Mnemonic.Or: return Binary(ctx, ins, CilOpCodes.Or);
+            case Mnemonic.And:
+                if (ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to16 or OpKind.Immediate8to32 or OpKind.Immediate8to64
+                    or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate32to64 or OpKind.Immediate64
+                    && ins.GetImmediate(1) == 0)
+                {
+                    Write(ctx, ins, LastResult = new ConstExpr(0, IntKind(ins)));
+                    return true;
+                }
+                return Binary(ctx, ins, CilOpCodes.And);
+            case Mnemonic.Or:
+                if (ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to16 or OpKind.Immediate8to32 or OpKind.Immediate8to64
+                    or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate32to64 or OpKind.Immediate64)
+                {
+                    var orWidth = ins.Op0Kind == OpKind.Register ? ins.Op0Register.GetSize() : ins.MemorySize.GetSize();
+                    var orImm = unchecked((long)ins.GetImmediate(1));
+                    var allOnes = orWidth switch
+                    {
+                        8 => orImm == -1L,
+                        4 => unchecked((int)orImm) == -1,
+                        2 => (orImm & 0xFFFF) == 0xFFFF,
+                        1 => (orImm & 0xFF) == 0xFF,
+                        _ => false,
+                    };
+                    if (allOnes)
+                    {
+                        Write(ctx, ins, LastResult = new ConstExpr(-1, IntKind(ins)));
+                        return true;
+                    }
+                }
+                return Binary(ctx, ins, CilOpCodes.Or);
             case Mnemonic.Xor: return Binary(ctx, ins, CilOpCodes.Xor);
             case Mnemonic.Shl: return Binary(ctx, ins, CilOpCodes.Shl);
             case Mnemonic.Sar: return Binary(ctx, ins, CilOpCodes.Shr);

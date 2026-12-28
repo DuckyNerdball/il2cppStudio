@@ -346,6 +346,8 @@ public sealed partial class MemoryResolver
                 NotifyStored(value, fe);
                 return true;
             }
+            if (IsZero(value) && a.Target.Type is { } padType && IsStructPaddingRange(padType, disp, size))
+                return true;
             return false;
         }
 
@@ -360,6 +362,8 @@ public sealed partial class MemoryResolver
                 NotifyStored(value, fe2);
                 return true;
             }
+            if (IsZero(value) && IsStructPaddingRange(ind.Type, disp, size))
+                return true;
             return false;
         }
 
@@ -558,6 +562,45 @@ public sealed partial class MemoryResolver
     /// located at <c>[baseExpr + disp]</c> with total size <paramref name="size"/>, proving any
     /// uncovered bytes in the vector store are alignment padding rather than live fields.
     /// </summary>
+    internal bool IsStructPaddingRange(TypeSignature structType, long disp, int size)
+    {
+        if (Expr.KindOf(structType) != ValueKind.Struct || IsEnumType(structType)
+            || disp < 0 || size <= 0 || TypeDefOf(structType) is not (var std and >= 0))
+            return false;
+        var totalSize = ValueSize(structType);
+        if (totalSize <= 0 || disp + size > totalSize)
+            return false;
+        var end = disp + size;
+        var leafRanges = new List<(int Start, int End)>();
+        bool CollectLeaves(int curTd, TypeSignature curSig, int baseOff, int depth)
+        {
+            if (depth > 6) return false;
+            var added = false;
+            foreach (var cf in FieldsOf(curTd, curSig))
+            {
+                if (cf.IsStatic) continue;
+                var ct = FieldType(cf, curSig);
+                var csz = ValueSize(ct);
+                if (csz <= 0) return false;
+                var fStart = baseOff + cf.Offset;
+                if (fStart < 0 || fStart + csz > totalSize) return false;
+                if (Expr.KindOf(ct) == ValueKind.Struct && !IsEnumType(ct) && TypeDefOf(ct) is var subTd and >= 0)
+                {
+                    if (!CollectLeaves(subTd, ct, fStart, depth + 1)) return false;
+                }
+                else
+                {
+                    leafRanges.Add((fStart, fStart + csz));
+                }
+                added = true;
+            }
+            return added;
+        }
+        if (!CollectLeaves(std, structType, 0, 0) || leafRanges.Count == 0)
+            return false;
+        return leafRanges.All(r => r.End <= disp || r.Start >= end);
+    }
+
     internal bool LanesCoverAllStructFields(Expr baseExpr, long disp, int size, PackedLanesExpr lanes)
     {
         TypeSignature? structType = null;

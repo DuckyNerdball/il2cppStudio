@@ -73,9 +73,11 @@ public sealed partial class RegisterTracker
                         ctx.IL.Add(CilOpCodes.Stloc, dstLocals[li]);
                     }
                 }
-                exit[r] = _regs[r] = new PackedFloat4Expr(
+                var spilledPf4 = new PackedFloat4Expr(
                     new LocalExpr(quad.L0), new LocalExpr(quad.L1),
                     new LocalExpr(quad.L2), new LocalExpr(quad.L3), single);
+                exit[r] = _regs[r] = spilledPf4;
+                _exitFloat4s[(block, r)] = (ctx, ctx.IL.Count > 0 ? ctx.IL[^1] : null, spilledPf4, quad);
                 continue;
             }
             if (e.Kind == ValueKind.Struct && Mem is not null && e.Type is not null && Mem.ValueSize(e.Type) == 16

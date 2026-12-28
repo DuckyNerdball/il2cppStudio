@@ -98,7 +98,7 @@ public sealed class BlockGraph
         FindMetadataInitGuards(reg);
         CountInitFlagStores(reg);
         if (Diagnostics.ShapeCounters.Enabled) CountGlobalConsumerShapes(reg);
-        ElideInlineClassInitGuards();
+        ElideInlineClassInitGuards(reg);
         FindInterfaceOffsetLoops(reg, tryGetUsage);
         FindJumpTables(reg);
         if (tryGetUsage is not null && InlinedTypeTestRecovery.Recover(this, tryGetUsage, typeHierarchyOffset, typeHierarchyDepthOffset, IsTrapTargetVa) is > 0 and var typeTests)
@@ -769,7 +769,7 @@ public sealed class BlockGraph
     /// <c>test byte [reg+135h], 1 / jne skip / [mov rcx, reg] / call init</c> and
     /// <c>cmp dword [reg+0E4h|70h], 0 / jne skip / [mov rcx, reg] / call cctor</c>.
     /// </summary>
-    private void ElideInlineClassInitGuards()
+    private void ElideInlineClassInitGuards(Il2CppRegistration reg)
     {
         for (var i = 0; i + 2 < Instructions.Count; i++)
         {
@@ -778,10 +778,14 @@ public sealed class BlockGraph
             var isRgctxTest = c.Mnemonic == Mnemonic.Test && c.MemorySize == MemorySize.UInt8
                 && c.Op0Kind == OpKind.Memory && !c.IsIPRelativeMemoryOperand && c.MemoryIndex == Register.None
                 && (long)c.MemoryDisplacement64 is 0x135 or 0xBD && c.Op1Kind is OpKind.Immediate8 && c.Immediate8 == 1;
+            var isCctorImmZero = c.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32 && c.GetImmediate(1) == 0;
+            var isCctorRegZero = ArgumentLocations.Abi == NativeAbi.Win32
+                && c.Op1Kind == OpKind.Register
+                && Normalize(c.Op1Register) != Normalize(c.MemoryBase);
             var isCctorCmp = c.Mnemonic == Mnemonic.Cmp && c.MemorySize == MemorySize.UInt32
                 && c.Op0Kind == OpKind.Memory && !c.IsIPRelativeMemoryOperand && c.MemoryIndex == Register.None
                 && (long)c.MemoryDisplacement64 is 0x70 or 0x74 or 0xE0 or 0xE4 or 0xE8 or 0xEC
-                && c.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32 && c.GetImmediate(1) == 0;
+                && (isCctorImmZero || isCctorRegZero);
             if (!isRgctxTest && !isCctorCmp) continue;
 
             var brIndex = FindBranchAfterCmp(i, 0);
@@ -826,14 +830,11 @@ public sealed class BlockGraph
                     || (gap == 4
                         && ArgumentLocations.Abi == NativeAbi.Win32
                         && isCctorCmp
-                        && i > 0
-                        && Instructions[i - 1].Mnemonic == Mnemonic.Mov
-                        && Instructions[i - 1].Op0Kind == OpKind.Register && Normalize(Instructions[i - 1].Op0Register) == baseReg
-                        && Instructions[i - 1].Op1Kind == OpKind.Memory && DirectGlobalAddr(Instructions[i - 1]) is var gVa and not 0
                         && Instructions[brIndex + 3].Mnemonic == Mnemonic.Mov
                         && Instructions[brIndex + 3].Op0Kind == OpKind.Register && Normalize(Instructions[brIndex + 3].Op0Register) == baseReg
-                        && Instructions[brIndex + 3].Op1Kind == OpKind.Memory && DirectGlobalAddr(Instructions[brIndex + 3]) == gVa
-                        && Instructions[brIndex + 4].Mnemonic == Mnemonic.Add && Instructions[brIndex + 4].Op0Register == Register.ESP)))
+                        && Instructions[brIndex + 3].Op1Kind == OpKind.Memory && DirectGlobalAddr(Instructions[brIndex + 3]) is var gVa and not 0
+                        && Instructions[brIndex + 4].Mnemonic == Mnemonic.Add && Instructions[brIndex + 4].Op0Register == Register.ESP
+                        && HasWin32ClassInitReloadSource(reg, i, baseReg, gVa))))
             {
                 callIdx = brIndex + 2;
             }
@@ -843,7 +844,12 @@ public sealed class BlockGraph
             var kind = CallKind(callIns);
             if (isCctorCmp)
             {
-                if (kind is not (Runtime.RuntimeHelperKind.ClassInit or Runtime.RuntimeHelperKind.MetadataInit)) continue;
+                if (isCctorRegZero)
+                {
+                    if (kind != Runtime.RuntimeHelperKind.ClassInit) continue;
+                }
+                else if (kind is not (Runtime.RuntimeHelperKind.ClassInit or Runtime.RuntimeHelperKind.MetadataInit))
+                    continue;
             }
             else if (kind is not (Runtime.RuntimeHelperKind.ClassInit or Runtime.RuntimeHelperKind.MetadataInit or Runtime.RuntimeHelperKind.Unknown)
                 || _isManagedCall(callIns.NearBranchTarget))
@@ -855,6 +861,24 @@ public sealed class BlockGraph
             if (isCctorCmp) TryElideDeadClassInitGlobalLoad(i, target, baseReg);
             ElidedGuards++;
         }
+    }
+
+    private bool HasWin32ClassInitReloadSource(Il2CppRegistration reg, int cmpIdx, Register baseReg, ulong reloadVa)
+    {
+        if (reg.MetadataUsages.TryGetValue(reloadVa, out var usage) && usage.Kind == Registration.MetadataUsageKind.TypeInfo)
+            return true;
+        for (var k = cmpIdx - 1; k >= Math.Max(0, cmpIdx - 16); k--)
+        {
+            if (Elided.Contains(k)) continue;
+            var x = Instructions[k];
+            if (x.FlowControl != FlowControl.Next) break;
+            if (x.Mnemonic == Mnemonic.Mov && x.Op0Kind == OpKind.Register && Normalize(x.Op0Register) == baseReg)
+                return x.Op1Kind == OpKind.Memory && DirectGlobalAddr(x) == reloadVa;
+            if (x.Op0Kind == OpKind.Register && Normalize(x.Op0Register) == baseReg
+                && x.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test))
+                break;
+        }
+        return false;
     }
 
     private void TryElideDeadClassInitGlobalLoad(int cmpIdx, int afterGuardIdx, Register baseReg)
@@ -1561,7 +1585,7 @@ public sealed class BlockGraph
         if (movzxIdx >= 0) Elided.Add(movzxIdx);
     }
 
-    private bool IsTrapTargetVa(ulong va)
+    internal bool IsTrapTargetVa(ulong va)
     {
         if (!_indexOfVa.TryGetValue(va, out var t)) return false;
         for (var skip = 0; skip <= 3 && t < Instructions.Count; skip++, t++)

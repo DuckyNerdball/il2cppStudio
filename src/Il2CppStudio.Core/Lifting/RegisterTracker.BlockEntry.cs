@@ -203,6 +203,50 @@ public sealed partial class RegisterTracker
                 (_entryFloat4s.TryGetValue(block, out var f4m) ? f4m : _entryFloat4s[block] = [])[r] = qLocals;
                 continue;
             }
+            if (allDone && values.Count == preds.Count && Mem is { } float4Mem && values.Any(v => v is PackedFloat4Expr)
+                && values.All(v => v is PackedFloat4Expr || (v!.Kind == ValueKind.Struct && v.Type is not null && float4Mem.ValueSize(v.Type) == 16))
+                && values.Where(v => v is not PackedFloat4Expr).Select(v => v!.Type!).Distinct(SignatureComparer.Default).ToList() is [var float4StructType]
+                && float4Mem.TypeDefOf(float4StructType) >= 0)
+            {
+                var pf4Preds = preds.Where(p => PredExitValue(p, r) is PackedFloat4Expr).ToList();
+                var structPreds = preds.Where(p => PredExitValue(p, r) is not PackedFloat4Expr).ToList();
+                var structSpills = structPreds.Select(p => (Pred: p, Recs: _exitSpills.GetValueOrDefault(p)?.GetValueOrDefault(r))).ToList();
+                if (pf4Preds.All(p => _exitFloat4s.ContainsKey((p, r)))
+                    && structSpills.All(s => s.Recs is { Count: > 0 }))
+                {
+                    var distinctStructLocals = structSpills.SelectMany(s => s.Recs!)
+                        .Select(rec => rec.Local)
+                        .Where(l => SignatureComparer.Default.Equals(l.VariableType, float4StructType))
+                        .Distinct().ToList();
+                    var probeBody = new CilMethodBody();
+                    var probeCtx = _exitFloat4s[(pf4Preds[0], r)].Ctx.CloneFor(probeBody.Instructions);
+                    var targetLocal = distinctStructLocals.Count == 1 ? distinctStructLocals[0] : NewLocal(float4StructType);
+                    if (PackedFloatHelpers.TryStorePackedFloat4ToStructLocal(probeCtx, Mem, targetLocal, _exitFloat4s[(pf4Preds[0], r)].Spilled))
+                    {
+                        foreach (var p in pf4Preds)
+                        {
+                            var pe = _exitFloat4s[(p, r)];
+                            var tempBody = new CilMethodBody();
+                            var tempCtx = pe.Ctx.CloneFor(tempBody.Instructions);
+                            PackedFloatHelpers.TryStorePackedFloat4ToStructLocal(tempCtx, Mem, targetLocal, pe.Spilled);
+                            InsertAfter(pe.Ctx.IL, pe.Anchor, [.. tempBody.Instructions]);
+                        }
+                        foreach (var (_, recs) in structSpills)
+                        {
+                            foreach (var rec in recs!)
+                            {
+                                if (rec.Local == targetLocal) continue;
+                                InsertAfter(rec.Instructions, rec.Stloc ?? rec.Anchor,
+                                    new CilInstruction(CilOpCodes.Ldloc, rec.Local),
+                                    new CilInstruction(CilOpCodes.Stloc, targetLocal));
+                            }
+                        }
+                        _regs[r] = new LocalExpr(targetLocal);
+                        (_entryLocals.TryGetValue(block, out var f4em) ? f4em : _entryLocals[block] = [])[r] = targetLocal;
+                        continue;
+                    }
+                }
+            }
             if (values.Count > 0 && values.All(v => v is PackedIntsExpr))
             {
                 var pairs = values.Cast<PackedIntsExpr>().ToList();
