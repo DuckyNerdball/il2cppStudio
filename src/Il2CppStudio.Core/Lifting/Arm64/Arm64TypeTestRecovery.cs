@@ -51,10 +51,25 @@ internal static class Arm64TypeTestRecovery
             // No branch may enter the shape mid-way: a block starting
             // inside it (other than at the second stage, the header
             // branch fallthrough) would reach the walk without the
-            // depth stage, or the branch without the loads.
+            // depth stage, or the branch without the loads. The one
+            // exception is entry at the depth compare itself, when
+            // the fallthrough predecessor carries the whole header
+            // shape: the compare block is then a join, and emission
+            // re-proves object, descriptor and target identity from
+            // the joined register state, so a path that arrived with
+            // different values declines there and the native walk
+            // stays. Entry at any load, or a compare block no
+            // predecessor reaches through the shape, declines here.
             var secondBlock = blocks.FirstOrDefault(b => b.Start == branchIdx + 1);
-            if (Enumerable.Range(shapeStart + 1, branchIdx + 5 - shapeStart)
-                    .Any(i => i != branchIdx + 1 && blockStarts.Contains(i))
+            var midEntry = Enumerable.Range(shapeStart + 1, branchIdx + 5 - shapeStart)
+                .Where(i => i != branchIdx + 1 && blockStarts.Contains(i)).ToList();
+            var cmpJoin = midEntry is [var onlyMid] && onlyMid == branchIdx - 1
+                && blocks.First(b => b.Start == onlyMid).Predecessors
+                    .Any(pred => pred.End == onlyMid
+                        && pred.Start <= shapeStart && shapeStart < pred.End);
+            if (cmpJoin)
+                ShapeCounters.Hit("arm64-type-test:mid-cmp-join");
+            if ((midEntry.Count > 0 && !cmpJoin)
                 || (secondBlock is not null
                     && (secondBlock.Predecessors.Count != 1
                         || !(secondBlock.Predecessors[0].Start <= branchIdx
@@ -66,6 +81,45 @@ internal static class Arm64TypeTestRecovery
                 ShapeCounters.Hit("arm64-type-test-decline:mid-shape-entry"
                     + $":starts{(midStarts.Any() ? string.Join(",", midStarts) : "none")}"
                     + $":secondpreds{(secondBlock is null ? "noblock" : secondBlock.Predecessors.Count.ToString())}");
+                foreach (var midStart in Enumerable.Range(shapeStart + 1, branchIdx + 5 - shapeStart)
+                             .Where(i => i != branchIdx + 1 && blockStarts.Contains(i)))
+                {
+                    var midBlock = blocks.First(b => b.Start == midStart);
+                    var predForms = midBlock.Predecessors.Select(pred =>
+                        pred.End == midStart ? "fallthrough"
+                        : pred.End > pred.Start
+                            ? insns[pred.End - 1].Ins.Mnemonic.ToString()
+                            : "empty");
+                    ShapeCounters.Hit($"arm64-type-test-mid-detail:at{midStart - branchIdx}"
+                        + $":preds{midBlock.Predecessors.Count}:{string.Join(",", predForms)}"
+                        + $":shapeinpred{(midBlock.Predecessors.Any(pred => pred.Start <= shapeStart && shapeStart < pred.End) ? "yes" : "no")}");
+                    foreach (var pred in midBlock.Predecessors.Where(pred => pred.End != midStart))
+                    {
+                        var term = pred.End > pred.Start ? insns[pred.End - 1].Ins : default;
+                        var termReg = term.OperandCount > 0
+                            && term.GetOperand(0).Kind == Arm64OperandKind.Register
+                            ? Arm64Lifter.RegKey((Arm64RegisterOperand)term.GetOperand(0)) : -1;
+                        string Role(int reg) => reg == objReg ? "obj" : reg == targetReg ? "target"
+                            : reg == klassReg ? "klass" : reg == depthObjReg ? "depthObj"
+                            : reg == depthTargetReg ? "depthTarget" : "other";
+                        var predDefs = new List<int>(2);
+                        var predReads = new List<int>(4);
+                        var writesShape = false;
+                        for (var i = pred.Start; i < pred.End; i++)
+                        {
+                            predDefs.Clear(); predReads.Clear();
+                            Arm64Lifter.ClassifyOperands(insns[i].Ins, predDefs, predReads);
+                            if (predDefs.Any(d => d == objReg || d == targetReg || d == klassReg
+                                    || d == depthObjReg || d == depthTargetReg))
+                                writesShape = true;
+                        }
+                        ShapeCounters.Hit($"arm64-type-test-mid-pred:term{term.Mnemonic}"
+                            + $":termreg={Role(termReg)}"
+                            + $":predrel={(pred.End <= shapeStart ? "before-shape" : pred.Start >= branchIdx + 6 ? "after-walk" : "overlap")}"
+                            + $":writesshape{(writesShape ? "yes" : "no")}"
+                            + $":predlen{Math.Min(pred.End - pred.Start, 99)}");
+                    }
+                }
                 continue;
             }
             if (!TryMatchSecond(insns, branchIdx + 1, klassReg, targetReg, depthTargetReg,

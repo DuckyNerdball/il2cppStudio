@@ -190,6 +190,12 @@ public sealed partial class MemoryResolver
             }
             Diagnostics.ShapeCounters.Hit(
                 $"marker-load-decline:{m.Marker}:disp{(disp is >= 0 and <= 0x400 ? disp.ToString("X") : "other")}:idx{(index is null ? "no" : index.GetType().Name)}:size{size}");
+            Diagnostics.ShapeCounters.Hit(
+                $"marker-load-decline-detail:{m.Marker}:disp{(disp is >= 0 and <= 0x400 ? disp.ToString("X") : "other")}:size{size}"
+                + $":base={(m.Base is MarkerExpr bm ? bm.Marker.ToString() : m.Base?.GetType().Name ?? "none")}"
+                + $":origin={(m.Origin is { } om ? om.Marker.ToString() : "none")}"
+                + $":usage={(m.Usage is { } usageKind ? usageKind.Kind.ToString() : "none")}"
+                + $":resolved={SpecialTypeCategory(m.ResolvedType)}");
             return null;
         }
         if (baseExpr is NativeExpr ne && ne.Describe().StartsWith("global_", StringComparison.Ordinal)

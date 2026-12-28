@@ -153,14 +153,20 @@ internal sealed partial class Arm64BlockTranslator
         {
             var flatDisp = TryFlattenMarkerAdd(baseExpr, out var flatMarker2, out var flatConst2)
                 ? disp + flatConst2 : disp;
-            if (flatDisp is 0xA8 or 0xB0 or 0xC8 or 0x12C or 0x12E or 0x130 or 0x134 or 0x135)
+            if (flatDisp is >= 0 and <= 0x400)
             {
                 var next = string.Join("+", Enumerable.Range(_curInsnIdx + 1, 3)
                     .Where(k => k < followingInsns.Count)
                     .Select(k => followingInsns[k].Ins.Mnemonic.ToString().ToLowerInvariant()));
+                var markerBase = baseExpr as MarkerExpr ?? flatMarker2;
                 ShapeCounters.Hit(
                     $"arm64-marker-deref:base={(baseExpr is MarkerExpr bm ? bm.Marker.ToString() : "add-" + flatMarker2.Marker)}"
                     + $":disp{flatDisp:X}:size{size}:next={next}");
+                ShapeCounters.Hit(
+                    $"arm64-marker-deref-detail:base={markerBase.Marker}:disp{flatDisp:X}:size{size}:next={next}"
+                    + $":origin={(markerBase.Origin is { } om ? om.Marker.ToString() : "none")}"
+                    + $":resolved={_mem.SpecialTypeCategory(markerBase.ResolvedType)}"
+                    + $":usage={(markerBase.Usage is { } usageKind ? usageKind.Kind.ToString() : "none")}");
             }
         }
         var residue = new NativeExpr($"*({baseExpr.Describe()}+0x{disp:X})",
