@@ -60,6 +60,35 @@ public static partial class CompileFixups
                     dir.ReplaceWith(dir.Expression.Detach());
                 continue;
             }
+            // An erased by-ref placeholder over an object local
+            // (`out AsRef<T>(value)` where value is object) aliases that
+            // local's slot: the callee parameter is out object, so spelling
+            // the local itself is exact and needs no materialized ref temp
+            // whose type (ref T) cannot bind to out object (CS1503). A
+            // receiver cast to the erased generic instantiation
+            // (`(Dictionary<string, T>)(object)dic`) unwraps with it when
+            // the receiver's declared type is the object instantiation.
+            if (dir.FieldDirection is FieldDirection.Out or FieldDirection.Ref
+                && UnwrapParens(dir.Expression) is InvocationExpression
+                    { Target: MemberReferenceExpression { MemberName: "AsRef", TypeArguments.Count: 1 } asRefTarget,
+                      Arguments.Count: 1 } asRefCall
+                && NativeIntrinsicsAst.IsTarget(asRefTarget.Target)
+                && UnwrapParens(asRefCall.Arguments.Single()) is IdentifierExpression objectLocal
+                && DeclaredTypeTextFor(host, objectLocal.Identifier) is "object" or "System.Object")
+            {
+                if (host is InvocationExpression hostInv
+                    && hostInv.Target is MemberReferenceExpression hostMember
+                    && UnwrapParens(hostMember.Target) is CastExpression receiverCast
+                    && UnwrapParens(receiverCast.Expression) is CastExpression { Type: PrimitiveType { Keyword: "object" } } objectCast
+                    && UnwrapParens(objectCast.Expression) is IdentifierExpression receiverLocal
+                    && DeclaredTypeTextFor(host, receiverLocal.Identifier) is { } receiverDeclared
+                    && receiverCast.Type.ToString().Replace(
+                        asRefTarget.TypeArguments.Single().ToString(), "object", StringComparison.Ordinal)
+                        == receiverDeclared)
+                    hostMember.Target = receiverLocal.Detach();
+                dir.Expression = objectLocal.Detach();
+                continue;
+            }
             // A member/indexer chain rooted at a readonly variable (`in` parameter, foreach iteration
             // variable, using resource, or `ref readonly` local) is not assignable by ref (CS8329/CS8330),
             // and a copy-back assignment into it would not bind either, so a writable by-ref
@@ -112,6 +141,18 @@ public static partial class CompileFixups
                 block.Statements.InsertAfter(statement, new ExpressionStatement(
                     new AssignmentExpression(copyBackTarget, new IdentifierExpression(tempName))));
         }
+    }
+
+    private static string? DeclaredTypeTextFor(Expression host, string name)
+    {
+        var method = host.GetParent<MethodDeclaration>();
+        var ctor = host.GetParent<ConstructorDeclaration>();
+        var parameters = method?.Parameters ?? ctor?.Parameters;
+        if (parameters is null) return null;
+        var parameter = parameters.FirstOrDefault(p => p.Name == name);
+        if (parameter is not null) return parameter.Type?.ToString();
+        return (method as AstNode ?? ctor)!.Descendants.OfType<VariableDeclarationStatement>()
+            .FirstOrDefault(v => v.Variables.Any(x => x.Name == name))?.Type?.ToString();
     }
 
     /// <summary>True when the expression denotes storage a callee could write through a

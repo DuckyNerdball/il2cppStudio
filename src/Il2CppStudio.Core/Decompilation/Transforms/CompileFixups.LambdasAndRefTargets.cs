@@ -305,10 +305,9 @@ public static partial class CompileFixups
             || (call.Target is MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } target
                 && call.Arguments.Count == 1
                 && call.Arguments.Single() is DirectionExpression { FieldDirection: FieldDirection.Ref }
-                && target.Target is TypeReferenceExpression { Type: MemberType
-                    { MemberName: "Unsafe", Target: MemberType
-                        { MemberName: "CompilerServices", Target: MemberType
-                            { MemberName: "Runtime", Target: SimpleType { Identifier: "System" or "global::System" } } } } }),
+                && target.Target is TypeReferenceExpression unsafeRef
+                && unsafeRef.Type.ToString() is "System.Runtime.CompilerServices.Unsafe"
+                    or "global::System.Runtime.CompilerServices.Unsafe"),
         IdentifierExpression id => (id.Annotation<MemberResolveResult>()?.Member ?? id.GetSymbol() as IMember)
             is not IProperty { ReturnType.Kind: not TypeKind.ByReference },
         ThisReferenceExpression self => self.GetParent<MethodDeclaration>() is { Parent: TypeDeclaration { ClassType: ClassType.Struct } owner } method

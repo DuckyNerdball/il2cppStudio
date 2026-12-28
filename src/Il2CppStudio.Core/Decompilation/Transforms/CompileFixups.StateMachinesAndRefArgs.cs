@@ -241,6 +241,37 @@ public static partial class CompileFixups
                     dir.ReplaceWith(dir.Expression.Detach());
                     continue;
                 }
+                // A by-ref argument whose storage type derives from the parameter's
+                // element type does not bind (CS1503): ref identity is exact in C#,
+                // even though the IL local was declared with the base type and the
+                // native address is the same slot. Unsafe.As<Derived, Base>(ref slot)
+                // spells that same managed reference with the parameter's type;
+                // writes through it still land in the original storage.
+                if (dir.FieldDirection is FieldDirection.Ref or FieldDirection.In
+                    && method.Parameters[i].Type is ByReferenceType paramByRef
+                    && paramByRef.ElementType is { IsReferenceType: true } paramElement
+                    && paramElement.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter)
+                    && RefArgumentSourceType(dir.Expression, compilation, enclosingNs, usings) is { IsReferenceType: true } sourceType
+                    && sourceType.FullName != paramElement.FullName
+                    && sourceType.GetAllBaseTypes().Any(b => b.Equals(paramElement) || b.FullName == paramElement.FullName)
+                    && (compilation is null || CanCallRuntimeUnsafeAs(compilation)))
+                {
+                    var unsafeType = new MemberType(
+                        new MemberType(
+                            new MemberType(
+                                new MemberType(new SimpleType("global"), "System") { IsDoubleColon = true },
+                                "Runtime"),
+                            "CompilerServices"),
+                        "Unsafe");
+                    var asTarget = new MemberReferenceExpression(
+                        new TypeReferenceExpression(unsafeType), "As");
+                    asTarget.TypeArguments.Add(new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(sourceType));
+                    asTarget.TypeArguments.Add(new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(paramElement));
+                    var asCall = new InvocationExpression(asTarget,
+                        new DirectionExpression(FieldDirection.Ref, dir.Expression.Detach()));
+                    dir.Expression = asCall;
+                    continue;
+                }
                 // The IL operand resolved to a by-ref instantiation variant of shared generic code whose
                 // constraints the actual type arguments violate (e.g. Value: struct instantiated with a
                 // class), while a by-value overload of the same shape exists: source-level overload
@@ -256,6 +287,65 @@ public static partial class CompileFixups
             }
         }
     }
+
+    private static IType? RefArgumentSourceType(Expression expression, ICompilation? compilation, string enclosingNs, IReadOnlyList<UsingDeclaration> usings)
+    {
+        expression = UnwrapParens(expression);
+        var type = expression.Annotation<ResolveResult>()?.Type
+            ?? expression.Annotation<LocalResolveResult>()?.Type;
+        if (type is ByReferenceType byRef) type = byRef.ElementType;
+        if (type is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) }) return type;
+        var memberType = expression switch
+        {
+            InvocationExpression inv => (inv.Annotation<InvocationResolveResult>()?.Member as IMethod)?.ReturnType
+                ?? (inv.Target.Annotation<MemberResolveResult>()?.Member as IMethod)?.ReturnType
+                ?? (inv.Target.GetSymbol() as IMethod)?.ReturnType
+                ?? InstanceMethodReturnType(inv, compilation, enclosingNs, usings),
+            MemberReferenceExpression mr => (mr.Annotation<MemberResolveResult>()?.Member as IField)?.ReturnType
+                ?? (mr.Annotation<MemberResolveResult>()?.Member as IProperty)?.ReturnType,
+            _ => null,
+        };
+        return memberType is ByReferenceType memberByRef ? memberByRef.ElementType : memberType;
+    }
+
+    /// <summary>
+    /// The return type of an instance call whose annotations were stripped,
+    /// resolved from the receiver's declared type when exactly one overload
+    /// of that name and arity exists on it. Anything ambiguous declines.
+    /// </summary>
+    private static IType? InstanceMethodReturnType(InvocationExpression inv, ICompilation? compilation, string enclosingNs, IReadOnlyList<UsingDeclaration> usings)
+    {
+        if (compilation is null
+            || inv.Target is not MemberReferenceExpression member
+            || UnwrapParens(member.Target) is not IdentifierExpression receiver)
+            return null;
+        var declared = DeclaredTypeTextFor(inv, receiver.Identifier);
+        if (declared is null) return null;
+        var receiverType = TypeFromPrintedText(declared, compilation, enclosingNs);
+        if (receiverType is null || receiverType.Kind == TypeKind.Unknown)
+        {
+            foreach (var usingDecl in usings)
+            {
+                if (usingDecl.Namespace is null) continue;
+                receiverType = TypeFromPrintedText(declared, compilation, usingDecl.Namespace);
+                if (receiverType is not null && receiverType.Kind != TypeKind.Unknown) break;
+            }
+        }
+        if (receiverType is null || receiverType.Kind == TypeKind.Unknown) return null;
+        var returns = receiverType.GetMethods(m => m.Name == member.MemberName
+                && m.Parameters.Count == inv.Arguments.Count)
+            .Select(m => m.ReturnType)
+            .GroupBy(t => t.FullName)
+            .ToList();
+        return returns.Count == 1 ? returns[0].First() : null;
+    }
+
+    private static bool CanCallRuntimeUnsafeAs(ICompilation compilation) =>
+        compilation.FindType(new FullTypeName("System.Runtime.CompilerServices.Unsafe"))
+            .GetMethods(m => m is { Name: "As", IsStatic: true, TypeParameters.Count: 2, Parameters.Count: 1 }
+                && m.Parameters[0].ReferenceKind is ReferenceKind.Ref or ReferenceKind.RefReadOnly
+                && m.ReturnType.Kind == TypeKind.ByReference)
+            .Any();
 
     /// <summary>
     /// A <c>null</c> argument whose resolved overload has a sibling overload that
