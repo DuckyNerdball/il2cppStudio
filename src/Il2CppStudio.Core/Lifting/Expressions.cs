@@ -1544,7 +1544,8 @@ public sealed class NativeExpr(string text, ValueKind kind = ValueKind.I8) : Exp
     {
         if (Diagnostics.ShapeCounters.Enabled)
             Diagnostics.ShapeCounters.Hit(
-                $"native-producer:{Producer ?? "untagged"}:kind={kind}:text={TextClass(AsmText ?? text)}");
+                $"native-producer:{Producer ?? "untagged"}:kind={kind}:text={TextClass(AsmText ?? text)}"
+                + (ProducerDetail is null ? "" : $":{ProducerDetail}"));
         ctx.Native(AsmText ?? text);
         if (kind is ValueKind.I4) ctx.IL.Add(CilOpCodes.Conv_I4);
         else if (kind is ValueKind.Native) ctx.IL.Add(CilOpCodes.Conv_I);

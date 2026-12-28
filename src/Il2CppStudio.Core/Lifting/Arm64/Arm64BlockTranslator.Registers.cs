@@ -24,7 +24,17 @@ internal sealed partial class Arm64BlockTranslator
     {
         if (key < 0) return new ConstExpr(0, ValueKind.I8);
         if (_regs.TryGetValue(key, out var e)) return e;
-        return new NativeExpr(key >= 32 ? $"v{key - 32}" : $"x{key}");
+        return new NativeExpr(key >= 32 ? $"v{key - 32}" : $"x{key}")
+        {
+            Producer = "unknown-register",
+            ProducerDetail = key >= 32 ? "vector"
+                : key <= 7 ? $"arg{key}"
+                : key == 8 ? "indirect-result"
+                : key is >= 19 and <= 28 ? "callee-saved"
+                : key == 29 ? "frame"
+                : key == 30 ? "link"
+                : "caller-saved",
+        };
     }
 
     private Expr NarrowIfW(in Arm64RegisterOperand rop, Expr e)

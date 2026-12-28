@@ -201,7 +201,11 @@ internal sealed partial class Arm64BlockTranslator
             Producer = baseExpr is MarkerExpr { Marker: MarkerKind.Klass or MarkerKind.TypeInfo }
                 && disp is 0xA8 or 0xB0 or 0xC8 or 0x12C or 0x12E or 0x130
                 ? $"klasswalk-disp{disp:X}"
-                : null,
+                : "deref",
+            ProducerDetail = $"base={baseExpr.GetType().Name}/{baseExpr.Kind}"
+                + $":basetype={_mem.SpecialTypeCategory(baseExpr.Type)}"
+                + $":disp{(disp == 0 ? "zero" : disp is > 0 and <= 0x40 ? "small" : disp > 0 ? "large" : "neg")}"
+                + $":size{size}:idx={(indexExpr is null ? "none" : indexExpr.GetType().Name)}",
         };
         // A 32-bit load at a class-initialisation flag offset through
         // an unproven base is only a candidate guard test: the offset
@@ -502,7 +506,8 @@ internal sealed partial class Arm64BlockTranslator
                 && (subField.Type is null || _mem.ValueSize(subField.Type) <= size))
                 return subField;
         }
-        return new NativeExpr($"stack[0x{key:X}]", isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4) : (size == 4 ? ValueKind.I4 : ValueKind.I8));
+        return new NativeExpr($"stack[0x{key:X}]", isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4) : (size == 4 ? ValueKind.I4 : ValueKind.I8))
+            { Producer = "stack-slot", ProducerDetail = $"size{size}" };
     }
 
     private void StoreStackSlot(EmitContext ctx, long key, int size, Expr value)
@@ -904,7 +909,8 @@ internal sealed partial class Arm64BlockTranslator
         }
         if (size == 1 && reader.IsWritableData(va))
             return new MarkerExpr(MarkerKind.InitFlag, -1, $"arm64_init_{va:X}");
-        return new NativeExpr($"global_{va - reader.ImageBase:X}", isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4) : (size == 4 ? ValueKind.I4 : ValueKind.I8));
+        return new NativeExpr($"global_{va - reader.ImageBase:X}", isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4) : (size == 4 ? ValueKind.I4 : ValueKind.I8))
+            { Producer = "global-read", ProducerDetail = $"size{size}" };
     }
 
     private Expr? ResolveUsageAt(ulong va) => _sym.TryGetUsage(va, out var u) ? UsageValue(u) : null;
