@@ -880,6 +880,34 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void OutVarReadBeforeDeclarationSwapsCastWrappedCall()
+    {
+        // value & ((bool)TryGet(key, out var value)): cast-wrapped call on
+        // the right; the printed shape is use-before-declaration and must
+        // swap regardless of node locations.
+        var declaration = new DeclarationExpression
+        {
+            Type = new SimpleType("var"),
+            Designation = new SingleVariableDesignation { Identifier = "value" },
+        };
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(
+                new IdentifierExpression("value"),
+                BinaryOperatorType.BitwiseAnd,
+                new CastExpression(new PrimitiveType("bool"),
+                    new InvocationExpression(new IdentifierExpression("TryGet"),
+                        new IdentifierExpression("key"),
+                        new DirectionExpression(FieldDirection.Out, declaration)))),
+            new BlockStatement()));
+
+        CompileFixups.RepairOutVarUseBeforeDeclaration(tree);
+
+        var output = Render(tree);
+        Assert.True(output.IndexOf("out var value", StringComparison.Ordinal)
+            < output.LastIndexOf("& value", StringComparison.Ordinal), output);
+    }
+
+    [Fact]
     public void UndeclaredSiblingLocalDeclaredWithVisiblePlaceholder()
     {
         // value5 read as a member receiver beside a declared value2: the

@@ -825,17 +825,15 @@ public static partial class CompileFixups
             var readNodes = bin.Left.DescendantsAndSelf.OfType<IdentifierExpression>()
                 .Where(id => declared.Contains(id.Identifier)).ToList();
             if (readNodes.Count == 0 || !IsPureRead(bin.Left)) continue;
-            // Textual-order guard: when source locations are known and the
-            // declaration already precedes every read, the shape is not a
-            // use-before-declaration and swapping would reorder a correct
-            // expression.
-            var declarationNodes = bin.Right.DescendantsAndSelf.OfType<DeclarationExpression>()
-                .Where(d => d.Designation is SingleVariableDesignation svd && declared.Contains(svd.Identifier))
-                .ToList();
-            if (declarationNodes.All(d => d.StartLocation.Line > 0)
-                && readNodes.All(id => id.StartLocation.Line > 0)
-                && declarationNodes.Min(d => d.StartLocation) < readNodes.Min(id => id.StartLocation))
-                continue;
+            // No location guard: the printed shape is CS0841 whatever the
+            // node locations say, and valid source cannot read an outer
+            // variable of the same name here (the out variable's scope is
+            // the enclosing block, so such a read is itself
+            // use-before-declaration). The read therefore belongs to the
+            // out variable, and swapping restores declaration-before-read
+            // in print. A location-based guard previously declined exactly
+            // the shapes whose declaration node carried an earlier location
+            // than the read, leaving the error in the output.
             var newLeft = bin.Right.Detach();
             var newRight = bin.Left.Detach();
             bin.Left = newLeft;
