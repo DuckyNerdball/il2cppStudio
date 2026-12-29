@@ -19,6 +19,7 @@ internal static class ErasedCollectionRepairs
         public List<VariableDeclarationStatement> Declarations { get; } = [];
         public List<ReturnStatement> Returns { get; } = [];
         public List<InvocationExpression> Invocations { get; } = [];
+        public List<FieldDeclaration> Fields { get; } = [];
     }
 
     private sealed class IntegralScan
@@ -42,6 +43,7 @@ internal static class ErasedCollectionRepairs
                 case VariableDeclarationStatement declaration: scan.Declarations.Add(declaration); break;
                 case ReturnStatement ret: scan.Returns.Add(ret); break;
                 case InvocationExpression inv: scan.Invocations.Add(inv); break;
+                case FieldDeclaration field: scan.Fields.Add(field); break;
             }
         });
         return scan;
@@ -70,7 +72,7 @@ internal static class ErasedCollectionRepairs
     {
         var scan = ScanNodes(tree);
         FixDictionaryMembers(scan.Members);
-        CastIncompatibleCollections(scan.Assignments, scan.Declarations, scan.Returns, scan.Invocations);
+        CastIncompatibleCollections(scan.Assignments, scan.Declarations, scan.Returns, scan.Invocations, scan.Fields);
     }
 
     /// <summary>
@@ -122,14 +124,15 @@ internal static class ErasedCollectionRepairs
     internal static void CastIncompatibleCollectionMismatches(SyntaxTree tree)
     {
         var scan = ScanNodes(tree);
-        CastIncompatibleCollections(scan.Assignments, scan.Declarations, scan.Returns, scan.Invocations);
+        CastIncompatibleCollections(scan.Assignments, scan.Declarations, scan.Returns, scan.Invocations, scan.Fields);
     }
 
     private static void CastIncompatibleCollections(
         List<AssignmentExpression> assignments,
         List<VariableDeclarationStatement> declarations,
         List<ReturnStatement> returns,
-        List<InvocationExpression> invocations)
+        List<InvocationExpression> invocations,
+        List<FieldDeclaration> fields)
     {
         foreach (var assign in assignments)
         {
@@ -145,6 +148,15 @@ internal static class ErasedCollectionRepairs
             {
                 if (variable.Initializer is null) continue;
                 if (WrapErasedCollection(vds.Type, variable.Initializer, vds) is { } wrapped)
+                    variable.Initializer = wrapped;
+            }
+        }
+        foreach (var field in fields)
+        {
+            foreach (var variable in field.Variables)
+            {
+                if (variable.Initializer is null) continue;
+                if (WrapErasedCollection(field.ReturnType, variable.Initializer, field) is { } wrapped)
                     variable.Initializer = wrapped;
             }
         }
@@ -180,13 +192,15 @@ internal static class ErasedCollectionRepairs
     }
 
     /// <summary>
-    /// The object-mediated cast for an erased generic collection conversion:
-    /// a different collection shape, or the same shape whose generic argument
+    /// The object-mediated cast for an erased generic conversion: a
+    /// different collection shape, or the same generic shape whose argument
     /// was erased to <c>object</c> on one side and kept as the type parameter
     /// on the other (<c>Dictionary&lt;string, T&gt;</c> against
-    /// <c>Dictionary&lt;string, object&gt;</c>). Neither converts implicitly
-    /// (CS0029/CS1503); the runtime identity is the same object, so the
-    /// explicit cast through <c>object</c> is exact. A native long placeholder
+    /// <c>Dictionary&lt;string, object&gt;</c>, and likewise any other
+    /// generic type spelled with the same head on both sides). Neither
+    /// converts implicitly (CS0029/CS1503); the runtime identity is the
+    /// same object, so the explicit cast through <c>object</c> is exact.
+    /// A native long placeholder
     /// (<c>Asm</c>/<c>CallNative</c>/<c>Reinterpret&lt;long&gt;</c>) assigned to a
     /// collection local is the pointer bits of that collection, spelled as a
     /// visible reinterpretation instead of a long-to-collection conversion.
@@ -194,16 +208,18 @@ internal static class ErasedCollectionRepairs
     private static Expression? WrapErasedCollection(AstType targetAst, Expression source, AstNode site)
     {
         var targetKind = ShapeOfAst(targetAst);
-        if (targetKind is not (CollectionShape.List or CollectionShape.Dictionary)) return null;
-        if (IsNativeLongPlaceholder(source))
+        if (targetKind is CollectionShape.List or CollectionShape.Dictionary
+            && IsNativeLongPlaceholder(source))
             return NativeIntrinsicsAst.Reinterpret(targetAst.Clone(), source.Detach());
+        var sourceAst = SourceAstOf(source, site);
+        if (sourceAst is not null && IsErasedGenericMismatch(targetAst, sourceAst))
+            return ObjectMediatedCast(targetAst, source);
+        if (targetKind is not (CollectionShape.List or CollectionShape.Dictionary)) return null;
         var sourceKind = ExpressionShape(source, site);
         if (sourceKind is not (CollectionShape.List or CollectionShape.Dictionary)) return null;
         if (sourceKind != targetKind)
             return ObjectMediatedCast(targetAst, source);
-        var sourceAst = SourceAstOf(source, site);
-        if (sourceAst is null || !IsErasedGenericMismatch(targetAst, sourceAst)) return null;
-        return ObjectMediatedCast(targetAst, source);
+        return null;
     }
 
     private static bool IsNativeLongPlaceholder(Expression source)
@@ -223,6 +239,14 @@ internal static class ErasedCollectionRepairs
         var (sourceName, sourceArgs) = GenericShape(source);
         if (targetName is null || targetName != sourceName
             || targetArgs.Count == 0 || targetArgs.Count != sourceArgs.Count)
+            return false;
+        // Same member name in different namespaces is a different type:
+        // the heads must agree, allowing one side to be the unqualified
+        // spelling of the other's qualified name.
+        var targetHead = GenericHead(target);
+        var sourceHead = GenericHead(source);
+        if (targetHead != sourceHead
+            && targetHead != targetName && sourceHead != sourceName)
             return false;
         var erased = false;
         for (var i = 0; i < targetArgs.Count; i++)
@@ -252,11 +276,25 @@ internal static class ErasedCollectionRepairs
         _ => (null, []),
     };
 
+    /// <summary>The qualified head of a generic type with type arguments
+    /// stripped (<c>Ns.Outer.Inner</c>), for the same-type check above.</summary>
+    private static string? GenericHead(AstType type) => type switch
+    {
+        SimpleType simple => simple.Identifier,
+        MemberType member => GenericHead(member.Target) is { } head
+            ? $"{head}.{member.MemberName}"
+            : member.MemberName,
+        PrimitiveType primitive => primitive.Keyword,
+        _ => null,
+    };
+
     private static AstType? TargetAstOf(Expression left, AstNode site)
     {
         left = UnwrapParens(left);
         if (left is IdentifierExpression id)
-            return DeclaredTypeAst(site, id.Identifier) ?? AnnotationAst(left);
+            return DeclaredTypeAst(site, id.Identifier)
+                ?? PrintedFieldTypeAst(site, id.Identifier)
+                ?? AnnotationAst(left);
         // The printed field declaration is what the assignment must bind
         // against; its erased generic argument can differ from the
         // annotation's un-erased one.
@@ -270,11 +308,54 @@ internal static class ErasedCollectionRepairs
         source = UnwrapParens(source);
         if (source is CastExpression cast) return cast.Type;
         if (source is IdentifierExpression id)
-            return DeclaredTypeAst(site, id.Identifier) ?? AnnotationAst(source);
+            return DeclaredTypeAst(site, id.Identifier)
+                ?? PrintedFieldTypeAst(site, id.Identifier)
+                ?? AnnotationAst(source);
         if (source is ObjectCreateExpression create) return create.Type;
         if (source is MemberReferenceExpression member)
-            return PrintedFieldTypeAst(site, member.MemberName) ?? AnnotationAst(source);
+            return PrintedFieldTypeAst(site, member.MemberName)
+                ?? MemberTypeAst(member)
+                ?? AnnotationAst(source);
+        if (source is InvocationExpression invocation)
+            return InvocationReturnAst(invocation) ?? AnnotationAst(source);
+        // `cond ? typed : null` (or the mirror) has the non-null branch's
+        // type; wrapping the whole conditional is then exact. With two
+        // non-null branches the conditional's own typing is unproven, so
+        // decline rather than cast around a possible CS0173.
+        if (source is ConditionalExpression conditional)
+        {
+            var trueBranch = UnwrapParens(conditional.TrueExpression);
+            var falseBranch = UnwrapParens(conditional.FalseExpression);
+            if (trueBranch is NullReferenceExpression) return SourceAstOf(falseBranch, site);
+            if (falseBranch is NullReferenceExpression) return SourceAstOf(trueBranch, site);
+            return null;
+        }
         return AnnotationAst(source);
+    }
+
+    private static AstType? MemberTypeAst(MemberReferenceExpression member)
+    {
+        var symbol = member.Annotation<MemberResolveResult>()?.Member ?? member.GetSymbol();
+        var type = symbol switch
+        {
+            IField field => field.ReturnType,
+            IProperty property => property.ReturnType,
+            _ => null,
+        };
+        return type is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) }
+            ? new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(type)
+            : null;
+    }
+
+    private static AstType? InvocationReturnAst(InvocationExpression invocation)
+    {
+        var method = (invocation.Annotation<InvocationResolveResult>()?.Member
+            ?? invocation.Target.Annotation<MemberResolveResult>()?.Member
+            ?? invocation.Target.GetSymbol()) as IMethod;
+        var type = method?.ReturnType;
+        return type is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter or TypeKind.Void) }
+            ? new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(type)
+            : null;
     }
 
     private static AstType? PrintedFieldTypeAst(AstNode site, string name)
@@ -387,6 +468,12 @@ internal static class ErasedCollectionRepairs
     private static Expression ObjectMediatedCast(AstType target, Expression source)
     {
         var value = source.Detach();
+        // A conditional (or other low-precedence) source must stay
+        // parenthesized inside the object cast, or the cast binds to its
+        // first operand when printed: `(object)flag ? a : null`.
+        if (value is ConditionalExpression or BinaryOperatorExpression
+            or AssignmentExpression or LambdaExpression or AnonymousMethodExpression)
+            value = new ParenthesizedExpression(value);
         return new CastExpression(target.Clone(),
             new ParenthesizedExpression(new CastExpression(new PrimitiveType("object"), value)));
     }

@@ -2920,6 +2920,66 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void CastsErasedGenericMismatchBeyondCollectionsAndMemberSources()
+    {
+        // The erased-argument mismatch is not collection-specific: any
+        // generic type spelled with the same head on both sides, with T on
+        // one side and object on the other, is the same runtime object.
+        // Member-access and null-branch conditional sources carry that
+        // proof too; a concrete argument (int against object) and a
+        // two-non-null-branch conditional do not and stay bare.
+        var tree = Tree(
+            new VariableDeclarationStatement(
+                CollectionType("HashSet", new SimpleType("T")), "typedSet",
+                new NullReferenceExpression()),
+            new VariableDeclarationStatement(
+                CollectionType("Holder", new PrimitiveType("object")), "holder",
+                new MemberReferenceExpression(new IdentifierExpression("source"), "typedHolder")),
+            new VariableDeclarationStatement(
+                CollectionType("HashSet", new PrimitiveType("object")), "erasedSet",
+                new ConditionalExpression(
+                    new IdentifierExpression("flag"),
+                    new IdentifierExpression("typedSet"),
+                    new NullReferenceExpression())),
+            new VariableDeclarationStatement(
+                CollectionType("Holder", new PrimitiveType("object")), "concrete",
+                new IdentifierExpression("intHolder")),
+            new VariableDeclarationStatement(
+                CollectionType("Holder", new PrimitiveType("int")), "intHolder",
+                new NullReferenceExpression()),
+            new VariableDeclarationStatement(
+                CollectionType("HashSet", new PrimitiveType("object")), "bothBranches",
+                new ConditionalExpression(
+                    new IdentifierExpression("flag"),
+                    new IdentifierExpression("typedSet"),
+                    new IdentifierExpression("erasedSet"))));
+        var target = (TypeDeclaration)tree.Members.First();
+        target.Members.Add(new FieldDeclaration
+        {
+            ReturnType = CollectionType("Holder", new SimpleType("T")),
+            Variables = { new VariableInitializer("typedHolder") },
+        });
+        target.Members.Add(new FieldDeclaration
+        {
+            ReturnType = CollectionType("Holder", new PrimitiveType("object")),
+            Variables =
+            {
+                new VariableInitializer("fieldHolder",
+                    new IdentifierExpression("typedHolder")),
+            },
+        });
+
+        ErasedCollectionRepairs.CastIncompatibleCollectionMismatches(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Holder<object> holder = (Holder<object>)((object)source.typedHolder);", output);
+        Assert.Contains("HashSet<object> erasedSet = (HashSet<object>)((object)(flag ? typedSet : null));", output);
+        Assert.Contains("Holder<object> fieldHolder = (Holder<object>)((object)typedHolder);", output);
+        Assert.Contains("Holder<object> concrete = intHolder;", output);
+        Assert.Contains("HashSet<object> bothBranches = flag ? typedSet : erasedSet;", output);
+    }
+
+    [Fact]
     public void CastIncompatibleCollectionMismatchesLeavesLambdaReturnAlone()
     {
         var lambda = new LambdaExpression
