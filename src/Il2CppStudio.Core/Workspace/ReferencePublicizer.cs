@@ -154,6 +154,38 @@ public static class ReferencePublicizer
                 or ICSharpCode.Decompiler.TypeSystem.Accessibility.ProtectedOrInternal,
             method.Name);
 
+    /// <summary>
+    /// Whether <see cref="Publicize"/> would make this member public in a reference copy, computed from the
+    /// same rules instead of reading a materialized copy back. Interactive renders (inspect, GUI, MCP) have
+    /// no <c>_references</c> directory, but they must show the same C# an export binds against its publicized
+    /// references — otherwise every cross-assembly private/internal call collapses into a native call in
+    /// exactly the view used to judge reconstruction quality. A declaring type (or ancestor) in the skip set
+    /// is demoted and its members are not publicized, so it stays invisible; fields always publicize;
+    /// methods publicize unless they stay protected (see <see cref="StaysProtected(ICSharpCode.Decompiler.TypeSystem.IMethod)"/>).
+    /// </summary>
+    internal static bool IsVisibleAfterPublicizing(
+        ICSharpCode.Decompiler.TypeSystem.IMember member, ISet<string>? skipTypeFullNames)
+    {
+        if (member.DeclaringTypeDefinition is not { } decl) return false;
+        if (skipTypeFullNames is { Count: > 0 })
+        {
+            for (var type = decl; type is not null; type = type.DeclaringTypeDefinition)
+                if (skipTypeFullNames.Contains(type.ReflectionName.Replace('+', '/')))
+                    return false;
+        }
+        return member switch
+        {
+            ICSharpCode.Decompiler.TypeSystem.IField => true,
+            ICSharpCode.Decompiler.TypeSystem.IMethod method => !StaysProtected(method),
+            ICSharpCode.Decompiler.TypeSystem.IProperty property =>
+                (property.Getter ?? property.Setter) is { } accessor && !StaysProtected(accessor),
+            ICSharpCode.Decompiler.TypeSystem.IEvent evt =>
+                decl.Methods.FirstOrDefault(m => m.Name == "add_" + evt.Name || m.Name == "remove_" + evt.Name)
+                    is { } accessor && !StaysProtected(accessor),
+            _ => false,
+        };
+    }
+
     private static bool StaysProtected(bool isVirtual, bool isProtectedOrProtectedInternal, string? name) =>
         isVirtual && isProtectedOrProtectedInternal && name != "GetTextContainerLocalCorners";
 

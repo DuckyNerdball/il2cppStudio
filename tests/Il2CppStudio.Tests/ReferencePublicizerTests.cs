@@ -2,6 +2,8 @@ using AsmResolver.DotNet;
 using AsmResolver.DotNet.Builder;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Metadata.Tables;
+using ICSharpCode.Decompiler.Metadata;
+using ICSharpCode.Decompiler.TypeSystem;
 using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Tests;
@@ -131,4 +133,48 @@ public sealed class ReferencePublicizerTests
         Assert.IsType<ByReferenceTypeSignature>(modifier.BaseType);
         Assert.IsType<ByReferenceTypeSignature>(signature.ParameterTypes[1]);
     }
+
+    [Fact]
+    public void ComputedVisibilityMatchesPublicizerRulesWithoutReferenceDirectory()
+    {
+        // Interactive renders have no _references directory; visibility computed
+        // from the publicizer's rules must match what Publicize would produce,
+        // or inspect collapses cross-assembly private/internal calls that an
+        // export binds (the inaccessible: native-call residue).
+        using var pe = new PEFile(typeof(PublicizeVisibilityFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var fixture = compilation.MainModule.TypeDefinitions
+            .Single(t => t.Name == nameof(PublicizeVisibilityFixture));
+
+        var hidden = fixture.Methods.Single(m => m.Name == "Hidden");
+        var internalMethod = fixture.Methods.Single(m => m.Name == "Internal");
+        var protectedVirtual = fixture.Methods.Single(m => m.Name == "ProtectedVirtual");
+        var field = fixture.Fields.Single(f => f.Name == "_hidden");
+        var property = fixture.Properties.Single(p => p.Name == "Value");
+
+        Assert.True(ReferencePublicizer.IsVisibleAfterPublicizing(hidden, null));
+        Assert.True(ReferencePublicizer.IsVisibleAfterPublicizing(internalMethod, null));
+        Assert.True(ReferencePublicizer.IsVisibleAfterPublicizing(field, null));
+        Assert.True(ReferencePublicizer.IsVisibleAfterPublicizing(property, null));
+        // Protected virtuals stay protected so overrides keep matching.
+        Assert.False(ReferencePublicizer.IsVisibleAfterPublicizing(protectedVirtual, null));
+        // A duplicated type demoted in this copy publicizes nothing.
+        var skip = new HashSet<string> { fixture.ReflectionName.Replace('+', '/') };
+        Assert.False(ReferencePublicizer.IsVisibleAfterPublicizing(hidden, skip));
+        Assert.False(ReferencePublicizer.IsVisibleAfterPublicizing(field, skip));
+    }
+}
+
+internal class PublicizeVisibilityFixture
+{
+    private int _hidden = 1;
+
+    private int Hidden() => _hidden;
+
+    internal int Internal() => Hidden();
+
+    protected virtual int ProtectedVirtual() => _hidden;
+
+    private int Value { get; set; }
 }
