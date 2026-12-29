@@ -197,6 +197,20 @@ public sealed partial class RegisterTracker
     /// on every path. Shapes a phi local cannot faithfully carry (markers,
     /// packed lanes, struct chunks, native residue) stay unregistered.
     /// </summary>
+    private static bool HasNativeOrUnstorable(Expr e) => !IsStorable(e) || e switch
+    {
+        NativeExpr or MarkerExpr or PackedFloatsExpr or PackedFloat4Expr
+            or PackedIntsExpr or PackedLanesExpr or StructChunkExpr
+            or NewObjExpr or AddressExpr or StackAddrPlaceholder => true,
+        ConvExpr c => HasNativeOrUnstorable(c.Operand),
+        UnaryExpr u => HasNativeOrUnstorable(u.Operand),
+        BinaryExpr b => HasNativeOrUnstorable(b.Left) || HasNativeOrUnstorable(b.Right),
+        CompareExpr cmp => HasNativeOrUnstorable(cmp.Left) || HasNativeOrUnstorable(cmp.Right),
+        CondSelectExpr cs => HasNativeOrUnstorable(cs.Cond)
+            || HasNativeOrUnstorable(cs.TrueVal) || HasNativeOrUnstorable(cs.FalseVal),
+        _ => false,
+    };
+
     internal void EmitEntrySlotPhiStores(EmitContext ctx, NativeBlock target)
     {
         if (!_entrySlotLocals.TryGetValue(target, out var entryMap))
@@ -210,9 +224,7 @@ public sealed partial class RegisterTracker
                     entryMap[k] = local.Local;
                     continue;
                 }
-                if (!IsStorable(val) || val is NativeExpr or MarkerExpr
-                    or PackedFloatsExpr or PackedFloat4Expr or PackedIntsExpr or PackedLanesExpr
-                    or StructChunkExpr or NewObjExpr or AddressExpr or StackAddrPlaceholder)
+                if (HasNativeOrUnstorable(val))
                     continue;
                 var scalar = val.Kind is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8;
                 var reference = val.Kind == ValueKind.Ref || val is StringExpr;
@@ -232,7 +244,7 @@ public sealed partial class RegisterTracker
         }
         foreach (var (k, phiLocal) in entryMap)
         {
-            if (!_slots.TryGetValue(k, out var val) || !IsStorable(val) || val is NativeExpr) continue;
+            if (!_slots.TryGetValue(k, out var val) || HasNativeOrUnstorable(val)) continue;
             if (val is LocalExpr le && le.Local == phiLocal) continue;
             if (ChooseSlotPhiType([new LocalExpr(phiLocal), val]) is null) continue;
             EmitSlotPhiValue(ctx, val, phiLocal.VariableType);
@@ -252,7 +264,7 @@ public sealed partial class RegisterTracker
             if (!_entrySlotLocals.TryGetValue(s, out var entryMap)) continue;
             foreach (var (k, phiLocal) in entryMap)
             {
-                if (!_slots.TryGetValue(k, out var val) || !IsStorable(val) || val is NativeExpr) continue;
+                if (!_slots.TryGetValue(k, out var val) || HasNativeOrUnstorable(val)) continue;
                 if (val is LocalExpr le && le.Local == phiLocal) continue;
                 if (ChooseSlotPhiType([new LocalExpr(phiLocal), val]) is null) continue;
                 EmitSlotPhiValue(ctx, val, phiLocal.VariableType);
@@ -330,9 +342,7 @@ public sealed partial class RegisterTracker
     /// </summary>
     private bool TryDeferredSlotPhi(NativeBlock block, long k, List<Expr> vals, List<SlotExitRecord> records)
     {
-        if (vals.Count == 0 || vals.Any(v => !IsStorable(v) || v is NativeExpr or MarkerExpr
-                or PackedFloatsExpr or PackedFloat4Expr or PackedIntsExpr or PackedLanesExpr
-                or StructChunkExpr or NewObjExpr or AddressExpr or StackAddrPlaceholder))
+        if (vals.Count == 0 || vals.Any(HasNativeOrUnstorable))
             return false;
         if (vals.All(v => v is LocalExpr le && le.Local == ((LocalExpr)vals[0]).Local))
             return false; // already one local; the entry map carries later stores into it

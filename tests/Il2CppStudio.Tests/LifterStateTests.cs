@@ -1708,4 +1708,41 @@ public sealed class LifterStateTests
         }
         finally { ArgumentLocations.Abi = prevAbi; }
     }
+
+    [Fact]
+    public void DeferredSlotPhi_RejectsNarrowedUnknownRegister_OnWin32()
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win32;
+        try
+        {
+            var (ctx, il) = NewEmitContext(out var module);
+            var corlib = module.CorLibTypeFactory;
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, corlib) { AllowDeferredJoins = true };
+
+            var entry = new NativeBlock { Start = 0, End = 1, Va = 0x1000 };
+            var other = new NativeBlock { Start = 1, End = 2, Va = 0x1010 };
+            var join = new NativeBlock { Start = 2, End = 3, Va = 0x1020 };
+            entry.Successors.Add(join);
+            other.Successors.Add(join);
+            join.Predecessors.Add(entry);
+            join.Predecessors.Add(other);
+
+            regs.EnterBlock(entry, isEntry: true);
+            // Simulate Win32 prologue `push ebp`: Narrow(EBP, new NativeExpr("rbp")) -> ConvExpr(NativeExpr("rbp"), int32).
+            regs.SetSlot(24, new ConvExpr(new NativeExpr("rbp", ValueKind.I8) { Producer = "unknown-register" }, corlib.Int32), width: 4);
+            // Genuine scalar accumulator in a sibling slot.
+            regs.SetSlot(32, new ConstExpr(0, ValueKind.I4), width: 4);
+
+            regs.EmitEntrySlotPhiStores(ctx, join);
+
+            // Narrowed NativeExpr must never be materialized into a phi local or emit Asm.
+            Assert.DoesNotContain(il, ins => ins.OpCode == CilOpCodes.Ldstr && ins.Operand is "rbp");
+            Assert.DoesNotContain(il, ins => ins.OpCode == CilOpCodes.Call && ins.Operand?.ToString()?.Contains("Asm", StringComparison.Ordinal) == true);
+            // Genuine scalar slot still gets a phi local.
+            Assert.IsType<LocalExpr>(regs.GetSlot(32));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
 }
