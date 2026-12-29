@@ -44,7 +44,6 @@ public static partial class CompileFixups
         DefiniteAssignment.HoistBypassedDeconstructions(tree);
         RepairCallNativeArguments(tree);
         RepairUndeclaredSiblingLocals(tree, compilation);
-        RepairRefReadonlyAndInAssignments(tree);
         RetypePlaceholderLocalsForExactContexts(tree, compilation);
         RespellUnconvertibleStructConversions(tree, compilation);
         RewriteByRefTypeOf(tree);
@@ -71,6 +70,8 @@ public static partial class CompileFixups
         // and default-receiver restorations get the final word here too.
         RestoreDroppedZeroArguments(tree, compilation);
         RestoreDefaultReceiverLocals(tree, compilation);
+        // Byref shapes can be minted by any late pass above; final word.
+        RepairRefReadonlyAndInAssignments(tree);
     }
 
     /// <summary>
@@ -356,9 +357,10 @@ public static partial class CompileFixups
     /// <c>ref readonly</c> local (CS1510) that is only read becomes a
     /// plain copy;
     /// and an <c>in</c> parameter the body assigns (CS8331) proves the
-    /// original worked on a copy, so the parameter is renamed and a
-    /// same-named local copy is declared first, preserving the calling
-    /// convention. A generic call carrying both an erased null
+    /// original worked on a copy, so a local copy is declared first and
+    /// body uses move to it, preserving the parameter name for named
+    /// arguments and the calling convention. A ref assignment to a
+    /// plain local (CS8373) unwraps to a value copy. A generic call carrying both an erased null
     /// <c>System.Type</c> placeholder and a named argument for the next
     /// parameter (CS1744) drops the placeholder: the type argument
     /// already supplies the type.
@@ -373,7 +375,8 @@ public static partial class CompileFixups
                 continue;
             if (UnwrapParens(inv.Arguments.First()) is CastExpression cast
                 && cast.Type.ToString().EndsWith("System.Type", StringComparison.Ordinal)
-                && UnwrapParens(cast.Expression) is NullReferenceExpression)
+                && UnwrapParens(cast.Expression) is NullReferenceExpression
+                    or PrimitiveExpression { Value: null })
                 inv.Arguments.First().Remove();
         }
 
@@ -429,6 +432,21 @@ public static partial class CompileFixups
                         statement.Remove();
                 }
 
+            var plainLocals = body.Descendants.OfType<VariableDeclarationStatement>()
+                .Where(d => !d.Modifiers.HasFlag(Modifiers.Ref))
+                .SelectMany(d => d.Variables.Select(v => v.Name))
+                .Concat(parameters.Where(p => p.ParameterModifier == ReferenceKind.None)
+                    .Select(p => p.Name!))
+                .ToHashSet(StringComparer.Ordinal);
+            foreach (var assign in body.Descendants.OfType<AssignmentExpression>().ToList())
+            {
+                if (assign.Left is IdentifierExpression lhs
+                    && plainLocals.Contains(lhs.Identifier)
+                    && UnwrapParens(assign.Right) is DirectionExpression
+                        { FieldDirection: FieldDirection.Ref } direction)
+                    assign.Right = direction.Expression.Detach();
+            }
+
             foreach (var parameter in parameters
                          .Where(p => p.ParameterModifier == ReferenceKind.In).ToList())
             {
@@ -441,16 +459,19 @@ public static partial class CompileFixups
                                     or UnaryOperatorType.PostIncrement
                                     or UnaryOperatorType.PostDecrement)
                             || (id.Parent is DirectionExpression direction
-                                && direction.FieldDirection is FieldDirection.Ref or FieldDirection.Out)));
+                                && direction.FieldDirection is FieldDirection.Ref or FieldDirection.Out
+                                && direction.Parent is InvocationExpression)));
                 if (!assigned) continue;
                 var taken = body.Descendants.OfType<IdentifierExpression>()
                     .Select(id => id.Identifier).ToHashSet(StringComparer.Ordinal);
-                var fresh = parameter.Name + "_in";
+                var fresh = parameter.Name + "_copy";
                 var suffix = 1;
-                while (taken.Contains(fresh)) fresh = parameter.Name + "_in" + suffix++;
+                while (taken.Contains(fresh)) fresh = parameter.Name + "_copy" + suffix++;
                 var copy = new VariableDeclarationStatement(
-                    parameter.Type!.Clone(), parameter.Name!, new IdentifierExpression(fresh));
-                parameter.Name = fresh;
+                    parameter.Type!.Clone(), fresh, new IdentifierExpression(parameter.Name!));
+                foreach (var id in body.Descendants.OfType<IdentifierExpression>()
+                             .Where(id => id.Identifier == parameter.Name).ToList())
+                    id.Identifier = fresh;
                 if (body.Statements.FirstOrDefault() is { } first)
                     body.Statements.InsertBefore(first, copy);
                 else

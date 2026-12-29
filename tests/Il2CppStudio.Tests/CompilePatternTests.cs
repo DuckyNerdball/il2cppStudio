@@ -2116,9 +2116,9 @@ public sealed class CompilePatternTests
         CompileFixups.RepairRefReadonlyAndInAssignments(tree);
 
         var output = Render(tree);
-        Assert.Contains("in int count_in", output);
-        Assert.Contains("int count = count_in;", output);
-        Assert.Contains("count = other;", output);
+        Assert.Contains("in int count)", output);
+        Assert.Contains("int count_copy = count;", output);
+        Assert.Contains("count_copy = other;", output);
     }
 
     [Fact]
