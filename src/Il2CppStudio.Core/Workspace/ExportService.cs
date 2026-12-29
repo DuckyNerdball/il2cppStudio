@@ -79,6 +79,45 @@ public static class ExportService
     private static bool NeedsUnscopedRefDefinition(Il2CppWorkspace ws) =>
         !ws.Model.Types.Any(t => t.FullName == "System.Diagnostics.CodeAnalysis.UnscopedRefAttribute");
 
+    /// <summary>
+    /// Project-reference graph for one export: sibling assemblies reference each
+    /// other's projects where acyclic (see <see cref="ExportProjectGraph"/>), so an
+    /// editor opening the export root navigates reconstructed source across
+    /// assemblies instead of stub metadata.
+    /// </summary>
+    private static (IReadOnlyDictionary<string, ExportProjectGraph.Links> Links, List<ExportProjectGraph.Node> Nodes)
+        BuildProjectGraph(Il2CppWorkspace ws, IReadOnlyList<(AssemblyModel Asm, string Segment, bool HasProject)> exported)
+    {
+        var nodes = exported.Select(e => new ExportProjectGraph.Node(
+            e.Asm.Name, e.Segment, e.Asm.ImageName, e.HasProject,
+            BclReferenceProvider.IsBclAssembly(e.Asm.Name))).ToList();
+        var deps = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var e in exported)
+            deps[e.Asm.Name] = ProjectReferences.DependenciesOf(ws, e.Asm).Select(d => d.Name).ToList();
+        return (ExportProjectGraph.Compute(nodes, deps), nodes);
+    }
+
+    private static void WriteSolutionFile(Il2CppWorkspace ws, string outDir, List<ExportProjectGraph.Node> nodes)
+    {
+        if (!nodes.Any(n => n.HasProject)) return;
+        try
+        {
+            File.WriteAllText(Path.Combine(outDir, "Il2CppStudio.sln"),
+                ExportProjectGraph.BuildSolutionText(nodes));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ws.Sink.Warn(DiagnosticCategory.Extraction, DiagnosticCodes.ExtractionEntryFailed,
+                $"Solution file: {ex.Message}", new(), ex);
+        }
+    }
+
+    private static IReadOnlyList<string> DropProjectReferencedStubs(
+        IReadOnlyList<string> refs, ExportProjectGraph.Links links) =>
+        links.StubFileNamesToDrop.Count == 0
+            ? refs
+            : refs.Where(r => !links.StubFileNamesToDrop.Contains(Path.GetFileName(r))).ToList();
+
     public static ExportSummary ExportAll(Il2CppWorkspace ws, string outDir, bool includeIl = true, Func<AssemblyModel, bool>? filter = null,
         IProgress<string>? progress = null, CancellationToken ct = default, bool includeScripts = false,
         ExportOptions? options = null)
@@ -309,6 +348,8 @@ public static class ExportService
             }
 
 
+            var (projectLinks, projectNodes) = BuildProjectGraph(ws,
+                plans.Select(p => (p.Asm, Path.GetFileName(p.Dir), p.Image >= 0 && !p.Substituted)).ToList());
             Parallel.ForEach(plans, parallelOpts, p =>
             {
                 if (p.Image < 0 || p.Substituted) return;
@@ -316,7 +357,10 @@ public static class ExportService
                 {
                     var tRefs = ExportProfiler.Start();
                     var refs = ProjectReferences.Materialize(ws, p.Asm, refsDir, sharedBcl, materializedRefs);
-                    ProjectFileWriter.Write(p.Dir, p.Asm.Name, refs, p.UsesUnscopedRef && NeedsUnscopedRefDefinition(ws));
+                    var links = projectLinks.GetValueOrDefault(p.Asm.Name, ExportProjectGraph.Links.None);
+                    ProjectFileWriter.Write(p.Dir, p.Asm.Name, DropProjectReferencedStubs(refs, links),
+                        p.UsesUnscopedRef && NeedsUnscopedRefDefinition(ws),
+                        links.ProjectReferencePaths, links.InternalsVisibleTo);
                     ExportProfiler.RecordProjectRefs(tRefs);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -325,6 +369,7 @@ public static class ExportService
                         $"Project file for {p.Asm.Name}: {ex.Message}", new() { AssemblyName = p.Asm.Name }, ex);
                 }
             });
+            WriteSolutionFile(ws, outDir, projectNodes);
         }
         catch
         {
@@ -429,14 +474,20 @@ public static class ExportService
         var checkpoint = ExportCheckpoint.Load(outDir);
         Directory.CreateDirectory(checkpoint.CheckpointDir);
         var usedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var segments = assemblies.Select(a => SafePath.UniqueSegment(a.Name, usedDirs)).ToList();
+        var (projectLinks, projectNodes) = BuildProjectGraph(ws,
+            assemblies.Select((a, i) => (a, segments[i],
+                ws.Stubs.FindImage(a.ImageName) >= 0
+                && !(ws.SubstituteBcl && BclReferenceProvider.IsBclAssembly(a.Name)))).ToList());
         var results = new List<ExportedAssembly>(assemblies.Count);
         var censusFragments = new List<CensusReport>(assemblies.Count);
         var resumed = 0;
 
-        foreach (var asm in assemblies)
+        for (var asmIndex = 0; asmIndex < assemblies.Count; asmIndex++)
         {
+            var asm = assemblies[asmIndex];
             ct.ThrowIfCancellationRequested();
-            var segment = SafePath.UniqueSegment(asm.Name, usedDirs);
+            var segment = segments[asmIndex];
             var dir = Path.Combine(outDir, segment);
             var fingerprint = ExportCheckpoint.InputFingerprint(ws, asm.Name, includeIl);
             if (options.Resume && checkpoint.TryGetComplete(asm.Name, fingerprint, out var entry))
@@ -455,7 +506,8 @@ public static class ExportService
 
             progress?.Report($"Exporting {asm.Name}…");
             var exported = ExportAssemblyCore(ws, asm, dir, refsDir, sharedBcl, materializedRefs,
-                includeIl, preLifted: false, maxDecompileDegree: null, ct);
+                includeIl, preLifted: false, maxDecompileDegree: null, ct,
+                projectLinks.GetValueOrDefault(asm.Name, ExportProjectGraph.Links.None));
             results.Add(exported);
 
             var fragment = WorkspaceCensus.Build(ws, a => a.Name == asm.Name, ct: ct);
@@ -489,6 +541,7 @@ public static class ExportService
             WorkspaceSerializer.WriteJson(Path.Combine(outDir, "diagnostics.json"),
                 DeterministicDiagnostics(collector), WorkspaceSerializer.JsonContext.IReadOnlyListDiagnostic);
         WriteExportExtras(ws, outDir, assemblies, census, options, ct);
+        WriteSolutionFile(ws, outDir, projectNodes);
 
         var summary = new ExportSummary(outDir, ws.ModeLabel, ws.SubstituteBcl, results, artifacts,
             collector?.CountOf(DiagnosticSeverity.Warning) ?? 0,
@@ -610,7 +663,8 @@ public static class ExportService
         bool includeIl,
         bool preLifted,
         int? maxDecompileDegree,
-        CancellationToken ct)
+        CancellationToken ct,
+        ExportProjectGraph.Links? projectLinks = null)
     {
         Directory.CreateDirectory(dir);
         var timer = new PhaseTimer();
@@ -686,7 +740,10 @@ public static class ExportService
                 {
                     var tRefs = ExportProfiler.Start();
                     var refs = ProjectReferences.Materialize(ws, asm, refsDir, sharedBcl, materializedRefs);
-                    ProjectFileWriter.Write(dir, asm.Name, refs, usesUnscopedRef && NeedsUnscopedRefDefinition(ws));
+                    var links = projectLinks ?? ExportProjectGraph.Links.None;
+                    ProjectFileWriter.Write(dir, asm.Name, DropProjectReferencedStubs(refs, links),
+                        usesUnscopedRef && NeedsUnscopedRefDefinition(ws),
+                        links.ProjectReferencePaths, links.InternalsVisibleTo);
                     ExportProfiler.RecordProjectRefs(tRefs);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

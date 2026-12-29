@@ -7,13 +7,26 @@ namespace Il2CppStudio.Core.Workspace;
 
 /// <summary>
 /// Makes an exported assembly folder a buildable C# project: <c>&lt;Asm&gt;.csproj</c> referencing the sibling exported
-/// stub DLLs (dependencies) and the Unity BCL (mscorlib/System/System.Core from the editor's unityaot profile),
-/// plus <c>Il2CppStudio.Native.cs</c>, the shim that defines the <c>NativeIntrinsics</c> escape hatches so even
-/// partially lifted bodies compile. Offline-only: no NuGet packages, implicit framework references disabled.
+/// assemblies (as project references where the export graph allows, else their stub DLLs) and the Unity BCL
+/// (mscorlib/System/System.Core from the editor's unityaot profile), plus <c>Il2CppStudio.Native.cs</c>, the shim
+/// that defines the <c>NativeIntrinsics</c> escape hatches so even partially lifted bodies compile. Offline-only:
+/// no NuGet packages, implicit framework references disabled.
 /// </summary>
 public static class ProjectFileWriter
 {
-    public static string Write(string assemblyDir, string assemblyName, IEnumerable<string> referencePaths, bool defineUnscopedRef = false)
+    /// <param name="projectReferencePaths">
+    /// Relative paths to sibling exported projects (see <see cref="ExportProjectGraph"/>). Each replaces the
+    /// stub-DLL reference for that dependency, which the caller drops from <paramref name="referencePaths"/>,
+    /// so an editor binds cross-assembly members to reconstructed source instead of stub metadata.
+    /// </param>
+    /// <param name="internalsVisibleTo">
+    /// Consumer assemblies granted access to this assembly's internals, matching the publicized stub DLL a
+    /// project reference replaces.
+    /// </param>
+    public static string Write(string assemblyDir, string assemblyName, IEnumerable<string> referencePaths,
+        bool defineUnscopedRef = false,
+        IReadOnlyList<string>? projectReferencePaths = null,
+        IReadOnlyList<string>? internalsVisibleTo = null)
     {
         // One corlib identity per project: mscorlib and System.Private.CoreLib both
         // define the predefined types, so referencing both is CS0433 on every use.
@@ -60,7 +73,17 @@ public static class ProjectFileWriter
                     refList.Select(p => new XElement("Reference",
                         new XAttribute("Include", EscapeValue(Path.GetFileNameWithoutExtension(p))),
                         new XElement("HintPath", EscapeValue(p)),
-                        new XElement("Private", "false"))))));
+                        new XElement("Private", "false")))),
+                // PrivateAssets=all: every project declares its full dependency
+                // closure itself, so transitive project outputs must not flow in
+                // alongside the direct reference (duplicate assembly identity).
+                projectReferencePaths is { Count: > 0 }
+                    ? new XElement("ItemGroup",
+                        projectReferencePaths.Select(p => new XElement("ProjectReference",
+                            new XAttribute("Include", EscapeValue(p)),
+                            new XElement("PrivateAssets", "all"),
+                            new XElement("Private", "false"))))
+                    : null));
         var path = SafePath.ContainedPath(assemblyDir, SafePath.SanitizeSegment(assemblyName) + ".csproj");
         File.WriteAllText(path, doc.ToString());
         var shim = SupportsByRefLikeGenerics(refList) ? NativeShimByRefLike : NativeShim;
@@ -81,6 +104,15 @@ public static class ProjectFileWriter
                 && ReferenceDefinesMethod(refList, "System.Runtime.Serialization", "FormatterServices", "GetUninitializedObject");
             shim += Environment.NewLine + BuildCorlibPolyfills(
                 !hasSingleToInt32, !hasInt32ToSingle, !hasGetUninitialized, hasFormatterUninit);
+        }
+        if (internalsVisibleTo is { Count: > 0 })
+        {
+            var ivt = new StringBuilder();
+            ivt.AppendLine("// Consumers bound against the publicized stub DLL could name internal types;");
+            ivt.AppendLine("// grant the same access now that they reference this project instead.");
+            foreach (var friend in internalsVisibleTo)
+                ivt.AppendLine($"[assembly: System.Runtime.CompilerServices.InternalsVisibleTo({QuoteStringLiteral(friend)})]");
+            shim += Environment.NewLine + ivt.ToString().TrimEnd();
         }
         File.WriteAllText(Path.Combine(assemblyDir, "Il2CppStudio.Native.cs"), shim);
         return path;
@@ -111,6 +143,28 @@ public static class ProjectFileWriter
             }
         }
         return sb.ToString();
+    }
+
+    /// <summary>Quotes an untrusted string as an inert C# string literal.</summary>
+    internal static string QuoteStringLiteral(string? value)
+    {
+        var sb = new StringBuilder("\"");
+        foreach (var c in value ?? "")
+        {
+            switch (c)
+            {
+                case '"': sb.Append("\\\""); break;
+                case '\\': sb.Append("\\\\"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default:
+                    if (c < 0x20 || c == 0x7F) sb.Append($"\\u{(int)c:X4}");
+                    else sb.Append(c);
+                    break;
+            }
+        }
+        return sb.Append('"').ToString();
     }
 
     internal static bool SupportsByRefLikeGenerics(IEnumerable<string> referencePaths)
