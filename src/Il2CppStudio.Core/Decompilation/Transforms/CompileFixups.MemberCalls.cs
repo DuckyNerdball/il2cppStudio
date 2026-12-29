@@ -7,6 +7,7 @@ using Il2CppStudio.Core.Decompilation.Transforms.ErasedArguments;
 using Il2CppStudio.Core.Decompilation.Transforms.ExplicitInterfaces;
 using Il2CppStudio.Core.Decompilation.Transforms.Iterators;
 using Il2CppStudio.Core.Decompilation.Transforms.Reinterprets;
+using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Workspace;
 using CallInstruction = ICSharpCode.Decompiler.IL.CallInstruction;
 using static Il2CppStudio.Core.Decompilation.Transforms.ErasedArguments.ErasedArgumentWitnesses;
@@ -309,6 +310,388 @@ public static partial class CompileFixups
             "short" or "ushort" or "byte" or "sbyte" => new CastExpression(elem.Clone(), new PrimitiveExpression(v)),
             _ => isOne ? new CastExpression(elem.Clone(), new PrimitiveExpression(1)) : new DefaultValueExpression(elem.Clone()),
         };
+    }
+
+    /// <summary>
+    /// A call whose zero-valued leading arguments were dropped in lifting prints
+    /// with fewer arguments than the resolved method takes, and a named argument
+    /// further along proves which overload (and which parameter each surviving
+    /// argument belongs to): <c>Load("path", notify: false)</c> against
+    /// <c>Load(Handler, string, bool, Type = null)</c> does not bind (CS7036).
+    /// Realign the surviving arguments onto the resolved parameters — named
+    /// arguments fixed by name, positional arguments only where their type is
+    /// compatible — and spell each missing slot as its zero value. The repair
+    /// runs only when exactly one alignment exists; ambiguity declines, because
+    /// a guessed slot would silently move an argument to another parameter.
+    /// </summary>
+    internal static void RestoreDroppedZeroArguments(SyntaxTree tree, ICompilation? compilation = null)
+    {
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (call.Parent is null) continue;
+            var resolved = call.Annotation<InvocationResolveResult>()?.Member as IMethod
+                ?? call.Target.Annotation<MemberResolveResult>()?.Member as IMethod
+                ?? call.Target.GetSymbol() as IMethod;
+            var args = call.Arguments.ToList();
+            List<IMethod>? printedCandidates = null;
+            if (!args.Any(a => a is NamedArgumentExpression)) continue;
+            if (resolved is null && call.Target is MemberReferenceExpression printedTarget)
+            {
+                // The annotation can be lost while the printed receiver still
+                // names the declaring type exactly; resolve the overload set
+                // from that name and let the unique-alignment proof decide.
+                var receiverText = printedTarget.Target switch
+                {
+                    TypeReferenceExpression typeRef => typeRef.Type.ToString(),
+                    IdentifierExpression identifier => identifier.Identifier,
+                    MemberReferenceExpression nested => nested.ToString(),
+                    _ => null,
+                };
+                var enclosingNs = call.GetParent<NamespaceDeclaration>()?.FullName ?? "";
+                var printedType = receiverText is null
+                    ? null
+                    : TypeFromPrintedText(receiverText, compilation, enclosingNs);
+                if (printedType is null && receiverText is not null && compilation is not null)
+                {
+                    // Unqualified receiver in another namespace, possibly
+                    // several same-named types: gather every same-name
+                    // overload across them and let the unique-alignment
+                    // proof (named label included) decide; ambiguity declines.
+                    var simpleName = receiverText.Split('.').Last();
+                    var matches = compilation.Modules
+                        .SelectMany(a => a.TypeDefinitions)
+                        .Where(t => t.Name == simpleName)
+                        .Take(8).ToList();
+                    ShapeCounters.Hit($"dropped-zero-args:printed-type:{simpleName}:{matches.Count}");
+                    if (matches.Count == 1) printedType = matches[0];
+                    else if (matches.Count > 1)
+                    {
+                        printedCandidates = matches
+                            .SelectMany(t => t.GetMethods(m => m.Name == printedTarget.MemberName))
+                            .ToList();
+                        resolved = printedCandidates.FirstOrDefault();
+                    }
+                }
+                resolved ??= printedType?.GetMethods(m => m.Name == printedTarget.MemberName).FirstOrDefault();
+                if (resolved is null && printedType is not null)
+                    ShapeCounters.Hit($"dropped-zero-args:printed-type-no-method:{printedType.FullName}");
+            }
+            if (resolved is null)
+            {
+                ShapeCounters.Hit("dropped-zero-args:decline=no-method");
+                continue;
+            }
+
+            // The resolved overload may itself be the mis-binding: a named
+            // label that exists only on a wider overload proves that overload
+            // is the call target and the zero slots were dropped. Consider
+            // every same-name overload on the declaring type, and apply only
+            // when exactly one (overload, alignment) pair fits.
+            var candidates = printedCandidates is { Count: > 0 }
+                ? printedCandidates
+                    .DistinctBy(m => m.DeclaringType.FullName + "("
+                        + string.Join(",", m.Parameters.Select(p => p.Type.FullName + ":" + p.Name)) + ")")
+                    .ToList()
+                : resolved.DeclaringType is { } declaring
+                ? declaring.GetMethods(m => m.Name == resolved.Name)
+                    .DistinctBy(m => string.Join(",", m.Parameters.Select(p => p.Type.FullName + ":" + p.Name)))
+                    .ToList()
+                : [resolved];
+            var solutions = new List<(IMethod Method, int[] Alignment)>();
+            foreach (var method in candidates)
+            {
+                if (args.Count == 0 || args.Count >= method.Parameters.Count) continue;
+                if (method.Parameters.Any(p => p.IsParams || p.ReferenceKind != ReferenceKind.None)) continue;
+                // The naive positional reading already binds: nothing dropped.
+                var naiveOk = true;
+                for (var i = 0; i < args.Count && naiveOk; i++)
+                {
+                    naiveOk = args[i] is NamedArgumentExpression named
+                        ? method.Parameters[i].Name == named.Name
+                        : ArgumentCompatible(args[i], method.Parameters[i].Type);
+                }
+                if (naiveOk && method.Parameters.Skip(args.Count).All(p => p.IsOptional))
+                    continue;
+                var current = new int[args.Count];
+                void Search(int argIndex, int paramIndex)
+                {
+                    if (solutions.Count > 1) return;
+                    if (argIndex == args.Count)
+                    {
+                        var assigned = current.ToHashSet();
+                        if (method.Parameters.Where((p, i) => !assigned.Contains(i)).Any(p => !p.IsOptional))
+                            solutions.Add((method, [.. current]));
+                        return;
+                    }
+                    for (var p = paramIndex; p < method.Parameters.Count; p++)
+                    {
+                        if (method.Parameters.Count - p < args.Count - argIndex) break;
+                        var ok = args[argIndex] is NamedArgumentExpression named
+                            ? method.Parameters[p].Name == named.Name
+                                && ArgumentCompatible(named.Expression, method.Parameters[p].Type)
+                            : ArgumentCompatible(args[argIndex], method.Parameters[p].Type);
+                        if (!ok) continue;
+                        current[argIndex] = p;
+                        Search(argIndex + 1, p + 1);
+                    }
+                }
+                Search(0, 0);
+                if (solutions.Count > 1) break;
+            }
+            if (solutions.Count != 1)
+            {
+                ShapeCounters.Hit($"dropped-zero-args:decline=solutions-{solutions.Count}:{resolved.Name}:candidates-{candidates.Count}");
+                continue;
+            }
+            ShapeCounters.Hit("dropped-zero-args:applied");
+            var (chosen, alignment) = solutions[0];
+            var rebuilt = new List<Expression>();
+            var nextArg = 0;
+            for (var p = 0; p < chosen.Parameters.Count; p++)
+            {
+                if (nextArg < args.Count && alignment[nextArg] == p)
+                {
+                    rebuilt.Add(args[nextArg].Detach());
+                    nextArg++;
+                }
+                else if (p < alignment[^1] || !chosen.Parameters[p].IsOptional)
+                {
+                    rebuilt.Add(ZeroArgument(chosen.Parameters[p].Type));
+                }
+            }
+            call.Arguments.Clear();
+            foreach (var arg in rebuilt) call.Arguments.Add(arg);
+        }
+
+        static Expression ZeroArgument(IType type)
+        {
+            var ast = new TypeSystemAstBuilder().ConvertType(type);
+            return type.IsReferenceType == true
+                ? new CastExpression(ast, new NullReferenceExpression())
+                : new DefaultValueExpression(ast);
+        }
+    }
+
+    private static string UnqualifiedTypeText(string text) =>
+        System.Text.RegularExpressions.Regex.Replace(
+            text, @"(?:[A-Za-z_][A-Za-z0-9_]*\.)+(?=[A-Z])", "");
+
+    private static AstType? SortedSetPairArgument(AstType? target)
+    {
+        var (name, args) = target switch
+        {
+            SimpleType simple => (simple.Identifier, simple.TypeArguments),
+            MemberType member => (member.MemberName, member.TypeArguments),
+            _ => (null, null),
+        };
+        if (name != "SortedSet" || args is not { Count: 1 }) return null;
+        var pair = args.First();
+        var pairName = pair switch
+        {
+            SimpleType simple => simple.Identifier,
+            MemberType member => member.MemberName,
+            _ => null,
+        };
+        var pairArgs = pair switch
+        {
+            SimpleType simple => simple.TypeArguments.Count,
+            MemberType member => member.TypeArguments.Count,
+            _ => 0,
+        };
+        return pairName == "KeyValuePair" && pairArgs == 2 ? pair : null;
+    }
+
+    private static bool ArgumentCompatible(Expression arg, IType parameterType)
+    {
+        var inner = UnwrapParens(arg is NamedArgumentExpression named ? named.Expression : arg);
+        if (inner is NullReferenceExpression)
+            return parameterType.IsReferenceType == true || NullableType.IsNullable(parameterType);
+        if (inner is DefaultValueExpression) return true;
+        if (LiteralCompatible(inner, parameterType)) return true;
+        var argType = inner.Annotation<ResolveResult>()?.Type
+            ?? inner.Annotation<LocalResolveResult>()?.Type;
+        if (argType is null) return false;
+        if (argType.Equals(parameterType)) return true;
+        if (parameterType.IsKnownType(KnownTypeCode.Object) && argType.IsReferenceType == true)
+            return true;
+        if (argType.GetAllBaseTypes().Any(b => b.Equals(parameterType))) return true;
+        // Numeric widening only, never narrowing: a dropped slot must not be
+        // inferred from an argument that would need a cast to fit.
+        static int IntegralRank(IType type) => type switch
+        {
+            _ when type.IsKnownType(KnownTypeCode.SByte) || type.IsKnownType(KnownTypeCode.Byte) => 1,
+            _ when type.IsKnownType(KnownTypeCode.Int16) || type.IsKnownType(KnownTypeCode.UInt16)
+                || type.IsKnownType(KnownTypeCode.Char) => 2,
+            _ when type.IsKnownType(KnownTypeCode.Int32) || type.IsKnownType(KnownTypeCode.UInt32) => 3,
+            _ when type.IsKnownType(KnownTypeCode.Int64) || type.IsKnownType(KnownTypeCode.UInt64) => 4,
+            _ => 0,
+        };
+        var argRank = IntegralRank(argType);
+        return argRank > 0 && IntegralRank(parameterType) > argRank;
+    }
+
+    private static bool LiteralCompatible(Expression expr, IType parameterType)
+    {
+        if (expr is not PrimitiveExpression primitive) return false;
+        return primitive.Value switch
+        {
+            string => parameterType.IsKnownType(KnownTypeCode.String)
+                || parameterType.FullName == "System.String",
+            bool => parameterType.IsKnownType(KnownTypeCode.Boolean)
+                || parameterType.FullName == "System.Boolean",
+            char => parameterType.IsKnownType(KnownTypeCode.Char)
+                || parameterType.FullName == "System.Char",
+            int => parameterType.IsKnownType(KnownTypeCode.Int32)
+                || parameterType.IsKnownType(KnownTypeCode.Int64)
+                || parameterType.IsKnownType(KnownTypeCode.Double),
+            long => parameterType.IsKnownType(KnownTypeCode.Int64),
+            uint => parameterType.IsKnownType(KnownTypeCode.UInt32)
+                || parameterType.IsKnownType(KnownTypeCode.UInt64),
+            ulong => parameterType.IsKnownType(KnownTypeCode.UInt64),
+            float => parameterType.IsKnownType(KnownTypeCode.Single)
+                || parameterType.IsKnownType(KnownTypeCode.Double),
+            double => parameterType.IsKnownType(KnownTypeCode.Double),
+            _ => false,
+        };
+    }
+
+    // Type identity across module instances (reference copy versus runtime
+    // copy of the same assembly) is by full name and type arguments, not by
+    // object identity of the type-system instances.
+    private static bool SameTypeName(IType a, IType b) =>
+        a.Equals(b)
+        || a.Kind == b.Kind
+            && a.FullName == b.FullName
+            && a.TypeArguments.Count == b.TypeArguments.Count
+            && a.TypeArguments.Zip(b.TypeArguments).All(pair => SameTypeName(pair.First, pair.Second));
+
+    /// <summary>
+    /// A merged stack slot prints its receiver as <c>default(Node)</c> even though
+    /// the value it held is the one local of that type in the method, and the
+    /// called member belongs to a type reachable from the slot type through a
+    /// unique field/property chain (<c>node.Item.Value.Enqueue(x)</c>). Restore
+    /// that receiver only when the local is unique, the chain is unique at its
+    /// shortest length, and every step is a plain field or readable property.
+    /// Anything else keeps the default receiver: inventing a receiver would be
+    /// a semantic guess, not a repair.
+    /// </summary>
+    internal static void RestoreDefaultReceiverLocals(SyntaxTree tree, ICompilation? compilation = null)
+    {
+        foreach (var call in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (call.Parent is null) continue;
+            if (call.Target is not MemberReferenceExpression target) continue;
+            if (UnwrapParens(target.Target) is not DefaultValueExpression slot) continue;
+            var method = call.Annotation<InvocationResolveResult>()?.Member as IMethod
+                ?? target.Annotation<MemberResolveResult>()?.Member as IMethod
+                ?? target.GetSymbol() as IMethod;
+            var declaring = method?.DeclaringType;
+            var slotType = slot.Type?.Annotation<TypeResolveResult>()?.Type
+                ?? slot.Annotation<ResolveResult>()?.Type
+                ?? (slot.Type is not null ? TypeFromPrinted(slot.Type, compilation, "") : null);
+            if (slotType is null)
+            {
+                // Textual fallback for the sorted-set node shape when no type
+                // annotation survived: SortedSet<KeyValuePair<K,V>>.Node holds
+                // its pair in Item and the pair's payload in Value. The local
+                // of exactly the printed slot type is the merged value.
+                if (slot.Type is MemberType { MemberName: "Node" } nodeType
+                    && SortedSetPairArgument(nodeType.Target) is not null
+                    && call.GetParent<MethodDeclaration>()?.Body is { } textualBody)
+                {
+                    var textualLocals = new List<string>();
+                    var reached = false;
+                    AstWalk.ForEachNode(textualBody, node =>
+                    {
+                        if (ReferenceEquals(node, call)) reached = true;
+                        if (reached) return;
+                        if (node is VariableDeclarationStatement decl
+                            && UnqualifiedTypeText(decl.Type.ToString())
+                                == UnqualifiedTypeText(slot.Type.ToString()))
+                            textualLocals.AddRange(decl.Variables.Select(v => v.Name));
+                    });
+                    if (textualLocals.Count == 1)
+                    {
+                        ShapeCounters.Hit("default-receiver:applied-textual");
+                        target.Target = new MemberReferenceExpression(
+                            new MemberReferenceExpression(
+                                new IdentifierExpression(textualLocals[0]), "Item"), "Value");
+                        continue;
+                    }
+                }
+                ShapeCounters.Hit("default-receiver:decline=no-type");
+                continue;
+            }
+            if (declaring is not null && (SameTypeName(slotType, declaring)
+                || slotType.GetAllBaseTypes().Any(b => SameTypeName(b, declaring))))
+                continue;   // default(T).Method(): no chain proves a receiver.
+
+            var chains = new List<List<string>>();
+            void Walk(IType type, List<string> path, HashSet<string> seen)
+            {
+                if (chains.Count > 1) return;
+                if (path.Count > 0 && (declaring is not null
+                        ? SameTypeName(type, declaring)
+                        : type.GetMethods(m => m.Name == target.MemberName
+                            && m.Parameters.Count == call.Arguments.Count).Any()))
+                {
+                    chains.Add([.. path]);
+                    return;
+                }
+                if (path.Count >= 3) return;
+                foreach (var member in type.GetMembers())
+                {
+                    if (member.IsStatic) continue;
+                    if (member.Accessibility is not (Accessibility.Public or Accessibility.Internal)) continue;
+                    var memberType = member switch
+                    {
+                        IField field => field.ReturnType,
+                        IProperty property when property.CanGet => property.ReturnType,
+                        _ => null,
+                    };
+                    if (memberType is null || memberType.Kind is TypeKind.Pointer or TypeKind.Unknown)
+                        continue;
+                    if (!seen.Add(member.Name + ":" + memberType.FullName)) continue;
+                    path.Add(member.Name);
+                    Walk(memberType, path, seen);
+                    path.RemoveAt(path.Count - 1);
+                    seen.Remove(member.Name + ":" + memberType.FullName);
+                    if (chains.Count > 1) return;
+                }
+            }
+            Walk(slotType, [], []);
+            if (chains.Count != 1)
+            {
+                ShapeCounters.Hit($"default-receiver:decline=chains-{chains.Count}");
+                continue;
+            }
+
+            var owner = call.GetParent<MethodDeclaration>();
+            if (owner?.Body is not { } body) continue;
+            var locals = new List<string>();
+            var reachedCall = false;
+            AstWalk.ForEachNode(body, node =>
+            {
+                if (ReferenceEquals(node, call)) reachedCall = true;
+                if (reachedCall) return;
+                if (node is not VariableDeclarationStatement decl) return;
+                var declType = decl.Type.Annotation<TypeResolveResult>()?.Type;
+                var textual = decl.Type.ToString() == slot.Type?.ToString();
+                if (declType is null ? !textual : !SameTypeName(declType, slotType)) return;
+                locals.AddRange(decl.Variables.Select(v => v.Name));
+            });
+            if (locals.Count != 1)
+            {
+                ShapeCounters.Hit($"default-receiver:decline=locals-{locals.Count}");
+                continue;
+            }
+            ShapeCounters.Hit("default-receiver:applied");
+
+            Expression receiver = new IdentifierExpression(locals[0]);
+            foreach (var step in chains[0])
+                receiver = new MemberReferenceExpression(receiver, step);
+            target.Target = receiver;
+        }
     }
 
 }

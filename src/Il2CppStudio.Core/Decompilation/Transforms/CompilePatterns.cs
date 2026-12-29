@@ -397,6 +397,42 @@ internal static class CompilePatterns
 
     internal static bool TryRemapInaccessibleBinding(InvocationExpression parentInv, MemberReferenceExpression mr, IMember member, ITypeDefinition declTd)
     {
+        // The standard dispose pattern inlined into a caller prints as a call to
+        // the protected Dispose(bool) with a literal true. The public
+        // parameterless Dispose() is exactly that call plus finalizer
+        // suppression, so respell it; Dispose(false) (finalizer path, managed
+        // state must not be touched) and a non-literal argument decline.
+        if (member is IMethod { Name: "Dispose", IsStatic: false } dispose
+            && dispose.Parameters.Count == 1
+            && dispose.Parameters[0].Type.IsKnownType(KnownTypeCode.Boolean)
+            && parentInv.Arguments.Count == 1
+            && UnwrapParens(parentInv.Arguments.First()) is PrimitiveExpression { Value: true }
+            && declTd.GetAllBaseTypes().Append(declTd).Any(t =>
+                t.GetMethods(m => m.Name == "Dispose" && m.Parameters.Count == 0
+                    && m.Accessibility == Accessibility.Public).Any()))
+        {
+            mr.MemberName = "Dispose";
+            parentInv.Arguments.Clear();
+            return true;
+        }
+
+        // Dictionary.TryInsert(key, value, OverwriteExisting) is the internal
+        // spelling of the public indexer setter. Only the overwrite behaviour
+        // is that assignment; the other behaviours decline.
+        if (member is IMethod { Name: "TryInsert", IsStatic: false } tryInsert
+            && declTd.Name == "Dictionary" && declTd.TypeArguments.Count == 2
+            && tryInsert.Parameters.Count == 3
+            && parentInv.Arguments.Count == 3
+            && UnwrapParens(parentInv.Arguments.ElementAt(2)) is MemberReferenceExpression behaviour
+            && behaviour.MemberName == "OverwriteExisting")
+        {
+            var insertArgs = parentInv.Arguments.ToList();
+            parentInv.ReplaceWith(new AssignmentExpression(
+                new IndexerExpression(mr.Target.Detach(), insertArgs[0].Detach()),
+                insertArgs[1].Detach()));
+            return true;
+        }
+
         var name = member.Name;
         string? propName = null;
         var isSet = false;

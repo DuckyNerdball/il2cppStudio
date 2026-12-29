@@ -64,6 +64,11 @@ public static partial class CompileFixups
         // Erased generic collection casts are also minted late; the
         // object-mediated respell gets the final word on the printed tree.
         ErasedCollectionRepairs.CastIncompatibleCollectionMismatches(tree, compilation);
+        // Named labels and merged-slot receivers can also be minted by the
+        // late passes above, after the main pass list ran; the dropped-zero
+        // and default-receiver restorations get the final word here too.
+        RestoreDroppedZeroArguments(tree, compilation);
+        RestoreDefaultReceiverLocals(tree, compilation);
     }
 
     /// <summary>

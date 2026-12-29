@@ -239,6 +239,8 @@ public static partial class CompileFixups
         // use it (the pass is idempotent on already-repaired calls).
         Pass("CastFixups.RetargetInvalidValueCasts", () => CastFixups.RetargetInvalidValueCasts(tree, compilation));
         Pass("RepairErasedArguments", () => RepairErasedArguments(tree, compilation, model));
+        Pass("RestoreDroppedZeroArguments", () => RestoreDroppedZeroArguments(tree, compilation));
+        Pass("RestoreDefaultReceiverLocals", () => RestoreDefaultReceiverLocals(tree, compilation));
         Pass("AlignErasedDelegateReceiverCasts", () => AlignErasedDelegateReceiverCasts(tree));
         Pass("FoldIteratorFactoryStores", () => FoldIteratorFactoryStores(tree, compilation));
         Pass("FoldBaseConstructorStores", () => FoldBaseConstructorStores(tree, compilation, model));

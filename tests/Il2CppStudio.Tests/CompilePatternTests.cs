@@ -339,6 +339,42 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void TryRemapInaccessibleDisposeTrueAndDictionaryTryInsert()
+    {
+        using var pe = new PEFile(typeof(DisposableFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new DecompilerTypeSystem(pe, resolver);
+        var td = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(DisposableFixture));
+        var disposeBool = td.GetMethods(m => m.Name == "Dispose" && m.Parameters.Count == 1).Single();
+
+        var mr = new MemberReferenceExpression(new IdentifierExpression("resource"), "Dispose");
+        var inv = new InvocationExpression(mr, new PrimitiveExpression(true));
+        var stmt = new ExpressionStatement(inv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(inv, mr, disposeBool, td));
+        Assert.Contains("resource.Dispose", stmt.ToString());
+        Assert.DoesNotContain("true", stmt.ToString());
+
+        // The finalizer path must not become the public Dispose().
+        var mr2 = new MemberReferenceExpression(new IdentifierExpression("resource"), "Dispose");
+        var inv2 = new InvocationExpression(mr2, new PrimitiveExpression(false));
+        _ = new ExpressionStatement(inv2);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(inv2, mr2, disposeBool, td));
+
+        var dictionary = ts.FindType(typeof(Dictionary<string, object>));
+        var dictionaryTd = dictionary.GetDefinition()!;
+        var tryInsert = dictionary.GetMethods(m => m.Name == "TryInsert").Single();
+        var mr3 = new MemberReferenceExpression(new IdentifierExpression("map"), "TryInsert");
+        var behaviour = new MemberReferenceExpression(
+            new IdentifierExpression("InsertionBehavior"), "OverwriteExisting");
+        var inv3 = new InvocationExpression(mr3,
+            new IdentifierExpression("key"), new IdentifierExpression("value"), behaviour);
+        var stmt3 = new ExpressionStatement(inv3);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(inv3, mr3, tryInsert, dictionaryTd));
+        Assert.Contains("map", stmt3.ToString());
+        Assert.Contains("[key] = value", stmt3.ToString());
+    }
+
+    [Fact]
     public void TryRemapInaccessibleBindingDoesNotInferObjectFromPointerSetterNamespace()
     {
         using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(UnityEngine.UnmarshalBindingFixture).Assembly.Location);
@@ -421,6 +457,12 @@ public sealed class CompilePatternTests
     private sealed class TargetFixture
     {
         public IntPtr m_CachedPtr = IntPtr.Zero;
+    }
+
+    private class DisposableFixture : IDisposable
+    {
+        public void Dispose() => Dispose(true);
+        protected virtual void Dispose(bool disposing) { }
     }
 
     /// <summary>A class with no metadata behind it, for the receiver type the pattern pass has to look members up on.</summary>

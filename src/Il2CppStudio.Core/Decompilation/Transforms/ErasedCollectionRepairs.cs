@@ -98,6 +98,7 @@ internal static class ErasedCollectionRepairs
             if (receiverType is not null && !receiverType.IsKnownType(KnownTypeCode.Object)) continue;
             // Follow only wrapper casts/parentheses from the member expression itself. A member nested
             // inside another call or binary expression is not the operand of this collection cast.
+            var repaired = false;
             AstNode current = member;
             for (var parent = member.Parent; parent is not null; parent = parent.Parent)
             {
@@ -110,6 +111,7 @@ internal static class ErasedCollectionRepairs
                     {
                         var receiver = member.Target.Detach();
                         member.Target = new ParenthesizedExpression(new CastExpression((AstType)dictionaryType.Clone(), receiver));
+                        repaired = true;
                         break;
                     }
                     current = cast;
@@ -117,7 +119,113 @@ internal static class ErasedCollectionRepairs
                 }
                 break;
             }
+            if (repaired) continue;
+            // An alias cast in the same method proves the dictionary shape
+            // more strongly than the member annotation, whose erased generic
+            // instantiation can name a different dictionary entirely: the
+            // receiver (or a local assigned once from it) is cast to exactly
+            // one Dictionary<K,V> shape elsewhere, e.g. the indexer read in
+            // the loop over these very keys. Two different shapes decline.
+            var receiverId = member.Target as IdentifierExpression
+                ?? (member.Target as ParenthesizedExpression)?.Expression as IdentifierExpression;
+            if (receiverId is not null
+                && AliasDictionaryType(member, receiverId.Identifier, ExpectedKeyType(member)) is { } aliasType)
+            {
+                var receiver = member.Target.Detach();
+                member.Target = new ParenthesizedExpression(new CastExpression(
+                    (AstType)aliasType.Clone(), receiver));
+                continue;
+            }
+            // Otherwise the member's own resolve annotation names the
+            // dictionary type the access was lifted from.
+            var annotated = member.Annotation<MemberResolveResult>()?.Member?.DeclaringType;
+            if (annotated is not null && IsDictionaryTypeName(annotated)
+                && (ExpectedKeyType(member) is not { } expectedKey
+                    || annotated.TypeArguments[0].Name == expectedKey
+                    || annotated.TypeArguments[0].FullName == expectedKey))
+            {
+                var receiver = member.Target.Detach();
+                member.Target = new ParenthesizedExpression(new CastExpression(
+                    new TypeSystemAstBuilder().ConvertType(annotated), receiver));
+            }
         }
+    }
+
+    private static bool IsDictionaryTypeName(IType type) =>
+        type.Name == "Dictionary" && type.TypeArguments.Count == 2;
+
+    // The cast around the member access names the key type the Keys/Values
+    // collection is read as: (IEnumerable<K>)recv.Keys proves K.
+    private static string? ExpectedKeyType(MemberReferenceExpression member)
+    {
+        AstNode current = member;
+        for (var parent = member.Parent; parent is not null; parent = parent.Parent)
+        {
+            if (parent is ParenthesizedExpression) { current = parent; continue; }
+            if (parent is CastExpression cast && ReferenceEquals(cast.Expression, current))
+            {
+                var type = cast.Type;
+                var args = type switch
+                {
+                    SimpleType { TypeArguments.Count: 1 } simple => simple.TypeArguments,
+                    MemberType { TypeArguments.Count: 1 } memberType => memberType.TypeArguments,
+                    _ => null,
+                };
+                if (args is not null)
+                    return args.First().ToString();
+                current = cast;
+                continue;
+            }
+            break;
+        }
+        return null;
+    }
+
+    private static AstType? AliasDictionaryType(
+        MemberReferenceExpression member, string receiverName, string? expectedKeyType)
+    {
+        var owner = member.GetParent<MethodDeclaration>();
+        if (owner?.Body is null) return null;
+        var aliases = new HashSet<string>(StringComparer.Ordinal) { receiverName };
+        AstWalk.ForEachNode(owner.Body, node =>
+        {
+            switch (node)
+            {
+                case VariableDeclarationStatement decl:
+                    foreach (var variable in decl.Variables)
+                        if (variable.Initializer is IdentifierExpression init
+                            && aliases.Contains(init.Identifier))
+                            aliases.Add(variable.Name);
+                    break;
+                case AssignmentExpression { Operator: AssignmentOperatorType.Assign } assign
+                    when assign.Left is IdentifierExpression left
+                        && assign.Right is IdentifierExpression right
+                        && aliases.Contains(right.Identifier):
+                    aliases.Add(left.Identifier);
+                    break;
+            }
+        });
+        var shapes = new List<AstType>();
+        AstWalk.ForEachNode(owner.Body, node =>
+        {
+            if (node is CastExpression cast && IsDictionaryType(cast.Type)
+                && cast.Expression is IdentifierExpression id && aliases.Contains(id.Identifier)
+                && !shapes.Any(s => s.ToString() == cast.Type.ToString()))
+                shapes.Add(cast.Type);
+        });
+        if (shapes.Count == 1) return shapes[0];
+        if (expectedKeyType is null) return null;
+        var keyed = shapes.Where(shape =>
+        {
+            var args = shape switch
+            {
+                SimpleType { TypeArguments.Count: 2 } simple => simple.TypeArguments,
+                MemberType { TypeArguments.Count: 2 } memberType => memberType.TypeArguments,
+                _ => null,
+            };
+            return args is not null && args.First().ToString() == expectedKeyType;
+        }).ToList();
+        return keyed.Count == 1 ? keyed[0] : null;
     }
 
     /// <summary>
