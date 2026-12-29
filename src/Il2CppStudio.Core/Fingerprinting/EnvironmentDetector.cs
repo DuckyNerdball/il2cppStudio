@@ -85,17 +85,28 @@ public static partial class EnvironmentDetector
             }
         }
 
-        if (version is null && binaryPath is not null && File.Exists(binaryPath)
-            && ReadVersionFromBinaryFile(binaryPath, MetadataMajor(model)) is { } binaryVersion)
+        string? candidateSummary = null;
+        if (version is null && binaryPath is not null && File.Exists(binaryPath))
         {
-            version = binaryVersion;
-            source = "native binary version strings (majority agreement)";
+            var counts = CountVersionCandidatesInFile(binaryPath);
+            if (counts is not null && MajorityVersion(counts, MetadataMajor(model)) is { } binaryVersion)
+            {
+                version = binaryVersion;
+                source = "native binary version strings (majority agreement)";
+            }
+            else if (counts is not null)
+            {
+                candidateSummary = DescribeVersionCandidates(counts);
+            }
         }
 
         if (version is not null)
             sink.Info(DiagnosticCategory.Fingerprint, DiagnosticCodes.UnityVersionDetected, $"Unity {version} (from {source}).", new() { File = gameRoot });
         else
-            sink.Warn(DiagnosticCategory.Fingerprint, DiagnosticCodes.UnityVersionUnknown, "Unity version could not be determined.", new() { File = gameRoot });
+            sink.Warn(DiagnosticCategory.Fingerprint, DiagnosticCodes.UnityVersionUnknown,
+                "Unity version could not be determined." +
+                (candidateSummary is null ? "" : $" Binary version candidates declined by majority rule: {candidateSummary}."),
+                new() { File = gameRoot });
 
         string? company = null, product = null;
         if (archive is not null && archive.TryGetDataFile("app.info", out var appInfoBuf))
@@ -212,6 +223,12 @@ public static partial class EnvironmentDetector
 
     public static string? ReadVersionFromBinaryFile(string path, int? metadataMajor = null)
     {
+        var counts = CountVersionCandidatesInFile(path);
+        return counts is null ? null : MajorityVersion(counts, metadataMajor);
+    }
+
+    private static Dictionary<string, int>? CountVersionCandidatesInFile(string path)
+    {
         try
         {
             var counts = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -226,10 +243,18 @@ public static partial class EnvironmentDetector
                 carry = Math.Min(64, total);
                 buffer.AsSpan(total - carry, carry).CopyTo(buffer);
             }
-            return MajorityVersion(counts, metadataMajor);
+            return counts;
         }
         catch { return null; }
     }
+
+    /// <summary>Top binary version candidates with counts, for decline diagnostics. Never a version claim.</summary>
+    public static string DescribeVersionCandidates(IReadOnlyDictionary<string, int> counts) =>
+        counts.Count == 0
+            ? "none"
+            : string.Join(", ", counts.OrderByDescending(kv => kv.Value)
+                .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+                .Take(5).Select(kv => $"{kv.Key} x{kv.Value}"));
 
     private static void CountVersionCandidates(ReadOnlySpan<byte> data, Dictionary<string, int> counts)
     {

@@ -187,6 +187,11 @@ public sealed class PlatformMatrixTests
             EnvironmentDetector.DisplayMetadataVersion("31", "6000.0.58f2"));
         Assert.Equal("31", EnvironmentDetector.DisplayMetadataVersion("31", "2022.3.62f3"));
         Assert.Equal("31", EnvironmentDetector.DisplayMetadataVersion("31", null));
+        // Decline diagnostics name candidates with counts, never a guessed version.
+        Assert.Equal("6000.3.12f1 x2, 2021.3.45f2 x1",
+            EnvironmentDetector.DescribeVersionCandidates(
+                new Dictionary<string, int> { ["2021.3.45f2"] = 1, ["6000.3.12f1"] = 2 }));
+        Assert.Equal("none", EnvironmentDetector.DescribeVersionCandidates(new Dictionary<string, int>()));
     }
 
     [Fact]
