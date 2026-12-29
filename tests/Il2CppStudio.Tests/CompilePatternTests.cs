@@ -2077,11 +2077,13 @@ public sealed class CompilePatternTests
     public void RefReadonlyReloadDropsAndRefBindingBecomesReadonly()
     {
         static VariableDeclarationStatement RefLocal(string name, bool readOnly, string target) =>
-            new(new SimpleType("Widget"), name,
-                new DirectionExpression(FieldDirection.Ref, new IdentifierExpression(target)))
+            new(new ComposedType
             {
-                Modifiers = readOnly ? Modifiers.Ref | Modifiers.Readonly : Modifiers.Ref,
-            };
+                BaseType = new SimpleType("Widget"),
+                HasRefSpecifier = true,
+                HasReadOnlySpecifier = readOnly,
+            }, name,
+                new DirectionExpression(FieldDirection.Ref, new IdentifierExpression(target)));
         var tree = Tree(
             RefLocal("reference", true, "source"),
             new ExpressionStatement(new AssignmentExpression(

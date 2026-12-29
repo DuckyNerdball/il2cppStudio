@@ -393,14 +393,22 @@ public static partial class CompileFixups
             var refReadonly = new Dictionary<string, string?>(StringComparer.Ordinal);
             foreach (var decl in body.Descendants.OfType<VariableDeclarationStatement>())
             {
-                if (!decl.Modifiers.HasFlag(Modifiers.Ref)) continue;
+                if (decl.Type is not ComposedType { HasRefSpecifier: true } composed
+                    && !decl.Modifiers.HasFlag(Modifiers.Ref)) continue;
                 foreach (var variable in decl.Variables)
                 {
                     var target = variable.Initializer is DirectionExpression { FieldDirection: FieldDirection.Ref } dir
                         && UnwrapParens(dir.Expression) is IdentifierExpression targetId
                         ? targetId.Identifier
                         : null;
-                    if (decl.Modifiers.HasFlag(Modifiers.Readonly))
+                    // A ref local bound to an in parameter is ref-readonly
+                    // in effect whether or not the readonly modifier
+                    // survived printing.
+                    if (decl.Modifiers.HasFlag(Modifiers.Readonly)
+                        || decl.Type is ComposedType { HasReadOnlySpecifier: true }
+                        || (target is not null && parameters.Any(par =>
+                            par.Name == target
+                            && par.ParameterModifier == ReferenceKind.In)))
                         refReadonly[variable.Name] = target;
                     else if (target is not null && refReadonly.ContainsKey(target)
                              && decl.Variables.Count == 1
@@ -415,6 +423,8 @@ public static partial class CompileFixups
                         // The alias is only read, so a plain copy of the
                         // value preserves every use.
                         decl.Modifiers &= ~Modifiers.Ref;
+                        if (decl.Type is ComposedType refType)
+                            decl.Type = refType.BaseType.Clone();
                         variable.Initializer = new IdentifierExpression(target);
                     }
                 }
@@ -431,21 +441,6 @@ public static partial class CompileFixups
                         && target == right.Identifier)
                         statement.Remove();
                 }
-
-            var plainLocals = body.Descendants.OfType<VariableDeclarationStatement>()
-                .Where(d => !d.Modifiers.HasFlag(Modifiers.Ref))
-                .SelectMany(d => d.Variables.Select(v => v.Name))
-                .Concat(parameters.Where(p => p.ParameterModifier == ReferenceKind.None)
-                    .Select(p => p.Name!))
-                .ToHashSet(StringComparer.Ordinal);
-            foreach (var assign in body.Descendants.OfType<AssignmentExpression>().ToList())
-            {
-                if (assign.Left is IdentifierExpression lhs
-                    && plainLocals.Contains(lhs.Identifier)
-                    && UnwrapParens(assign.Right) is DirectionExpression
-                        { FieldDirection: FieldDirection.Ref } direction)
-                    assign.Right = direction.Expression.Detach();
-            }
 
             foreach (var parameter in parameters
                          .Where(p => p.ParameterModifier == ReferenceKind.In).ToList())
@@ -477,6 +472,23 @@ public static partial class CompileFixups
                 else
                     body.Statements.Add(copy);
             }
+
+            var plainLocals = body.Descendants.OfType<VariableDeclarationStatement>()
+                .Where(d => !d.Modifiers.HasFlag(Modifiers.Ref)
+                    && d.Type is not ComposedType { HasRefSpecifier: true })
+                .SelectMany(d => d.Variables.Select(v => v.Name))
+                .Concat(parameters.Where(p => p.ParameterModifier == ReferenceKind.None)
+                    .Select(p => p.Name!))
+                .ToHashSet(StringComparer.Ordinal);
+            foreach (var assign in body.Descendants.OfType<AssignmentExpression>().ToList())
+            {
+                if (assign.Left is IdentifierExpression lhs
+                    && plainLocals.Contains(lhs.Identifier)
+                    && UnwrapParens(assign.Right) is DirectionExpression
+                        { FieldDirection: FieldDirection.Ref } direction)
+                    assign.Right = direction.Expression.Detach();
+            }
+
         }
     }
 
