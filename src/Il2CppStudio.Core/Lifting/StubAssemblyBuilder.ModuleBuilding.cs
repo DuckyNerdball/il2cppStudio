@@ -500,11 +500,13 @@ public sealed partial class StubAssemblyBuilder
     {
         var f = module.CorLibTypeFactory;
         void EnsureMethod(string typeName, string methodName,
-            TypeSignature returnType, TypeSignature[] parameters)
+            TypeSignature returnType, TypeSignature[] parameters,
+            string ns = "System")
         {
             var type = module.TopLevelTypes.FirstOrDefault(
-                t => t.Namespace == "System" && t.Name == typeName);
-            if (type is null || type.Methods.Any(m => m.Name == methodName))
+                t => t.Namespace == ns && t.Name == typeName);
+            if (type is null || type.Methods.Any(m => m.Name == methodName
+                    && m.Parameters.Count == parameters.Length))
                 return;
             var method = new MethodDefinition(methodName,
                 MethodAttributes.Public | MethodAttributes.Static
@@ -519,6 +521,13 @@ public sealed partial class StubAssemblyBuilder
         EnsureMethod("BitConverter", "UInt32BitsToSingle", f.Single, [f.UInt32]);
         EnsureMethod("BitConverter", "SingleToUInt32Bits", f.UInt32, [f.Single]);
         EnsureMethod("Math", "Truncate", f.Double, [f.Double]);
+        // Reconstructed bodies name Monitor.TryEnter(object, int) when the
+        // inner runtime try-enter helper is recognised; the managed wrapper
+        // is stripped from metadata precisely because that helper bypasses it.
+        EnsureMethod("Monitor", "TryEnter", f.Boolean, [f.Object, f.Int32],
+            "System.Threading");
+        EnsureMethod("Monitor", "Enter", f.Void, [f.Object], "System.Threading");
+        EnsureMethod("Monitor", "Exit", f.Void, [f.Object], "System.Threading");
     }
 
     /// <summary>
