@@ -253,16 +253,24 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
         if (InlinedImport?.Invoke(ins.IP) is >= 0 and var importMethod && emitter.Emit(ctx, importMethod, -1, null))
             return false;
 
-        if (ins.Op0Kind == OpKind.Memory && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None)
+        if (ins.Op0Kind == OpKind.Memory && !ins.IsIPRelativeMemoryOperand)
         {
             var baseExpr = memoryBase(ins.MemoryBase, ArgumentLocations.PointerSize == 4 && ins.MemoryDisplacement64 > int.MaxValue
                 ? unchecked((int)ins.MemoryDisplacement32)
                 : (long)ins.MemoryDisplacement64);
+            // The folded vtable form call/jmp [klassReg + idx*8 + vtableOffset]: the
+            // effective displacement is exact only when the index register holds a
+            // proven small constant; a computed index declines below.
+            long? indexedDisp = ins.MemoryIndex == Register.None
+                ? ArgumentLocations.PointerSize == 4 && ins.MemoryDisplacement64 > int.MaxValue
+                    ? unchecked((int)ins.MemoryDisplacement32)
+                    : (long)ins.MemoryDisplacement64
+                : regs.Get(ins.MemoryIndex) is ConstExpr { Value: >= 0 and <= 0x10000 } indexConst
+                    ? (long)ins.MemoryDisplacement64 + indexConst.Value * ins.MemoryIndexScale
+                    : null;
             if (baseExpr is MarkerExpr { Marker: MarkerKind.Klass } klass && klass.Base is { } obj)
             {
-                var disp = ArgumentLocations.PointerSize == 4 && ins.MemoryDisplacement64 > int.MaxValue
-                    ? unchecked((int)ins.MemoryDisplacement32)
-                    : (long)ins.MemoryDisplacement64;
+                var disp = indexedDisp ?? -1;
                 var vtOff = emitter.Mem.VTableOffset;
                 var vtSize = emitter.Mem.VTableEntrySize;
                 if (disp >= vtOff && (disp - vtOff) % vtSize == 0)
@@ -284,7 +292,7 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                     Report(DiagnosticCodes.UnresolvedVTableCall, $"Indirect call through [{ins.MemoryBase}+0x{ins.MemoryDisplacement64:X}] (interface/delegate dispatch).", ins.IP);
                 }
             }
-            else if (baseExpr is MarkerExpr { Marker: MarkerKind.VTableEntry, Base: { } ifaceObj, Usage: { Kind: Registration.MetadataUsageKind.MethodDef } u } ifaceEntry && (long)ins.MemoryDisplacement64 == 0)
+            else if (ins.MemoryIndex == Register.None && baseExpr is MarkerExpr { Marker: MarkerKind.VTableEntry, Base: { } ifaceObj, Usage: { Kind: Registration.MetadataUsageKind.MethodDef } u } ifaceEntry && (long)ins.MemoryDisplacement64 == 0)
             {
                 var td = ifaceEntry.Index;
                 var slot = u.Index;
@@ -296,7 +304,7 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                     + $":slot{(slot <= 64 ? slot.ToString() : "large")}:receiver={ifaceObj.GetType().Name}/{ifaceObj.Kind}");
                 Report(DiagnosticCodes.UnresolvedVTableCall, $"interface slot {slot} of {sym.Names.TypeDefName(td, true)} could not be resolved.", ins.IP);
             }
-            else if (baseExpr is StackAddrPlaceholder stackSlot)
+            else if (ins.MemoryIndex == Register.None && baseExpr is StackAddrPlaceholder stackSlot)
             {
                 var memDisp = ArgumentLocations.PointerSize == 4 && ins.MemoryDisplacement64 > int.MaxValue
                     ? unchecked((int)ins.MemoryDisplacement32)

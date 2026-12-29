@@ -1543,7 +1543,12 @@ public sealed class CompareExpr(Condition cond, Expr left, Expr right) : Expr
         {
             if (e is ConstExpr { Value: 0 }) { ctx.IL.Add(CilOpCodes.Ldnull); return; }
             e.Emit(ctx);
-            if (e.Kind != ValueKind.Ref) EmitAsObject(ctx, e.Kind, e.Type);
+            // An unconstrained type parameter compares as an object: box
+            // the value itself (never the null constant above, which is
+            // already an object reference) so ceq sees two references.
+            if (e.Type is GenericParameterSignature)
+                ctx.IL.Add(CilOpCodes.Box, TypeToken(e.Type));
+            else if (e.Kind != ValueKind.Ref) EmitAsObject(ctx, e.Kind, e.Type);
             return;
         }
         var f = ctx.Module.CorLibTypeFactory;

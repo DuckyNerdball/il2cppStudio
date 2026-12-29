@@ -97,13 +97,16 @@ public static class ProjectFileWriter
             shim += Environment.NewLine + MethodImplDefinition;
         var hasSingleToInt32 = ReferenceDefinesMethod(refList, "System", "BitConverter", "SingleToInt32Bits");
         var hasInt32ToSingle = ReferenceDefinesMethod(refList, "System", "BitConverter", "Int32BitsToSingle");
+        var hasDoubleToInt64 = ReferenceDefinesMethod(refList, "System", "BitConverter", "DoubleToInt64Bits");
+        var hasInt64ToDouble = ReferenceDefinesMethod(refList, "System", "BitConverter", "Int64BitsToDouble");
         var hasGetUninitialized = ReferenceDefinesMethod(refList, "System.Runtime.CompilerServices", "RuntimeHelpers", "GetUninitializedObject");
-        if (!hasSingleToInt32 || !hasInt32ToSingle || !hasGetUninitialized)
+        if (!hasSingleToInt32 || !hasInt32ToSingle || !hasDoubleToInt64 || !hasInt64ToDouble || !hasGetUninitialized)
         {
             var hasFormatterUninit = !hasGetUninitialized
                 && ReferenceDefinesMethod(refList, "System.Runtime.Serialization", "FormatterServices", "GetUninitializedObject");
             shim += Environment.NewLine + BuildCorlibPolyfills(
-                !hasSingleToInt32, !hasInt32ToSingle, !hasGetUninitialized, hasFormatterUninit);
+                !hasSingleToInt32, !hasInt32ToSingle, !hasDoubleToInt64, !hasInt64ToDouble,
+                !hasGetUninitialized, hasFormatterUninit);
         }
         if (internalsVisibleTo is { Count: > 0 })
         {
@@ -294,7 +297,8 @@ public static class ProjectFileWriter
     }
 
     private static string BuildCorlibPolyfills(
-        bool needSingleToInt32, bool needInt32ToSingle, bool needGetUninitialized, bool hasFormatterUninit)
+        bool needSingleToInt32, bool needInt32ToSingle, bool needDoubleToInt64, bool needInt64ToDouble,
+        bool needGetUninitialized, bool hasFormatterUninit)
     {
         var sb = new StringBuilder();
         sb.AppendLine("namespace Il2CppStudio.Native");
@@ -305,6 +309,10 @@ public static class ProjectFileWriter
             sb.AppendLine("        public static unsafe int SingleToInt32Bits(float value) => *(int*)&value;");
         if (needInt32ToSingle)
             sb.AppendLine("        public static unsafe float Int32BitsToSingle(int value) => *(float*)&value;");
+        if (needDoubleToInt64)
+            sb.AppendLine("        public static unsafe long DoubleToInt64Bits(double value) => *(long*)&value;");
+        if (needInt64ToDouble)
+            sb.AppendLine("        public static unsafe double Int64BitsToDouble(long value) => *(double*)&value;");
         if (needGetUninitialized)
         {
             var body = hasFormatterUninit

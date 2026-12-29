@@ -1160,8 +1160,10 @@ public static partial class CompileFixups
             return;
         var hasSingleToInt32 = HasStaticCorlibMethod(compilation, "System.BitConverter", "SingleToInt32Bits", 1);
         var hasInt32ToSingle = HasStaticCorlibMethod(compilation, "System.BitConverter", "Int32BitsToSingle", 1);
+        var hasDoubleToInt64 = HasStaticCorlibMethod(compilation, "System.BitConverter", "DoubleToInt64Bits", 1);
+        var hasInt64ToDouble = HasStaticCorlibMethod(compilation, "System.BitConverter", "Int64BitsToDouble", 1);
         var hasGetUninitialized = HasStaticCorlibMethod(compilation, "System.Runtime.CompilerServices.RuntimeHelpers", "GetUninitializedObject", 1);
-        if (hasSingleToInt32 && hasInt32ToSingle && hasGetUninitialized)
+        if (hasSingleToInt32 && hasInt32ToSingle && hasDoubleToInt64 && hasInt64ToDouble && hasGetUninitialized)
             return;
         foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
         {
@@ -1170,6 +1172,10 @@ public static partial class CompileFixups
             var replace = (!hasSingleToInt32 && mr.MemberName == "SingleToInt32Bits"
                     && IsCorlibTypeTarget(mr.Target, "System.BitConverter", "BitConverter"))
                 || (!hasInt32ToSingle && mr.MemberName == "Int32BitsToSingle"
+                    && IsCorlibTypeTarget(mr.Target, "System.BitConverter", "BitConverter"))
+                || (!hasDoubleToInt64 && mr.MemberName == "DoubleToInt64Bits"
+                    && IsCorlibTypeTarget(mr.Target, "System.BitConverter", "BitConverter"))
+                || (!hasInt64ToDouble && mr.MemberName == "Int64BitsToDouble"
                     && IsCorlibTypeTarget(mr.Target, "System.BitConverter", "BitConverter"))
                 || (!hasGetUninitialized && mr.MemberName == "GetUninitializedObject"
                     && IsCorlibTypeTarget(mr.Target, "System.Runtime.CompilerServices.RuntimeHelpers", "RuntimeHelpers"));

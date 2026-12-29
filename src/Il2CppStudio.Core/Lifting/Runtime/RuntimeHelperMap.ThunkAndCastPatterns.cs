@@ -58,6 +58,34 @@ public sealed partial class RuntimeHelperMap
         return false;
     }
 
+    /// <summary>
+    /// The statically linked MSVC C++ throw entry: it builds the EH parameter
+    /// block (magic 0x19930520-22) on the stack and raises SEH code
+    /// 0xE06D7363, so both constants appear as immediates in one no-return
+    /// body. Import-based identification never sees it on PE images, where
+    /// the CRT is linked into the image rather than imported.
+    /// </summary>
+    internal static bool IsMsvcCxxThrowInstructions(IReadOnlyList<Instruction> fn)
+    {
+        var hasSehCode = false;
+        var hasEhMagic = false;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf) return false;
+            for (var op = 0; op < ins.OpCount; op++)
+            {
+                if (ins.GetOpKind(op) is not (OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32
+                        or OpKind.Immediate64 or OpKind.Immediate8to16 or OpKind.Immediate8to32
+                        or OpKind.Immediate8to64 or OpKind.Immediate32to64))
+                    continue;
+                var imm = ins.GetImmediate(op);
+                if (imm == 0xE06D7363) hasSehCode = true;
+                if ((imm & 0x1FFFFFFF) is >= 0x19930520 and <= 0x19930522) hasEhMagic = true;
+            }
+        }
+        return hasSehCode && hasEhMagic;
+    }
+
     private static bool EndsInInt3Trap(X64Disassembler disasm, ulong va)
     {
         var fn = disasm.Disassemble(va, 0x40).Instructions;

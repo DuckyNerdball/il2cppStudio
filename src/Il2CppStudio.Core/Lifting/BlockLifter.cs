@@ -533,9 +533,11 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                 case FlowControl.IndirectBranch when WithTailFrame(() => calls.TryEmitInternalCallTail(ctx, ins, returns.ReturnType)):
                     returns.Emit(ctx);
                     return true;
-                case FlowControl.IndirectBranch when ins.Op0Kind == OpKind.Memory && ins.MemoryIndex == Register.None
+                case FlowControl.IndirectBranch when ins.Op0Kind == OpKind.Memory
                     || ins.Op0Kind == OpKind.Register && regs.Get(ins.Op0Register) is MarkerExpr { Marker: MarkerKind.VTableEntry }:
-                    // Tail call through a vtable / function pointer (jmp [rax+398h]); jump tables use jmp reg / [base+index*8].
+                    // Tail call through a vtable / function pointer (jmp [rax+398h], or the folded
+                    // jmp [rax+rdx*8+138h] whose index register holds a proven slot constant);
+                    // recognised jump tables are handled above.
                     if (EmitTailCall(ctx, ins)) return true;
                     returns.Emit(ctx);
                     return true;

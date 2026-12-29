@@ -1,3 +1,4 @@
+using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
@@ -130,6 +131,32 @@ public sealed partial class RegisterTracker
                     spilledParts[i] = new PackedLane(part.Offset, part.Width, new LocalExpr(laneLocal));
                 }
                 exit[r] = _regs[r] = new PackedLanesExpr(spilledParts, pl.TotalSize);
+                continue;
+            }
+            // A field-token marker is not storable as itself, but each arm's
+            // token materializes exactly as ldtoken into a RuntimeFieldHandle
+            // local: differing arms then join on that one local instead of
+            // the register going unbound at the merge (the merged
+            // InitializeArray handle shape). Unresolvable markers decline
+            // and keep the honest residue.
+            if (e is MarkerExpr { Marker: MarkerKind.FieldInfo, Usage: { Kind: Registration.MetadataUsageKind.FieldInfo or Registration.MetadataUsageKind.FieldRva } fieldUsage }
+                && Mem?.ResolveFieldRefDescriptor(fieldUsage.Index) is { } fieldRef)
+            {
+                var handleType = corlib.CorLibScope.CreateTypeReference("System", "RuntimeFieldHandle")
+                    .ToTypeSignature(true);
+                var handleLocal = block.Successors
+                    .Select(succ => _entryLocals.GetValueOrDefault(succ)?.GetValueOrDefault(r))
+                    .FirstOrDefault(l => l is not null
+                        && SignatureComparer.Default.Equals(l.VariableType, handleType))
+                    ?? SpillLocalFor(r, handleType);
+                var handleAnchor = ctx.IL.Count > 0 ? ctx.IL[^1] : null;
+                ctx.IL.Add(CilOpCodes.Ldtoken, fieldRef);
+                var stloc = ctx.IL.Add(CilOpCodes.Stloc, handleLocal);
+                if (!blockSpills.TryGetValue(r, out var handleRecs))
+                    blockSpills[r] = handleRecs = [];
+                handleRecs.Add(new SpillRecord(handleLocal, stloc, handleAnchor, e, ctx.IL));
+                RecordSpillOrigin(handleLocal, e);
+                exit[r] = new LocalExpr(handleLocal);
                 continue;
             }
             if (!IsStorable(e)) { continue; }

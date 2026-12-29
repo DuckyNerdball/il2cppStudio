@@ -410,6 +410,11 @@ public sealed partial class RuntimeHelperMap
             else if (abi is Lifting.NativeAbi.SysV or Lifting.NativeAbi.Win32 && Agrees(s.RcxFromTypeInfo, s, 0.4) && Ratio(s.RaxUsedAfter, s) >= 0.8 && Ratio(s.RdxFromTypeInfo, s) < 0.1)
                 // Clang/ELF and Win32: the codegen allocator is not reached through the exported il2cpp_object_new thunk chain.
                 map.Add(va, RuntimeHelperKind.ObjectNew, $"{s.RcxFromTypeInfo}/{s.Sites} sites pass a TypeInfo as the only argument, result used {s.RaxUsedAfter}/{s.Sites}", s.Sites);
+            else if (abi == Lifting.NativeAbi.Win64 && Ratio(s.RaxUsedAfter, s) < 0.1
+                     && IsMsvcCxxThrowInstructions(disasm.Disassemble(va, 0x200).Instructions)
+                     && NeverReturns(disasm, va))
+                map.Add(va, RuntimeHelperKind.ThrowHelper,
+                    "MSVC C++ throw body: EH magic and SEH exception code immediates, no return path", s.Sites);
             else if ((s.Sites >= 10 || (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && EndsInInt3Trap(disasm, va)))
                 && Ratio(s.RaxUsedAfter, s) < 0.1 && NeverReturns(disasm, va))
                 map.Add(va, Ratio(s.RcxSetJustBefore, s) >= 0.5 ? RuntimeHelperKind.Raise : RuntimeHelperKind.ThrowHelper,
