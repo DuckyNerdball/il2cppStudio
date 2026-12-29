@@ -35,6 +35,30 @@ public static class ConditionMapper
                     : new BinaryExpr(CilOpCodes.And, a, b, a.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4);
                 // With CF = OF = 0 the unsigned codes reduce to the zero test: b is never taken,
                 // ae always, be is ZF and a is !ZF (for distinct operands this is (a & b) == 0 / != 0).
+                if (flags.ResultSignBit != 0)
+                {
+                    // Byte/word test (`test al,al`): ZF/SF come from the low byte/word only.
+                    // The tracked value may be the full zero-extended integer, so `value < 0`
+                    // would never hold; the sign test is the operand-width sign bit, and the
+                    // zero test masks to the operand width. OF = 0, so signed order reduces
+                    // to the sign/zero combination.
+                    var mask = new BinaryExpr(CilOpCodes.And, value,
+                        new ConstExpr(flags.ResultSignBit * 2 - 1, ValueKind.I4), ValueKind.I4);
+                    var sign = new BinaryExpr(CilOpCodes.And, value,
+                        new ConstExpr(flags.ResultSignBit, ValueKind.I4), ValueKind.I4);
+                    return cc switch
+                    {
+                        ConditionCode.b or ConditionCode.o => Constant(false),
+                        ConditionCode.ae or ConditionCode.no => Constant(true),
+                        ConditionCode.e or ConditionCode.be => new CompareExpr(Condition.Eq, mask, zero32),
+                        ConditionCode.ne or ConditionCode.a => new CompareExpr(Condition.Ne, mask, zero32),
+                        ConditionCode.s or ConditionCode.l => new CompareExpr(Condition.Ne, sign, zero32),
+                        ConditionCode.ns or ConditionCode.ge => new CompareExpr(Condition.Eq, sign, zero32),
+                        // le = SF or ZF; g = neither. No single compare expresses the
+                        // disjunction over the masked value, so decline.
+                        _ => null,
+                    };
+                }
                 return cc switch
                 {
                     ConditionCode.b or ConditionCode.o => Constant(false),
@@ -73,7 +97,7 @@ public static class ConditionMapper
                     ConditionCode.ne => new CompareExpr(Condition.Ne, exchange.Left, exchange.Right),
                     _ => null,
                 };
-        // Word arithmetic sets SF from bit 15, even when the tracked result lives in an int.
+        // Byte/word arithmetic sets SF from bit 7/15, even when the tracked result lives in an int.
         if (resultSignBit != 0)
         {
             if (cc is ConditionCode.s or ConditionCode.ns)
@@ -82,7 +106,11 @@ public static class ConditionMapper
                 return new CompareExpr(cc == ConditionCode.s ? Condition.Ne : Condition.Eq, sign, zero32);
             }
             if (cc is ConditionCode.e or ConditionCode.ne)
-                return ZeroTest(cc, result, zero32);
+            {
+                var masked = new BinaryExpr(CilOpCodes.And, result,
+                    new ConstExpr(resultSignBit * 2 - 1, ValueKind.I4), ValueKind.I4);
+                return new CompareExpr(cc == ConditionCode.e ? Condition.Eq : Condition.Ne, masked, zero32);
+            }
             if (cc == ConditionCode.b)
                 return CarryFromResult(result, zero32);
             // Signed order conditions need the word overflow flag, which the tracked

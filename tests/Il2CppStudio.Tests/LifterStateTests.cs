@@ -166,6 +166,39 @@ public sealed class LifterStateTests
     }
 
     [Fact]
+    public void StackSlotAccumulator_GetsDeferredPhiAtLoopHeader()
+    {
+        // Accumulator in a stack slot, initialised to a constant before the loop and
+        // updated on the back edge: the header is entered with only the entry
+        // predecessor lifted, so copying its constant would drop every update.
+        var (regs, _, _) = NewTracker();
+        var (ctx, _) = NewEmitContext(out _);
+        var entry = NewBlock();
+        var header = NewBlock();
+        var backedge = NewBlock();
+        entry.Successors.Add(header);
+        header.Predecessors.AddRange([entry, backedge]);
+        header.Successors.Add(backedge);
+        backedge.Predecessors.Add(header);
+        backedge.Successors.Add(header);
+
+        regs.SetSlot(24, new ConstExpr(0, ValueKind.I4));
+        regs.SpillLiveOut(ctx, entry);
+        regs.EnterBlock(header, isEntry: false);
+
+        var phi = Assert.IsType<LocalExpr>(regs.GetSlot(24));
+        Assert.Equal(ValueKind.I4, phi.Kind);
+
+        // The back edge stores its updated value into the phi local on arrival.
+        regs.EnterBlock(backedge, isEntry: false);
+        regs.SetSlot(24, new ConstExpr(7, ValueKind.I4));
+        var (backCtx, backIl) = NewEmitContext(out _);
+        regs.SpillLiveOut(backCtx, backedge);
+        Assert.Contains(backIl, i => i.OpCode == CilOpCodes.Stloc
+            && i.Operand is CilLocalVariable local && local == phi.Local);
+    }
+
+    [Fact]
     public void MutableStackSlotReuse_RequiresTypeIdentityAcrossPaths()
     {
         var module = new ModuleDefinition("SlotIdentity", KnownCorLibs.SystemRuntime_v8_0_0_0);

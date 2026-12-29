@@ -536,6 +536,26 @@ public sealed class SharedIrPassesTests
     }
 
     [Fact]
+    public void ByteTestSignChecksUseTheByteSignBit()
+    {
+        // `test al,al; js` after a zero-extended byte load is a bit-7 test on the
+        // tracked integer, not `value < 0` (which would never hold).
+        var value = new ConstExpr(0x80, ValueKind.I4);
+        var flags = new FlagState(FlagSource.Test, value, value, ResultSignBit: 0x80);
+
+        var condition = Assert.IsType<CompareExpr>(ConditionMapper.Map(flags, ConditionCode.s));
+        var masked = Assert.IsType<BinaryExpr>(condition.Left);
+        Assert.Equal(Condition.Ne, condition.Condition);
+        Assert.Equal(CilOpCodes.And, masked.Op);
+        Assert.Same(value, masked.Left);
+        Assert.Equal(0x80, Assert.IsType<ConstExpr>(masked.Right).Value);
+
+        var zero = Assert.IsType<CompareExpr>(ConditionMapper.Map(flags, ConditionCode.e));
+        var zeroMasked = Assert.IsType<BinaryExpr>(zero.Left);
+        Assert.Equal(0xFF, Assert.IsType<ConstExpr>(zeroMasked.Right).Value);
+    }
+
+    [Fact]
     public void Win64InternalCallResolverRequiresMoreThanTheStringLengthLoop()
     {
         var code = Convert.FromHexString(
