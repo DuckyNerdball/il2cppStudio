@@ -60,6 +60,7 @@ public static class EnvSwitches
     public const string DaemonIdleSeconds = "IL2CPPSTUDIO_DAEMON_IDLE_SECONDS";
     public const string DecompileFailureTrace = "IL2CPPSTUDIO_DECOMPILE_FAILURE_TRACE";
     public const string DisabledPasses = "IL2CPPSTUDIO_DISABLED_PASSES";
+    public const string EvidenceShadow = "IL2CPPSTUDIO_EVIDENCE_SHADOW";
     public const string ExportDegree = "IL2CPPSTUDIO_EXPORT_DEGREE";
     public const string Hxd = "IL2CPPSTUDIO_HXD";
     public const string LiftBudget = "IL2CPPSTUDIO_LIFT_BUDGET";
@@ -139,6 +140,7 @@ public static class EnvSwitches
         new(DaemonIdleSeconds, EnvSwitchKind.Operational, "Default idle auto-shutdown timeout in seconds for the background daemon.", "600", "CLI daemon", "v2.6.0", null, true),
         new(DecompileFailureTrace, EnvSwitchKind.Trace, "Print the full stack of a guarded decompilation failure to stderr.", "trace off", "Decompilation", "declaration-shell fallback", "Remove once the owning subsystem is quiet for two gated slices and no workflow sets it.", false),
         new(DisabledPasses, EnvSwitchKind.Operational, "Comma-separated AST pass keys (Class.Method) to skip, for pass-interaction bisection.", "every pass runs", "Decompilation transforms", "pre-registry", null, true),
+        new(EvidenceShadow, EnvSwitchKind.Trace, "Enable shared-evidence shadow fact production and decision differ (batches 0-3, places, calls and helpers by shape; no behaviour change either way).", "shadow off", "Evidence layer", "pr22-fix", "Remove once place binding, call dispatch and helper roles decide from facts and the shadow differ is retired for those families.", false),
         new(ExportDegree, EnvSwitchKind.Operational, "Override export parallelism degree.", "processor count", "Decompilation export", "pre-registry", null, true),
         new(Hxd, EnvSwitchKind.Operational, "Path to the hex editor executable used by the open-hex command.", "well-known install paths", "Workspace tools", "pre-registry", null, true),
         new(LiftBudget, EnvSwitchKind.Operational, "Override the per-method lift instruction budget.", "built-in budget", "Lifting", "pre-registry", null, false),
@@ -163,7 +165,7 @@ public static class EnvSwitches
         new(NoDelegateGenericScope, EnvSwitchKind.KillSwitch, "Disable delegate generic-scope recovery.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoDelegateReturnBuffer, EnvSwitchKind.KillSwitch, "Disable delegate return-buffer recovery.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoDelegateScalarForward, EnvSwitchKind.KillSwitch, "Disable delegate scalar forwarding.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
-        new(NoEvidenceShadow, EnvSwitchKind.KillSwitch, "Disable shared-evidence shadow fact production and decision differ (batches 0-3, places, calls and helpers by shape; no behaviour change either way).", "shadow enabled", "Evidence layer", "shared-evidence batches 0-3", "Remove once place binding, call dispatch and helper roles decide from facts and the shadow differ is retired for those families, or earlier if shadow overhead exceeds its budget on gated subsets.", false),
+        new(NoEvidenceShadow, EnvSwitchKind.KillSwitch, "Force-disable shared-evidence shadow fact production and decision differ even when IL2CPPSTUDIO_EVIDENCE_SHADOW is set.", "shadow off by default", "Evidence layer", "shared-evidence batches 0-3", "Remove once place binding, call dispatch and helper roles decide from facts and the shadow differ is retired for those families.", false),
         new(NoExactBox, EnvSwitchKind.KillSwitch, "Disable exact-box recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoExactKlassCast, EnvSwitchKind.KillSwitch, "Disable exact class-cast recovery.", "mechanism enabled", "Memory resolution", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoGenericMarkerOnly, EnvSwitchKind.KillSwitch, "Disable marker-only generic-spec attribution.", "mechanism enabled", "Generic-spec matching", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),

@@ -1,4 +1,5 @@
 using Iced.Intel;
+using Il2CppStudio.Core;
 using Il2CppStudio.Core.Evidence;
 using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Provenance;
@@ -12,6 +13,7 @@ namespace Il2CppStudio.Tests;
 /// synthetic instruction bytes. Shadow mode must never change behaviour, so
 /// these tests pin the vocabulary and the decline discipline, not emission.
 /// </summary>
+[Collection(EnvironmentSwitchCollection.Name)]
 public sealed class EvidenceShadowTests
 {
     private static List<Instruction> Decode(params byte[] code)
@@ -166,20 +168,52 @@ public sealed class EvidenceShadowTests
     {
         var before = EvidenceShadow.Snapshot();
         var instructions = Decode(0x48, 0x8B, 0x41, 0x20, 0xC3);
-        EvidenceShadow.Observe(instructions.Count,
-            () => X64ShadowEvidence.Build(instructions),
-            [new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 0, "bound:value")],
-            ledgerAccountedInstructions: instructions.Count);
-        var after = EvidenceShadow.Snapshot();
-        if (EvidenceShadow.Enabled)
+        var prevEnable = EnvSwitches.GetValue(EnvSwitches.EvidenceShadow);
+        var prevNo = EnvSwitches.GetValue(EnvSwitches.NoEvidenceShadow);
+        try
         {
+            Environment.SetEnvironmentVariable(EnvSwitches.EvidenceShadow, "1");
+            Environment.SetEnvironmentVariable(EnvSwitches.NoEvidenceShadow, null);
+            Assert.True(EvidenceShadow.Enabled);
+            EvidenceShadow.Observe(instructions.Count,
+                () => X64ShadowEvidence.Build(instructions),
+                [new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 0, "bound:value")],
+                ledgerAccountedInstructions: instructions.Count);
+            var after = EvidenceShadow.Snapshot();
             Assert.Equal(before.Methods + 1, after.Methods);
             Assert.True(after.Facts > before.Facts);
             Assert.Equal(before.ShadowFailures, after.ShadowFailures);
         }
-        else
+        finally
         {
+            Environment.SetEnvironmentVariable(EnvSwitches.EvidenceShadow, prevEnable);
+            Environment.SetEnvironmentVariable(EnvSwitches.NoEvidenceShadow, prevNo);
+        }
+    }
+
+    [Fact]
+    public void ShadowDisabledByDefault_AndObserveIsNoOp()
+    {
+        var prevEnable = EnvSwitches.GetValue(EnvSwitches.EvidenceShadow);
+        var prevNo = EnvSwitches.GetValue(EnvSwitches.NoEvidenceShadow);
+        try
+        {
+            Environment.SetEnvironmentVariable(EnvSwitches.EvidenceShadow, null);
+            Environment.SetEnvironmentVariable(EnvSwitches.NoEvidenceShadow, null);
+            Assert.False(EvidenceShadow.Enabled);
+            var before = EvidenceShadow.Snapshot();
+            var instructions = Decode(0x48, 0x8B, 0x41, 0x20, 0xC3);
+            EvidenceShadow.Observe(instructions.Count,
+                () => throw new InvalidOperationException("buildGraph must not run when shadow is disabled"),
+                [new EvidenceDecision(EvidenceDecisionKind.PlaceBinding, 0, "bound:value")],
+                ledgerAccountedInstructions: instructions.Count);
+            var after = EvidenceShadow.Snapshot();
             Assert.Equal(before.Methods, after.Methods);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(EnvSwitches.EvidenceShadow, prevEnable);
+            Environment.SetEnvironmentVariable(EnvSwitches.NoEvidenceShadow, prevNo);
         }
     }
 
@@ -569,24 +603,29 @@ public sealed class EvidenceShadowTests
     public void HelperShadowObservationAggregatesWithoutThrowing()
     {
         var before = EvidenceShadow.Snapshot();
-        EvidenceShadow.ObserveHelpers(
-            () =>
-            {
-                var graph = new EvidenceGraph();
-                graph.AddHelper(Helper(0, 40) with { AnchorRole = "ObjectNew" });
-                return graph;
-            },
-            [new EvidenceDecision(EvidenceDecisionKind.HelperRole, 0,
-                "identified:ObjectNew:anchor")]);
-        var after = EvidenceShadow.Snapshot();
-        if (EvidenceShadow.Enabled)
+        var prevEnable = EnvSwitches.GetValue(EnvSwitches.EvidenceShadow);
+        var prevNo = EnvSwitches.GetValue(EnvSwitches.NoEvidenceShadow);
+        try
         {
+            Environment.SetEnvironmentVariable(EnvSwitches.EvidenceShadow, "1");
+            Environment.SetEnvironmentVariable(EnvSwitches.NoEvidenceShadow, null);
+            EvidenceShadow.ObserveHelpers(
+                () =>
+                {
+                    var graph = new EvidenceGraph();
+                    graph.AddHelper(Helper(0, 40) with { AnchorRole = "ObjectNew" });
+                    return graph;
+                },
+                [new EvidenceDecision(EvidenceDecisionKind.HelperRole, 0,
+                    "identified:ObjectNew:anchor")]);
+            var after = EvidenceShadow.Snapshot();
             Assert.True(after.Helpers >= before.Helpers + 1);
             Assert.True(after.HelperElapsedMilliseconds >= before.HelperElapsedMilliseconds);
         }
-        else
+        finally
         {
-            Assert.Equal(before.Helpers, after.Helpers);
+            Environment.SetEnvironmentVariable(EnvSwitches.EvidenceShadow, prevEnable);
+            Environment.SetEnvironmentVariable(EnvSwitches.NoEvidenceShadow, prevNo);
         }
     }
 }

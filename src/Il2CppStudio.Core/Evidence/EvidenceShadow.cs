@@ -34,7 +34,9 @@ public sealed record EvidenceShadowSnapshot(
 /// </summary>
 public static class EvidenceShadow
 {
-    public static readonly bool Enabled = !EnvSwitches.IsOn(EnvSwitches.NoEvidenceShadow);
+    public static bool Enabled =>
+        EnvSwitches.IsOn(EnvSwitches.EvidenceShadow)
+        && !EnvSwitches.IsOn(EnvSwitches.NoEvidenceShadow);
 
     private static long _methods;
     private static long _instructions;

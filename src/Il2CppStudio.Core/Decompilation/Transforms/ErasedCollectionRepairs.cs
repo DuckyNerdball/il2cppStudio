@@ -515,9 +515,14 @@ internal static class ErasedCollectionRepairs
     /// collection local is the pointer bits of that collection, spelled as a
     /// visible reinterpretation instead of a long-to-collection conversion.
     /// </summary>
+    private static readonly ConditionalWeakTable<AstNode, Dictionary<string, AstType?>> FieldTypesByRoot = new();
+
     private static Expression? WrapErasedCollection(AstType targetAst, Expression source, AstNode site)
     {
         var targetKind = ShapeOfAst(targetAst);
+        if (targetKind == CollectionShape.None
+            && targetAst is not (SimpleType { TypeArguments.Count: > 0 } or MemberType { TypeArguments.Count: > 0 }))
+            return null;
         if (targetKind is CollectionShape.List or CollectionShape.Dictionary
             && IsNativeLongPlaceholder(source))
             return NativeIntrinsicsAst.Reinterpret(targetAst.Clone(), source.Detach());
@@ -682,12 +687,29 @@ internal static class ErasedCollectionRepairs
     {
         AstNode root = site;
         while (root.Parent is not null) root = root.Parent;
-        var types = root.Descendants.OfType<FieldDeclaration>()
-            .Where(f => f.Variables.Any(v => v.Name == name))
-            .Select(f => f.ReturnType)
-            .GroupBy(t => t.ToString())
-            .ToList();
-        return types.Count == 1 ? types[0].First() : null;
+        var map = FieldTypesByRoot.GetValue(root, static r =>
+        {
+            var result = new Dictionary<string, AstType?>(StringComparer.Ordinal);
+            var seenTypeText = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var field in r.Descendants.OfType<FieldDeclaration>())
+            {
+                var typeText = field.ReturnType.ToString();
+                foreach (var variable in field.Variables)
+                {
+                    if (!seenTypeText.TryGetValue(variable.Name, out var existingText))
+                    {
+                        seenTypeText[variable.Name] = typeText;
+                        result[variable.Name] = field.ReturnType;
+                    }
+                    else if (existingText != typeText)
+                    {
+                        result[variable.Name] = null;
+                    }
+                }
+            }
+            return result;
+        });
+        return map.GetValueOrDefault(name);
     }
 
     private static AstType? AnnotationAst(Expression expression)
