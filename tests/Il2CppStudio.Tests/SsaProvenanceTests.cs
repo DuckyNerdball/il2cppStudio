@@ -190,6 +190,77 @@ public sealed class SsaProvenanceTests
     }
 
     [Fact]
+    public void AtomicExchange_XchgRefField_EmitsInterlockedAndOldValue()
+    {
+        var (module, body, regs, reader, writer, ctx) = NewFixture();
+        var f = module.CorLibTypeFactory;
+        regs.Set(Register.RCX, new AddressExpr(new LocalExpr(regs.NewLocal(f.String))));
+        regs.Set(Register.RDX, new LocalExpr(regs.NewLocal(f.String)));
+        var arith = new InstructionTranslators(regs, reader, writer, f);
+        // xchg [rcx], rdx
+        Assert.True(arith.Translate(ctx, Decode(0x48, 0x87, 0x11)));
+        Assert.Contains(body.Instructions, i =>
+            i.OpCode == CilOpCodes.Call && i.Operand?.ToString()?.Contains("Exchange") == true);
+        Assert.IsType<LocalExpr>(regs.Get(Register.RDX));
+    }
+
+    [Fact]
+    public void AtomicAdd_LockXaddIntField_EmitsInterlockedAddAndOriginal()
+    {
+        var (module, body, regs, reader, writer, ctx) = NewFixture();
+        var f = module.CorLibTypeFactory;
+        regs.Set(Register.RCX, new AddressExpr(new LocalExpr(regs.NewLocal(f.Int32))));
+        regs.Set(Register.RAX, new ConstExpr(3, ValueKind.I4));
+        var arith = new InstructionTranslators(regs, reader, writer, f);
+        // lock xadd [rcx], eax
+        Assert.True(arith.Translate(ctx, Decode(0xF0, 0x0F, 0xC1, 0x01)));
+        Assert.Contains(body.Instructions, i =>
+            i.OpCode == CilOpCodes.Call && i.Operand?.ToString()?.Contains("::Add") == true);
+        // Flags come from the sum (the Interlocked.Add result); the register
+        // receives the original value, new - delta.
+        Assert.IsType<LocalExpr>(arith.LastResult);
+        var original = Assert.IsType<BinaryExpr>(regs.Get(Register.RAX));
+        Assert.Equal(CilOpCodes.Sub, original.Op);
+    }
+
+    [Fact]
+    public void AtomicAdd_WithoutLockDeclines()
+    {
+        var (module, _, regs, reader, writer, ctx) = NewFixture();
+        var f = module.CorLibTypeFactory;
+        regs.Set(Register.RCX, new AddressExpr(new LocalExpr(regs.NewLocal(f.Int32))));
+        regs.Set(Register.RAX, new ConstExpr(3, ValueKind.I4));
+        var arith = new InstructionTranslators(regs, reader, writer, f);
+        // xadd [rcx], eax without the lock prefix is not the atomic form.
+        Assert.False(arith.Translate(ctx, Decode(0x0F, 0xC1, 0x01)));
+    }
+
+    [Fact]
+    public void AtomicIncrement_LockIncLongField_EmitsInterlockedIncrement()
+    {
+        var (module, body, regs, reader, writer, ctx) = NewFixture();
+        var f = module.CorLibTypeFactory;
+        regs.Set(Register.RCX, new AddressExpr(new LocalExpr(regs.NewLocal(f.Int64))));
+        var arith = new InstructionTranslators(regs, reader, writer, f);
+        // lock inc qword [rcx]
+        Assert.True(arith.Translate(ctx, Decode(0xF0, 0x48, 0xFF, 0x01)));
+        Assert.Contains(body.Instructions, i =>
+            i.OpCode == CilOpCodes.Call && i.Operand?.ToString()?.Contains("Increment") == true);
+        Assert.IsType<LocalExpr>(arith.LastResult);
+    }
+
+    [Fact]
+    public void AtomicExchange_UnprovenAddressDeclines()
+    {
+        var (module, _, regs, reader, writer, ctx) = NewFixture();
+        var f = module.CorLibTypeFactory;
+        regs.Set(Register.RCX, new NativeExpr("native", ValueKind.I8));
+        regs.Set(Register.RDX, new LocalExpr(regs.NewLocal(f.String)));
+        var arith = new InstructionTranslators(regs, reader, writer, f);
+        Assert.False(arith.Translate(ctx, Decode(0x48, 0x87, 0x11)));
+    }
+
+    [Fact]
     public void BitTest_CarryMapsToBitValue()
     {
         var (module, _, regs, reader, writer, ctx) = NewFixture();

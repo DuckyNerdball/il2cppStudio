@@ -35,6 +35,7 @@ public static class RuntimeHelperAnchors
         ["il2cpp_class_from_il2cpp_type"] = RuntimeHelperKind.ClassFromType,
         ["il2cpp_monitor_enter"] = RuntimeHelperKind.MonitorEnter,
         ["il2cpp_monitor_exit"] = RuntimeHelperKind.MonitorExit,
+        ["il2cpp_monitor_try_enter"] = RuntimeHelperKind.MonitorTryEnter,
     };
 
     /// <summary>Maps internal implementation VAs (and the export VAs themselves) to helper kinds.</summary>

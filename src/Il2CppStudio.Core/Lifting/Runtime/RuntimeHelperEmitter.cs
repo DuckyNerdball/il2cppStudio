@@ -467,6 +467,22 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 return HelperOutcome.Handled;
             }
+            case RuntimeHelperKind.MonitorTryEnter
+                when rcx is { Kind: ValueKind.Ref } and not MarkerExpr
+                     && rdx is { Kind: ValueKind.I4 or ValueKind.I8 } and not (MarkerExpr or NativeExpr):
+            {
+                // il2cpp_monitor_try_enter(object, timeoutMs) → bool: the inner
+                // function whole-program optimization calls directly, bypassing
+                // the managed Monitor.TryEnter wrapper.
+                Expr.EmitAs(ctx, rcx, module.CorLibTypeFactory.Object);
+                Expr.EmitAs(ctx, rdx, module.CorLibTypeFactory.Int32);
+                var monitor = new TypeReference(module, module.CorLibTypeFactory.CorLibScope,
+                    "System.Threading", "Monitor");
+                ctx.IL.Add(CilOpCodes.Call, new MemberReference(monitor, "TryEnter",
+                    MethodSignature.CreateStatic(module.CorLibTypeFactory.Boolean,
+                        [module.CorLibTypeFactory.Object, module.CorLibTypeFactory.Int32])));
+                return Result(ctx, module.CorLibTypeFactory.Boolean);
+            }
             default:
                 Handled--;
                 return HelperOutcome.NotHandled;   // operand shape not recognised: fall back to a visible native call
