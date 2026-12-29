@@ -2979,6 +2979,178 @@ public sealed class CompileFixupTests
         Assert.Contains("HashSet<object> bothBranches = flag ? typedSet : erasedSet;", output);
     }
 
+    private sealed class NamedCollectionSink
+    {
+        public List<object> GetList() => null!;
+        public void Take(Dictionary<string, object> data, List<string> search) { _ = data; _ = search; }
+        public void Set(string first, string second) { _ = first; _ = second; }
+        public void Set(System.Threading.Tasks.Task<string> first, string second) { _ = first; _ = second; }
+    }
+
+    [Fact]
+    public void NamedArgumentsResolveParametersByLabelNotPosition()
+    {
+        // Named arguments may be reordered against the parameter list.
+        // Casting by position spells the neighbour parameter's type onto
+        // an argument that already binds (CS1503); the label names the
+        // parameter. A genuinely erased named argument still casts, to
+        // its own parameter's type, and a reordered ambiguous null casts
+        // to the labelled parameter, not the positional one.
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var sink = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(NamedCollectionSink));
+        var take = sink.GetMethods(m => m.Name == "Take").Single();
+        InvocationExpression TakeCall(params Expression[] args)
+        {
+            var target = new MemberReferenceExpression(new IdentifierExpression("sink"), "Take");
+            target.AddAnnotation(new MemberResolveResult(null, take));
+            var call = new InvocationExpression(target);
+            foreach (var arg in args) call.Arguments.Add(arg);
+            return call;
+        }
+        var set = sink.GetMethods(m => m.Name == "Set"
+            && m.Parameters[0].Type.IsKnownType(KnownTypeCode.String)).Single();
+        var setTarget = new MemberReferenceExpression(new IdentifierExpression("sink"), "Set");
+        setTarget.AddAnnotation(new MemberResolveResult(null, set));
+        var setCall = new InvocationExpression(setTarget,
+            Named("second", new PrimitiveExpression("x")),
+            Named("first", new NullReferenceExpression()));
+
+        var tree = Tree(
+            new VariableDeclarationStatement(
+                CollectionType("List", new PrimitiveType("string")), "search", new NullReferenceExpression()),
+            new VariableDeclarationStatement(
+                CollectionType("Dictionary", new PrimitiveType("string"), new PrimitiveType("object")),
+                "data", new NullReferenceExpression()),
+            new VariableDeclarationStatement(
+                CollectionType("Dictionary", new PrimitiveType("string"), new SimpleType("T")),
+                "typedData", new NullReferenceExpression()),
+            new ExpressionStatement(TakeCall(
+                Named("search", new IdentifierExpression("search")),
+                Named("data", new IdentifierExpression("data")))),
+            new ExpressionStatement(TakeCall(
+                Named("search", new IdentifierExpression("search")),
+                Named("data", new IdentifierExpression("typedData")))),
+            new ExpressionStatement(setCall));
+
+        ErasedCollectionRepairs.CastIncompatibleCollectionMismatches(tree);
+        CompileFixups.CastAmbiguousNullArguments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("sink.Take(search: search, data: data);", output);
+        Assert.Contains("data: (global::System.Collections.Generic.Dictionary<string, object>)((object)typedData)", output);
+        Assert.Contains("sink.Set(second: \"x\", first: (string)null);", output);
+    }
+
+    private sealed class IteratorFactoryHolder
+    {
+        public System.Collections.IEnumerator Reset(object dic) => null!;
+        public System.Collections.IEnumerator Keep(object dic, int count) => null!;
+        private sealed class _Reset_d__1 { public int __1__state = 0; }
+        private sealed class _Keep_d__2 { public object dic = null!; public int count = 0; }
+    }
+
+    [Fact]
+    public void FoldIteratorFactoryStores_UncapturedParameterFoldsAsDefault()
+    {
+        // An iterator parameter the body never reads has no capture field
+        // in the state machine and no store at the inlined factory site;
+        // the bare call does not bind (CS7036) and default is exact
+        // because the value cannot reach the body. A captured parameter
+        // with no store declines, and the exact-store fold still works.
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var holder = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(IteratorFactoryHolder));
+        InvocationExpression Call(string name)
+        {
+            var method = holder.GetMethods(m => m.Name == name).Single();
+            var target = new MemberReferenceExpression(new IdentifierExpression("holder"), name);
+            target.AddAnnotation(new MemberResolveResult(null, method));
+            return new InvocationExpression(target);
+        }
+        Statement Assign(string left, Expression right) =>
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression(left), right));
+        Statement Store(string left, string field, Expression right) =>
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression(left), field), right));
+
+        var tree = Tree(
+            Assign("active", Call("Reset")),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Start"), new IdentifierExpression("active"))),
+            Assign("kept", Call("Keep")),
+            Store("kept", "count", new PrimitiveExpression(3)),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Start"), new IdentifierExpression("kept"))),
+            Assign("full", Call("Keep")),
+            Store("full", "dic", new IdentifierExpression("payload")),
+            Store("full", "count", new PrimitiveExpression(4)),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Start"), new IdentifierExpression("full"))));
+
+        CompileFixups.FoldIteratorFactoryStores(tree);
+
+        var output = Render(tree);
+        Assert.Contains("active = holder.Reset(default(object));", output);
+        Assert.Contains("kept = holder.Keep();", output);
+        Assert.Contains("kept.count = 3;", output);
+        Assert.Contains("full = holder.Keep(payload, 4);", output);
+    }
+
+    private sealed class ErasedCtorHolder
+    {
+        public ErasedCtorHolder(Dictionary<string, object> data) { _ = data; }
+    }
+
+    [Fact]
+    public void ErasedCollectionCastsCoverConstructorArgumentsAndConcreteCallResults()
+    {
+        // Constructor arguments bind like invocation arguments: an erased
+        // Dictionary<string, T> argument casts to the parameter's
+        // Dictionary<string, object>. An invocation whose printed return
+        // instantiation is the erased wrapper's (List<object> for the
+        // List<int> the native call targeted) casts to the slot type; a
+        // plain local of a concrete different instantiation stays bare.
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var sink = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(NamedCollectionSink));
+        var getList = sink.GetMethods(m => m.Name == "GetList").Single();
+        var getTarget = new MemberReferenceExpression(new IdentifierExpression("sink"), "GetList");
+        getTarget.AddAnnotation(new MemberResolveResult(null, getList));
+        var holder = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(ErasedCtorHolder));
+        var ctor = holder.GetConstructors().Single();
+        var creation = new ObjectCreateExpression(new SimpleType(nameof(ErasedCtorHolder)),
+            new IdentifierExpression("typedData"));
+        creation.AddAnnotation(new InvocationResolveResult(null, ctor));
+
+        var tree = Tree(
+            new VariableDeclarationStatement(
+                CollectionType("Dictionary", new PrimitiveType("string"), new SimpleType("T")),
+                "typedData", new NullReferenceExpression()),
+            new VariableDeclarationStatement(
+                CollectionType("List", new PrimitiveType("string")), "stringList", new NullReferenceExpression()),
+            new VariableDeclarationStatement(
+                CollectionType("List", new PrimitiveType("int")), "typed",
+                new InvocationExpression(getTarget)),
+            new VariableDeclarationStatement(
+                CollectionType("List", new PrimitiveType("int")), "merged",
+                new IdentifierExpression("stringList")),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("holder"), creation)));
+
+        ErasedCollectionRepairs.CastIncompatibleCollectionMismatches(tree);
+
+        var output = Render(tree);
+        Assert.Contains("List<int> typed = (List<int>)((object)sink.GetList());", output);
+        Assert.Contains("List<int> merged = stringList;", output);
+        Assert.Contains(
+            "new ErasedCtorHolder((global::System.Collections.Generic.Dictionary<string, object>)((object)typedData))",
+            output);
+    }
+
     [Fact]
     public void CastIncompatibleCollectionMismatchesLeavesLambdaReturnAlone()
     {

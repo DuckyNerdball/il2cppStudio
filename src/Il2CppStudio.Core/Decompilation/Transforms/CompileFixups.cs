@@ -211,7 +211,7 @@ public static partial class CompileFixups
                 dir.ReplaceWith(dir.Expression.Detach());
 
         Pass("CompilePatterns.Apply", () => CompilePatterns.Apply(tree, in flagsCopy, visibleInReference));
-        Pass("ErasedCollectionRepairs.ApplyEarly", () => ErasedCollectionRepairs.ApplyEarly(tree));
+        Pass("ErasedCollectionRepairs.ApplyEarly", () => ErasedCollectionRepairs.ApplyEarly(tree, compilation));
         Pass("CastFixups.StripObjectDelegateCasts", () => CastFixups.StripObjectDelegateCasts(tree));
         Pass("CastFixups.StripObjectAssignmentCasts", () => CastFixups.StripObjectAssignmentCasts(tree));
         Pass("CastFixups.RetargetOpaqueCasts", () => CastFixups.RetargetOpaqueCasts(tree));
@@ -240,7 +240,7 @@ public static partial class CompileFixups
         Pass("CastFixups.RetargetInvalidValueCasts", () => CastFixups.RetargetInvalidValueCasts(tree, compilation));
         Pass("RepairErasedArguments", () => RepairErasedArguments(tree, compilation, model));
         Pass("AlignErasedDelegateReceiverCasts", () => AlignErasedDelegateReceiverCasts(tree));
-        Pass("FoldIteratorFactoryStores", () => FoldIteratorFactoryStores(tree));
+        Pass("FoldIteratorFactoryStores", () => FoldIteratorFactoryStores(tree, compilation));
         Pass("FoldBaseConstructorStores", () => FoldBaseConstructorStores(tree, compilation, model));
         Pass("TrimExcessBaseConstructorArguments", () => TrimExcessBaseConstructorArguments(tree));
         Pass("DropBaseCastThisReceivers", () => DropBaseCastThisReceivers(tree));

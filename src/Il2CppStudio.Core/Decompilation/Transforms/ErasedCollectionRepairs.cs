@@ -1,4 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
@@ -19,6 +21,7 @@ internal static class ErasedCollectionRepairs
         public List<VariableDeclarationStatement> Declarations { get; } = [];
         public List<ReturnStatement> Returns { get; } = [];
         public List<InvocationExpression> Invocations { get; } = [];
+        public List<ObjectCreateExpression> Creations { get; } = [];
         public List<FieldDeclaration> Fields { get; } = [];
     }
 
@@ -43,6 +46,7 @@ internal static class ErasedCollectionRepairs
                 case VariableDeclarationStatement declaration: scan.Declarations.Add(declaration); break;
                 case ReturnStatement ret: scan.Returns.Add(ret); break;
                 case InvocationExpression inv: scan.Invocations.Add(inv); break;
+                case ObjectCreateExpression creation: scan.Creations.Add(creation); break;
                 case FieldDeclaration field: scan.Fields.Add(field); break;
             }
         });
@@ -68,11 +72,11 @@ internal static class ErasedCollectionRepairs
     /// walk. The later narrow-integral repair stays a separate walk because intervening passes can
     /// still rewrite assignments before it runs.
     /// </summary>
-    internal static void ApplyEarly(SyntaxTree tree)
+    internal static void ApplyEarly(SyntaxTree tree, ICompilation? compilation = null)
     {
         var scan = ScanNodes(tree);
         FixDictionaryMembers(scan.Members);
-        CastIncompatibleCollections(scan.Assignments, scan.Declarations, scan.Returns, scan.Invocations, scan.Fields);
+        CastIncompatibleCollections(scan.Assignments, scan.Declarations, scan.Returns, scan.Invocations, scan.Creations, scan.Fields, compilation);
     }
 
     /// <summary>
@@ -121,10 +125,10 @@ internal static class ErasedCollectionRepairs
     /// collection shapes (<c>Dictionary&lt;K,V&gt;</c> and <c>List&lt;T&gt;</c>) does not bind implicitly
     /// (CS0029). An explicit object-mediated cast preserves the runtime identity the native code had.
     /// </summary>
-    internal static void CastIncompatibleCollectionMismatches(SyntaxTree tree)
+    internal static void CastIncompatibleCollectionMismatches(SyntaxTree tree, ICompilation? compilation = null)
     {
         var scan = ScanNodes(tree);
-        CastIncompatibleCollections(scan.Assignments, scan.Declarations, scan.Returns, scan.Invocations, scan.Fields);
+        CastIncompatibleCollections(scan.Assignments, scan.Declarations, scan.Returns, scan.Invocations, scan.Creations, scan.Fields, compilation);
     }
 
     private static void CastIncompatibleCollections(
@@ -132,8 +136,12 @@ internal static class ErasedCollectionRepairs
         List<VariableDeclarationStatement> declarations,
         List<ReturnStatement> returns,
         List<InvocationExpression> invocations,
-        List<FieldDeclaration> fields)
+        List<ObjectCreateExpression> creations,
+        List<FieldDeclaration> fields,
+        ICompilation? compilation = null)
     {
+        if (compilation is not null)
+            AnnotateResolvedMethods(invocations, creations, compilation);
         foreach (var assign in assignments)
         {
             if (assign.Operator != AssignmentOperatorType.Assign) continue;
@@ -174,20 +182,310 @@ internal static class ErasedCollectionRepairs
             var method = (inv.Annotation<ICSharpCode.Decompiler.Semantics.InvocationResolveResult>()?.Member
                 ?? inv.Target.Annotation<ICSharpCode.Decompiler.Semantics.MemberResolveResult>()?.Member
                 ?? inv.Target.GetSymbol()) as IMethod;
-            if (method is null || method.Parameters.Count != inv.Arguments.Count) continue;
-            for (var i = 0; i < inv.Arguments.Count; i++)
+            RepairArguments(method, inv.Arguments, inv);
+        }
+        foreach (var creation in creations)
+        {
+            if (creation.Parent is null) continue;
+            var method = (creation.Annotation<ICSharpCode.Decompiler.Semantics.InvocationResolveResult>()?.Member
+                ?? creation.GetSymbol()) as IMethod;
+            RepairArguments(method, creation.Arguments, creation);
+        }
+    }
+
+    // Reconstructed calls (inlined factories, restored receivers) carry no
+    // resolve annotations, so the repairs above cannot see their parameter
+    // or return types. Resolve them from the compilation instead: the
+    // receiver's printed type name (or the created type's name) plus the
+    // member name and argument count must name exactly one method in scope;
+    // ambiguity declines and the call stays as printed.
+    private static readonly ConditionalWeakTable<ICompilation, Dictionary<string, List<ITypeDefinition>>>
+        TypesByName = new();
+
+    private sealed record TreeScope(string Namespace, HashSet<string> Usings);
+
+    private static readonly ConditionalWeakTable<AstNode, TreeScope> ScopeByRoot = new();
+
+    private static readonly ConditionalWeakTable<ICompilation, ConcurrentDictionary<string, List<IMethod>>>
+        CandidatesByKey = new();
+
+    private static void AnnotateResolvedMethods(
+        List<InvocationExpression> invocations, List<ObjectCreateExpression> creations,
+        ICompilation compilation)
+    {
+        foreach (var inv in invocations)
+        {
+            if (inv.Parent is null) continue;
+            // Only calls whose return value lands in a typed slot, or whose
+            // arguments carry a named/cast shape the repair can rewrite,
+            // need the fallback resolution.
+            var relevant = inv.Parent is AssignmentExpression or VariableInitializer
+                or ReturnStatement or CastExpression or ParenthesizedExpression
+                || inv.Arguments.Any(a => a is NamedArgumentExpression or CastExpression);
+            if (!relevant) continue;
+            if (inv.Annotation<InvocationResolveResult>()?.Member is IMethod) continue;
+            if (inv.Target.Annotation<MemberResolveResult>()?.Member is IMethod) continue;
+            string? typeName;
+            string memberName;
+            switch (inv.Target)
             {
-                var arg = inv.Arguments.ElementAt(i);
-                var named = arg as NamedArgumentExpression;
-                var inner = named?.Expression ?? arg;
-                if (inner is DirectionExpression) continue;
-                var paramType = method.Parameters[i].Type;
-                if (paramType.Kind == TypeKind.ByReference) continue;
-                var targetAst = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(paramType);
-                if (WrapErasedCollection(targetAst, inner, inv) is not { } wrapped) continue;
-                if (named is not null) named.Expression = wrapped;
-                else arg.ReplaceWith(wrapped);
+                case MemberReferenceExpression { Target: IdentifierExpression receiver } member:
+                    memberName = member.MemberName;
+                    typeName = receiver.Identifier.Length > 0
+                        && char.IsLower(receiver.Identifier[0])
+                        && DeclaredTypeAst(inv, receiver.Identifier) is { } declared
+                        ? SimpleNameOf(declared)
+                        : receiver.Identifier;
+                    break;
+                case MemberReferenceExpression { Target: TypeReferenceExpression typeRef } member:
+                    memberName = member.MemberName;
+                    typeName = SimpleNameOf(typeRef.Type);
+                    break;
+                case MemberReferenceExpression { Target: ThisReferenceExpression } member:
+                    memberName = member.MemberName;
+                    typeName = inv.GetParent<TypeDeclaration>()?.Name;
+                    break;
+                case IdentifierExpression bare:
+                    memberName = bare.Identifier;
+                    typeName = inv.GetParent<TypeDeclaration>()?.Name;
+                    break;
+                default:
+                    continue;
             }
+            if (typeName is null) continue;
+            var candidates = CachedCandidates(compilation, typeName, memberName, inv, () =>
+                LookupTypes(compilation, typeName, inv)
+                    .SelectMany(t => t.GetMembers(m => m.Name == memberName).OfType<IMethod>())
+                    .Where(m => m.Parameters.Count == inv.Arguments.Count
+                        || m.Parameters.Count > inv.Arguments.Count
+                            && m.Parameters.Skip(inv.Arguments.Count).All(p => p.IsOptional))
+                    .Where(m => NamedLabelsMatch(m, inv.Arguments))
+                    .DistinctBy(m => m.FullName + "("
+                        + string.Join(",", m.Parameters.Select(p => p.Type.FullName)) + ")")
+                    .ToList());
+            if (PickCandidate(candidates, inv.Arguments, inv) is { } picked)
+                inv.AddAnnotation(new InvocationResolveResult(null, picked));
+        }
+        foreach (var creation in creations)
+        {
+            if (creation.Parent is null) continue;
+            if (creation.Annotation<InvocationResolveResult>()?.Member is IMethod) continue;
+            if (SimpleNameOf(creation.Type) is not { } typeName) continue;
+            var candidates = CachedCandidates(compilation, typeName, ".ctor", creation, () =>
+                LookupTypes(compilation, typeName, creation)
+                    .SelectMany(t => t.GetConstructors())
+                    .Where(m => m.Parameters.Count == creation.Arguments.Count)
+                    .Where(m => NamedLabelsMatch(m, creation.Arguments))
+                    .DistinctBy(m => m.FullName + "("
+                        + string.Join(",", m.Parameters.Select(p => p.Type.FullName)) + ")")
+                    .ToList());
+            if (PickCandidate(candidates, creation.Arguments, creation) is { } picked)
+                creation.AddAnnotation(new InvocationResolveResult(null, picked));
+        }
+    }
+
+    private static List<IMethod> CachedCandidates(
+        ICompilation compilation, string typeName, string memberName, AstNode site,
+        Func<List<IMethod>> build)
+    {
+        var arguments = site switch
+        {
+            InvocationExpression inv => inv.Arguments,
+            ObjectCreateExpression creation => creation.Arguments,
+            _ => null,
+        };
+        var labels = arguments is null ? ""
+            : string.Join(",", arguments.OfType<NamedArgumentExpression>().Select(n => n.Name));
+        var key = string.Join("|", typeName, memberName,
+            arguments?.Count.ToString() ?? "", labels,
+            site.GetParent<TypeDeclaration>()?.Name ?? "",
+            site.GetParent<NamespaceDeclaration>()?.Name ?? "");
+        return CandidatesByKey.GetValue(compilation,
+            static _ => new ConcurrentDictionary<string, List<IMethod>>())
+            .GetOrAdd(key, _ => build());
+    }
+
+    // Overloads sharing name and arity are separated by the printed
+    // argument shapes (literal kinds, declared local types, cast types);
+    // a candidate an argument contradicts is out. Remaining candidates
+    // must agree on every parameter and return type, or decline.
+    private static IMethod? PickCandidate(
+        List<IMethod> candidates, AstNodeCollection<Expression> arguments, AstNode site)
+    {
+        if (candidates.Count == 0) return null;
+        if (candidates.Count > 1)
+        {
+            var compatible = candidates.Where(m => ArgumentsCompatible(m, arguments, site)).ToList();
+            if (compatible.Count > 0) candidates = compatible;
+        }
+        var first = candidates[0];
+        var signature = first.ReturnType.FullName + "("
+            + string.Join(",", first.Parameters.Select(p => p.Type.FullName)) + ")";
+        return candidates.All(m => m.ReturnType.FullName + "("
+                + string.Join(",", m.Parameters.Select(p => p.Type.FullName)) + ")" == signature)
+            ? first
+            : null;
+    }
+
+    private static bool ArgumentsCompatible(
+        IMethod method, AstNodeCollection<Expression> arguments, AstNode site)
+    {
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            var arg = arguments.ElementAt(i);
+            var named = arg as NamedArgumentExpression;
+            var inner = named?.Expression ?? arg;
+            var parameter = named is not null
+                ? method.Parameters.FirstOrDefault(p => p.Name == named.Name)
+                : i < method.Parameters.Count ? method.Parameters[i] : null;
+            if (parameter is null) return false;
+            var paramName = parameter.Type.Name;
+            var compatible = inner switch
+            {
+                PrimitiveExpression { Value: string } => paramName is "String" or "Object",
+                PrimitiveExpression { Value: bool } => paramName is "Boolean" or "Object",
+                PrimitiveExpression { Value: int or long } =>
+                    paramName is "Int32" or "Int64" or "Single" or "Double" or "Object",
+                NullReferenceExpression => parameter.Type.IsReferenceType == true
+                    || parameter.Type.Kind is TypeKind.Interface or TypeKind.Class
+                        or TypeKind.Delegate or TypeKind.Array,
+                IdentifierExpression id when DeclaredTypeAst(site, id.Identifier) is { } declared =>
+                    SimpleNameOf(declared) is { } declaredName
+                        && (declaredName == paramName || paramName == "Object"),
+                CastExpression cast => SimpleNameOf(cast.Type) is { } castName
+                    && (castName == paramName || paramName == "Object"),
+                _ => true,
+            };
+            if (!compatible) return false;
+        }
+        return true;
+    }
+
+    private static AstType? PrintedConstructorParameter(
+        ObjectCreateExpression creation, string parameterName)
+    {
+        if (SimpleNameOf(creation.Type) is not { } typeName) return null;
+        AstNode root = creation;
+        while (root.Parent is not null) root = root.Parent;
+        foreach (var declaration in root.Descendants.OfType<TypeDeclaration>()
+                     .Where(t => t.Name == typeName))
+            foreach (var ctor in declaration.Members.OfType<ConstructorDeclaration>()
+                         .Where(c => c.Parameters.Count == creation.Arguments.Count))
+                if (ctor.Parameters.FirstOrDefault(p => p.Name == parameterName) is { } printed)
+                    return printed.Type;
+        return null;
+    }
+
+    private static bool AstSpellsTypeParameter(AstType type) =>
+        type.DescendantsAndSelf.OfType<SimpleType>().Any(simple =>
+            simple.TypeArguments.Count == 0
+            && simple.Identifier is { Length: >= 1 and <= 2 } identifier
+            && char.IsUpper(identifier[0]));
+
+    private static bool ContainsTypeParameter(IType type) => type switch
+    {
+        ITypeParameter => true,
+        ParameterizedType parameterized => parameterized.TypeArguments.Any(ContainsTypeParameter),
+        ArrayType array => ContainsTypeParameter(array.ElementType),
+        PointerType pointer => ContainsTypeParameter(pointer.ElementType),
+        ByReferenceType byReference => ContainsTypeParameter(byReference.ElementType),
+        _ => false,
+    };
+
+    private static bool NamedLabelsMatch(IMethod method, AstNodeCollection<Expression> arguments) =>
+        arguments.OfType<NamedArgumentExpression>()
+            .All(named => method.Parameters.Any(p => p.Name == named.Name));
+
+    private static string? SimpleNameOf(AstType? type) => type switch
+    {
+        SimpleType simple => simple.Identifier,
+        MemberType member => member.MemberName,
+        ComposedType composed => SimpleNameOf(composed.BaseType),
+        _ => null,
+    };
+
+    private static List<ITypeDefinition> LookupTypes(
+        ICompilation compilation, string simpleName, AstNode site)
+    {
+        var index = TypesByName.GetValue(compilation, static c =>
+        {
+            var map = new Dictionary<string, List<ITypeDefinition>>(StringComparer.Ordinal);
+            void Add(ITypeDefinition definition)
+            {
+                if (!map.TryGetValue(definition.Name, out var list))
+                    map[definition.Name] = list = [];
+                list.Add(definition);
+                foreach (var nested in definition.NestedTypes) Add(nested);
+            }
+            foreach (var module in c.Modules)
+                foreach (var definition in module.TopLevelTypeDefinitions) Add(definition);
+            return map;
+        });
+        if (!index.TryGetValue(simpleName, out var all)) return [];
+        // A nested type of the enclosing declaration shadows any same-named
+        // type elsewhere; otherwise the enclosing namespace and the file's
+        // usings name the scope the printed name resolved in.
+        var enclosingType = site.GetParent<TypeDeclaration>()?.Name;
+        var nested = all.Where(t => t.DeclaringTypeDefinition?.Name == enclosingType).ToList();
+        if (nested.Count > 0) return nested;
+        AstNode root = site;
+        while (root.Parent is not null) root = root.Parent;
+        var scope = ScopeByRoot.GetValue(root, static r => new TreeScope(
+            r.Descendants.OfType<NamespaceDeclaration>().FirstOrDefault()?.Name ?? "",
+            r.Descendants.OfType<UsingDeclaration>()
+                .Select(u => u.Namespace).ToHashSet(StringComparer.Ordinal)));
+        var (enclosingNs, usings) = (scope.Namespace, scope.Usings);
+        var inScope = all.Where(t => t.Namespace == enclosingNs
+            || usings.Contains(t.Namespace)).ToList();
+        return inScope.Count > 0 ? inScope : all;
+    }
+
+    private static void RepairArguments(IMethod? method, AstNodeCollection<Expression> arguments, AstNode site)
+    {
+        if (method is null || method.Parameters.Count != arguments.Count) return;
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            var arg = arguments.ElementAt(i);
+            var named = arg as NamedArgumentExpression;
+            var inner = named?.Expression ?? arg;
+            if (inner is DirectionExpression) continue;
+            // Named arguments may be reordered against the parameter
+            // list; the label, not the position, names the parameter
+            // this argument must bind against. An unknown label
+            // declines rather than casting to a positional neighbour.
+            var parameter = named is not null
+                ? method.Parameters.FirstOrDefault(p => p.Name == named.Name)
+                : method.Parameters[i];
+            if (parameter is null) continue;
+            var paramType = parameter.Type;
+            // A specialized annotation can substitute the declaring type's
+            // parameter into an erased object parameter
+            // (Dictionary<string, T> for Dictionary<string, object>);
+            // the definition's parameter is the printed declaration the
+            // argument must bind against.
+            if (ContainsTypeParameter(paramType)
+                && (method.MemberDefinition as IMethod)?.Parameters
+                    .FirstOrDefault(p => p.Name == parameter.Name) is { } definitionParameter
+                && !ContainsTypeParameter(definitionParameter.Type))
+                paramType = definitionParameter.Type;
+            if (paramType.Kind == TypeKind.ByReference) continue;
+            var targetAst = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(paramType);
+            // The shared generic body can spell an erased object parameter
+            // with the declaring type's parameter in the call reference
+            // while the printed declaration keeps object; the printed
+            // declaration is what the argument must bind against.
+            if ((ContainsTypeParameter(paramType) || AstSpellsTypeParameter(targetAst))
+                && site is ObjectCreateExpression creationSite
+                && PrintedConstructorParameter(creationSite, parameter.Name) is { } printedParameter)
+                targetAst = (AstType)printedParameter.Clone();
+            if (WrapErasedCollection(targetAst, inner, site) is not { } wrapped) continue;
+            if (named is not null) named.Expression = wrapped;
+            else if (i < arguments.Count)
+                // Wrapping detached the positional argument itself, so it
+                // must be re-inserted at its index; ReplaceWith on the
+                // detached node would silently drop the argument.
+                arguments.InsertBefore(arguments.ElementAt(i), wrapped);
+            else arguments.Add(wrapped);
         }
     }
 
@@ -212,7 +510,8 @@ internal static class ErasedCollectionRepairs
             && IsNativeLongPlaceholder(source))
             return NativeIntrinsicsAst.Reinterpret(targetAst.Clone(), source.Detach());
         var sourceAst = SourceAstOf(source, site);
-        if (sourceAst is not null && IsErasedGenericMismatch(targetAst, sourceAst))
+        if (sourceAst is not null && IsErasedGenericMismatch(targetAst, sourceAst,
+                allowConcreteMismatch: UnwrapParens(source) is InvocationExpression))
             return ObjectMediatedCast(targetAst, source);
         if (targetKind is not (CollectionShape.List or CollectionShape.Dictionary)) return null;
         var sourceKind = ExpressionShape(source, site);
@@ -233,7 +532,8 @@ internal static class ErasedCollectionRepairs
                 && member.TypeArguments.Single() is PrimitiveType { Keyword: "long" or "ulong" or "nint" or "nuint" };
     }
 
-    private static bool IsErasedGenericMismatch(AstType target, AstType source)
+    private static bool IsErasedGenericMismatch(AstType target, AstType source,
+        bool allowConcreteMismatch = false)
     {
         var (targetName, targetArgs) = GenericShape(target);
         var (sourceName, sourceArgs) = GenericShape(source);
@@ -257,7 +557,15 @@ internal static class ErasedCollectionRepairs
             var objectVsParameter =
                 t is "object" or "System.Object" && IsTypeParameterAst(sourceArgs[i])
                 || s is "object" or "System.Object" && IsTypeParameterAst(targetArgs[i]);
-            if (!objectVsParameter) return false;
+            // An invocation's printed return instantiation can be the
+            // erased wrapper's (a List<object> helper standing in for the
+            // List<int> instantiation the native call targeted); the
+            // target slot's type is metadata-proven and the object
+            // identity is the same, so the cast restores the conversion
+            // the lift dropped. A plain local of a concrete different
+            // instantiation stays bare: that shape is a merged slot,
+            // not an erased call.
+            if (!objectVsParameter && !allowConcreteMismatch) return false;
             erased = true;
         }
         return erased;

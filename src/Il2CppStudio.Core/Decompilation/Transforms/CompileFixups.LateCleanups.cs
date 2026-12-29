@@ -58,9 +58,12 @@ public static partial class CompileFixups
         // Late respells can mint a carrier construction in initializer position
         // after the main pass list; decompose it on the printed tree too.
         ReinterpretFixups.FixByRefLikeTypeArguments(tree);
+        // Lambda/coroutine reconstruction can mint the bare iterator call
+        // after the main pass list; fold uncaptured parameters here too.
+        FoldIteratorFactoryStores(tree, compilation);
         // Erased generic collection casts are also minted late; the
         // object-mediated respell gets the final word on the printed tree.
-        ErasedCollectionRepairs.CastIncompatibleCollectionMismatches(tree);
+        ErasedCollectionRepairs.CastIncompatibleCollectionMismatches(tree, compilation);
     }
 
     /// <summary>

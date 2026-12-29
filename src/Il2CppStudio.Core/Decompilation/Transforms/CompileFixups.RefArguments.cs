@@ -206,9 +206,19 @@ public static partial class CompileFixups
     /// An iterator factory whose arguments the lifter routed into state-machine field stores —
     /// <c>x = recv.Factory(); … x.triggerHash = h;</c> — does not bind (CS7036). When every factory
     /// parameter is stored into the result before any other use, fold the stores back into the call.
+    /// A parameter with no store folds as <c>default</c> only when the method's state machine
+    /// provably has no capture field for it: an iterator parameter the body never reads is not
+    /// captured, so its value cannot reach the body. A captured-but-unstored parameter declines.
     /// </summary>
-    private static void FoldIteratorFactoryStores(SyntaxTree tree)
+    internal static void FoldIteratorFactoryStores(SyntaxTree tree, ICompilation? compilation = null)
     {
+        var enclosingNs = "";
+        var usings = new List<UsingDeclaration>();
+        AstWalk.ForEachNode(tree, n =>
+        {
+            if (n is NamespaceDeclaration ns && enclosingNs.Length == 0) enclosingNs = ns.Name ?? "";
+            else if (n is UsingDeclaration u) usings.Add(u);
+        });
         foreach (var block in AstWalk.Collect<BlockStatement>(tree))
         {
             var stmts = block.Statements.ToList();
@@ -235,7 +245,7 @@ public static partial class CompileFixups
                 var annotated = (inv.Annotation<InvocationResolveResult>()?.Member
                     ?? inv.Target.Annotation<MemberResolveResult>()?.Member
                     ?? inv.Target.GetSymbol()) as IMethod;
-                var candidates = annotated is not null ? [annotated] : ReceiverTypeCandidates(inv);
+                var candidates = annotated is not null ? [annotated] : ReceiverTypeCandidates(inv, compilation, enclosingNs, usings);
                 if (candidates.Count == 0) continue;
                 // Only an iterator factory has parameter-named state-machine fields to receive the
                 // arguments the lifter left out of the call. An ordinary factory returning a user
@@ -270,41 +280,93 @@ public static partial class CompileFixups
                     if (isMachineType && ret is not null && !ret.Equals(declType))
                         declStmt.Type = new TypeSystemAstBuilder().ConvertType(ret);
                 }
+                if (inv.Arguments.Count != 0) continue;
                 var paramNames = candidates.SelectMany(m => m.Parameters.Select(p => p.Name)).Distinct().ToList();
                 if (paramNames.Count == 0) continue;
                 var stores = new Dictionary<string, ExpressionStatement>();
                 var argExprs = new Dictionary<string, Expression>();
-                var complete = true;
-                for (var j = i + 1; j < stmts.Count && stores.Count < paramNames.Count; j++)
+                var invalid = false;
+                for (var j = i + 1; j < stmts.Count; j++)
                 {
                     var s = stmts[j];
                     if (IsNativeHousekeepingStatement(s)) continue;
                     if (s is ExpressionStatement { Expression: AssignmentExpression storeAssign }
                         && storeAssign.Left is MemberReferenceExpression { Target: { } storeTarget, MemberName: var fname }
                         && storeTarget.ToString() == targetKey && paramNames.Contains(fname)
-                        && storeAssign.Operator == AssignmentOperatorType.Assign
-                        && !stores.ContainsKey(fname))
+                        && storeAssign.Operator == AssignmentOperatorType.Assign)
                     {
+                        if (stores.ContainsKey(fname)) { invalid = true; break; }
                         stores[fname] = (ExpressionStatement)s;
                         argExprs[fname] = storeAssign.Right;
+                        if (stores.Count == paramNames.Count) break;
                         continue;
                     }
+                    // The first other use closes the store window: stores
+                    // after it belong to the result's own life, not the
+                    // factory call.
                     if (AstWalk.HasAny(s, n => n is IdentifierExpression id && id.Identifier == targetKey
                             || n is MemberReferenceExpression mr && mr.Target.ToString() == targetKey))
-                    {
-                        complete = false;
                         break;
-                    }
                 }
-                var method = candidates.FirstOrDefault(m =>
-                    m.Parameters.Count == stores.Count && m.Parameters.All(p => stores.ContainsKey(p.Name)));
-                if (!complete || method is null) continue;
-                paramNames = method.Parameters.Select(p => p.Name).ToList();
-                foreach (var p in paramNames)
-                    inv.Arguments.Add(argExprs[p].Detach());
+                if (invalid) continue;
+                var distinct = candidates
+                    .GroupBy(m => m.FullName + "(" + string.Join(",", m.Parameters.Select(p => p.Type.FullName)) + ")")
+                    .Select(g => g.First()).ToList();
+                var exact = distinct.Where(m =>
+                    m.Parameters.Count == stores.Count && m.Parameters.All(p => stores.ContainsKey(p.Name))).ToList();
+                var method = exact.Count == 1 ? exact[0] : null;
+                if (method is null && exact.Count == 0)
+                {
+                    var subset = distinct.Where(m =>
+                        m.Parameters.Count > stores.Count
+                        && stores.Keys.All(name => m.Parameters.Any(p => p.Name == name))
+                        && m.Parameters.Where(p => !stores.ContainsKey(p.Name))
+                            .All(p => IsUncapturedIteratorParameter(m, p))).ToList();
+                    if (subset.Count == 1) method = subset[0];
+                }
+                if (method is null) continue;
+                foreach (var parameter in method.Parameters)
+                {
+                    inv.Arguments.Add(argExprs.TryGetValue(parameter.Name, out var stored)
+                        ? stored.Detach()
+                        : new DefaultValueExpression(
+                            new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(parameter.Type)));
+                }
                 foreach (var s in stores.Values) s.Remove();
             }
         }
+    }
+
+    /// <summary>True when <paramref name="parameter"/> of an iterator method is provably
+    /// uncaptured: exactly one state-machine nested type belongs to the method and it has
+    /// no field for the parameter. The compiler captures every parameter the iterator body
+    /// reads, so no capture field means the value cannot reach the body and
+    /// <c>default</c> is exact. By-reference, params and optional parameters decline:
+    /// their call-site spelling is not a plain default.</summary>
+    private static bool IsUncapturedIteratorParameter(IMethod method, IParameter parameter)
+    {
+        if (parameter.ReferenceKind != ReferenceKind.None || parameter.IsParams
+            || parameter.IsOptional
+            || parameter.Type.Kind is TypeKind.Unknown or TypeKind.ByReference)
+            return false;
+        var declaring = method.DeclaringTypeDefinition;
+        if (declaring is null) return false;
+        var machines = declaring.NestedTypes.Where(t => IsMachineTypeFor(t.Name, method.Name)).ToList();
+        if (machines.Count != 1) return false;
+        return !machines[0].GetFields().Any(f =>
+            f.Name == parameter.Name
+            || f.Name == "<>3__" + parameter.Name
+            || f.Name.EndsWith("__" + parameter.Name, StringComparison.Ordinal));
+    }
+
+    private static bool IsMachineTypeFor(string typeName, string methodName)
+    {
+        var marker = typeName.IndexOf("d__", StringComparison.Ordinal);
+        if (marker <= 0) return false;
+        var suffix = typeName[(marker + 3)..];
+        if (suffix.Length == 0 || !suffix.All(char.IsAsciiDigit)) return false;
+        var prefix = typeName[..marker].Trim('_', '<', '>');
+        return prefix == methodName;
     }
 
 }

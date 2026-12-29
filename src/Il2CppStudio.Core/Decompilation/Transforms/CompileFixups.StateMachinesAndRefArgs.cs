@@ -391,7 +391,13 @@ public static partial class CompileFixups
                 var arg = arguments.ElementAt(i);
                 var named = arg as NamedArgumentExpression;
                 if ((named?.Expression ?? arg) is not NullReferenceExpression) continue;
-                var paramType = method.Parameters[i].Type;
+                // Named arguments may be reordered against the parameter
+                // list; resolve the parameter by its label, not position.
+                var parameterIndex = named is not null
+                    ? method.Parameters.ToList().FindIndex(p => p.Name == named.Name)
+                    : i;
+                if (parameterIndex < 0) continue;
+                var paramType = method.Parameters[parameterIndex].Type;
                 if (paramType.Kind is TypeKind.Unknown or TypeKind.TypeParameter
                     or TypeKind.Pointer or TypeKind.ByReference
                     || paramType.IsReferenceType != true && !NullableType.IsNullable(paramType))
@@ -402,16 +408,16 @@ public static partial class CompileFixups
                         || other.IsStatic != definition.IsStatic
                         || other.Parameters.Count != definition.Parameters.Count)
                         return false;
-                    var siblingType = other.Parameters[i].Type;
+                    var siblingType = other.Parameters[parameterIndex].Type;
                     return siblingType.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter
                             or TypeKind.Pointer or TypeKind.ByReference)
                         && (siblingType.IsReferenceType == true || NullableType.IsNullable(siblingType))
                         && !siblingType.Equals(paramType)
                         && !ConvertsTo(paramType, siblingType)
                         && !ConvertsTo(siblingType, paramType)
-                        && other.Parameters.Where((_, j) => j != i)
+                        && other.Parameters.Where((_, j) => j != parameterIndex)
                             .Select(p => p.Type)
-                            .SequenceEqual(definition.Parameters.Where((_, j) => j != i).Select(p => p.Type));
+                            .SequenceEqual(definition.Parameters.Where((_, j) => j != parameterIndex).Select(p => p.Type));
                 }
                 var ambiguous = declaring.Methods.Any(IsAmbiguousSibling);
                 if (!ambiguous) continue;
