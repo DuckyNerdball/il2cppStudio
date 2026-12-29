@@ -180,7 +180,7 @@ public sealed partial class CallDispatcher
         ctx.IL.Add(CilOpCodes.Newobj, new MemberReference(delegateType.ToTypeDefOrRef(), ".ctor", ctorSignature));
         var local = regs.NewLocal(delegateType);
         ctx.IL.Add(CilOpCodes.Stloc, local);
-        regs.ClobberVolatiles(CallEmitter.Volatile);
+        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
         regs.Set(pair.SavedDelegate, new LocalExpr(local));
         Elided++;
         return pair.Constructor;

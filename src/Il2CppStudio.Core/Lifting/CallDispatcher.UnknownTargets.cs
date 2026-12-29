@@ -368,7 +368,7 @@ public sealed partial class CallDispatcher
             ctx.IL.Add(CilOpCodes.Ldftn, methodRef);
         }
         ctx.IL.Add(CilOpCodes.Newobj, new MemberReference(allocation.Type.ToTypeDefOrRef(), ".ctor", ctorSignature));
-        regs.ClobberVolatiles(CallEmitter.Volatile);
+        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
         var local = regs.NewLocal(allocation.Type);
         ctx.IL.Add(CilOpCodes.Stloc, local);
         regs.ReplaceAll(allocation, new LocalExpr(local));
@@ -602,7 +602,7 @@ public sealed partial class CallDispatcher
                 var result = regs.NewLocal(resultType);
                 math.Emit(ctx);
                 ctx.IL.Add(CilOpCodes.Stloc, result);
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 var resExpr = new LocalExpr(result);
                 if (name == "__dtol3")
                 {
@@ -649,7 +649,7 @@ public sealed partial class CallDispatcher
             var stringLocal = regs.NewLocal(ctx.Module.CorLibTypeFactory.String);
             ctx.IL.Add(CilOpCodes.Ldstr, literal);
             ctx.IL.Add(CilOpCodes.Stloc, stringLocal);
-            regs.ClobberVolatiles(CallEmitter.Volatile);
+            regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
             regs.Set(Register.RAX, new LocalExpr(stringLocal));
             Elided++;
             BoilerplateCallSites.Add(ip);

@@ -1319,6 +1319,29 @@ public sealed class LifterStateTests
     }
 
     [Fact]
+    public void ClobberVolatiles_ModeledCallKeepsZeroedSlots_NativeCallClearsThem()
+    {
+        // A modeled call (runtime helper, CRT math, delegate construction)
+        // emits its effects explicitly; a leftover stack address in an
+        // argument register it does not consume is not a buffer it writes,
+        // and clearing there erased zero slots a modeled zeroing helper
+        // had just recorded. An unresolved native call may write through
+        // the address invisibly, so its zeroed buffer stays forgotten.
+        var (regs, _, _) = NewTracker();
+        regs.SetSlot(0x40, new ConstExpr(0L, ValueKind.I8), 8);
+        regs.SetSlot(0x48, new ConstExpr(0L, ValueKind.I8), 8);
+        regs.Set(Register.R8, new StackAddrPlaceholder(0x40));
+        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
+        Assert.NotNull(regs.GetSlot(0x40));
+        Assert.NotNull(regs.GetSlot(0x48));
+
+        regs.Set(Register.R8, new StackAddrPlaceholder(0x40));
+        regs.ClobberVolatiles(CallEmitter.Volatile);
+        Assert.Null(regs.GetSlot(0x40));
+        Assert.Null(regs.GetSlot(0x48));
+    }
+
+    [Fact]
     public void GuardNarrowing_InheritsThroughSinglePredecessorChain()
     {
         var (regs, arg, _) = NewTracker();

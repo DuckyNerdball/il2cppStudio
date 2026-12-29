@@ -77,6 +77,14 @@ public sealed class CompileFixupTests
         public void SetResult(System.Threading.Tasks.Task<string> task) => _ = task;
     }
 
+    private sealed class ErasedMapHolder<T>
+    {
+        public sealed class Param
+        {
+            public Param(Dictionary<string, object> map) => _ = map;
+        }
+    }
+
     private class RefBase { }
     private sealed class RefDerived : RefBase { }
     private sealed class RefConsumer
@@ -5689,6 +5697,46 @@ public sealed class CompileFixupTests
         Assert.Contains("items = Il2CppStudio.Native.NativeIntrinsics.Reinterpret<System.Collections.Generic.List<object>>(bits);", output);
         Assert.Contains("boxed = bits;", output);
         Assert.Contains("items = text;", output);
+    }
+
+    [Fact]
+    public void RepairErasedAssignments_ConstructorArgumentBridgesErasedInstantiation()
+    {
+        // Shared-generic code prints the map local as Dictionary<string, T>
+        // while the constructor parameter is Dictionary<string, object>:
+        // invariant, so the bare argument does not bind (CS1503). The
+        // bridge cast through object is the exact reference conversion.
+        // An argument already carrying the parameter instantiation stays.
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var holder = compilation.MainModule.TypeDefinitions.Single(t => t.Name == "ErasedMapHolder");
+        var param = holder.NestedTypes.Single(t => t.Name == nameof(ErasedMapHolder<object>.Param));
+        var ctor = param.GetConstructors().Single(c => c.Parameters.Count == 1);
+        var dictionaryDef = compilation.FindType(typeof(Dictionary<,>)).GetDefinition()!;
+        var erasedMap = new ParameterizedType(dictionaryDef,
+            [compilation.FindType(KnownTypeCode.String), holder.TypeParameters[0]]);
+        var exactMap = new ParameterizedType(dictionaryDef,
+            [compilation.FindType(KnownTypeCode.String), compilation.FindType(KnownTypeCode.Object)]);
+
+        var erased = new IdentifierExpression("map");
+        erased.AddAnnotation(new ResolveResult(erasedMap));
+        var create = new ObjectCreateExpression(new SimpleType("Param"), erased);
+        create.AddAnnotation(new MemberResolveResult(null, ctor));
+        var exact = new IdentifierExpression("exact");
+        exact.AddAnnotation(new ResolveResult(exactMap));
+        var exactCreate = new ObjectCreateExpression(new SimpleType("Param"), exact);
+        exactCreate.AddAnnotation(new MemberResolveResult(null, ctor));
+        var tree = Tree(
+            new ExpressionStatement(create),
+            new ExpressionStatement(exactCreate));
+
+        CompileFixups.RepairErasedAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains(
+            "new Param((System.Collections.Generic.Dictionary<string, object>)(object)map);", output);
+        Assert.Contains("new Param(exact);", output);
     }
 
     [Fact]

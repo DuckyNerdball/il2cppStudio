@@ -36,7 +36,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                     "System.Threading", "Interlocked");
                 ctx.IL.Add(CilOpCodes.Call, new MemberReference(interlocked, "MemoryBarrier",
                     MethodSignature.CreateStatic(module.CorLibTypeFactory.Void)));
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 return HelperOutcome.Handled;
             }
             case RuntimeHelperKind.NullCheck:
@@ -70,7 +70,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 // degraded through `->klass` / vtable markers instead of resolving to static fields.
                 var sf = mem?.Load(rcx, null, 1, mem.StaticFieldsOffset, mem.PointerSize);
                 if (sf is null) { Handled--; return HelperOutcome.NotHandled; }
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, sf);
                 return HelperOutcome.Handled;
             }
@@ -79,7 +79,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
             {
                 // lea eax,[rcx+rdx]; ret — overflow is the caller's checked-add semantics; plain add in CIL.
                 var sum = new BinaryExpr(CilOpCodes.Add, rcx, rdx, ValueKind.I4);
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, sum);
                 return HelperOutcome.Handled;
             }
@@ -90,7 +90,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 // sub arg0,arg1; mov rax,arg0; ret — plain subtract in CIL at the proven width.
                 var width = kind == RuntimeHelperKind.CheckedSubtract64 ? ValueKind.I8 : ValueKind.I4;
                 var difference = new BinaryExpr(CilOpCodes.Sub, rcx, rdx, width);
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, difference);
                 return HelperOutcome.Handled;
             }
@@ -101,7 +101,12 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 return Result(ctx, atomicType);
             case RuntimeHelperKind.WriteBarrier or RuntimeHelperKind.MetadataInit or RuntimeHelperKind.ClassInit
                  or RuntimeHelperKind.ScopeCleanup or RuntimeHelperKind.ArrayStoreCheck:
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                // ScopeCleanup runs a guard's Dispose through its stack
+                // address invisibly, so its zeroed slots stay stale-prone;
+                // the other kinds' effects are modeled (or target a
+                // metadata slot, not a caller buffer).
+                regs.ClobberVolatiles(CallEmitter.Volatile,
+                    clearOutBuffers: kind == RuntimeHelperKind.ScopeCleanup);
                 // Some init helpers return the initialized metadata (lea rcx,[usage]; call; mov rcx,rax): RAX = that value.
                 if (kind is RuntimeHelperKind.MetadataInit or RuntimeHelperKind.ClassInit && rcx is MarkerExpr or StringExpr) regs.Set(Register.RAX, rcx);
                 else if (kind is RuntimeHelperKind.ClassInit && map.ClassInitReturnsKlass(target)) regs.Set(Register.RAX, rcx);
@@ -119,7 +124,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                     Handled--;
                     return HelperOutcome.NotHandled;
                 }
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, rcx);
                 return HelperOutcome.Handled;
             }
@@ -134,14 +139,14 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 // later field resolution on the result still works.
                 var elemType = (rcx.Type as SzArrayTypeSignature)?.BaseType ?? module.CorLibTypeFactory.Object;
                 var elemExpr = new ArrayElementExpr(rcx, rdx, elemType);
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, Expr.KindOf(elemType) == ValueKind.Struct ? new AddressExpr(elemExpr) : elemExpr);
                 return HelperOutcome.Handled;
             }
             case RuntimeHelperKind.ArrayElementStoreByte:
                 if (TryEmitByteArrayStore(ctx, rcx, rdx, ArgumentLocations.ReadHelperArg(regs, 2)))
                 {
-                    regs.ClobberVolatiles(CallEmitter.Volatile);
+                    regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                     return HelperOutcome.Handled;
                 }
                 Handled--;
@@ -170,7 +175,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 Expr.EmitAs(ctx, storeVal, storeArr.BaseType);
                 var sig = MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.Int32, module.CorLibTypeFactory.Int32, storeArr.BaseType]);
                 ctx.IL.Add(CilOpCodes.Call, new MemberReference(storeArr.ToTypeDefOrRef(), "Set", sig));
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 return HelperOutcome.Handled;
             }
             case RuntimeHelperKind.ArrayElementStore:
@@ -196,7 +201,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                     Expr.EmitAs(ctx, valExpr, elemType);
                     ctx.IL.Add(CilOpCodes.Stelem, elemType.ToTypeDefOrRef());
                     if (ArgumentLocations.Abi == NativeAbi.Win32) regs.RspDelta -= 8;
-                    regs.ClobberVolatiles(CallEmitter.Volatile);
+                    regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                     return HelperOutcome.Handled;
                 }
                 Handled--;
@@ -242,7 +247,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                     Handled--;
                     return HelperOutcome.NotHandled;
                 }
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, rcx);
                 return HelperOutcome.Handled;
             }
@@ -258,14 +263,14 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                     var local = slots.GetOrCreate(sp.Key, elemType, elemSize);
                     elemExpr.Emit(ctx);
                     ctx.IL.Add(CilOpCodes.Stloc, local);
-                    regs.ClobberVolatiles(CallEmitter.Volatile);
+                    regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                     regs.Set(Register.RAX, new AddressExpr(new LocalExpr(local)));
                 }
                 else if (rdx is AddressExpr { Target: LocalExpr l })
                 {
                     elemExpr.Emit(ctx);
                     ctx.IL.Add(CilOpCodes.Stloc, l.Local);
-                    regs.ClobberVolatiles(CallEmitter.Volatile);
+                    regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                     regs.Set(Register.RAX, rdx);
                 }
                 else
@@ -273,7 +278,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                     var temp = regs.NewLocal(elemType);
                     elemExpr.Emit(ctx);
                     ctx.IL.Add(CilOpCodes.Stloc, temp);
-                    regs.ClobberVolatiles(CallEmitter.Volatile);
+                    regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                     regs.Set(Register.RAX, new AddressExpr(new LocalExpr(temp)));
                 }
                 return HelperOutcome.Handled;
@@ -286,7 +291,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                     ctx.Native($"il2cpp_codegen_object_new({t.FullName})");
                     return Result(ctx, module.CorLibTypeFactory.Int64);
                 }
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, new NewObjExpr(t, definition, regs));
                 return HelperOutcome.Handled;
             }
@@ -304,7 +309,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 ctx.IL.Add(CilOpCodes.Unbox_Any, Expr.TypeToken(unboxType));
                 var unboxedLocal = regs.NewLocal(unboxType);
                 ctx.IL.Add(CilOpCodes.Stloc, unboxedLocal);
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, new AddressExpr(new LocalExpr(unboxedLocal)));
                 return HelperOutcome.Handled;
             case RuntimeHelperKind.IsInst when stelemProven
@@ -316,7 +321,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 // covariance exactly. Returning the value unchanged deletes no check
                 // that the reconstructed store does not perform. Without that proof the
                 // element type is unknown and isinst would fabricate covariance.
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, rcx);
                 return HelperOutcome.Handled;
             case RuntimeHelperKind.IsInst when ElementTypeOf(rdx) is { } elemType
@@ -332,7 +337,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 return Result(ctx, elemType);
             case RuntimeHelperKind.Cast when rdx is MarkerExpr { Marker: MarkerKind.ElementClass }:
                 // `if (v && !IsInst(v, arr->klass->element_class)) throw ArrayTypeMismatch` - part of stelem.ref in CIL.
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, rcx);
                 return HelperOutcome.Handled;
             case RuntimeHelperKind.Cast when TypeOf(rdx) is { } t:
@@ -360,11 +365,11 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 return Result(ctx, t);
             case RuntimeHelperKind.InterfaceLookup when rdx is MarkerExpr { Marker: MarkerKind.TypeInfo } iface:
                 var slot = ArgumentLocations.ReadHelperArg(regs, 2) is ConstExpr c ? (int)c.Value : 0;
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, new MarkerExpr(MarkerKind.VTableEntry, iface.Index, $"iface_vtable[{slot}]", rcx, new(0, MetadataUsageKind.MethodDef, slot)));
                 return HelperOutcome.Handled;
             case RuntimeHelperKind.ExceptionFactory:
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, new NativeExpr("runtime_exception") { Producer = "runtime-exception" });
                 return HelperOutcome.Handled;
             case RuntimeHelperKind.Raise or RuntimeHelperKind.ThrowHelper:
@@ -419,7 +424,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
             {
                 // The result is the klass descriptor for a known type: downstream loads resolve
                 // against that type instead of degrading through an untyped native value.
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, new MarkerExpr(MarkerKind.TypeInfo, classDef,
                     $"{classType.FullName}_TypeInfo", usage: new MetadataUsage(0, MetadataUsageKind.TypeInfo, classDef)));
                 return HelperOutcome.Handled;
@@ -433,7 +438,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 ctx.IL.Add(CilOpCodes.Call, new MemberReference(monitor,
                     kind == RuntimeHelperKind.MonitorEnter ? "Enter" : "Exit",
                     MethodSignature.CreateStatic(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.Object])));
-                regs.ClobberVolatiles(CallEmitter.Volatile);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 return HelperOutcome.Handled;
             }
             default:
@@ -592,7 +597,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 ctx.IL.Add(CilOpCodes.Ldsflda, fieldTarget.Field);
             }
             ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(fieldTarget.Type));
-            regs.ClobberVolatiles(CallEmitter.Volatile);
+            regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
             regs.Set(Register.RAX, rcx);
             return HelperOutcome.Handled;
         }
@@ -604,7 +609,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
             Expr.EmitAs(ctx, elemTarget.Index, ctx.Module.CorLibTypeFactory.Int32);
             ctx.IL.Add(CilOpCodes.Ldelema, Expr.TypeToken(elemTarget.Type));
             ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(elemTarget.Type));
-            regs.ClobberVolatiles(CallEmitter.Volatile);
+            regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
             regs.Set(Register.RAX, rcx);
             return HelperOutcome.Handled;
         }
@@ -614,7 +619,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         {
             rcx.Emit(ctx);
             ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(argByRef.BaseType));
-            regs.ClobberVolatiles(CallEmitter.Volatile);
+            regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
             regs.Set(Register.RAX, rcx);
             return HelperOutcome.Handled;
         }
@@ -633,7 +638,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 for (var i = 0; i < size; i++) regs.ClearSlot(stack.Key + i);
             ctx.IL.Add(CilOpCodes.Ldloca, local);
             ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(local.VariableType));
-            regs.ClobberVolatiles(CallEmitter.Volatile);
+            regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
             regs.Set(Register.RAX, new AddressExpr(new LocalExpr(local)));
             return HelperOutcome.Handled;
         }
@@ -658,7 +663,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.SetSlot(unboundStack.Key + pos, new ConstExpr(0, ValueKind.I4), 1);
                 pos++;
             }
-            regs.ClobberVolatiles(CallEmitter.Volatile);
+            regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
             regs.Set(Register.RAX, unboundStack);
             return HelperOutcome.Handled;
         }
@@ -678,7 +683,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
 
     private HelperOutcome Result(EmitContext ctx, TypeSignature type)
     {
-        regs.ClobberVolatiles(CallEmitter.Volatile);
+        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
         var local = regs.NewLocal(type);
         ctx.IL.Add(CilOpCodes.Stloc, local);
         regs.Set(Register.RAX, new LocalExpr(local));

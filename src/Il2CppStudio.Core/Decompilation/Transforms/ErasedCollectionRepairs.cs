@@ -362,7 +362,7 @@ internal static class ErasedCollectionRepairs
     }
 
     private static AstType? PrintedConstructorParameter(
-        ObjectCreateExpression creation, string parameterName)
+        ObjectCreateExpression creation, string parameterName, int index)
     {
         if (SimpleNameOf(creation.Type) is not { } typeName) return null;
         AstNode root = creation;
@@ -371,8 +371,14 @@ internal static class ErasedCollectionRepairs
                      .Where(t => t.Name == typeName))
             foreach (var ctor in declaration.Members.OfType<ConstructorDeclaration>()
                          .Where(c => c.Parameters.Count == creation.Arguments.Count))
-                if (ctor.Parameters.FirstOrDefault(p => p.Name == parameterName) is { } printed)
-                    return printed.Type;
+            {
+                // A specialized annotation can lose parameter names
+                // entirely; the position then names the printed parameter.
+                var printed = string.IsNullOrEmpty(parameterName)
+                    ? index < ctor.Parameters.Count ? ctor.Parameters.ElementAt(index) : null
+                    : ctor.Parameters.FirstOrDefault(p => p.Name == parameterName);
+                if (printed is not null) return printed.Type;
+            }
         return null;
     }
 
@@ -463,9 +469,15 @@ internal static class ErasedCollectionRepairs
             // (Dictionary<string, T> for Dictionary<string, object>);
             // the definition's parameter is the printed declaration the
             // argument must bind against.
+            // A specialized annotation can lose parameter names entirely;
+            // the position then names the definition parameter.
+            var definitionParameters = (method.MemberDefinition as IMethod)?.Parameters;
+            var definitionParameter = string.IsNullOrEmpty(parameter.Name)
+                ? definitionParameters is not null && i < definitionParameters.Count
+                    ? definitionParameters[i] : null
+                : definitionParameters?.FirstOrDefault(p => p.Name == parameter.Name);
             if (ContainsTypeParameter(paramType)
-                && (method.MemberDefinition as IMethod)?.Parameters
-                    .FirstOrDefault(p => p.Name == parameter.Name) is { } definitionParameter
+                && definitionParameter is not null
                 && !ContainsTypeParameter(definitionParameter.Type))
                 paramType = definitionParameter.Type;
             if (paramType.Kind == TypeKind.ByReference) continue;
@@ -476,7 +488,7 @@ internal static class ErasedCollectionRepairs
             // declaration is what the argument must bind against.
             if ((ContainsTypeParameter(paramType) || AstSpellsTypeParameter(targetAst))
                 && site is ObjectCreateExpression creationSite
-                && PrintedConstructorParameter(creationSite, parameter.Name) is { } printedParameter)
+                && PrintedConstructorParameter(creationSite, parameter.Name, i) is { } printedParameter)
                 targetAst = (AstType)printedParameter.Clone();
             if (WrapErasedCollection(targetAst, inner, site) is not { } wrapped) continue;
             if (named is not null) named.Expression = wrapped;

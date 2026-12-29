@@ -34,6 +34,33 @@ public static partial class CompileFixups
             if (RepairValue(vds, leftType, variable.Initializer, preferLayout: true) is { } repaired) variable.Initializer = repaired;
         }
 
+        // Constructor arguments carry the same erased-instantiation
+        // mismatch as assignments (`new Param(map)` where the parameter
+        // is Map<string, object> and the shared-generic local prints as
+        // Map<string, T>: invariant, CS1503), but no inference machinery
+        // covers object creations, so the assignment repair applies
+        // against the proven constructor parameter type. Invocation
+        // arguments stay with the erased-argument inference pass.
+        foreach (var create in AstWalk.Collect<ObjectCreateExpression>(tree))
+        {
+            var ctor = create.GetSymbol() as IMethod
+                ?? create.Annotation<MemberResolveResult>()?.Member as IMethod;
+            if (ctor is null) continue;
+            var arguments = create.Arguments.ToList();
+            for (var i = 0; i < arguments.Count; i++)
+            {
+                var named = arguments[i] as NamedArgumentExpression;
+                var parameterType = named is not null
+                    ? ctor.Parameters.FirstOrDefault(p => p.Name == named.Name)?.Type
+                    : i < ctor.Parameters.Count ? ctor.Parameters[i].Type : null;
+                var value = named?.Expression ?? arguments[i];
+                if (RepairValue(create, parameterType, value, preferLayout: false) is not { } repaired)
+                    continue;
+                if (named is not null) named.Expression = repaired;
+                else arguments[i].ReplaceWith(repaired);
+            }
+        }
+
         Expression? RepairValue(AstNode context, IType? leftType, Expression value, bool preferLayout)
         {
             if (leftType is null or ByReferenceType) return null;
@@ -120,10 +147,14 @@ public static partial class CompileFixups
             if (lp.Kind is not (TypeKind.Class or TypeKind.Interface or TypeKind.Delegate)) return false;
             if (lp.GetDefinition() is not { } ldef || !ldef.Equals(rp.GetDefinition())) return false;
             if (lp.TypeArguments.Count == 0 || lp.TypeArguments.Count != rp.TypeArguments.Count) return false;
-            return lp.TypeArguments.Zip(rp.TypeArguments).Any(p => p.First.IsKnownType(KnownTypeCode.Object)
-                    && !p.Second.IsKnownType(KnownTypeCode.Object))
-                && lp.TypeArguments.Zip(rp.TypeArguments).All(p => p.First.IsKnownType(KnownTypeCode.Object)
-                    || p.First.Equals(p.Second));
+            // Nullable annotations on the parameter side (`Map<string,
+            // object!>`) do not change which conversions exist; compare
+            // the instantiations without them.
+            static IType Strip(IType t) => t.ChangeNullability(Nullability.Oblivious);
+            return lp.TypeArguments.Zip(rp.TypeArguments).Any(p => Strip(p.First).IsKnownType(KnownTypeCode.Object)
+                    && !Strip(p.Second).IsKnownType(KnownTypeCode.Object))
+                && lp.TypeArguments.Zip(rp.TypeArguments).All(p => Strip(p.First).IsKnownType(KnownTypeCode.Object)
+                    || Strip(p.First).Equals(Strip(p.Second)));
         }
 
         bool SameLayout(IType a, IType b)

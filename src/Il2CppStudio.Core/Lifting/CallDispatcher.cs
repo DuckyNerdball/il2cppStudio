@@ -224,7 +224,7 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                         && SignatureComparer.Default.Equals(fieldType, folded.ReturnType))
                     {
                         field.Emit(ctx);
-                        regs.ClobberVolatiles(CallEmitter.Volatile);
+                        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                         emitter.StoreBufferedResult(ctx, fieldType, buffer);
                         return false;
                     }

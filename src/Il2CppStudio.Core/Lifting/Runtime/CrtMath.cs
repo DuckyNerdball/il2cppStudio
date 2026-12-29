@@ -70,7 +70,7 @@ public static class CrtMath
         var resultLocal = regs.NewLocal(name == "_aullshr" ? f.UInt64 : f.Int64);
         Expr.EmitAs(ctx, shifted, resultLocal.VariableType);
         ctx.IL.Add(CilOpCodes.Stloc, resultLocal);
-        regs.ClobberVolatiles(CallEmitter.Volatile);
+        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
 
         var resExpr = new LocalExpr(resultLocal);
         regs.Set(Register.RAX, new ConvExpr(resExpr, f.Int32));
@@ -131,7 +131,7 @@ public static class CrtMath
         diff.Emit(ctx);
         ctx.IL.Add(CilOpCodes.Stloc, fracLocal);
 
-        regs.ClobberVolatiles(CallEmitter.Volatile);
+        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
         regs.Set(isWin32 ? Register.ST0 : Register.XMM0, new LocalExpr(fracLocal));
         return true;
     }

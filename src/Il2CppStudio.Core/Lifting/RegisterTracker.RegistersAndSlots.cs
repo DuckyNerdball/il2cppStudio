@@ -82,7 +82,16 @@ public sealed partial class RegisterTracker
         // restored methods into stack-slot residue (census regression).
         // Managed calls model byref/out writes through bound locals, so
         // their forwarded stack addresses must not clear slot state;
-        // only unresolved/native calls write through invisibly.
+        // only unresolved/native calls write through invisibly. The same
+        // holds for every modeled call (runtime helpers, CRT math,
+        // delegate construction): their effects are emitted explicitly,
+        // and a leftover stack address in an argument register they do
+        // not consume is not a buffer they write. Clearing there also
+        // erased the faithful zero slots a modeled zeroing helper had
+        // just recorded, turning restored reads into slot residue.
+        // Callers pass clearOutBuffers: false for modeled calls; the
+        // default stays for native residue, where the write is real
+        // and unmodeled.
         foreach (var r in clearOutBuffers ? regs : Enumerable.Empty<Register>())
         {
             if (BlockGraph.Normalize(r) is not (Register.RCX or Register.RDX
