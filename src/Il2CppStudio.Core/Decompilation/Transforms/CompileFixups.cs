@@ -38,6 +38,7 @@ public static partial class CompileFixups
         void Pass(string name, Action run)
         {
             if (!ExportProfiler.Enabled) { run(); return; }
+            FixupCounters.RecordRun(name);
             var tPass = ExportProfiler.Start();
             run();
             ExportProfiler.RecordPass(name, tPass);
