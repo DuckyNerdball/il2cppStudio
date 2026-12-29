@@ -131,7 +131,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         var scalarFloat = floatMemKind is not null && ins.MemorySize.GetSize() is 4 or 8;
         if (ins.MemoryBase is Register.RSP or Register.ESP && ins.MemoryIndex == Register.None) return ReadStack(regs.SlotKey(disp), size, scalarFloat, floatMemKind);
         var baseExpr = regs.Get(ins.MemoryBase);
-        if (baseExpr is StackAddrPlaceholder p && ins.MemoryIndex == Register.None) return ReadStack(p.Key + disp, size, scalarFloat, floatMemKind);
+        if (baseExpr is StackAddrPlaceholder p && ins.MemoryIndex == Register.None) return ReadStack(regs.RemapCanonicalSlotKey(p.Key + disp), size, scalarFloat, floatMemKind);
         var index = ins.MemoryIndex == Register.None ? null : regs.Get(ins.MemoryIndex);
         if (ins.MemoryBase == Register.None && index is not null)
             ShapeCounters.Hit(

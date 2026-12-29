@@ -530,8 +530,20 @@ public sealed partial class RegisterTracker
 
     // ------------------------------------------------------------------ stack slots
 
+    /// <summary>Optional reaching-definition lifetime-web splitter for reused local frame slots.</summary>
+    internal StackSlotWebMap? SlotWebs { get; set; }
+
+    /// <summary>Index of the native instruction currently being lifted (used by <see cref="SlotWebs"/>).</summary>
+    internal int CurrentInstructionIndex { get; set; } = -1;
+
+    /// <summary>Remaps a canonical local frame slot key through <see cref="SlotWebs"/> if active.</summary>
+    internal long RemapCanonicalSlotKey(long canonicalKey) =>
+        SlotWebs is { HasSplits: true } webs && CurrentInstructionIndex >= 0
+            ? webs.RemapKey(CurrentInstructionIndex, canonicalKey)
+            : canonicalKey;
+
     /// <summary>Canonical slot key for [rsp+disp] at the current frame depth (independent of later pushes).</summary>
-    public long SlotKey(long rspDisplacement) => rspDisplacement - RspDelta;
+    public long SlotKey(long rspDisplacement) => RemapCanonicalSlotKey(rspDisplacement - RspDelta);
 
     internal IReadOnlyDictionary<long, Expr> SlotsRaw => _slots;
 

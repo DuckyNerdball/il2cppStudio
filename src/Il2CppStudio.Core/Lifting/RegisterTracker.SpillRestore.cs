@@ -211,13 +211,15 @@ public sealed partial class RegisterTracker
         _ => false,
     };
 
+    private static bool IsLiveSlotKey(long key, long minKey) => key >= minKey || StackSlotWebMap.IsSplitSlotKey(key);
+
     internal void EmitEntrySlotPhiStores(EmitContext ctx, NativeBlock target)
     {
         if (!_entrySlotLocals.TryGetValue(target, out var entryMap))
         {
             if (target.Predecessors.Count <= 1) return;
             entryMap = _entrySlotLocals[target] = [];
-            foreach (var (k, val) in _slots.Where(kv => kv.Key >= -RspDelta).ToList())
+            foreach (var (k, val) in _slots.Where(kv => IsLiveSlotKey(kv.Key, -RspDelta)).ToList())
             {
                 if (val is LocalExpr local)
                 {
@@ -278,11 +280,11 @@ public sealed partial class RegisterTracker
         }
 
         var minKey = -RspDelta;
-        var snapSlots = _slots.Where(kv => kv.Key >= minKey).ToDictionary(kv => kv.Key, kv => kv.Value);
-        var snapWidths = _slotWidths.Where(kv => kv.Key >= minKey).ToDictionary(kv => kv.Key, kv => kv.Value);
-        var snapLocals = _slotLocals.Where(kv => kv.Key >= minKey).ToDictionary(kv => kv.Key, kv => kv.Value);
-        var snapArgs = _slotArgs.Where(kv => kv.Key >= minKey).ToDictionary(kv => kv.Key, kv => kv.Value);
-        var snapProvenance = _slotProvenance.Where(kv => kv.Key >= minKey).ToDictionary(kv => kv.Key, kv => kv.Value);
+        var snapSlots = _slots.Where(kv => IsLiveSlotKey(kv.Key, minKey)).ToDictionary(kv => kv.Key, kv => kv.Value);
+        var snapWidths = _slotWidths.Where(kv => IsLiveSlotKey(kv.Key, minKey)).ToDictionary(kv => kv.Key, kv => kv.Value);
+        var snapLocals = _slotLocals.Where(kv => IsLiveSlotKey(kv.Key, minKey)).ToDictionary(kv => kv.Key, kv => kv.Value);
+        var snapArgs = _slotArgs.Where(kv => IsLiveSlotKey(kv.Key, minKey)).ToDictionary(kv => kv.Key, kv => kv.Value);
+        var snapProvenance = _slotProvenance.Where(kv => IsLiveSlotKey(kv.Key, minKey)).ToDictionary(kv => kv.Key, kv => kv.Value);
         _exitSlotRecords[block] = new SlotExitRecord(snapSlots, snapWidths, snapLocals, snapArgs, snapProvenance, ctx, ctx.IL.Count > 0 ? ctx.IL[^1] : null);
     }
 
@@ -426,7 +428,7 @@ public sealed partial class RegisterTracker
             if (!allDone)
             {
                 var entryMap = _entrySlotLocals.TryGetValue(block, out var em) ? em : _entrySlotLocals[block] = [];
-                foreach (var k in rec.Slots.Keys.Where(k => k >= -RspDelta))
+                foreach (var k in rec.Slots.Keys.Where(k => IsLiveSlotKey(k, -RspDelta)))
                 {
                     if (rec.Slots[k] is LocalExpr le)
                         entryMap[k] = le.Local;
@@ -435,7 +437,7 @@ public sealed partial class RegisterTracker
                 // value in this slot; a non-local lifted value needs a deferred phi
                 // local or the header and loop exit read the initial value forever.
                 if (preds.Count > records.Count)
-                    foreach (var k in rec.Slots.Keys.Where(k => k >= -RspDelta).ToList())
+                    foreach (var k in rec.Slots.Keys.Where(k => IsLiveSlotKey(k, -RspDelta)).ToList())
                         TryDeferredSlotPhi(block, k, [rec.Slots[k]], records);
             }
             KeepHomeSlots();
@@ -447,7 +449,7 @@ public sealed partial class RegisterTracker
         // Ceiling detail: frame slots present on some predecessors only cannot
         // join; count them by presence fraction and value kind.
         if (ShapeCounters.Enabled)
-            foreach (var k in records.SelectMany(r => r.Slots.Keys).Distinct().Where(k => k >= minKey))
+            foreach (var k in records.SelectMany(r => r.Slots.Keys).Distinct().Where(k => IsLiveSlotKey(k, minKey)))
             {
                 var present = records.Count(r => r.Slots.ContainsKey(k));
                 if (present < records.Count)
@@ -457,7 +459,7 @@ public sealed partial class RegisterTracker
                         + $":preds{Math.Min(preds.Count, 8)}");
             }
         var commonKeys = records[0].Slots.Keys
-            .Where(k => k >= minKey && records.All(r => r.Slots.ContainsKey(k)))
+            .Where(k => IsLiveSlotKey(k, minKey) && records.All(r => r.Slots.ContainsKey(k)))
             .ToList();
 
         foreach (var k in commonKeys)

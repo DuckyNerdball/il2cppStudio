@@ -23,6 +23,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
     public Action<Expr, Expr>? OnExprMaterialized { get; set; }
     internal ArrayStoreCursorRecovery? ArrayCursors { get; set; }
     internal Win32ArrayCursorRecovery? Win32ArrayCursors { get; set; }
+    internal (BlockGraph Graph, NativeBlock Block, int Index)? StoreContext { get; set; }
 
     internal void ForgetSlot(long key) => slots.Forget(key);
 
@@ -120,7 +121,7 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
         if (ArgumentLocations.PointerSize == 4 && rawDisp > int.MaxValue) rawDisp = unchecked((int)ins.MemoryDisplacement32);
         var disp = rawDisp + extra;
         return ins.MemoryBase is Register.RSP or Register.ESP && ins.MemoryIndex == Register.None ? regs.SlotKey(disp)
-            : !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None && regs.Get(ins.MemoryBase) is StackAddrPlaceholder p ? p.Key + disp
+            : !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None && regs.Get(ins.MemoryBase) is StackAddrPlaceholder p ? regs.RemapCanonicalSlotKey(p.Key + disp)
             : null;
     }
 
@@ -265,6 +266,38 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
             {
                 Diagnostics.ShapeCounters.Hit($"store-narrowed:field:disp{(disp is >= 0 and <= 0x80 ? disp.ToString("X") : "other")}:size{size}");
                 return;
+            }
+            // Overlapping wide-store trimming: if trailing/leading bytes are immediately overwritten
+            // before any intervening read/call/branch, skip overwritten decomposed sub-lanes or retry
+            // storing only the surviving slice.
+            if (index is null && StoreContext is { } sc
+                && (extra > 0 || size is 2 or 4 or 8 or 16)
+                && OverwrittenBytesAnalyzer.AnalyzeStore(sc.Graph, sc.Block, sc.Index) is { FullyOverwritten: false } slice)
+            {
+                if (extra > 0)
+                {
+                    var laneStart = extra;
+                    var laneEnd = extra + size;
+                    var sliceStart = slice.ByteOffset;
+                    var sliceEnd = slice.ByteOffset + slice.ByteLength;
+                    if (laneEnd <= sliceStart || laneStart >= sliceEnd)
+                        return;
+                }
+                else if (slice.ByteLength == 12
+                    && OverwrittenBytesAnalyzer.TryExtractThreeFloats(value, slice.ByteOffset, out var f0, out var f1, out var f2))
+                {
+                    var saveLen = ctx.IL.Count;
+                    if (mem.Store(ctx, baseExpr, null, 1, disp + slice.ByteOffset, 4, f0)
+                        && mem.Store(ctx, baseExpr, null, 1, disp + slice.ByteOffset + 4, 4, f1)
+                        && mem.Store(ctx, baseExpr, null, 1, disp + slice.ByteOffset + 8, 4, f2))
+                        return;
+                    while (ctx.IL.Count > saveLen) ctx.IL.RemoveAt(ctx.IL.Count - 1);
+                }
+                else if (OverwrittenBytesAnalyzer.TrySliceValue(value, size, slice.ByteOffset, slice.ByteLength, out var sliced)
+                    && mem.Store(ctx, baseExpr, null, 1, disp + slice.ByteOffset, slice.ByteLength, sliced))
+                {
+                    return;
+                }
             }
         }
         regs.NoteStoreForm(null, ins.MemoryIndex == Register.None ? "untracked-base" : "untracked-indexed");

@@ -585,6 +585,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 ops.Win32ArrayCursors = w32Cursors;
             }
             AllocTrace("graph");
+            regs.SlotWebs = StackSlotWebMap.Analyze(graph, ArgumentLocations.PointerSize);
             var entry = new EntryState(method, shape, regs, mem);
             var returns = new ReturnEmitter(shape, regs, entry, mem);
             var loads = new LoadMaterializer(graph, regs, branch);
