@@ -4309,6 +4309,45 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void BridgeCastRecovery_KeepsCastWhenValueIsOnlyKnownAsObject()
+    {
+        // The receiver resolves to a concrete instantiation, so the required
+        // parameter type is concrete — but the value is only known as object,
+        // and the bridge cast is the conversion that binds it there.
+        // Unwrapping would strand an object in the concrete slot (CS1503).
+        using var pe = new PEFile(typeof(EventBaseFixture<>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var objType = compilation.FindType(KnownTypeCode.Object);
+        var erasedEventDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == "EventBaseFixture" && t.TypeParameterCount == 1);
+        var erasedEventType = new ParameterizedType(erasedEventDef, [objType]);
+        var erasedRemove = erasedEventType.GetMethods(m => m.Name == "RemoveListener").Single();
+        var holderType = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(EventHandlerHolderFixture));
+        var erasedActionDef = compilation.FindType(new TopLevelTypeName("System", "Action", 1)).GetDefinition()!;
+
+        var handler = new IdentifierExpression("handler");
+        handler.AddAnnotation(new ResolveResult(holderType));
+        var propRead = new MemberReferenceExpression(handler, nameof(EventHandlerHolderFixture.OnSelection));
+        var member = new MemberReferenceExpression(propRead, "RemoveListener");
+        member.AddAnnotation(new MemberResolveResult(null, erasedRemove));
+
+        var boxed = new IdentifierExpression("boxed");
+        boxed.AddAnnotation(new ResolveResult(objType));
+        var erasedDelegateAst = new SimpleType("Action");
+        erasedDelegateAst.TypeArguments.Add(new PrimitiveType("object"));
+        erasedDelegateAst.AddAnnotation(new TypeResolveResult(new ParameterizedType(erasedActionDef, [objType])));
+
+        var bridgeCast = new CastExpression(erasedDelegateAst,
+            new CastExpression(new PrimitiveType("object"), boxed));
+        var tree = Tree(new ExpressionStatement(new InvocationExpression(member, bridgeCast)));
+
+        var rewritten = BridgeCastRecovery.Apply(tree);
+
+        Assert.Equal(0, rewritten);
+        Assert.Contains("Action<object>", Render(tree), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void RepairErasedArguments_KeepsDelegateInferenceWhenTheTypeArgumentIsOmitted()
     {
         using var pe = new PEFile(typeof(ConstrainedWindowFixture).Assembly.Location);
