@@ -148,6 +148,7 @@ internal static class CodeCommands
                     Console.WriteLine(text);
                 }
             if (pr.GetValue(json)) CliHost.WriteJson(results, CliHost.JsonContext.ListCliInspectEntry);
+            ShapeCounters.DumpToStderr();
             return 0;
         }));
         return cmd;

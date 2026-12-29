@@ -5,6 +5,7 @@ using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Disassembly;
 using Il2CppStudio.Core.Evidence;
+using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Core.Lifting.Runtime;
 
@@ -24,6 +25,7 @@ public sealed partial class RuntimeHelperMap
     private readonly Dictionary<ulong, int> _interfaceTailArities = [];
     private readonly Dictionary<ulong, int> _fixedVirtSlots = [];
     private readonly Dictionary<ulong, int> _fixedIfaceSlots = [];
+    private readonly Dictionary<ulong, (int TypeDefIndex, MetadataUsage Usage)> _fixedInterfaces = [];
     private readonly HashSet<ulong> _classInitReturnsKlass = [];
     private readonly Dictionary<ulong, (string Op, int Width)> _interlockedInteger = [];
     private readonly HashSet<ulong> _interfaceInvokeDataLookups = [];
@@ -69,6 +71,14 @@ public sealed partial class RuntimeHelperMap
 
     /// <summary>Baked-in interface slot for a fixed-slot <see cref="RuntimeHelperKind.IfaceSlotTailCall"/>, or -1.</summary>
     internal int FixedIfaceSlot(ulong va) => _fixedIfaceSlots.GetValueOrDefault(va, -1);
+
+    /// <summary>Baked-in interface identity for a fixed-interface
+    /// <see cref="RuntimeHelperKind.IfaceSlotTailCall"/> whose body loads the
+    /// interface TypeInfo from a metadata-usage global, or null. The usage
+    /// carries the exact (possibly generic) instantiation; the typedef index
+    /// is its declaring interface definition.</summary>
+    internal (int TypeDefIndex, MetadataUsage Usage)? FixedInterface(ulong va) =>
+        _fixedInterfaces.TryGetValue(va, out var fixedInterface) ? fixedInterface : null;
 
     /// <summary>Whether this ClassInit helper provably returns its klass argument in RAX.</summary>
     internal bool ClassInitReturnsKlass(ulong va) => _classInitReturnsKlass.Contains(va);
@@ -441,14 +451,43 @@ public sealed partial class RuntimeHelperMap
         {
             foreach (var (va, s) in orderedStats)
             {
-                if (map.KindOf(va) is not (RuntimeHelperKind.IfaceSlotTailCall or RuntimeHelperKind.Cast)
-                    || !Agrees(s.RdxFromTypeInfo, s, 0.5))
+                // A proven interface tail helper's arity, fixed slot and fixed
+                // interface are body facts; fixed-interface helpers receive no
+                // TypeInfo from the caller, so gating on that statistic would
+                // exclude exactly the helpers whose identity is in the body.
+                // Cast keeps the statistical gate: its body is not an interface
+                // walk, so only caller evidence separates it here.
+                var kind = map.KindOf(va);
+                if (kind is not (RuntimeHelperKind.IfaceSlotTailCall or RuntimeHelperKind.Cast)
+                    || kind == RuntimeHelperKind.Cast && !Agrees(s.RdxFromTypeInfo, s, 0.5))
                     continue;
                 var instructions = disasm.Disassemble(va, 0x180).Instructions;
+                var facts = new List<string>();
                 if (ProveInterfaceTailArity(instructions, ifaceCountOff, vtableOff) is >= 0 and var arity)
+                {
                     map._interfaceTailArities.Add(va, arity);
+                    facts.Add($"arity {arity}");
+                }
                 if (ExtractFixedIfaceSlot(instructions, ifaceCountOff) is >= 0 and var fixedSlot)
+                {
                     map._fixedIfaceSlots[va] = fixedSlot;
+                    facts.Add($"fixed slot {fixedSlot}");
+                }
+                if (kind == RuntimeHelperKind.IfaceSlotTailCall
+                    && ExtractFixedInterfaceGlobal(instructions, ifaceCountOff) is > 0 and var globalVa
+                    && sym.TryGetUsage(globalVa, out var usage)
+                    && usage.Kind == MetadataUsageKind.TypeInfo
+                    && sym.Registration.TryGetType(usage.Index, out var usageType)
+                    && sym.Names.ResolveTypeDefIndex(usageType) is >= 0 and var typeDefIndex
+                    && (uint)typeDefIndex < (uint)sym.Metadata.TypeDefinitions.Length
+                    && (sym.Metadata.TypeDefinitions[typeDefIndex].Flags
+                        & (uint)System.Reflection.TypeAttributes.Interface) != 0)
+                {
+                    map._fixedInterfaces[va] = (typeDefIndex, usage);
+                    facts.Add($"fixed interface typedef#{typeDefIndex}");
+                }
+                if (facts.Count > 0 && map._byVa.TryGetValue(va, out var info))
+                    map._byVa[va] = info with { Evidence = $"{info.Evidence} [{string.Join(", ", facts)}]" };
             }
         }
 

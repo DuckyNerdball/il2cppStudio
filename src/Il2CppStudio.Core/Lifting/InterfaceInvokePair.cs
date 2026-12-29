@@ -38,6 +38,38 @@ internal static class InterfaceInvokePair
         return false;
     }
 
+    /// <summary>
+    /// Proves a receiver typed as one interface can dispatch through another:
+    /// either the registered-slot proof above, or the receiver definition's
+    /// declared interface list contains the exact dispatch instantiation.
+    /// The second form covers an interface inheriting the dispatch interface,
+    /// whose own vtable layout has no registered slot for it. A generic
+    /// receiver definition declines: its interface list is stated in terms of
+    /// its own parameters, not the instantiation at the call site.
+    /// </summary>
+    internal static bool ReceiverImplementsInterface(NativeSymbolizer sym, CallEmitter emitter,
+        TypeSignature receiver, TypeSignature interfaceType, int slot)
+    {
+        if (HasRegisteredSlot(sym, emitter, receiver, interfaceType, slot)) return true;
+        if (receiver is not TypeDefOrRefSignature { IsValueType: false } concrete) return false;
+        var td = emitter.Mem.TypeDefOf(receiver);
+        var comparer = SignatureComparer.Default;
+        if ((uint)td >= (uint)sym.Metadata.TypeDefinitions.Length
+            || !comparer.Equals(emitter.Stubs.TypeRefFor(emitter.Module, td), concrete.Type))
+            return false;
+        var owner = sym.Metadata.TypeDefinitions[td];
+        if (!owner.IsInterface || owner.GenericContainerIndex >= 0
+            || owner.InterfacesStart < 0
+            || owner.InterfacesStart > sym.Metadata.Interfaces.Length - owner.InterfacesCount)
+            return false;
+        for (var i = 0; i < owner.InterfacesCount; i++)
+            if (comparer.Equals(
+                    emitter.Stubs.ToSig(emitter.Module, sym.Metadata.Interfaces[owner.InterfacesStart + i]),
+                    interfaceType))
+                return true;
+        return false;
+    }
+
     internal static int FindCall(IReadOnlyList<Instruction> instructions, IReadOnlySet<int> elided,
         int start, int end, int arity, bool hasReturnBuffer, Span<ArgumentSource> sources, out StackAddress? returnBuffer) =>
         FindCall(instructions, elided, start, end, arity, hasReturnBuffer, default, sources, out returnBuffer);

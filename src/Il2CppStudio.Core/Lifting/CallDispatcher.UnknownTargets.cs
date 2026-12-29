@@ -438,7 +438,7 @@ public sealed partial class CallDispatcher
             || dispatchType is null
             || !SignatureComparer.Default.Equals(receiverType, dispatchType)
                 && receiverType.ElementType != ElementType.Object
-                && !InterfaceInvokePair.HasRegisteredSlot(sym, emitter, receiverType, dispatchType, slot))
+                && !InterfaceInvokePair.ReceiverImplementsInterface(sym, emitter, receiverType, dispatchType, slot))
         {
             Diagnostics.ShapeCounters.Hit(
                 $"iface-tail-callsite-decline:params{parameterCount}"
@@ -473,9 +473,17 @@ public sealed partial class CallDispatcher
                 // The helper tail-jumps to the implementation, so the caller's registers still hold the member's own
                 // arguments: only a 0-parameter member can be re-emitted without reading arguments that are not there.
                 var fixedIfaceSlot = helperMap?.FixedIfaceSlot(target) ?? -1;
+                // A fixed-interface helper bakes the interface into its body and
+                // arg1 is stale; a caller marker is trusted only when it agrees.
+                var callerTailIface = ArgumentLocations.ReadHelperArg(regs, 1) as MarkerExpr;
+                if (callerTailIface is not { Marker: MarkerKind.TypeInfo }) callerTailIface = null;
+                var fixedTailIface = FixedInterfaceMarker(target);
+                var tailIface = fixedTailIface ?? callerTailIface;
                 if ((fixedIfaceSlot >= 0
                         || ArgumentLocations.ReadHelperArg(regs, 0) is ConstExpr { Value: >= 0 })
-                    && ArgumentLocations.ReadHelperArg(regs, 1) is MarkerExpr { Marker: MarkerKind.TypeInfo } tailIface
+                    && tailIface is not null
+                    && (callerTailIface is null || fixedTailIface is null
+                        || callerTailIface.Index == fixedTailIface.Index)
                     && (uint)tailIface.Index < (uint)sym.Metadata.TypeDefinitions.Length)
                 {
                     var tailDef = sym.Metadata.TypeDefinitions[tailIface.Index];

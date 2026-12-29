@@ -49,7 +49,7 @@ public sealed partial class CallDispatcher
         var dispatchType = (TypeSignature?)interfaceType ?? emitter.Stubs.TypeRefFor(emitter.Module, iface)?.ToTypeSignature(false);
         if (dispatchType is null) return -1;
         var castReceiver = !comparer.Equals(receiverType, dispatchType);
-        if (castReceiver && !InterfaceInvokePair.HasRegisteredSlot(sym, emitter, receiverType, dispatchType, (int)slot))
+        if (castReceiver && !InterfaceInvokePair.ReceiverImplementsInterface(sym, emitter, receiverType, dispatchType, (int)slot))
             return -1;
 
         var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
