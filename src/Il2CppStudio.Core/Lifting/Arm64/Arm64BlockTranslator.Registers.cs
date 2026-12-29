@@ -302,9 +302,9 @@ internal sealed partial class Arm64BlockTranslator
             }
             if (targetExpr is FieldExpr fe)
             {
-                Counter($"arm64-call:indirect:field-target:field{(fe.Field.Name.ToString() is var fn && fn is "method_ptr" or "invoke_impl" or "method" or "m_target" ? fn : "other")}:inst{fe.Instance.GetType().Name}");
+                Counter($"arm64-call:indirect:field-target:field{(fe.Field.Name?.ToString() is var fn && fn is "method_ptr" or "invoke_impl" or "method" or "m_target" ? fn : "other")}:inst{fe.Instance.GetType().Name}");
                 var rx0 = GetRegRaw(0);
-                Counter($"arm64-call:indirect:delegate-x0:{rx0.GetType().Name}{(rx0 is FieldExpr rfe ? "/" + (rfe.Field.Name.ToString() is var rfn && rfn is "m_target" or "method_ptr" or "invoke_impl" ? rfn : "other") + ":sameInst" + (SameValue(rfe.Instance, fe.Instance) ? "yes" : "no") : "")}:x1{GetRegRaw(1).GetType().Name}");
+                Counter($"arm64-call:indirect:delegate-x0:{rx0.GetType().Name}{(rx0 is FieldExpr rfe ? "/" + (rfe.Field.Name?.ToString() is var rfn && rfn is "m_target" or "method_ptr" or "invoke_impl" ? rfn : "other") + ":sameInst" + (SameValue(rfe.Instance, fe.Instance) ? "yes" : "no") : "")}:x1{GetRegRaw(1).GetType().Name}");
             }
             return false;
         }
@@ -431,14 +431,14 @@ internal sealed partial class Arm64BlockTranslator
     private bool TryEmitDelegateCall(EmitContext ctx, Expr targetExpr)
     {
         if (targetExpr is not FieldExpr invokeImpl
-            || invokeImpl.Field.Name.ToString() != "invoke_impl")
+            || invokeImpl.Field.Name?.ToString() != "invoke_impl")
             return false;
         var receiver = invokeImpl.Instance;
         if (receiver.Kind != ValueKind.Ref || receiver.Type is null
             || receiver is MarkerExpr or NativeExpr or ConstExpr)
             return false;
         if (GetRegRaw(0) is not FieldExpr methodCode
-            || methodCode.Field.Name.ToString() != "method_code"
+            || methodCode.Field.Name?.ToString() != "method_code"
             || !SameValue(methodCode.Instance, receiver))
         {
             Counter("arm64-call:indirect:delegate-decline:method-code");
@@ -475,7 +475,7 @@ internal sealed partial class Arm64BlockTranslator
             _ => null,
         };
         if (methodValue is not FieldExpr methodField
-            || methodField.Field.Name.ToString() != "method"
+            || methodField.Field.Name?.ToString() != "method"
             || !SameValue(methodField.Instance, receiver))
         {
             Counter("arm64-call:indirect:delegate-decline:method-field");
