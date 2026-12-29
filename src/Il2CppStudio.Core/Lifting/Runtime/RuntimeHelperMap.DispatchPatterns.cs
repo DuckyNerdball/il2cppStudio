@@ -437,8 +437,8 @@ public sealed partial class RuntimeHelperMap
             var ins = fn[i];
             if (ins.Mnemonic != Mnemonic.Add || ins.Op0Kind != OpKind.Register
                 || ins.Op0Register is not (Register.EAX or Register.RAX)
-                || ins.Op1Kind is not (OpKind.Immediate8to64 or OpKind.Immediate32to64
-                    or OpKind.Immediate8 or OpKind.Immediate32))
+                || ins.Op1Kind is not (OpKind.Immediate8to32 or OpKind.Immediate8to64
+                    or OpKind.Immediate32to64 or OpKind.Immediate8 or OpKind.Immediate32))
                 continue;
             var imm = (long)ins.GetImmediate(1);
             if (imm is < 0 or > 128 || slot >= 0) return -1;
