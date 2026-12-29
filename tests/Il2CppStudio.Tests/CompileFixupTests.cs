@@ -4072,6 +4072,127 @@ public sealed class CompileFixupTests
         Assert.DoesNotContain("Reinterpret<long>(writer)", output);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void ReinterpretFixups_ArrayDataOffset32_FoldsOnlyOn64Bit(bool is64Bit, bool shouldFold)
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var shortArrayType = new ArrayType(compilation, compilation.FindType(KnownTypeCode.Int16));
+
+        var arrId = new IdentifierExpression("arr");
+        arrId.AddAnnotation(new ResolveResult(shortArrayType));
+        var innerTarget = new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret");
+        innerTarget.TypeArguments.Add(new PrimitiveType("nint"));
+        var innerReinterpret = new InvocationExpression(innerTarget, arrId);
+        var add = new BinaryOperatorExpression(innerReinterpret, BinaryOperatorType.Add, new PrimitiveExpression(32));
+
+        var outerTarget = new MemberReferenceExpression(new IdentifierExpression("NativeIntrinsics"), "Reinterpret");
+        var shortArrayAst = new ComposedType { BaseType = new PrimitiveType("short"), ArraySpecifiers = { new ArraySpecifier() } };
+        shortArrayAst.AddAnnotation(new TypeResolveResult(shortArrayType));
+        outerTarget.TypeArguments.Add(shortArrayAst);
+        var outerReinterpret = new InvocationExpression(outerTarget, add);
+
+        var tree = Tree(new ExpressionStatement(new InvocationExpression(new IdentifierExpression("Consume"), outerReinterpret)));
+        ReinterpretFixups.Apply(tree, is64Bit);
+
+        var output = Render(tree);
+        Assert.Equal(shouldFold, output.Contains("Consume(arr)", StringComparison.Ordinal));
+        Assert.Equal(!shouldFold, output.Contains("+ 32", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void BridgeCastRecovery_UnwrapsErasedDelegateCast_OnlyWhenReceiverIsConcrete(bool concreteReceiver, bool shouldUnwrap)
+    {
+        using var pe = new PEFile(typeof(EventBaseFixture<>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var objType = compilation.FindType(KnownTypeCode.Object);
+        var charType = compilation.FindType(KnownTypeCode.Char);
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var erasedEventDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == "EventBaseFixture" && t.TypeParameterCount == 1);
+        var erasedEventType = new ParameterizedType(erasedEventDef, [objType]);
+        var erasedRemove = erasedEventType.GetMethods(m => m.Name == "RemoveListener").Single();
+        var concreteEventType = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(ConcreteTwoArgEventFixture));
+        var concreteActionDef = compilation.FindType(new TopLevelTypeName("System", "Action", 2)).GetDefinition()!;
+        var concreteActionType = new ParameterizedType(concreteActionDef, [charType, intType]);
+        var erasedActionDef = compilation.FindType(new TopLevelTypeName("System", "Action", 1)).GetDefinition()!;
+
+        var receiver = new IdentifierExpression("evt");
+        receiver.AddAnnotation(new ResolveResult(concreteReceiver ? concreteEventType : erasedEventType));
+        var member = new MemberReferenceExpression(receiver, "RemoveListener");
+        member.AddAnnotation(new MemberResolveResult(null, erasedRemove));
+
+        var delegateAst = new SimpleType("Action");
+        delegateAst.TypeArguments.Add(new PrimitiveType("char"));
+        delegateAst.TypeArguments.Add(new PrimitiveType("int"));
+        var creation = new ObjectCreateExpression(delegateAst, new IdentifierExpression("Handler"));
+        creation.AddAnnotation(new ResolveResult(concreteActionType));
+
+        var erasedDelegateAst = new SimpleType("Action");
+        erasedDelegateAst.TypeArguments.Add(new PrimitiveType("object"));
+        erasedDelegateAst.AddAnnotation(new TypeResolveResult(new ParameterizedType(erasedActionDef, [objType])));
+
+        var bridgeCast = new CastExpression(erasedDelegateAst,
+            new CastExpression(new PrimitiveType("object"), creation));
+        var tree = Tree(new ExpressionStatement(new InvocationExpression(member, bridgeCast)));
+
+        BridgeCastRecovery.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Equal(!shouldUnwrap, output.Contains("Action<object>", StringComparison.Ordinal));
+        Assert.Contains("new Action<char, int>(Handler)", output);
+    }
+
+    [Fact]
+    public void BridgeCastRecovery_UnwrapsErasedDelegateCast_ForUnannotatedPropertyReceiver()
+    {
+        using var pe = new PEFile(typeof(EventBaseFixture<>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var objType = compilation.FindType(KnownTypeCode.Object);
+        var charType = compilation.FindType(KnownTypeCode.Char);
+        var intType = compilation.FindType(KnownTypeCode.Int32);
+        var erasedEventDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == "EventBaseFixture" && t.TypeParameterCount == 1);
+        var erasedEventType = new ParameterizedType(erasedEventDef, [objType]);
+        var erasedRemove = erasedEventType.GetMethods(m => m.Name == "RemoveListener").Single();
+        var holderType = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(EventHandlerHolderFixture));
+        var concreteActionDef = compilation.FindType(new TopLevelTypeName("System", "Action", 2)).GetDefinition()!;
+        var concreteActionType = new ParameterizedType(concreteActionDef, [charType, intType]);
+        var erasedActionDef = compilation.FindType(new TopLevelTypeName("System", "Action", 1)).GetDefinition()!;
+
+        var handler = new IdentifierExpression("handler");
+        handler.AddAnnotation(new ResolveResult(holderType));
+        // Deliberately unannotated property read, mirroring InlinedGetterRestorer output.
+        var propRead = new MemberReferenceExpression(handler, nameof(EventHandlerHolderFixture.OnSelection));
+        var member = new MemberReferenceExpression(propRead, "RemoveListener");
+        member.AddAnnotation(new MemberResolveResult(null, erasedRemove));
+
+        var delegateAst = new SimpleType("Action");
+        delegateAst.TypeArguments.Add(new PrimitiveType("char"));
+        delegateAst.TypeArguments.Add(new PrimitiveType("int"));
+        var creation = new ObjectCreateExpression(delegateAst, new IdentifierExpression("Handler"));
+        creation.AddAnnotation(new ResolveResult(concreteActionType));
+
+        var erasedDelegateAst = new SimpleType("Action");
+        erasedDelegateAst.TypeArguments.Add(new PrimitiveType("object"));
+        erasedDelegateAst.AddAnnotation(new TypeResolveResult(new ParameterizedType(erasedActionDef, [objType])));
+
+        var bridgeCast = new CastExpression(erasedDelegateAst,
+            new CastExpression(new PrimitiveType("object"), creation));
+        var tree = Tree(new ExpressionStatement(new InvocationExpression(member, bridgeCast)));
+
+        BridgeCastRecovery.Apply(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("Action<object>", output);
+        Assert.Contains("new Action<char, int>(Handler)", output);
+    }
+
     [Fact]
     public void RepairErasedArguments_KeepsDelegateInferenceWhenTheTypeArgumentIsOmitted()
     {
@@ -6165,4 +6286,23 @@ internal struct SecondFieldHolderFixture
     public IntPtr slot;
     public SecondFieldHolderFixture() { first = 0; slot = IntPtr.Zero; }
     public void Dispose() { }
+}
+
+internal class EventBaseFixture<T>
+{
+    public void RemoveListener(Action<T> listener) { }
+}
+
+internal class EventBaseFixture<T0, T1>
+{
+    public void RemoveListener(Action<T0, T1> listener) { }
+}
+
+internal sealed class ConcreteTwoArgEventFixture : EventBaseFixture<char, int>
+{
+}
+
+internal sealed class EventHandlerHolderFixture
+{
+    public ConcreteTwoArgEventFixture OnSelection { get; } = new();
 }

@@ -148,11 +148,21 @@ public static class BridgeCastRecovery
     private static IType? InnerType(Expression value)
     {
         value = UnwrapParens(value) ?? value;
-        return value.Annotation<ResolveResult>()?.Type
-            ?? value.Annotation<LocalResolveResult>()?.Type
-            ?? (value is InvocationExpression invocation
-                ? (invocation.Target.GetSymbol() as IMethod)?.ReturnType
-                : null);
+        if (value.Annotation<ResolveResult>()?.Type is { } direct)
+            return direct;
+        if (value.Annotation<LocalResolveResult>()?.Type is { } local)
+            return local;
+        if (value is InvocationExpression invocation)
+            return (invocation.Target.GetSymbol() as IMethod)?.ReturnType;
+        // InlinedGetterRestorer replaces backing fields with property reads and strips
+        // MemberResolveResult, so resolve unannotated member accesses through their receiver.
+        if (value is MemberReferenceExpression member
+            && InnerType(member.Target) is { } receiverType)
+        {
+            return receiverType.GetProperties(p => p.Name == member.MemberName).FirstOrDefault()?.ReturnType
+                ?? receiverType.GetFields(f => f.Name == member.MemberName).FirstOrDefault()?.ReturnType;
+        }
+        return null;
     }
 
     private static AstType? DeclaredTypeOf(
@@ -220,11 +230,73 @@ public static class BridgeCastRecovery
         return null;
     }
 
+    private static bool IsErasedObjectInstantiation(IType? type) =>
+        type is ParameterizedType { TypeArguments.Count: > 0 } parameterized
+        && parameterized.TypeArguments.All(arg => arg.IsKnownType(KnownTypeCode.Object));
+
+    private static AstType? ParameterTypeOrNull(IMethod method, int? index, string? namedParameter)
+    {
+        var fallback = namedParameter is not null
+            ? method.Parameters.FirstOrDefault(p => p.Name == namedParameter)
+            : index is { } idx && idx < method.Parameters.Count ? method.Parameters[idx] : null;
+        return fallback is null
+            ? null
+            : new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(fallback.Type);
+    }
+
+    private static AstType? ResolveReceiverParameterType(
+        InvocationExpression invocation, IMethod method, int? index, string? namedParameter)
+    {
+        if (method.IsStatic || !IsErasedObjectInstantiation(method.DeclaringType))
+            return ParameterTypeOrNull(method, index, namedParameter);
+        if (invocation.Target is not MemberReferenceExpression member)
+            return ParameterTypeOrNull(method, index, namedParameter);
+        var receiverType = InnerType(member.Target);
+        if (receiverType is null || receiverType.IsKnownType(KnownTypeCode.Object)
+            || IsErasedObjectInstantiation(receiverType))
+            return ParameterTypeOrNull(method, index, namedParameter);
+        var matches = receiverType
+            .GetMethods(m => m.Name == method.Name && m.Parameters.Count == invocation.Arguments.Count)
+            .ToList();
+        if (matches.Count > 0)
+        {
+            IType? agreed = null;
+            foreach (var match in matches)
+            {
+                var p = namedParameter is not null
+                    ? match.Parameters.FirstOrDefault(x => x.Name == namedParameter)
+                    : index is { } i && i < match.Parameters.Count ? match.Parameters[i] : null;
+                if (p is null) { agreed = null; break; }
+                if (agreed is null) agreed = p.Type;
+                else if (agreed.FullName != p.Type.FullName) { agreed = null; break; }
+            }
+            if (agreed is not null)
+                return new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(agreed);
+        }
+        // Receiver is concrete and does not derive from the erased declaring type
+        // (e.g. CharacterSelectionEvent : UnityEvent<char, int> vs. UnityEvent<object>):
+        // do not force the erased declaring type's parameter onto the call site.
+        if (!receiverType.Equals(method.DeclaringType)
+            && !receiverType.GetAllBaseTypes().Any(b => b.Equals(method.DeclaringType)))
+            return null;
+        return ParameterTypeOrNull(method, index, namedParameter);
+    }
+
     private static AstType? ParameterTypeOf(NamedArgumentExpression named)
     {
-        var method = (named.Parent as InvocationExpression)?.Target.GetSymbol() as IMethod
-            ?? (named.Parent as ObjectCreateExpression)?.GetSymbol() as IMethod;
-        var parameter = method?.Parameters.FirstOrDefault(p => p.Name == named.Name);
+        if (named.Parent is InvocationExpression invocation)
+        {
+            var invMethod = invocation.Target.GetSymbol() as IMethod
+                ?? invocation.Annotation<InvocationResolveResult>()?.Member as IMethod;
+            if (invMethod is not null && !invMethod.IsStatic && IsErasedObjectInstantiation(invMethod.DeclaringType))
+                return ResolveReceiverParameterType(invocation, invMethod, null, named.Name);
+            var invParam = invMethod?.Parameters.FirstOrDefault(p => p.Name == named.Name);
+            return invParam is null
+                ? null
+                : new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(invParam.Type);
+        }
+        var ctorMethod = (named.Parent as ObjectCreateExpression)?.GetSymbol() as IMethod;
+        var parameter = ctorMethod?.Parameters.FirstOrDefault(p => p.Name == named.Name);
         return parameter is null
             ? null
             : new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(parameter.Type);
@@ -234,6 +306,11 @@ public static class BridgeCastRecovery
     {
         var method = invocation.Target.GetSymbol() as IMethod
             ?? invocation.Annotation<InvocationResolveResult>()?.Member as IMethod;
+        if (method is not null && !method.IsStatic && IsErasedObjectInstantiation(method.DeclaringType))
+        {
+            var index = invocation.Arguments.TakeWhile(a => a != argument).Count();
+            return ResolveReceiverParameterType(invocation, method, index, null);
+        }
         return ParameterTypeAt(method, invocation.Arguments, argument);
     }
 

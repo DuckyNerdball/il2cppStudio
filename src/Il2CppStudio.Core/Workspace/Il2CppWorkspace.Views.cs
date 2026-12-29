@@ -26,7 +26,7 @@ public sealed partial class Il2CppWorkspace
 
     private DecompilerService CreateDecompiler()
     {
-        var d = new DecompilerService(Stubs, Model, Bcl, Options.SubstituteBcl, Sink)
+        var d = new DecompilerService(Stubs, Model, Bcl, Options.SubstituteBcl, Sink, is64Bit: Binary?.Is64Bit ?? true)
         {
             BodyProvider = BodyProvider,
             RelaxInlinedAccess = Options.RelaxInlinedAccess,

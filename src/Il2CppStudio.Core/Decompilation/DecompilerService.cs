@@ -48,6 +48,7 @@ public sealed class DecompilerService : IDisposable
     private readonly BclReferenceProvider _bcl;
     internal BclReferenceProvider Bcl => _bcl;
     private readonly IDiagnosticSink _sink;
+    private readonly bool _is64Bit;
     private readonly ConcurrentDictionary<int, (int LiftedCount, PEFile File)> _images = new();
     private readonly ConcurrentDictionary<string, PEFile?> _bclFiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lazy<IReadOnlySet<string>> _coreReferenceTypeNames;
@@ -325,7 +326,7 @@ public sealed class DecompilerService : IDisposable
             // qualification passes below and the late AmbiguousTypeQualification call in Finish qualify them.
             var tFixPass = ExportProfiler.Start();
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.Apply")) Transforms.CompileFixups.Apply(tree, in flags,
-                ReferenceDirectory is null ? null : IsVisibleInReference, compilation, _model);
+                ReferenceDirectory is null ? null : IsVisibleInReference, compilation, _model, _is64Bit);
             ExportProfiler.RecordFixCompileFixups(tFixPass);
             // A `value:` label can only come from a property setter the lifter resolved the call through (CS1739).
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.DropUnmatchedArgumentLabels")) Transforms.CompileFixups.DropUnmatchedArgumentLabels(tree);
@@ -503,9 +504,9 @@ public sealed class DecompilerService : IDisposable
 
     public IMethodBodyProvider? BodyProvider { get; set; }
 
-    public DecompilerService(StubAssemblyBuilder stubs, MetadataModel model, BclReferenceProvider bcl, bool substituteBcl, IDiagnosticSink sink)
+    public DecompilerService(StubAssemblyBuilder stubs, MetadataModel model, BclReferenceProvider bcl, bool substituteBcl, IDiagnosticSink sink, bool is64Bit = true)
     {
-        _stubs = stubs; _model = model; _bcl = bcl; SubstituteBcl = substituteBcl; _sink = sink;
+        _stubs = stubs; _model = model; _bcl = bcl; SubstituteBcl = substituteBcl; _sink = sink; _is64Bit = is64Bit;
         _sharedResolver = new Resolver(this);
         _coreReferenceTypeNames = new Lazy<IReadOnlySet<string>>(() => ReadCoreReferenceTypeNames());
         _allReferenceTypeNames = new Lazy<IReadOnlySet<string>>(() => ReadCoreReferenceTypeNames(publicOnly: false));

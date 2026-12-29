@@ -21,10 +21,13 @@ internal static class ReinterpretFixups
         e is ParenthesizedExpression p ? UnwrapParens(p.Expression) : e;
 
     /// <summary>The passes that must run together, in this order, when declarations are still being fixed up.</summary>
-    public static void Apply(SyntaxTree tree)
+    public static void Apply(SyntaxTree tree, bool is64Bit = true)
     {
-        FoldArrayReadCursors(tree);
-        FoldArrayDataReinterprets(tree);
+        if (is64Bit)
+        {
+            FoldArrayReadCursors(tree);
+            FoldArrayDataReinterprets(tree);
+        }
         FoldConvertibleDispatch(tree);
         UnaddressReinterpretArguments(tree);
         FixRefLikeReinterprets(tree);

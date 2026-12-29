@@ -31,7 +31,7 @@ public static partial class CompileFixups
     /// compiles against. Without it, a member that the decompiler sees as private/internal in another assembly is
     /// replaced by a native call even though the publicized reference makes it callable.
     /// </param>
-    internal static void Apply(SyntaxTree tree, in TreeFlags flags, Func<IMember, bool>? visibleInReference, ICompilation? compilation = null, Il2CppStudio.Core.Metadata.MetadataModel? model = null)
+    internal static void Apply(SyntaxTree tree, in TreeFlags flags, Func<IMember, bool>? visibleInReference, ICompilation? compilation = null, Il2CppStudio.Core.Metadata.MetadataModel? model = null, bool is64Bit = true)
     {
         // ILSpy bridges an instantiation it could not resolve with (X<object>)(object)expr; that cast exists in no IL.
         var flagsCopy = flags;
@@ -215,7 +215,7 @@ public static partial class CompileFixups
         Pass("CastFixups.StripObjectDelegateCasts", () => CastFixups.StripObjectDelegateCasts(tree));
         Pass("CastFixups.StripObjectAssignmentCasts", () => CastFixups.StripObjectAssignmentCasts(tree));
         Pass("CastFixups.RetargetOpaqueCasts", () => CastFixups.RetargetOpaqueCasts(tree));
-        Pass("ReinterpretFixups.Apply", () => ReinterpretFixups.Apply(tree));
+        Pass("ReinterpretFixups.Apply", () => ReinterpretFixups.Apply(tree, is64Bit));
         Pass("RetargetValuePointerCasts", () => RetargetValuePointerCasts(tree));
         Pass("CastFixups.RetargetInvalidValueCasts", () => CastFixups.RetargetInvalidValueCasts(tree, compilation));
         Pass("CastFixups.RetargetStructPointerCasts", () => CastFixups.RetargetStructPointerCasts(tree));
