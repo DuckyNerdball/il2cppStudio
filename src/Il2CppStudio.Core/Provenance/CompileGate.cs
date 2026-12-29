@@ -454,19 +454,16 @@ public static partial class CompileGate
         {
             var sdkDir = Path.Combine(root, "sdk");
             if (!Directory.Exists(sdkDir)) continue;
-            var csc = Directory.EnumerateDirectories(sdkDir)
-                .OrderByDescending(d => d, StringComparer.Ordinal)
+            var csc = VersionedDirectories(sdkDir)
                 .Select(d => Path.Combine(d, "Roslyn", "bincore", "csc.dll"))
                 .FirstOrDefault(File.Exists);
             if (csc is null) continue;
             var refDir = Path.Combine(root, "packs", "Microsoft.NETCore.App.Ref");
             if (!Directory.Exists(refDir)) continue;
-            var references = Directory.EnumerateDirectories(refDir)
-                .OrderByDescending(d => d, StringComparer.Ordinal)
+            var references = VersionedDirectories(refDir)
                 .Select(d => Path.Combine(d, "ref"))
                 .Where(Directory.Exists)
-                .SelectMany(d => Directory.EnumerateDirectories(d))
-                .OrderByDescending(d => d, StringComparer.Ordinal)
+                .SelectMany(VersionedDirectories)
                 .Select(d => new[]
                 {
                     Path.Combine(d, "System.Runtime.dll"),
@@ -480,6 +477,33 @@ public static partial class CompileGate
             return new Compiler(File.Exists(dotnet) ? dotnet : "dotnet", csc, references);
         }
         return null;
+    }
+
+    /// <summary>
+    /// Subdirectories of <paramref name="parent"/> newest version first. The
+    /// names are versions — SDK directories (<c>11.0.101</c>), targeting-pack
+    /// directories (<c>11.0.0</c>), framework directories (<c>net11.0</c>) —
+    /// and ordinal string order ranks <c>8.0.134</c> above <c>11.0.101</c>,
+    /// which silently picks an older compiler whose Roslyn then rejects
+    /// newer language features in the gate. Parse the version and order by
+    /// it; unparseable names sort last, ordinally among themselves.
+    /// </summary>
+    private static IEnumerable<string> VersionedDirectories(string parent) =>
+        Directory.EnumerateDirectories(parent)
+            .OrderByDescending(d => DirectoryVersion(Path.GetFileName(d)))
+            .ThenByDescending(d => d, StringComparer.Ordinal);
+
+    private static Version DirectoryVersion(string name)
+    {
+        // Strip a non-numeric prefix (net11.0) and any prerelease/build
+        // suffix (11.0.100-preview.1), then parse what remains.
+        var start = 0;
+        while (start < name.Length && !char.IsAsciiDigit(name[start])) start++;
+        var end = start;
+        while (end < name.Length && (char.IsAsciiDigit(name[end]) || name[end] == '.')) end++;
+        var text = name[start..end].TrimEnd('.');
+        if (!text.Contains('.')) text += ".0";
+        return Version.TryParse(text, out var version) ? version : new Version(0, 0);
     }
 
     private static IEnumerable<string> DotnetRoots() => DotnetRoots(
