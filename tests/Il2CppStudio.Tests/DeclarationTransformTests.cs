@@ -724,6 +724,96 @@ public sealed class DeclarationTransformTests
         Assert.Contains("Func<int, bool> callback", Render(tree));
     }
 
+    // A real iterator host: its nested machines carry `__4__this`, so the
+    // compilation below proves the candidate the way a lifted tree would.
+    private sealed class MachineHost
+    {
+        private int _seed = 1;
+        public System.Collections.IEnumerator Build() { yield return _seed; }
+        public System.Collections.IEnumerator BuildOther() { yield return _seed + 1; }
+    }
+
+    private static (SyntaxTree Tree, ICompilation Compilation) MachineTree(bool reassign, bool shadow)
+    {
+        var pe = new PEFile(typeof(DeclarationTransformTests).Assembly.Location);
+        var compilation = new DecompilerTypeSystem(pe,
+            new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var host = compilation.FindType(
+            new FullTypeName("Il2CppStudio.Tests.DeclarationTransformTests+MachineHost"));
+        var enumerator = new MemberType(new MemberType(new SimpleType("System"), "Collections"), "IEnumerator");
+        var body = new BlockStatement();
+        if (shadow)
+            body.Statements.Add(new VariableDeclarationStatement(
+                new SimpleType("object"), "Build", new NullReferenceExpression()));
+        body.Statements.Add(new VariableDeclarationStatement(
+            enumerator, "routine", new InvocationExpression(new IdentifierExpression("Build"))));
+        body.Statements.Add(new ExpressionStatement(
+            new MemberReferenceExpression(new IdentifierExpression("routine"), "__4__this")));
+        if (reassign)
+            body.Statements.Add(Assign("routine", new NullReferenceExpression()));
+        var target = new TypeDeclaration
+        {
+            Name = "MachineHost",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                Method("Build"),
+                Method("BuildOther"),
+                new MethodDeclaration
+                {
+                    Name = "Run",
+                    ReturnType = new PrimitiveType("void"),
+                    Body = body,
+                },
+            },
+        };
+        target.AddAnnotation(new TypeResolveResult(host));
+        var tree = new SyntaxTree();
+        tree.Members.Add(new NamespaceDeclaration("Il2CppStudio.Tests") { Members = { target } });
+        return (tree, compilation);
+    }
+
+    [Fact]
+    public void RetargetStateMachineInterfaceLocals_NarrowsBareImplicitThisCall()
+    {
+        // `IEnumerator routine = Build(); routine.__4__this` — the bare call
+        // is implicit-this, so the local holds Build's machine, not the
+        // interface (CS1061 on the back-pointer otherwise). BuildOther's
+        // machine must not be claimed for it.
+        var (tree, compilation) = MachineTree(reassign: false, shadow: false);
+
+        LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("_Build_d__", output);
+        Assert.DoesNotContain("_BuildOther_d__", output);
+        Assert.Contains("routine = (", output);
+    }
+
+    [Fact]
+    public void RetargetStateMachineInterfaceLocals_KeepsBareCallLocalWhenReassigned()
+    {
+        // A later store can put a different enumerator in the slot; narrowing
+        // the declaration would make that store unbindable instead.
+        var (tree, compilation) = MachineTree(reassign: true, shadow: false);
+
+        LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, compilation);
+
+        Assert.Contains("System.Collections.IEnumerator routine", Render(tree));
+    }
+
+    [Fact]
+    public void RetargetStateMachineInterfaceLocals_KeepsBareCallLocalWhenNameShadowed()
+    {
+        // A local of the same name makes the bare call a delegate invocation,
+        // not an implicit-this method call.
+        var (tree, compilation) = MachineTree(reassign: false, shadow: true);
+
+        LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, compilation);
+
+        Assert.Contains("System.Collections.IEnumerator routine", Render(tree));
+    }
+
     [Fact]
     public void AmbiguousTypeQualification_QualifiesGenericSimpleTypeWithoutThrowing()
     {
