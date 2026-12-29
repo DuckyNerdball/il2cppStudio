@@ -38,9 +38,9 @@ public sealed class CompileGateSdkDiscoveryTests
             // so the final target resolution is what is exercised.
             var linkDir = Directory.CreateDirectory(Path.Combine(temp.FullName, "links"));
             var binDir = Directory.CreateDirectory(Path.Combine(temp.FullName, "bin"));
-            File.CreateSymbolicLink(
+            TryCreateSymbolicLinkOrSkip(
                 Path.Combine(linkDir.FullName, exe), Path.Combine(installRoot, exe));
-            File.CreateSymbolicLink(
+            TryCreateSymbolicLinkOrSkip(
                 Path.Combine(binDir.FullName, exe),
                 Path.Combine("..", "links", exe));
 
@@ -91,6 +91,58 @@ public sealed class CompileGateSdkDiscoveryTests
         finally
         {
             temp.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DirectDotnetOnPathResolvesToInstallRoot()
+    {
+        var exe = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+        var temp = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), $"sdk-discovery-{Guid.NewGuid():N}"));
+        try
+        {
+            var installRoot = Path.Combine(temp.FullName, "install");
+            var csc = Path.Combine(installRoot, "sdk", "9.0.100", "Roslyn", "bincore", "csc.dll");
+            var refDir = Path.Combine(installRoot, "packs", "Microsoft.NETCore.App.Ref",
+                "9.0.0", "ref", "net9.0");
+            Directory.CreateDirectory(Path.GetDirectoryName(csc)!);
+            Directory.CreateDirectory(refDir);
+            File.WriteAllBytes(Path.Combine(installRoot, exe), []);
+            File.WriteAllBytes(csc, []);
+            foreach (var name in new[]
+                     {
+                         "System.Runtime.dll", "System.Console.dll",
+                         "System.Runtime.InteropServices.dll", "netstandard.dll",
+                     })
+                File.WriteAllBytes(Path.Combine(refDir, name), []);
+
+            var roots = CompileGate.DotnetRoots(null, null, null, installRoot).ToList();
+            Assert.Equal([installRoot], roots);
+
+            var compiler = CompileGate.FindCompiler(roots);
+            Assert.NotNull(compiler);
+            Assert.Equal(Path.Combine(installRoot, exe), compiler.Dotnet);
+            Assert.Equal(csc, compiler.CscDll);
+            Assert.Equal(4, compiler.References.Count);
+        }
+        finally
+        {
+            temp.Delete(recursive: true);
+        }
+    }
+
+    private static void TryCreateSymbolicLinkOrSkip(string path, string pathToTarget)
+    {
+        try
+        {
+            File.CreateSymbolicLink(path, pathToTarget);
+        }
+        catch (Exception ex) when (OperatingSystem.IsWindows()
+            && (ex is UnauthorizedAccessException
+                || ex is IOException { HResult: unchecked((int)0x80070522) }))
+        {
+            Assert.Skip("Creating symlinks requires elevated privileges or Developer Mode on Windows.");
         }
     }
 }
