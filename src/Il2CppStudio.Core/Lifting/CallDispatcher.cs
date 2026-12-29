@@ -207,6 +207,8 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                 var receiverTypeDef = emitter.ReceiverTypeDef();
                 if (receiverTypeDef < 0 && candidates.Count > 1 && recv is StackAddrPlaceholder slot)
                     receiverTypeDef = ForwardReceiverTypeDef(slot.Key, candidates);
+                if (ins.FlowControl == FlowControl.Call && TryEmitSharedSetter(ctx, target, candidates))
+                    return false;
                 var s = IcfResolver.Choose(candidates, receiverTypeDef, sym.Metadata, sym.Registration, sym.Names, ctx.InfoLog,
                     receiverIsNewObject: recv is NewObjExpr { IsMaterialized: false }
                                          || InConstructor && recv is ArgExpr { Parameter.Index: -1 },
