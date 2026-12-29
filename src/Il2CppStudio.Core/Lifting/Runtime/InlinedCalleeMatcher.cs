@@ -25,7 +25,7 @@ public static class InlinedCalleeMatcher
         foreach (var va in unmatched)
         {
             var fn = disasm.DisassembleInto(va, 0x2000, seqScratch);
-            if (fn.Truncated || fn.Instructions.Count < 8) continue;
+            if (fn.Truncated || fn.Instructions.Count < 8 || StartsWithIndirectBranch(fn)) continue;
             var (tokens, convs) = Extract(fn, null);
             if (tokens.Count < 4) continue;
             var sig = Format(tokens, convs, EntryArgReadMask(fn, seqFactory));
@@ -41,12 +41,19 @@ public static class InlinedCalleeMatcher
             (s, _, tls) =>
             {
                 var fn = disasm.DisassembleInto(s.Va, 0x400, tls.Scratch);
-                if (fn.Truncated || fn.Instructions.Count is < 3 or > 60) return tls;
+                if (fn.Truncated || fn.Instructions.Count is < 3 or > 60 || StartsWithIndirectBranch(fn)) return tls;
                 var callees = NonHelperCallees(fn, map);
                 if (callees.Count != 1) return tls;
                 var h = callees[0];
-                var hData = calleeCache.GetOrAdd(h, va => Extract(disasm.DisassembleInto(va, 0x2000, tls.CalleeScratch), null));
+                var hData = calleeCache.GetOrAdd(h, va =>
+                {
+                    var calleeFn = disasm.DisassembleInto(va, 0x2000, tls.CalleeScratch);
+                    if (calleeFn.Truncated || StartsWithIndirectBranch(calleeFn)) return ([], []);
+                    return Extract(calleeFn, null);
+                });
                 if (hData.Tokens.Count == 0) return tls;
+                var own = Extract(fn, null);
+                if (!own.Tokens.Any(tok => !tok.StartsWith('A'))) return tls;
                 var (tokens, convs) = Extract(fn, (h, hData));
                 if (tokens.Count < 4) return tls;
                 if (bySig.TryGetValue(Format(tokens, convs, EntryArgReadMask(fn, tls.Factory)), out var copies))
@@ -60,6 +67,17 @@ public static class InlinedCalleeMatcher
             .Where(g => g.Select(m => (m.Original.MethodIndex, m.Original.MethodSpecIndex)).Distinct().Count() == 1)
             .Select(g => g.OrderBy(m => m.Original.Va).First())
             .OrderBy(m => m.Va)];
+    }
+
+    private static bool StartsWithIndirectBranch(DisassembledFunction fn)
+    {
+        for (var i = 0; i < fn.Instructions.Count; i++)
+        {
+            var ins = fn.Instructions[i];
+            if (ins.Mnemonic is Mnemonic.Nop or Mnemonic.Int3) continue;
+            return ins.FlowControl == FlowControl.IndirectBranch;
+        }
+        return false;
     }
 
     private static List<ulong> NonHelperCallees(DisassembledFunction fn, RuntimeHelperMap map)
@@ -86,7 +104,13 @@ public static class InlinedCalleeMatcher
         foreach (var i in fn.Instructions)
         {
             if (i.Mnemonic == Mnemonic.Int3) continue;
-            if (IsArithmetic(i.Mnemonic)) tokens.Add($"O{i.Mnemonic}");
+            var isStackAdjust = i.Mnemonic is Mnemonic.Sub or Mnemonic.Add
+                && i.Op0Kind == OpKind.Register && i.Op0Register is Register.RSP or Register.ESP;
+            var isZeroIdiom = i.Mnemonic is Mnemonic.Xor or Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor
+                && i.OpCount == 2 && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && i.Op0Register == i.Op1Register
+                || i.Mnemonic is Mnemonic.Vxorps or Mnemonic.Vxorpd or Mnemonic.Vpxor
+                && i.OpCount == 3 && i.Op1Kind == OpKind.Register && i.Op2Kind == OpKind.Register && i.Op1Register == i.Op2Register;
+            if (!isStackAdjust && !isZeroIdiom && IsArithmetic(i.Mnemonic)) tokens.Add($"O{i.Mnemonic}");
             if (i.Mnemonic is Mnemonic.Cvtss2sd or Mnemonic.Cvtsd2ss or Mnemonic.Cvtps2pd or Mnemonic.Cvtpd2ps or Mnemonic.Cvttsd2si or Mnemonic.Cvttss2si or Mnemonic.Cvtsi2ss or Mnemonic.Cvtsi2sd)
                 convs.Add(i.Mnemonic);
             for (var op = 0; op < i.OpCount; op++)
@@ -96,7 +120,7 @@ public static class InlinedCalleeMatcher
                     tokens.Add($"M{i.IPRelativeMemoryAddress:X}");
                 else if (k == OpKind.Memory && i.MemoryBase == Register.None && i.MemoryIndex == Register.None && i.MemoryDisplacement32 != 0 && i.MemorySize != MemorySize.UInt8)
                     tokens.Add($"M{i.MemoryDisplacement32:X}");
-                else if (k == OpKind.Memory && i.MemoryBase is not (Register.None or Register.RSP or Register.RBP or Register.ESP or Register.EBP)
+                else if (k == OpKind.Memory && !i.IsIPRelativeMemoryOperand && i.MemoryBase is not (Register.None or Register.RIP or Register.EIP or Register.RSP or Register.RBP or Register.ESP or Register.EBP)
                          && i.MemoryDisplacement64 != 0)
                     // Field/element offsets are part of the computation and survive inlining; frame
                     // displacements do not, so they are excluded above.

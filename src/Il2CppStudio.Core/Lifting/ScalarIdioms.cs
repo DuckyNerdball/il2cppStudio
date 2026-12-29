@@ -166,7 +166,16 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 if (imm is 0x00 or 0x55 or 0xAA or 0xFF
                     && SelectLane(a, imm & 3, allowNativeFallback: true) is { } singleBroadcast)
                 {
-                    writer.Write(ctx, ins, singleBroadcast);
+                    // A self-shuffle broadcast (shufps xmm, xmm, 0) produces 4 identical lanes so packed
+                    // arithmetic like mulps/addps can consume it without losing lanes 1..3.
+                    var isSelfBroadcast0 = imm == 0x00
+                        && (ins.OpCount == 3 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register
+                            || ins.OpCount == 4 && ins.Op1Kind == OpKind.Register && ins.Op2Kind == OpKind.Register && ins.Op1Register == ins.Op2Register)
+                        && singleBroadcast is not NativeExpr
+                        && singleBroadcast.Kind == ValueKind.R4;
+                    writer.Write(ctx, ins, isSelfBroadcast0
+                        ? new PackedFloat4Expr(singleBroadcast, singleBroadcast, singleBroadcast, singleBroadcast, f.Single)
+                        : singleBroadcast);
                     return true;
                 }
                 var l0 = SelectLane(a, imm & 3, allowNativeFallback: true);
@@ -711,6 +720,7 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
     private (Expr?, Expr?) Split2(Expr e) => e switch
     {
         PackedFloatsExpr p => (p.Lane0, p.Lane1),
+        PackedFloat4Expr p4 => (p4.Lane0, p4.Lane1),
         VectorConstExpr vc when vc.Lanes.Count >= 2 => (vc.Lane(0), vc.Lane(1)),
         StructChunkExpr ch when ch.Size >= 8 && mem.TryLoadFloatPair(new AddressExpr(ch.Source), ch.Offset) is { } sp => (sp.Lane0, sp.Lane1),
         LocalExpr l when Expr.KindOf(l.Type) == ValueKind.Struct && mem.TryLoadFloatPair(new AddressExpr(l), 0) is { } lp => (lp.Lane0, lp.Lane1),

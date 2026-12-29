@@ -364,7 +364,10 @@ public sealed partial class RuntimeHelperMap
             }
             else if (s.Sites >= 2 && (Ratio(s.RcxLeaStack, s) >= 0.8 || abi == Lifting.NativeAbi.Win32) && Ratio(s.RaxUsedAfter, s) < 0.3 && s.FollowedByInt3 == 0 && IsScopeGuardDestructor(disasm, va, ifaceCountOff))
                 map.Add(va, RuntimeHelperKind.ScopeCleanup, $"{s.RcxLeaStack}/{s.Sites} sites pass lea rcx,[rsp+d] to scope-guard destructor", s.Sites);
-            else if (Agrees(s.RdxFromTypeInfo, s, 0.25) && Ratio(s.RaxUsedAfter, s) >= 0.8 && s.FollowedByInt3 == 0 && IsInstHelper(disasm, va))
+            else if (abi == NativeAbi.Win64 && Ratio(s.RaxUsedAfter, s) >= 0.8 && s.FollowedByInt3 == 0
+                     && (Agrees(s.RdxFromTypeInfo, s, 0.25)
+                         || (s.Sites >= 2 && TryUnwrapZeroArgTailThunk(disasm.Disassemble(va, 0x20).Instructions) is not null))
+                     && IsInstHelper(disasm, va))
                 map.Add(va, RuntimeHelperKind.IsInst,
                     $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo in rdx; body tests the object, reads [object] for its class and returns the object or null (failing yields null, so this is isinst, not castclass)", s.Sites);
             else if (abi == NativeAbi.SysV && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsSysVIsInst(disasm, va))

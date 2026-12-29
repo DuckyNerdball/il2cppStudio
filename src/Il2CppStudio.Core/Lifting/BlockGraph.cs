@@ -310,6 +310,10 @@ public sealed class BlockGraph
                     Elided.Add(i + 1);
                     ElidedGuards++;
                 }
+                else if (loadBrIndex >= 0 && TryElidePairedInitFlagGuards(reg, i, loadBrIndex, loadFlag))
+                {
+                    ElidedGuards += 2;
+                }
                 continue;
             }
             if (c.Mnemonic == Mnemonic.Movzx && c.MemorySize == MemorySize.UInt8
@@ -707,6 +711,219 @@ public sealed class BlockGraph
         for (var k = brIndex + 1; k < end; k++)
             if (!keep.Contains(k)) Elided.Add(k);
         return true;
+    }
+
+    /// <summary>
+    /// Elides a paired init-flag guard where the compiler hoists one byte load
+    /// (<c>movzx reg, byte [flag]</c>), runs Guard #1 (writing <c>mov reg8, 1; mov [flag], reg8</c>),
+    /// and reuses <c>reg</c> in Guard #2 (<c>test reg8, reg8; jne L2; ...; mov byte [flag], 1</c>)
+    /// before <c>reg</c> is dead or overwritten. Both guard arms must pass the strict pure-init-guard
+    /// proof (only usage leas, MetadataInit calls, optional usage loads kept unconditional, fences/nops,
+    /// and the flag store — never managed calls or side effects).
+    /// </summary>
+    private bool TryElidePairedInitFlagGuards(Il2CppRegistration reg, int loadIndex, int br1Index, ulong flag)
+    {
+        var load = Instructions[loadIndex];
+        var fullReg = load.Op0Register.GetFullRegister();
+        var br1 = Instructions[br1Index];
+        if (br1.Mnemonic != Mnemonic.Jne || !_indexOfVa.TryGetValue(br1.NearBranchTarget, out var end1)
+            || end1 < br1Index + 4)
+            return false;
+        // Guard #1 must end with mov [flag], reg8 where reg8 was set to 1 inside the arm.
+        var store1 = Instructions[end1 - 1];
+        if (store1.Mnemonic != Mnemonic.Mov || store1.Op0Kind != OpKind.Memory || store1.MemorySize != MemorySize.UInt8
+            || DirectGlobalAddr(store1) != flag || store1.Op1Kind != OpKind.Register
+            || store1.Op1Register.GetFullRegister() != fullReg)
+            return false;
+        if (!TryProveFlagRegisterOneNoLiveness(fullReg, loadIndex, end1, out var flagDef1))
+            return false;
+        var keep1 = new List<int>();
+        if (!TryProvePureInitArm(reg, br1Index + 1, end1 - 1, flagDef1, flag, keep1))
+            return false;
+
+        // Scan forward from end1 (bounded window) for Guard #2 testing the same unmodified register.
+        var volatileReg = fullReg is Register.RAX or Register.RCX or Register.RDX
+            or Register.R8 or Register.R9 or Register.R10 or Register.R11;
+        var scanLimit = Math.Min(Instructions.Count, end1 + 24);
+        var test2Index = -1;
+        for (var j = end1; j < scanLimit; j++)
+        {
+            var x = Instructions[j];
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                if (volatileReg) return false;
+                continue;
+            }
+            if (x.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch or FlowControl.Return)
+                return false;
+            if (x.Mnemonic == Mnemonic.Test && x.Op0Kind == OpKind.Register && x.Op1Kind == OpKind.Register
+                && x.Op0Register.GetFullRegister() == fullReg && x.Op1Register.GetFullRegister() == fullReg)
+            {
+                test2Index = j;
+                break;
+            }
+            // Any read or write of fullReg between Guard #1 and Guard #2 disqualifies pairing.
+            if (InstructionTouchesReg(x, fullReg)) return false;
+        }
+        if (test2Index < 0) return false;
+
+        var br2Index = FindBranchAfterCmp(test2Index, flag);
+        if (br2Index < 0) return false;
+        var br2 = Instructions[br2Index];
+        if (br2.Mnemonic != Mnemonic.Jne || !_indexOfVa.TryGetValue(br2.NearBranchTarget, out var end2)
+            || end2 < br2Index + 4)
+            return false;
+        var store2 = Instructions[end2 - 1];
+        if (store2.Mnemonic != Mnemonic.Mov || store2.Op0Kind != OpKind.Memory || store2.MemorySize != MemorySize.UInt8
+            || DirectGlobalAddr(store2) != flag)
+            return false;
+        var flagDef2 = -1;
+        if (store2.Op1Kind == OpKind.Register)
+        {
+            if (!TryProveFlagRegisterOneNoLiveness(store2.Op1Register.GetFullRegister(), test2Index, end2, out flagDef2))
+                return false;
+        }
+        else if (store2.Op1Kind != OpKind.Immediate8 || store2.Immediate8 != 1)
+            return false;
+
+        var keep2 = new List<int>();
+        if (!TryProvePureInitArm(reg, br2Index + 1, end2 - 1, flagDef2, flag, keep2))
+            return false;
+
+        // Require fullReg to be dead (overwritten before read, or clobbered by a call if volatile) after end2.
+        if (!IsRegDeadFrom(fullReg, end2))
+            return false;
+
+        Elided.Add(loadIndex);
+        Elided.Add(loadIndex + 1);
+        Elided.Add(br1Index);
+        for (var k = br1Index + 1; k < end1; k++)
+            if (!keep1.Contains(k)) Elided.Add(k);
+        Elided.Add(test2Index);
+        Elided.Add(br2Index);
+        for (var k = br2Index + 1; k < end2; k++)
+            if (!keep2.Contains(k)) Elided.Add(k);
+        return true;
+    }
+
+    private bool TryProvePureInitArm(Il2CppRegistration reg, int from, int toExclusive, int flagDef, ulong flag, List<int> keep)
+    {
+        var pairs = 0;
+        var i = from;
+        while (i < toExclusive)
+        {
+            if (i == flagDef || IsMemoryFenceOrNop(Instructions[i]))
+            {
+                i++;
+                continue;
+            }
+            var load = Instructions[i];
+            if (load.Mnemonic == Mnemonic.Mov && load.Op0Kind == OpKind.Register
+                && load.Op1Kind == OpKind.Memory && load.IsIPRelativeMemoryOperand
+                && reg.MetadataUsages.ContainsKey(DirectGlobalAddr(load)))
+            {
+                keep.Add(i);
+                i++;
+                continue;
+            }
+            if (i + 1 >= toExclusive || load.Mnemonic != Mnemonic.Lea || load.Op0Kind != OpKind.Register
+                || load.Op0Register != ArgumentLocations.FirstIntRegister || !reg.MetadataUsages.ContainsKey(DirectGlobalAddr(load))
+                || CallKind(Instructions[i + 1]) != Runtime.RuntimeHelperKind.MetadataInit)
+                return false;
+            pairs++;
+            i += 2;
+        }
+        return pairs > 0;
+    }
+
+    private bool TryProveFlagRegisterOneNoLiveness(Register full, int start, int end, out int defIndex)
+    {
+        defIndex = -1;
+        var volatileReg = full is Register.RAX or Register.RCX or Register.RDX
+            or Register.R8 or Register.R9 or Register.R10 or Register.R11;
+        for (var j = end - 2; j >= start; j--)
+        {
+            var x = Instructions[j];
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                if (volatileReg) return false;
+                continue;
+            }
+            if (x.Op0Kind != OpKind.Register || x.Op0Register.GetFullRegister() != full)
+                continue;
+            if (x.Mnemonic != Mnemonic.Mov || x.GetOpKind(1) is not (OpKind.Immediate8
+                    or OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate64)
+                || x.GetImmediate(1) != 1)
+                return false;
+            defIndex = j;
+            break;
+        }
+        return defIndex >= 0;
+    }
+
+    private static bool InstructionTouchesReg(in Instruction x, Register full)
+    {
+        for (var op = 0; op < x.OpCount; op++)
+        {
+            if (x.GetOpKind(op) == OpKind.Register && x.GetOpRegister(op).GetFullRegister() == full)
+                return true;
+            if (x.GetOpKind(op) == OpKind.Memory
+                && (x.MemoryBase.GetFullRegister() == full || x.MemoryIndex.GetFullRegister() == full))
+                return true;
+        }
+        return false;
+    }
+
+    private bool IsRegDeadFrom(Register full, int startIndex)
+    {
+        var volatileReg = full is Register.RAX or Register.RCX or Register.RDX
+            or Register.R8 or Register.R9 or Register.R10 or Register.R11;
+        for (var j = startIndex; j < Instructions.Count; j++)
+        {
+            var x = Instructions[j];
+            if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                return volatileReg && !InstructionReadsReg(x, full);
+            if (x.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch)
+                return false;
+            var reads = false;
+            var writes = false;
+            for (var op = 0; op < x.OpCount; op++)
+            {
+                if (x.GetOpKind(op) == OpKind.Register && x.GetOpRegister(op).GetFullRegister() == full)
+                {
+                    if (op == 0 && x.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx
+                        or Mnemonic.Movsxd or Mnemonic.Lea or Mnemonic.Pop)
+                        writes = true;
+                    else
+                        reads = true;
+                }
+                else if (x.GetOpKind(op) == OpKind.Memory
+                    && (x.MemoryBase.GetFullRegister() == full || x.MemoryIndex.GetFullRegister() == full))
+                    reads = true;
+            }
+            if (reads) return false;
+            if (writes) return true;
+            if (x.FlowControl == FlowControl.Return) return true;
+        }
+        return true;
+    }
+
+    private static bool InstructionReadsReg(in Instruction x, Register full)
+    {
+        for (var op = 0; op < x.OpCount; op++)
+        {
+            if (x.GetOpKind(op) == OpKind.Register && x.GetOpRegister(op).GetFullRegister() == full)
+            {
+                if (op == 0 && x.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx
+                    or Mnemonic.Movsxd or Mnemonic.Lea or Mnemonic.Pop)
+                    continue;
+                return true;
+            }
+            if (x.GetOpKind(op) == OpKind.Memory
+                && (x.MemoryBase.GetFullRegister() == full || x.MemoryIndex.GetFullRegister() == full))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>

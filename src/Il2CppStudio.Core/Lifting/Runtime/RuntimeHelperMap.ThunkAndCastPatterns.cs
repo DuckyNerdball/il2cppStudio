@@ -110,10 +110,26 @@ public sealed partial class RuntimeHelperMap
     private static bool IsInstHelper(X64Disassembler disasm, ulong va)
     {
         var fn = disasm.Disassemble(va, 0x400).Instructions;
-        // The call target is often a `jmp` thunk: the shape lives in the implementation it points at.
-        for (var hop = 0; hop < 4 && fn.Count > 0 && fn.Count <= 2
-             && fn[0].Mnemonic == Iced.Intel.Mnemonic.Jmp && fn[0].NearBranchTarget != 0; hop++)
-            fn = disasm.Disassemble(fn[0].NearBranchTarget, 0x400).Instructions;
+        // The call target is often a `jmp` thunk (optionally zeroing an unused trailing arg such as `xor r8d, r8d; jmp impl`).
+        for (var hop = 0; hop < 4 && fn.Count > 0; hop++)
+        {
+            if (fn.Count <= 2 && fn[0].Mnemonic == Iced.Intel.Mnemonic.Jmp && fn[0].NearBranchTarget != 0)
+            {
+                fn = disasm.Disassemble(fn[0].NearBranchTarget, 0x400).Instructions;
+                continue;
+            }
+            if (fn.Count <= 4
+                && fn[0] is { Mnemonic: Mnemonic.Xor, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } x0
+                && x0.Op0Register == x0.Op1Register
+                && x0.Op0Register is Register.R8D or Register.R8 or Register.R9D or Register.R9
+                && fn[1] is { Mnemonic: Mnemonic.Jmp, Op0Kind: OpKind.NearBranch64 or OpKind.NearBranch32 } j1
+                && j1.NearBranchTarget != 0)
+            {
+                fn = disasm.Disassemble(j1.NearBranchTarget, 0x400).Instructions;
+                continue;
+            }
+            break;
+        }
         if (fn.Count is < 12 or > 240) return false;
         var testsObject = false;
         var readsObjectClass = false;
@@ -274,9 +290,43 @@ public sealed partial class RuntimeHelperMap
                 va = jmp.NearBranchTarget;
                 continue;
             }
+            // Cdecl wrapper passing a trailing false/0 flag:
+            // push ebp; mov ebp, esp; push 0; push [ebp+0xC]; push [ebp+8]; call target; add esp, 0xC; pop ebp; ret
+            if (TryUnwrapWin32ZeroFlagCallWrapper(fn) is { } wrappedTarget)
+            {
+                va = wrappedTarget;
+                continue;
+            }
             return IsWin32IsInstInstructions(fn);
         }
         return false;
+    }
+
+    internal static ulong? TryUnwrapWin32ZeroFlagCallWrapper(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count != 9) return null;
+        if (fn[0].Mnemonic != Mnemonic.Push || fn[0].Op0Register != Register.EBP) return null;
+        if (fn[1].Mnemonic != Mnemonic.Mov || fn[1].Op0Register != Register.EBP || fn[1].Op1Register != Register.ESP) return null;
+        if (fn[2].Mnemonic != Mnemonic.Push || fn[2].Op0Kind is not (OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32) || fn[2].GetImmediate(0) != 0) return null;
+        if (fn[3].Mnemonic != Mnemonic.Push || fn[3].Op0Kind != OpKind.Memory || fn[3].MemoryBase != Register.EBP || fn[3].MemoryDisplacement32 != 0x0C) return null;
+        if (fn[4].Mnemonic != Mnemonic.Push || fn[4].Op0Kind != OpKind.Memory || fn[4].MemoryBase != Register.EBP || fn[4].MemoryDisplacement32 != 0x08) return null;
+        if (fn[5].Mnemonic != Mnemonic.Call || fn[5].Op0Kind is not (OpKind.NearBranch32 or OpKind.NearBranch64) || fn[5].NearBranchTarget == 0) return null;
+        if (fn[6].Mnemonic != Mnemonic.Add || fn[6].Op0Register != Register.ESP || fn[6].GetImmediate(1) != 0x0C) return null;
+        if (fn[7].Mnemonic != Mnemonic.Pop || fn[7].Op0Register != Register.EBP) return null;
+        if (fn[8].Mnemonic != Mnemonic.Ret) return null;
+        return fn[5].NearBranchTarget;
+    }
+
+    internal static ulong? TryUnwrapZeroArgTailThunk(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count >= 2
+            && fn[0] is { Mnemonic: Mnemonic.Xor, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } x0
+            && x0.Op0Register == x0.Op1Register
+            && x0.Op0Register is Register.R8D or Register.R8 or Register.R9D or Register.R9
+            && fn[1] is { Mnemonic: Mnemonic.Jmp, Op0Kind: OpKind.NearBranch64 or OpKind.NearBranch32 } j1
+            && j1.NearBranchTarget != 0)
+            return j1.NearBranchTarget;
+        return null;
     }
 
     /// <summary>

@@ -328,12 +328,26 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
     {
         var left = ops.Read(ins, 0);
         var right = ops.Read(ins, 1);
-        if (op == CilOpCodes.Shr_Un && left is StructChunkExpr chShr && right is ConstExpr { Value: (8 or 16 or 24) and var shBits }
+        if (op == CilOpCodes.Shr_Un && left is StructChunkExpr chShr && right is ConstExpr { Value: (8 or 16 or 24 or 32 or 40 or 48 or 56) and var shBits }
             && chShr.Offset + (int)(shBits / 8) is var byteOff)
         {
-            var resolved = ops.ResolveChunkField(chShr.Source, byteOff, 1);
-            Write(ctx, ins, LastResult = resolved ?? new StructChunkExpr(chShr.Source, byteOff, Math.Max(1, chShr.Size - (int)(shBits / 8))));
-            return true;
+            if (shBits >= 32)
+            {
+                var remaining = chShr.Size - (int)(shBits / 8);
+                var wantSize = remaining >= 4 ? 4 : Math.Max(1, remaining);
+                var resolvedWide = ops.ResolveChunkField(chShr.Source, byteOff, wantSize);
+                if (resolvedWide is not null && (remaining <= 4 || shBits == 32 && resolvedWide.Type is not null && regs.Mem?.ValueSize(resolvedWide.Type) == 4))
+                {
+                    Write(ctx, ins, LastResult = resolvedWide);
+                    return true;
+                }
+            }
+            else
+            {
+                var resolved = ops.ResolveChunkField(chShr.Source, byteOff, 1);
+                Write(ctx, ins, LastResult = resolved ?? new StructChunkExpr(chShr.Source, byteOff, Math.Max(1, chShr.Size - (int)(shBits / 8))));
+                return true;
+            }
         }
         if (op == CilOpCodes.Shr_Un && ins.Op0Register.IsGPR64()
             && left is PackedIntsExpr pi && right is ConstExpr { Value: 32 })

@@ -307,9 +307,18 @@ public sealed partial class RegisterTracker
             {
                 _regs[r] = first;
             }
+            else if (values.Count > 0
+                && TryMergeKlassMarkersBySpillOrigin(values, out var mergedKlass)
+                && (allDone || AllowDeferredJoins && ExcludedDeferredJoins?.Contains(new(block.Va, r)) != true && values.Count == predExitCount))
+            {
+                _regs[r] = mergedKlass;
+                if (!allDone) _deferredJoins.Add((block, r, mergedKlass));
+            }
             else if (AllowDeferredJoins && values.Count > 0 && values[0] is { } deferredFirst
                 && ExcludedDeferredJoins?.Contains(new(block.Va, r)) != true
                 && (deferredFirst is ConstExpr && IsRematerializable(deferredFirst) && IsStorable(deferredFirst)
+                    || !allDone && deferredFirst is MarkerExpr { Marker: MarkerKind.Klass, Base: LocalExpr or ArgExpr }
+                    && values.Count == predExitCount
                     || !allDone && ArgumentLocations.Abi == NativeAbi.Win64 && CanDeferMethodInfo(deferredFirst)
                     && values.Count == predExitCount)
                 && values.All(v => SameValue(v!, deferredFirst)))
@@ -376,6 +385,32 @@ public sealed partial class RegisterTracker
     }
 
     private static bool SameValue(Expr a, Expr b) => AreStructurallyEqual(a, b);
+
+    /// <summary>
+    /// Joins <see cref="MarkerKind.Klass"/> markers that carry the same class typedef index when
+    /// their bases name the same object modulo spill provenance (for example, Arm 1 loaded
+    /// <c>[obj]</c> while <c>obj</c> was a <see cref="FieldExpr"/> and Arm 2 loaded <c>[obj]</c>
+    /// after <c>obj</c> spilled into a <see cref="LocalExpr"/>). Prefers the materialized local base.
+    /// </summary>
+    private bool TryMergeKlassMarkersBySpillOrigin(IReadOnlyList<Expr?> values, out MarkerExpr merged)
+    {
+        merged = null!;
+        if (values[0] is not MarkerExpr { Marker: MarkerKind.Klass, Base: not null } first) return false;
+        Expr UnwrapOrigin(Expr e) => e is LocalExpr le && GetSpillOrigin(le.Local) is { } origin ? origin : e;
+        var canonical = UnwrapOrigin(first.Base!);
+        MarkerExpr preferred = first;
+        for (var i = 1; i < values.Count; i++)
+        {
+            if (values[i] is not MarkerExpr { Marker: MarkerKind.Klass, Base: not null } m) return false;
+            if (m.Index != first.Index || m.Usage != first.Usage) return false;
+            if (!AreStructurallyEqual(m.Base, first.Base) && !AreStructurallyEqual(UnwrapOrigin(m.Base!), canonical))
+                return false;
+            if (m.Base is LocalExpr && preferred.Base is not LocalExpr)
+                preferred = m;
+        }
+        merged = preferred;
+        return true;
+    }
 
     private static bool IsEntryMethodInfo(Expr value) => value is MarkerExpr { Marker: MarkerKind.MethodInfo, IsEntryMethodInfo: true };
 
