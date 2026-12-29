@@ -121,6 +121,18 @@ public abstract class Expr
     public virtual bool IsMarker => false;
     public virtual string Describe() => GetType().Name;
 
+    /// <summary>
+    /// The sub-expressions this value is built from, in emission order. Every
+    /// wrapper that carries child expressions overrides this, so tree walks
+    /// (expanded-size accounting, native-residue detection) see through all
+    /// wrappers instead of enumerating wrapper types at each call site and
+    /// silently missing the ones a list forgot.
+    /// </summary>
+    internal virtual IReadOnlyList<Expr> Children => [];
+
+    protected static IReadOnlyList<Expr> NonNull(params Expr?[] children) =>
+        [.. children.OfType<Expr>()];
+
     /// <summary>Formats the base of an unresolved native memory read.</summary>
     internal virtual string DescribeAddress() => Describe();
 
@@ -142,12 +154,12 @@ public abstract class Expr
             if (!expanded)
             {
                 stack.Push((expr, true));
-                foreach (var child in ChildrenOf(expr))
+                foreach (var child in expr.Children)
                     if (child is not null && !memo.ContainsKey(child)) stack.Push((child, false));
                 continue;
             }
             long size = 1;
-            foreach (var child in ChildrenOf(expr))
+            foreach (var child in expr.Children)
             {
                 if (child is null) continue;
                 size += memo.GetValueOrDefault(child, 1);
@@ -157,29 +169,6 @@ public abstract class Expr
         }
         return memo.GetValueOrDefault(this, 1);
     }
-
-    private static IEnumerable<Expr> ChildrenOf(Expr expr) => expr switch
-    {
-        BinaryExpr b => [b.Left, b.Right],
-        CompareExpr c => [c.Left, c.Right],
-        UnaryExpr u => [u.Operand],
-        ConvExpr c => [c.Operand],
-        IsInstExpr i => [i.Operand],
-        UnboxExpr u => [u.Value],
-        FieldExpr f => [f.Instance],
-        ArrayLengthExpr a => [a.Array],
-        ArrayElementExpr a => [a.Array, a.Index],
-        ArrayBoundsExpr a => [a.Array],
-        ArrayDimensionLengthExpr a => [a.Array],
-        Array2DElementExpr a => [a.Array, a.Index0, a.Index1],
-        IndirectExpr i => [i.Pointer],
-        IndirectStructExpr i => [i.Address],
-        CondSelectExpr c => [c.Cond, c.TrueVal, c.FalseVal],
-        AddressExpr a => [a.Target],
-        StructChunkExpr s => [s.Source],
-        MarkerExpr m when m.Base is not null => [m.Base],
-        _ => [],
-    };
 
     public static ITypeDefOrRef TypeToken(TypeSignature sig) =>
         sig is TypeDefOrRefSignature tdr ? tdr.Type
@@ -1079,6 +1068,7 @@ public sealed class ArgExpr(AsmResolver.DotNet.Collections.Parameter parameter, 
 /// </summary>
 public sealed class IndirectStructExpr(TypeSignature type, Expr address) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [address];
     public Expr Address => address;
     public override TypeSignature Type => type;
     public override ValueKind Kind => ValueKind.Struct;
@@ -1092,6 +1082,7 @@ public sealed class IndirectStructExpr(TypeSignature type, Expr address) : Expr
 /// <summary>A value read through a native pointer of known static type (webassembly by-reference parameters).</summary>
 public sealed class IndirectExpr(Expr pointer, TypeSignature type) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [pointer];
     public Expr Pointer => pointer;
     public override TypeSignature Type => type;
     public override ValueKind Kind => KindOf(type);
@@ -1173,6 +1164,7 @@ public sealed class StackAddrExpr(int offset, CilLocalVariable? local) : Expr
 
 public sealed class FieldExpr(Expr instance, IFieldDescriptor fieldRef, TypeSignature type) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [instance];
     public Expr Instance => instance;
     public IFieldDescriptor Field => fieldRef;
     public override TypeSignature Type => type;
@@ -1209,6 +1201,7 @@ public sealed class StringExpr(string value, TypeSignature stringType) : Expr
 
 public sealed class ArrayLengthExpr(Expr array) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [array];
     public Expr Array => array;
     public override ValueKind Kind => ValueKind.I4;
     public override void Emit(EmitContext ctx)
@@ -1221,6 +1214,7 @@ public sealed class ArrayLengthExpr(Expr array) : Expr
 
 public sealed class ArrayElementExpr(Expr array, Expr index, TypeSignature elementType) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [array, index];
     public Expr Array => array;
     public Expr Index => index;
     public override TypeSignature Type => elementType;
@@ -1237,6 +1231,7 @@ public sealed class ArrayElementExpr(Expr array, Expr index, TypeSignature eleme
 /// <summary>Bounds pointer of a multi-dimensional array; only dimension-length loads consume it.</summary>
 public sealed class ArrayBoundsExpr(Expr array, TypeSignature arrayType) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [array];
     public Expr Array => array;
     public TypeSignature ArrayType => arrayType;
     public override ValueKind Kind => ValueKind.Native;
@@ -1247,6 +1242,7 @@ public sealed class ArrayBoundsExpr(Expr array, TypeSignature arrayType) : Expr
 /// <summary><c>array.GetLength(dimension)</c> recovered from a bounds-entry length load.</summary>
 public sealed class ArrayDimensionLengthExpr(Expr array, int dimension) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [array];
     public Expr Array => array;
     public int Dimension => dimension;
     public override ValueKind Kind => ValueKind.I4;
@@ -1265,6 +1261,7 @@ public sealed class ArrayDimensionLengthExpr(Expr array, int dimension) : Expr
 /// <summary><c>array[i, j]</c> recovered from an inlined rank-2 element load.</summary>
 public sealed class Array2DElementExpr(Expr array, Expr index0, Expr index1, TypeSignature elementType) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [array, index0, index1];
     public Expr Array => array;
     public Expr Index0 => index0;
     public Expr Index1 => index1;
@@ -1285,6 +1282,7 @@ public sealed class Array2DElementExpr(Expr array, Expr index0, Expr index1, Typ
 
 public sealed class UnboxExpr(Expr value, TypeSignature targetType) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [value];
     public Expr Value => value;
     public override TypeSignature Type => targetType;
     public override ValueKind Kind => KindOf(targetType);
@@ -1298,6 +1296,7 @@ public sealed class UnboxExpr(Expr value, TypeSignature targetType) : Expr
 
 public sealed class BinaryExpr(CilOpCode op, Expr left, Expr right, ValueKind kind) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [left, right];
     public Expr Left => left;
     public Expr Right => right;
     public CilOpCode Op => op;
@@ -1347,6 +1346,7 @@ public sealed class BinaryExpr(CilOpCode op, Expr left, Expr right, ValueKind ki
 
 public sealed class UnaryExpr(CilOpCode op, Expr operand) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [operand];
     public CilOpCode Op => op;
     public Expr Operand => operand;
     public override ValueKind Kind => operand.Kind;
@@ -1355,6 +1355,7 @@ public sealed class UnaryExpr(CilOpCode op, Expr operand) : Expr
 
 public sealed class ConvExpr(Expr operand, TypeSignature target) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [operand];
     public override TypeSignature Type => target;
     public override ValueKind Kind => KindOf(target);
     public Expr Operand => operand;
@@ -1369,6 +1370,7 @@ public sealed class ConvExpr(Expr operand, TypeSignature target) : Expr
 /// </summary>
 public sealed class BitCastExpr(Expr operand, TypeSignature target) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [operand];
     public override TypeSignature Type => target;
     public override ValueKind Kind => KindOf(target);
     public Expr Operand => operand;
@@ -1378,6 +1380,7 @@ public sealed class BitCastExpr(Expr operand, TypeSignature target) : Expr
 /// <summary>A boolean comparison (result of cmp/test + condition code).</summary>
 public sealed class CompareExpr(Condition cond, Expr left, Expr right) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [left, right];
     public Condition Condition => cond;
     public Expr Left => left;
     public Expr Right => right;
@@ -1629,6 +1632,7 @@ public sealed class NativeExpr(string text, ValueKind kind = ValueKind.I8) : Exp
 /// <remarks><paramref name="usage"/> is the originating runtime-metadata global (exact Il2CppType / method spec), when known.</remarks>
 public sealed class MarkerExpr(MarkerKind marker, int index, string text, Expr? baseExpr = null, Registration.MetadataUsage? usage = null) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => NonNull(baseExpr);
     public MarkerKind Marker => marker;
     public int Index => index;
     public Expr? Base => baseExpr;
@@ -1649,6 +1653,7 @@ public sealed class MarkerExpr(MarkerKind marker, int index, string text, Expr? 
 /// <summary>Typed <c>isinst</c> reference cast (returns the operand typed as <paramref name="type"/>, or <c>null</c>).</summary>
 public sealed class IsInstExpr(Expr operand, TypeSignature type) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [operand];
     public Expr Operand => operand;
     public override TypeSignature Type => type;
     public override ValueKind Kind => ValueKind.Ref;
@@ -1665,6 +1670,7 @@ public sealed class IsInstExpr(Expr operand, TypeSignature type) : Expr
 /// <summary>Deferred ternary value emitted as a CIL branch only when consumed (avoids eager spills on constant address offsets).</summary>
 public sealed class CondSelectExpr(Expr cond, Expr trueVal, Expr falseVal, TypeSignature type) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [cond, trueVal, falseVal];
     public Expr Cond => cond;
     public Expr TrueVal => trueVal;
     public Expr FalseVal => falseVal;

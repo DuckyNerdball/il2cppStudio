@@ -220,6 +220,7 @@ internal static class InterfaceInvokePair
 /// <summary>Retains the interface dispatch even if the concrete type has a same-named member.</summary>
 internal sealed class InterfaceCastExpr(Expr receiver, TypeSignature interfaceType) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [receiver];
     public override ValueKind Kind => ValueKind.Ref;
     public override TypeSignature Type => interfaceType;
 

@@ -1745,4 +1745,88 @@ public sealed class LifterStateTests
         }
         finally { ArgumentLocations.Abi = prevAbi; }
     }
+
+    [Fact]
+    public void DeferredSlotPhi_RejectsNativeUnderAnyWrapper()
+    {
+        // Native residue under any wrapper — bit cast, math call, array
+        // element, unbox, type test — must not materialize into a phi local:
+        // the phi store would splice the Asm call into every predecessor.
+        // A load through a proven address and a plain constant still join.
+        var (regs, _, _) = NewTracker();
+        var (ctx, il) = NewEmitContext(out var module);
+        var corlib = module.CorLibTypeFactory;
+        var join = NewBlock();
+        join.Predecessors.AddRange([NewBlock(), NewBlock()]);
+
+        Expr Native(string text, ValueKind kind) => new NativeExpr(text, kind);
+        var wrapped = new (long Key, Expr Value)[]
+        {
+            (24, new BitCastExpr(Native("bits", ValueKind.I4), corlib.Int32)),
+            (32, new MathCallExpr("Abs", corlib.Int32, Native("absarg", ValueKind.I4))),
+            (40, new ArrayElementExpr(Native("arr", ValueKind.Ref), new ConstExpr(0, ValueKind.I4), corlib.Int32)),
+            (48, new UnboxExpr(Native("boxed", ValueKind.Ref), corlib.Int32)),
+            (56, new IsInstExpr(Native("candidate", ValueKind.Ref), corlib.String)),
+        };
+        foreach (var (key, value) in wrapped)
+            regs.SetSlot(key, value, width: 4);
+        var loadLocal = regs.NewLocal(corlib.Int32);
+        regs.SetSlot(64, new IndirectExpr(
+            new AddressExpr(new LocalExpr(loadLocal)), corlib.Int32), width: 4);
+        regs.SetSlot(72, new ConstExpr(0, ValueKind.I4), width: 4);
+
+        regs.EmitEntrySlotPhiStores(ctx, join);
+
+        foreach (var (key, value) in wrapped)
+            Assert.Same(value, regs.GetSlot(key));
+        Assert.DoesNotContain(il, ins => ins.OpCode == CilOpCodes.Ldstr);
+        Assert.IsType<LocalExpr>(regs.GetSlot(64));
+        Assert.IsType<LocalExpr>(regs.GetSlot(72));
+    }
+
+    [Fact]
+    public void MultiRecordSlotPhi_RejectsWrappedNative_OnWin32()
+    {
+        // Two lifted predecessors and one still unlifted: the deferred phi
+        // declines the wrapped native value, and the multi-record join must
+        // decline it too instead of splicing the Asm call into a predecessor.
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win32;
+        try
+        {
+            var (regs, _, _) = NewTracker();
+            regs.AllowDeferredJoins = true;
+            var predA = NewBlock();
+            var predB = NewBlock();
+            var unlifted = NewBlock();
+            var join = NewBlock();
+            foreach (var pred in new[] { predA, predB, unlifted })
+            {
+                pred.Successors.Add(join);
+                join.Predecessors.Add(pred);
+            }
+
+            var (ctxA, ilA) = NewEmitContext(out var module);
+            var corlib = module.CorLibTypeFactory;
+            regs.EnterBlock(predA, isEntry: true);
+            regs.SetSlot(24, new ConvExpr(new NativeExpr("rbp", ValueKind.I8), corlib.Int32), width: 4);
+            regs.SetSlot(32, new ConstExpr(0, ValueKind.I4), width: 4);
+            regs.SpillLiveOut(ctxA, predA);
+
+            var (ctxB, ilB) = NewEmitContext(out _);
+            regs.EnterBlock(predB, isEntry: false);
+            regs.SetSlot(24, new ConstExpr(7, ValueKind.I4), width: 4);
+            regs.SetSlot(32, new ConstExpr(1, ValueKind.I4), width: 4);
+            regs.SpillLiveOut(ctxB, predB);
+
+            regs.EnterBlock(join, isEntry: false);
+
+            Assert.Null(regs.GetSlot(24));
+            Assert.DoesNotContain(ilA.Concat(ilB),
+                ins => ins.OpCode == CilOpCodes.Ldstr && ins.Operand is "rbp");
+            // The genuine differing scalar slot still joins into a phi local.
+            Assert.IsType<LocalExpr>(regs.GetSlot(32));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
 }

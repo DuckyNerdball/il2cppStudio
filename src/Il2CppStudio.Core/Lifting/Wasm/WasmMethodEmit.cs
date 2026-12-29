@@ -334,6 +334,7 @@ internal sealed partial class WasmMethodEmit(
 
     private sealed class FramePairExpr(Expr low, Expr high, int halfSize = 4) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [Low, High];
         public Expr Low { get; } = low;
         public Expr High { get; } = high;
         public int HalfSize { get; } = halfSize;

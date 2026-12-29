@@ -178,6 +178,7 @@ public sealed partial class AsmJsLifter(NativeSymbolizer sym, StubAssemblyBuilde
 
         private sealed class FramePairExpr(Expr low, Expr high) : Expr
         {
+            internal override IReadOnlyList<Expr> Children => [Low, High];
             public Expr Low { get; } = low;
             public Expr High { get; } = high;
             public override ValueKind Kind => ValueKind.I8;

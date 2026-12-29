@@ -1153,6 +1153,7 @@ internal sealed partial class Arm64BlockTranslator
 
     private sealed class RodataTableLookupExpr(Expr index, long[] values, int size, bool isFloat, TypeSignature type, CilMethodBody body) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [index];
         public Expr Index => index;
         public long[] Values => values;
         public int Size => size;

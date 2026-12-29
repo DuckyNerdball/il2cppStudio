@@ -674,6 +674,7 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
 
     private sealed class NullableHighWordExpr(Expr value, MemberReference method, TypeSignature type) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [value];
         public override TypeSignature Type => type;
         public override ValueKind Kind => KindOf(type);
 

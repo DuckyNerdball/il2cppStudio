@@ -13,6 +13,7 @@ internal sealed partial class WasmMethodEmit
         Expr?[]? byteExprs = null,
         Expr?[]? shortExprs = null) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [.. Lanes, .. (ByteExprs ?? []).OfType<Expr>(), .. (ShortExprs ?? []).OfType<Expr>()];
         public Expr[] Lanes { get; } = lanes;
         public byte[]? RawBytes { get; } = rawBytes;
         public Expr?[]? ByteExprs { get; } = byteExprs;

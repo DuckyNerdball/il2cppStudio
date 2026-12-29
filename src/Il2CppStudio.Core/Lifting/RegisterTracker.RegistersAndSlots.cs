@@ -289,6 +289,7 @@ public sealed partial class RegisterTracker
     internal sealed class RecoveredSlotExpr(Expr place, int offset, int extent,
         IReadOnlyList<(int Offset, int Width, Expr Value)>? overrides = null) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [place, .. Overrides.Select(o => o.Value)];
         public Expr Place => place;
         public int Offset => offset;
         public int Extent => extent;

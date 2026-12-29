@@ -168,6 +168,7 @@ internal static class Arm64PlaceAccess
 /// </summary>
 internal sealed class Arm64BitMoveExpr(Expr operand, TypeSignature target) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [operand];
     public Expr Operand => operand;
     public override TypeSignature Type => target;
     public override ValueKind Kind => KindOf(target);

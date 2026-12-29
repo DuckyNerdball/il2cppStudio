@@ -224,19 +224,40 @@ public sealed partial class RegisterTracker
     /// on every path. Shapes a phi local cannot faithfully carry (markers,
     /// packed lanes, struct chunks, native residue) stay unregistered.
     /// </summary>
-    private static bool HasNativeOrUnstorable(Expr e) => !IsStorable(e) || e switch
+    // A phi store splices the value's emission into every predecessor, so any
+    // native residue or unstorable shape anywhere inside the value — under a
+    // bit cast, a field/array load, a math call, any wrapper — would be
+    // materialized as an Asm call or a lossy lane read on every path. Walk
+    // the whole tree through Expr.Children rather than naming wrapper types
+    // here: a wrapper list silently misses the wrappers it forgot. The one
+    // exception is an address directly under a load (indirect/field): the
+    // address is the load's operand, emitted exactly, not a value the phi
+    // local would have to carry.
+    private static bool HasNativeOrUnstorable(Expr e)
     {
-        NativeExpr or MarkerExpr or PackedFloatsExpr or PackedFloat4Expr
-            or PackedIntsExpr or PackedLanesExpr or StructChunkExpr
-            or NewObjExpr or AddressExpr or StackAddrPlaceholder => true,
-        ConvExpr c => HasNativeOrUnstorable(c.Operand),
-        UnaryExpr u => HasNativeOrUnstorable(u.Operand),
-        BinaryExpr b => HasNativeOrUnstorable(b.Left) || HasNativeOrUnstorable(b.Right),
-        CompareExpr cmp => HasNativeOrUnstorable(cmp.Left) || HasNativeOrUnstorable(cmp.Right),
-        CondSelectExpr cs => HasNativeOrUnstorable(cs.Cond)
-            || HasNativeOrUnstorable(cs.TrueVal) || HasNativeOrUnstorable(cs.FalseVal),
-        _ => false,
-    };
+        var seen = new HashSet<(Expr, bool)>();
+        var stack = new Stack<(Expr Value, bool AddressOperand)>();
+        stack.Push((e, false));
+        while (stack.Count > 0)
+        {
+            var (value, addressOperand) = stack.Pop();
+            // Keyed by operand role too: one shared address node can be a
+            // load operand on one use and a bare address value on another.
+            if (!seen.Add((value, addressOperand))) continue;
+            if (value is NativeExpr or MarkerExpr or PackedFloatsExpr or PackedFloat4Expr
+                or PackedIntsExpr or PackedLanesExpr or StructChunkExpr
+                or NewObjExpr or StackAddrPlaceholder)
+                return true;
+            if (value is AddressExpr && !addressOperand)
+                return true;
+            if (!IsStorable(value) && value is not AddressExpr)
+                return true;
+            var loadLike = value is IndirectExpr or IndirectStructExpr or FieldExpr;
+            foreach (var child in value.Children)
+                stack.Push((child, loadLike && child is AddressExpr));
+        }
+        return false;
+    }
 
     internal void EmitEntrySlotPhiStores(EmitContext ctx, NativeBlock target)
     {
@@ -561,7 +582,10 @@ public sealed partial class RegisterTracker
                 continue;
             }
 
-            if (vals.All(v => v is PackedFloatsExpr))
+            // Packed arms splice lane by lane, so the lanes themselves must be
+            // clean; a native lane would materialize as Asm on that predecessor.
+            if (vals.All(v => v is PackedFloatsExpr pf
+                    && !HasNativeOrUnstorable(pf.Lane0) && !HasNativeOrUnstorable(pf.Lane1)))
             {
                 var pairs = vals.Cast<PackedFloatsExpr>().ToList();
                 var single = pairs[0].Type ?? corlib.Single;
@@ -577,7 +601,9 @@ public sealed partial class RegisterTracker
                 continue;
             }
 
-            if (vals.All(v => v is PackedFloat4Expr))
+            if (vals.All(v => v is PackedFloat4Expr pf4
+                    && !HasNativeOrUnstorable(pf4.Lane0) && !HasNativeOrUnstorable(pf4.Lane1)
+                    && !HasNativeOrUnstorable(pf4.Lane2) && !HasNativeOrUnstorable(pf4.Lane3)))
             {
                 var quads = vals.Cast<PackedFloat4Expr>().ToList();
                 var single = quads[0].Type ?? corlib.Single;
@@ -597,7 +623,8 @@ public sealed partial class RegisterTracker
                 continue;
             }
 
-            if (vals.All(v => v is PackedIntsExpr))
+            if (vals.All(v => v is PackedIntsExpr pi
+                    && !HasNativeOrUnstorable(pi.Lo) && !HasNativeOrUnstorable(pi.Hi)))
             {
                 var pairs = vals.Cast<PackedIntsExpr>().ToList();
                 var lo = NewLocal(corlib.Int32);
@@ -612,11 +639,15 @@ public sealed partial class RegisterTracker
                 continue;
             }
 
-            if (!vals.All(v => IsStorable(v) && v is not NativeExpr))
+            // Same gate as the deferred phi: when TryDeferredSlotPhi declined
+            // a wrapped native value (or this is the Win32 multi-record path,
+            // which reaches here with predecessors still unlifted), forming
+            // the phi here would splice that residue into every predecessor.
+            if (vals.Any(HasNativeOrUnstorable))
                 ShapeCounters.Hit(
                     $"slot-phi-decline:not-storable:kinds{string.Join("+", vals.Select(v => v.Kind.ToString()).Distinct().Order())}"
-                    + $":native{(vals.Any(v => v is NativeExpr) ? "yes" : "no")}");
-            if (vals.All(v => IsStorable(v) && v is not NativeExpr))
+                    + $":native{(vals.Any(HasNativeOrUnstorable) ? "yes" : "no")}");
+            if (!vals.Any(HasNativeOrUnstorable))
             {
                 var phiType = scalarBitsWidth > 0 && !scalarUniform
                     ? scalarBitsWidth == 8 ? corlib.Int64 : corlib.Int32

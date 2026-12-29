@@ -18,6 +18,7 @@ public sealed partial class Arm32Lifter
 
     private sealed class Pair64Expr(Expr low, Expr high) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [low, high];
         public Expr Low => low;
         public Expr High => high;
         public override ValueKind Kind => ValueKind.I8;
@@ -36,6 +37,7 @@ public sealed partial class Arm32Lifter
 
     private sealed class Half64Expr(Expr source, bool isHigh) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [source];
         public Expr Source => source;
         public bool IsHigh => isHigh;
         public override ValueKind Kind => ValueKind.I4;
@@ -54,6 +56,7 @@ public sealed partial class Arm32Lifter
 
     private sealed class PairToDoubleExpr(Expr low, Expr high) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [low, high];
         public Expr Low => low;
         public Expr High => high;
         public override ValueKind Kind => ValueKind.R8;
@@ -77,6 +80,7 @@ public sealed partial class Arm32Lifter
 
     private sealed class DoubleToHalfExpr(Expr dbl, bool isHigh) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [dbl];
         public Expr Source => dbl;
         public bool IsHigh => isHigh;
         public override ValueKind Kind => ValueKind.I4;
@@ -100,6 +104,7 @@ public sealed partial class Arm32Lifter
 
     private sealed class Array2DElementPtrExpr(Expr array, Expr idx0, Expr idx1, TypeSignature elemType) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [array, idx0, idx1];
         public Expr Array => array;
         public Expr Idx0 => idx0;
         public Expr Idx1 => idx1;
@@ -121,6 +126,7 @@ public sealed partial class Arm32Lifter
 
     private sealed class Array2DGetExpr(Expr array, Expr idx0, Expr idx1, TypeSignature elemType) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [array, idx0, idx1];
         public override ValueKind Kind => KindOf(elemType);
         public override TypeSignature Type => elemType;
         public override void Emit(EmitContext ctx)
