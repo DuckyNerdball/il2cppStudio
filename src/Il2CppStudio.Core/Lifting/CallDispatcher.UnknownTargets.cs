@@ -390,7 +390,7 @@ public sealed partial class CallDispatcher
                 && parameter.ElementType == ElementType.Boolean);
 
     private bool TryEmitInterfaceTailFromCallSite(EmitContext ctx, ulong target, int slot,
-        MarkerExpr iface, Expr receiver)
+        MarkerExpr iface, Expr receiver, bool bufferFirst = false)
     {
         if ((uint)iface.Index >= (uint)sym.Metadata.TypeDefinitions.Length) return false;
         var definition = sym.Metadata.TypeDefinitions[iface.Index];
@@ -412,9 +412,15 @@ public sealed partial class CallDispatcher
 
         // Shifted incoming locations: slot, interface and receiver occupy the
         // first three registers, so member arguments start in the fourth
-        // register and continue in the first outgoing stack slot.
-        if (!ArgumentLocations.TryReadHelperArg(regs, 3, out var first)) return false;
-        var secondKey = regs.SlotKey(4 * sizeof(long));
+        // register and continue in the first outgoing stack slot. A
+        // struct-return invoker prepends the hidden buffer, shifting member
+        // arguments one stack slot further out.
+        Expr? first;
+        if (bufferFirst)
+            first = regs.GetSlot(regs.SlotKey(4 * sizeof(long)));
+        else if (!ArgumentLocations.TryReadHelperArg(regs, 3, out first)) return false;
+        if (first is null) return false;
+        var secondKey = regs.SlotKey((bufferFirst ? 5 : 4) * sizeof(long));
         var second = parameterCount == 2 ? regs.GetSlot(secondKey) : null;
         var secondWidth = parameterCount == 2 ? regs.GetSlotWidth(secondKey) : 0;
         if (parameterCount == 2 && (second is null || secondWidth is not (1 or 2 or 4 or 8))) return false;
@@ -429,10 +435,13 @@ public sealed partial class CallDispatcher
             emitter.Module, methodIndex, -1, classArgsOverride: interfaceType?.TypeArguments.ToArray());
         var dispatchType = (TypeSignature?)interfaceType
             ?? emitter.Stubs.TypeRefFor(emitter.Module, iface.Index)?.ToTypeSignature(false);
-        if (shape.IsStatic || shape.HasReturnBuffer || shape.Parameters.Count != parameterCount
+        if (shape.IsStatic || shape.HasReturnBuffer != bufferFirst || shape.Parameters.Count != parameterCount
             || shape.Parameters.Any(p => p is ByReferenceTypeSignature || ContainsGenericParameter(p))
             || ContainsGenericParameter(shape.ReturnType)
             || !InterfaceTailArgumentMatches(first, shape.Parameters[0])
+            || bufferFirst && regs.GetSlotWidth(regs.SlotKey(4 * sizeof(long))) is not (1 or 2 or 4 or 8)
+            || bufferFirst && regs.GetSlotWidth(regs.SlotKey(4 * sizeof(long)))
+                < Math.Min(8, Math.Max(1, emitter.Mem.ValueSize(shape.Parameters[0])))
             || parameterCount == 2 && (!InterfaceTailArgumentMatches(second, shape.Parameters[1])
                 || secondWidth < Math.Min(8, Math.Max(1, emitter.Mem.ValueSize(shape.Parameters[1]))))
             || dispatchType is null
@@ -525,6 +534,67 @@ public sealed partial class CallDispatcher
                     if (td >= 0 && VTableResolver.Resolve(sym.Metadata, td, slot, sym.Registration, sym.Names) is { } vt)
                     {
                         if (emitter.Emit(ctx, vt.MethodIndex, vt.SpecIndex, receiverExpr)) return false;
+                    }
+                }
+            }
+            if (ArgumentLocations.Abi == NativeAbi.Win64 && helperMap!.IsBufferFirstInvoker(target)
+                && ArgumentLocations.ReadHelperArg(regs, 1) is ConstExpr { Value: >= 0 and var bufferSlotLong })
+            {
+                // Struct-return invoker: (buffer, slot, …) — the slot constant is
+                // in arg1, not arg0, and the member must itself return through a
+                // hidden buffer for the layout to be the proven one.
+                var bufferSlot = (int)bufferSlotLong;
+                if (hk == Runtime.RuntimeHelperKind.IfaceSlotCall
+                    && ArgumentLocations.ReadHelperArg(regs, 2) is MarkerExpr { Marker: MarkerKind.TypeInfo } bufferIface
+                    && (uint)bufferIface.Index < (uint)sym.Metadata.TypeDefinitions.Length)
+                {
+                    var bufferDef = sym.Metadata.TypeDefinitions[bufferIface.Index];
+                    var bufferReceiver = ArgumentLocations.ReadHelperArg(regs, 3);
+                    if ((uint)bufferSlot < (uint)bufferDef.MethodCount
+                        && sym.Metadata.Methods[bufferDef.MethodStart + bufferSlot] is { ParameterCount: 0 }
+                        && bufferReceiver is not (ConstExpr or FloatExpr or MarkerExpr or NativeExpr)
+                        && bufferReceiver.Kind == ValueKind.Ref)
+                    {
+                        var methodIndex = bufferDef.MethodStart + bufferSlot;
+                        var interfaceType = bufferIface.Usage is { Kind: Registration.MetadataUsageKind.TypeInfo } usage
+                            ? emitter.Stubs.ToSig(emitter.Module, usage.Index) as AsmResolver.DotNet.Signatures.GenericInstanceTypeSignature
+                            : null;
+                        var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem,
+                            emitter.Module, methodIndex, -1, classArgsOverride: interfaceType?.TypeArguments.ToArray());
+                        if (!shape.IsStatic && shape.HasReturnBuffer
+                            && emitter.Emit(ctx, methodIndex, -1, bufferReceiver, interfaceType, null)) return false;
+                    }
+                    if (TryEmitInterfaceTailFromCallSite(ctx, target, bufferSlot, bufferIface, bufferReceiver, bufferFirst: true))
+                        return false;
+                }
+                if (hk == Runtime.RuntimeHelperKind.VirtSlotCall)
+                {
+                    var bufferReceiver = ArgumentLocations.ReadHelperArg(regs, 2);
+                    var td = bufferReceiver is not (ConstExpr or FloatExpr or MarkerExpr or NativeExpr)
+                        ? emitter.Mem.TypeDefOf(bufferReceiver.Type) : -1;
+                    if (td >= 0 && VTableResolver.Resolve(sym.Metadata, td, bufferSlot, sym.Registration, sym.Names) is { } vt)
+                    {
+                        var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem,
+                            emitter.Module, vt.MethodIndex, vt.SpecIndex);
+                        // Member arguments start in arg3 and continue in the first
+                        // outgoing stack slot; each must prove its exact type.
+                        Expr?[] forwarded = shape.Parameters.Count switch
+                        {
+                            0 => [],
+                            1 => [ArgumentLocations.TryReadHelperArg(regs, 3, out var a0) ? a0 : null],
+                            2 => [ArgumentLocations.TryReadHelperArg(regs, 3, out var b0) ? b0 : null,
+                                  regs.GetSlot(regs.SlotKey(4 * sizeof(long)))],
+                            _ => [null],
+                        };
+                        if (!shape.IsStatic && shape.HasReturnBuffer && shape.Parameters.Count <= 2
+                            && forwarded.Zip(shape.Parameters).All(pair =>
+                                InterfaceTailArgumentMatches(pair.First, pair.Second))
+                            && (shape.Parameters.Count < 2
+                                || regs.GetSlotWidth(regs.SlotKey(4 * sizeof(long))) is 1 or 2 or 4 or 8
+                                && regs.GetSlotWidth(regs.SlotKey(4 * sizeof(long)))
+                                    >= Math.Min(8, Math.Max(1, emitter.Mem.ValueSize(shape.Parameters[1]))))
+                            && emitter.Emit(ctx, vt.MethodIndex, vt.SpecIndex, bufferReceiver, null,
+                                forwarded.Cast<Expr>().ToArray())) return false;
                     }
                 }
             }

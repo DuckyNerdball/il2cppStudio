@@ -50,7 +50,7 @@ public enum RuntimeHelperKind
     MemZero,
     /// <summary>Bounds-checked __thiscall reference array store helper <c>arr[index] = value</c> (<c>ret 8</c>).</summary>
     ArrayElementStore,
-    /// <summary>Out-of-line Win32 <c>VirtFuncInvoker/VirtActionInvoker(slot, obj, …)</c> virtual dispatch thunk.</summary>
+    /// <summary>Out-of-line virtual dispatch invoker: Win32 <c>(slot, obj, …)</c>, or Win64 struct-return <c>(buffer, slot, obj, …)</c> whose body copies the result into the caller buffer and returns it.</summary>
     VirtSlotCall,
     /// <summary>Win64 virtual-slot tail thunk: receiver in rdx→rcx, slot either passed in rcx
     /// (<c>movzx edx,cx; add rdx,rdx; mov rax,[r9]; mov r8,[rax+rdx*8+vtable]; jmp r8</c>) or baked in as a
@@ -58,7 +58,7 @@ public enum RuntimeHelperKind
     /// layout at the call site is (slot, receiver) or (receiver) respectively, and the tail jump passes
     /// the remaining caller registers (MethodInfo in rdx after the shuffle) through unchanged.</summary>
     VirtSlotTailCall,
-    /// <summary>Out-of-line Win32 <c>InterfaceFuncInvoker/InterfaceActionInvoker(slot, iface, obj, …)</c> interface dispatch thunk.</summary>
+    /// <summary>Out-of-line interface dispatch invoker: Win32 <c>(slot, iface, obj, …)</c>, or Win64 struct-return <c>(buffer, slot, iface, obj, …)</c> whose body copies the result into the caller buffer and returns it.</summary>
     IfaceSlotCall,
     /// <summary>
     /// Interface invoker that <b>is</b> the dispatch: <c>(slot, iface, obj)</c>, scans the interface table and tail-jumps to
