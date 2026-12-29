@@ -44,6 +44,7 @@ public static partial class CompileFixups
         DefiniteAssignment.HoistBypassedDeconstructions(tree);
         RepairCallNativeArguments(tree);
         RepairUndeclaredSiblingLocals(tree, compilation);
+        RepairRefReadonlyAndInAssignments(tree);
         RetypePlaceholderLocalsForExactContexts(tree, compilation);
         RespellUnconvertibleStructConversions(tree, compilation);
         RewriteByRefTypeOf(tree);
@@ -348,6 +349,117 @@ public static partial class CompileFixups
     /// placeholder whose type breaks every use.
     /// </summary>
     /// <summary>
+    /// Three byref shapes the printer spells in ways C# rejects:
+    /// a write-barrier reload assigns a <c>ref readonly</c> local its own
+    /// ref target again (<c>reference = help;</c>, CS0131) — an identity
+    /// reload, so the statement drops; a plain <c>ref</c> local bound to a
+    /// <c>ref readonly</c> local (CS1510) that is only read becomes a
+    /// plain copy;
+    /// and an <c>in</c> parameter the body assigns (CS8331) proves the
+    /// original worked on a copy, so the parameter is renamed and a
+    /// same-named local copy is declared first, preserving the calling
+    /// convention. A generic call carrying both an erased null
+    /// <c>System.Type</c> placeholder and a named argument for the next
+    /// parameter (CS1744) drops the placeholder: the type argument
+    /// already supplies the type.
+    /// </summary>
+    internal static void RepairRefReadonlyAndInAssignments(SyntaxTree tree)
+    {
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (inv.Target is not MemberReferenceExpression { TypeArguments.Count: >= 1 }
+                || inv.Arguments.Count < 2
+                || inv.Arguments.ElementAt(1) is not NamedArgumentExpression)
+                continue;
+            if (UnwrapParens(inv.Arguments.First()) is CastExpression cast
+                && cast.Type.ToString().EndsWith("System.Type", StringComparison.Ordinal)
+                && UnwrapParens(cast.Expression) is NullReferenceExpression)
+                inv.Arguments.First().Remove();
+        }
+
+        var bodies = new List<(BlockStatement Body, IEnumerable<ParameterDeclaration> Parameters)>();
+        foreach (var m in AstWalk.Collect<MethodDeclaration>(tree))
+            if (m.Body is { } b) bodies.Add((b, m.Parameters));
+        foreach (var c in AstWalk.Collect<ConstructorDeclaration>(tree))
+            if (c.Body is { } b) bodies.Add((b, c.Parameters));
+        foreach (var o in AstWalk.Collect<OperatorDeclaration>(tree))
+            if (o.Body is { } b) bodies.Add((b, o.Parameters));
+
+        foreach (var (body, parameters) in bodies)
+        {
+            var refReadonly = new Dictionary<string, string?>(StringComparer.Ordinal);
+            foreach (var decl in body.Descendants.OfType<VariableDeclarationStatement>())
+            {
+                if (!decl.Modifiers.HasFlag(Modifiers.Ref)) continue;
+                foreach (var variable in decl.Variables)
+                {
+                    var target = variable.Initializer is DirectionExpression { FieldDirection: FieldDirection.Ref } dir
+                        && UnwrapParens(dir.Expression) is IdentifierExpression targetId
+                        ? targetId.Identifier
+                        : null;
+                    if (decl.Modifiers.HasFlag(Modifiers.Readonly))
+                        refReadonly[variable.Name] = target;
+                    else if (target is not null && refReadonly.ContainsKey(target)
+                             && decl.Variables.Count == 1
+                             && !body.Descendants.OfType<IdentifierExpression>()
+                                 .Any(id => id.Identifier == variable.Name
+                                     && ((id.Parent is AssignmentExpression assign && assign.Left == id)
+                                         || id.Parent is DirectionExpression)))
+                    {
+                        // A plain ref local cannot bind a ref-readonly
+                        // local (CS1510), and the printer spells the
+                        // readonly modifier in an order C# rejects here.
+                        // The alias is only read, so a plain copy of the
+                        // value preserves every use.
+                        decl.Modifiers &= ~Modifiers.Ref;
+                        variable.Initializer = new IdentifierExpression(target);
+                    }
+                }
+            }
+            if (refReadonly.Count > 0)
+                foreach (var statement in body.Descendants.OfType<ExpressionStatement>().ToList())
+                {
+                    if (statement.Expression is AssignmentExpression
+                        {
+                            Left: IdentifierExpression left,
+                            Right: IdentifierExpression right,
+                        }
+                        && refReadonly.TryGetValue(left.Identifier, out var target)
+                        && target == right.Identifier)
+                        statement.Remove();
+                }
+
+            foreach (var parameter in parameters
+                         .Where(p => p.ParameterModifier == ReferenceKind.In).ToList())
+            {
+                var assigned = body.Descendants.OfType<IdentifierExpression>()
+                    .Any(id => id.Identifier == parameter.Name
+                        && ((id.Parent is AssignmentExpression assign && assign.Left == id)
+                            || (id.Parent is UnaryOperatorExpression unary
+                                && unary.Operator is UnaryOperatorType.Increment
+                                    or UnaryOperatorType.Decrement
+                                    or UnaryOperatorType.PostIncrement
+                                    or UnaryOperatorType.PostDecrement)
+                            || (id.Parent is DirectionExpression direction
+                                && direction.FieldDirection is FieldDirection.Ref or FieldDirection.Out)));
+                if (!assigned) continue;
+                var taken = body.Descendants.OfType<IdentifierExpression>()
+                    .Select(id => id.Identifier).ToHashSet(StringComparer.Ordinal);
+                var fresh = parameter.Name + "_in";
+                var suffix = 1;
+                while (taken.Contains(fresh)) fresh = parameter.Name + "_in" + suffix++;
+                var copy = new VariableDeclarationStatement(
+                    parameter.Type!.Clone(), parameter.Name!, new IdentifierExpression(fresh));
+                parameter.Name = fresh;
+                if (body.Statements.FirstOrDefault() is { } first)
+                    body.Statements.InsertBefore(first, copy);
+                else
+                    body.Statements.Add(copy);
+            }
+        }
+    }
+
+    /// <summary>
     /// A second loop over the same collection reuses the iteration slot: the
     /// decompiler uniquifies its declaration (<c>foreach (Material material3
     /// in materials)</c>, because an earlier loop already declared
@@ -451,7 +563,29 @@ public static partial class CompileFixups
         foreach (var o in AstWalk.Collect<OperatorDeclaration>(tree))
             if (o.Body is { } b) bodies.Add((b, o.Parameters, o));
         foreach (var a in AstWalk.Collect<Accessor>(tree))
-            if (a.Body is { } b) bodies.Add((b, [], a));
+            if (a.Body is { } b)
+            {
+                // Setter/adder/remover bodies bind the implicit `value`
+                // parameter (and indexer parameters); without registering
+                // them a lost-local placeholder named `value` collides
+                // with the parameter (CS0136).
+                var parameters = new List<ParameterDeclaration>();
+                switch (a.Parent)
+                {
+                    case PropertyDeclaration property when property.Setter == a:
+                        parameters.Add(new ParameterDeclaration { Type = property.ReturnType.Clone(), Name = "value" });
+                        break;
+                    case IndexerDeclaration indexer:
+                        parameters.AddRange(indexer.Parameters);
+                        if (indexer.Setter == a)
+                            parameters.Add(new ParameterDeclaration { Type = indexer.ReturnType.Clone(), Name = "value" });
+                        break;
+                    case CustomEventDeclaration eventDecl when eventDecl.AddAccessor == a || eventDecl.RemoveAccessor == a:
+                        parameters.Add(new ParameterDeclaration { Type = eventDecl.ReturnType.Clone(), Name = "value" });
+                        break;
+                }
+                bodies.Add((b, parameters, a));
+            }
         foreach (var d in AstWalk.Collect<DestructorDeclaration>(tree))
             if (d.Body is { } b) bodies.Add((b, [], d));
         foreach (var lf in AstWalk.Collect<LocalFunctionDeclarationStatement>(tree))

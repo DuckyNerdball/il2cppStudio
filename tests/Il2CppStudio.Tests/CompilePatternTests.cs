@@ -180,7 +180,7 @@ public sealed class CompilePatternTests
         ReinterpretFixups.Apply(tree);
 
         var output = Render(tree);
-        Assert.Contains("FieldInfo.GetFieldFromHandle(Il2CppStudio.Native.NativeIntrinsics.Reinterpret<RuntimeFieldHandle>(\"unresolved member token\"))", output);
+        Assert.Contains("FieldInfo.GetFieldFromHandle(Il2CppStudio.Native.NativeIntrinsics.Reinterpret<RuntimeFieldHandle>(\"ldtoken Row.Field\"))", output);
         Assert.DoesNotContain("__ldtoken", output);
     }
 
@@ -2042,6 +2042,115 @@ public sealed class CompilePatternTests
         var output = Render(tree);
         Assert.Contains("StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit)", output);
         Assert.Contains("[FieldOffset(0)]", output);
+    }
+
+    [Fact]
+    public void SetterValueParameterIsNotRedeclaredAsLostLocal()
+    {
+        var setterBody = new BlockStatement
+        {
+            new ExpressionStatement(new AssignmentExpression(
+                new IndexerExpression(new IdentifierExpression("items"), new IdentifierExpression("index")),
+                new IdentifierExpression("value"))),
+        };
+        var indexer = new IndexerDeclaration
+        {
+            ReturnType = new SimpleType("Widget"),
+            Getter = new Accessor { Body = new BlockStatement() },
+            Setter = new Accessor { Body = setterBody },
+        };
+        indexer.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "index" });
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(indexer);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("value_lost", output);
+        Assert.DoesNotContain("Widget value =", output);
+        Assert.Contains("items[index] = value;", output);
+    }
+
+    [Fact]
+    public void RefReadonlyReloadDropsAndRefBindingBecomesReadonly()
+    {
+        static VariableDeclarationStatement RefLocal(string name, bool readOnly, string target) =>
+            new(new SimpleType("Widget"), name,
+                new DirectionExpression(FieldDirection.Ref, new IdentifierExpression(target)))
+            {
+                Modifiers = readOnly ? Modifiers.Ref | Modifiers.Readonly : Modifiers.Ref,
+            };
+        var tree = Tree(
+            RefLocal("reference", true, "source"),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("reference"), new IdentifierExpression("source"))),
+            RefLocal("alias", false, "reference"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("alias"))));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("reference = source;", output);
+        Assert.Contains("Widget alias = reference;", output);
+    }
+
+    [Fact]
+    public void AssignedInParameterGetsLocalCopy()
+    {
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("count"), new IdentifierExpression("other"))),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("count"))));
+        var method = (MethodDeclaration)((TypeDeclaration)tree.Members.First()).Members.First();
+        method.Parameters.Add(new ParameterDeclaration
+        {
+            Type = new PrimitiveType("int"),
+            Name = "count",
+            ParameterModifier = ReferenceKind.In,
+        });
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("in int count_in", output);
+        Assert.Contains("int count = count_in;", output);
+        Assert.Contains("count = other;", output);
+    }
+
+    [Fact]
+    public void LdtokenAssignedToHandleLocalBecomesPlaceholder()
+    {
+        var tree = Tree(new VariableDeclarationStatement(
+            new SimpleType("RuntimeFieldHandle"), "handle",
+            new InvocationExpression(new IdentifierExpression("__ldtoken"),
+                new MemberReferenceExpression(new IdentifierExpression("Row"), "Field"))));
+
+        ReinterpretFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("__ldtoken", output);
+        Assert.Contains("Reinterpret<RuntimeFieldHandle>(\"ldtoken Row.Field\")", output);
+    }
+
+    [Fact]
+    public void GenericCallDropsErasedNullTypeBeforeNamedArgument()
+    {
+        var member = new MemberReferenceExpression(
+            new IdentifierExpression("Finder"), "Find", new SimpleType("Widget"));
+        var tree = Tree(new ExpressionStatement(new InvocationExpression(member,
+            new CastExpression(new MemberType(new SimpleType("System"), "Type"),
+                new NullReferenceExpression()),
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(true)))));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Find<Widget>(includeInactive: true)", output);
+        Assert.DoesNotContain("System.Type", output);
     }
 
     private static SyntaxTree Tree(params Statement[] statements)

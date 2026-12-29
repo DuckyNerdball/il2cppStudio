@@ -322,15 +322,16 @@ internal static class ReinterpretFixups
         foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
         {
             if (inv.Parent is null) continue;
-            // An unresolvable ldtoken field renders as the pseudo-call __ldtoken(member), which has
-            // no C# spelling. Spell the field handle as the same opaque placeholder the unsupported
-            // cast form produces, so the surrounding reflection call still binds.
+            // An ldtoken field renders as the pseudo-call __ldtoken(member), which has
+            // no C# spelling outside the reflection calls the decompiler folds.
+            // Spell the field handle as the same opaque placeholder the unsupported
+            // cast form produces, naming the member, so any surrounding context
+            // (reflection call, handle local assignment, phi join) still binds.
             if (inv.Target is IdentifierExpression { Identifier: "__ldtoken" }
-                && inv.Arguments.Count == 1
-                && inv.Parent is InvocationExpression { Target: MemberReferenceExpression { MemberName: "GetFieldFromHandle" } })
+                && inv.Arguments.Count == 1)
             {
                 inv.ReplaceWith(NativeIntrinsicsAst.Reinterpret(new SimpleType("RuntimeFieldHandle"),
-                    new PrimitiveExpression("unresolved member token")));
+                    new PrimitiveExpression("ldtoken " + inv.Arguments.Single())));
                 continue;
             }
             if (inv.Parent is ExpressionStatement or DirectionExpression
