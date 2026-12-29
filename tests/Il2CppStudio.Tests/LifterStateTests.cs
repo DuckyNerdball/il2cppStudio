@@ -500,6 +500,105 @@ public sealed class LifterStateTests
     }
 
     [Fact]
+    public void ZeroToAGenericParameterEmitsTheDefaultNotNull()
+    {
+        // An all-zero argument for an unconstrained type parameter is
+        // default(T): a bare ldnull does not verify against !T, and
+        // ldnull/unbox.any throws when T is a value type. The initobj
+        // temp is the exact default for every instantiation.
+        var (ctx, il) = NewEmitContext(out _);
+        var body = il.Owner;
+        ctx.NewLocal = type =>
+        {
+            var local = new CilLocalVariable(type);
+            body.LocalVariables.Add(local);
+            return local;
+        };
+
+        Expr.EmitAs(ctx, new ConstExpr(0, ValueKind.I8),
+            new GenericParameterSignature(GenericParameterType.Type, 0));
+
+        Assert.Equal(
+            [CilCode.Ldloca, CilCode.Initobj, CilCode.Ldloc],
+            il.Select(i => i.OpCode.Code).ToArray());
+    }
+
+    [Fact]
+    public void DifferingFieldTokensInOneSlotJoinOnAHandleLocal()
+    {
+        // Constant-data handles selected on either arm and stored to
+        // the same stack slot: each arm materializes its token as
+        // ldtoken into one RuntimeFieldHandle phi local instead of
+        // the slot going unbound at the merge.
+        var (ctx, il) = NewEmitContext(out var module);
+        var regs = new RegisterTracker(il.Owner, module.CorLibTypeFactory);
+        var predA = new NativeBlock { Va = 0x1000 };
+        var predB = new NativeBlock { Va = 0x1010 };
+        var join = new NativeBlock { Va = 0x1020 };
+        predA.Successors.Add(join);
+        predB.Successors.Add(join);
+        join.Predecessors.Add(predA);
+        join.Predecessors.Add(predB);
+
+        MarkerExpr Token(string name, int index) => new(MarkerKind.FieldInfo, index, name,
+            usage: new Il2CppStudio.Core.Registration.MetadataUsage(
+                0, Il2CppStudio.Core.Registration.MetadataUsageKind.FieldRva, index))
+        {
+            FieldToken = new FieldDefinition(name,
+                FieldAttributes.Public | FieldAttributes.Static, module.CorLibTypeFactory.Int32),
+        };
+
+        regs.EnterBlock(predA, isEntry: true);
+        regs.RspDelta = 0x40;
+        regs.SetSlot(-32, Token("First", 1), 8);
+        regs.SpillLiveOut(ctx, predA);
+
+        regs.EnterBlock(predB, isEntry: true);
+        regs.RspDelta = 0x40;
+        regs.SetSlot(-32, Token("Second", 2), 8);
+        regs.SpillLiveOut(ctx, predB);
+
+        regs.EnterBlock(join, isEntry: false);
+        var joined = Assert.IsType<LocalExpr>(regs.GetSlot(-32));
+        Assert.Equal("System.RuntimeFieldHandle", joined.Local.VariableType.FullName);
+        Assert.Equal(2, il.Count(i => i.OpCode.Code == CilCode.Ldtoken));
+        Assert.Equal(2, il.Count(i => i.OpCode.Code == CilCode.Stloc
+            && i.Operand is CilLocalVariable local && local == joined.Local));
+    }
+
+    [Fact]
+    public void UnresolvableFieldTokenInOneSlotDeclinesTheJoin()
+    {
+        var (ctx, il) = NewEmitContext(out var module);
+        var regs = new RegisterTracker(il.Owner, module.CorLibTypeFactory);
+        var predA = new NativeBlock { Va = 0x1000 };
+        var predB = new NativeBlock { Va = 0x1010 };
+        var join = new NativeBlock { Va = 0x1020 };
+        predA.Successors.Add(join);
+        predB.Successors.Add(join);
+        join.Predecessors.Add(predA);
+        join.Predecessors.Add(predB);
+
+        MarkerExpr Token(int index) => new(MarkerKind.FieldInfo, index, "field",
+            usage: new Il2CppStudio.Core.Registration.MetadataUsage(
+                0, Il2CppStudio.Core.Registration.MetadataUsageKind.FieldRva, index));
+
+        regs.EnterBlock(predA, isEntry: true);
+        regs.RspDelta = 0x40;
+        regs.SetSlot(-32, Token(1), 8);
+        regs.SpillLiveOut(ctx, predA);
+
+        regs.EnterBlock(predB, isEntry: true);
+        regs.RspDelta = 0x40;
+        regs.SetSlot(-32, Token(2), 8);
+        regs.SpillLiveOut(ctx, predB);
+
+        regs.EnterBlock(join, isEntry: false);
+        Assert.Null(regs.GetSlot(-32));
+        Assert.DoesNotContain(il, i => i.OpCode.Code == CilCode.Ldtoken);
+    }
+
+    [Fact]
     public void NegativeFloatZeroToAReferenceTargetKeepsTheReinterpret()
     {
         // -0f compares equal to 0f but its sign bit is set: those bits are not a null pointer.

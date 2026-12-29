@@ -788,7 +788,18 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         return value;
     }
 
-    private Expr UsageValue(MetadataUsage u) => UsageValue(sym, corlib, u);
+    private Expr UsageValue(MetadataUsage u)
+    {
+        var value = UsageValue(sym, corlib, u);
+        // Carry the proven field token on the marker itself, so a
+        // handle value stored to a stack slot or merged at a join can
+        // materialize as ldtoken without re-resolving the usage.
+        return value is MarkerExpr { Marker: MarkerKind.FieldInfo } marker
+            && u.Kind is MetadataUsageKind.FieldInfo or MetadataUsageKind.FieldRva
+            && mem.ResolveFieldRefDescriptor(u.Index) is { } fieldToken
+            ? new MarkerExpr(marker.Marker, marker.Index, marker.Describe(), usage: u) { FieldToken = fieldToken }
+            : value;
+    }
 
     internal static Expr UsageValue(NativeSymbolizer sym, CorLibTypeFactory corlib, MetadataUsage u) => u.Kind switch
     {

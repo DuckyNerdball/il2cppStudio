@@ -139,11 +139,9 @@ public sealed partial class RegisterTracker
             // the register going unbound at the merge (the merged
             // InitializeArray handle shape). Unresolvable markers decline
             // and keep the honest residue.
-            if (e is MarkerExpr { Marker: MarkerKind.FieldInfo, Usage: { Kind: Registration.MetadataUsageKind.FieldInfo or Registration.MetadataUsageKind.FieldRva } fieldUsage }
-                && Mem?.ResolveFieldRefDescriptor(fieldUsage.Index) is { } fieldRef)
+            if (FieldHandleToken(e) is { } fieldRef)
             {
-                var handleType = corlib.CorLibScope.CreateTypeReference("System", "RuntimeFieldHandle")
-                    .ToTypeSignature(true);
+                var handleType = FieldHandleType;
                 var handleLocal = block.Successors
                     .Select(succ => _entryLocals.GetValueOrDefault(succ)?.GetValueOrDefault(r))
                     .FirstOrDefault(l => l is not null
@@ -272,6 +270,19 @@ public sealed partial class RegisterTracker
                     entryMap[k] = local.Local;
                     continue;
                 }
+                if (FieldHandleToken(val) is not null)
+                {
+                    var handleLocal = NewLocal(FieldHandleType);
+                    EmitSlotPhiValue(ctx, val, FieldHandleType);
+                    ctx.IL.Add(CilOpCodes.Stloc, handleLocal); NotePhiStore(handleLocal);
+                    RecordLocalProvenance(handleLocal, val);
+                    entryMap[k] = handleLocal;
+                    _slots[k] = new LocalExpr(handleLocal);
+                    _slotLocals[k] = handleLocal;
+                    _slotArgs.Remove(k);
+                    _slotProvenance[k] = GetLocalProvenance(handleLocal);
+                    continue;
+                }
                 if (HasNativeOrUnstorable(val))
                     continue;
                 var scalar = val.Kind is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8;
@@ -292,9 +303,11 @@ public sealed partial class RegisterTracker
         }
         foreach (var (k, phiLocal) in entryMap)
         {
-            if (!_slots.TryGetValue(k, out var val) || HasNativeOrUnstorable(val)) continue;
+            if (!_slots.TryGetValue(k, out var val)
+                || HasNativeOrUnstorable(val) && FieldHandleToken(val) is null) continue;
             if (val is LocalExpr le && le.Local == phiLocal) continue;
-            if (ChooseSlotPhiType([new LocalExpr(phiLocal), val]) is null) continue;
+            if (FieldHandleToken(val) is null
+                && ChooseSlotPhiType([new LocalExpr(phiLocal), val]) is null) continue;
             EmitSlotPhiValue(ctx, val, phiLocal.VariableType);
             ctx.IL.Add(CilOpCodes.Stloc, phiLocal); NotePhiStore(phiLocal);
             RecordLocalProvenance(phiLocal, val);
@@ -312,9 +325,11 @@ public sealed partial class RegisterTracker
             if (!_entrySlotLocals.TryGetValue(s, out var entryMap)) continue;
             foreach (var (k, phiLocal) in entryMap)
             {
-                if (!_slots.TryGetValue(k, out var val) || HasNativeOrUnstorable(val)) continue;
+                if (!_slots.TryGetValue(k, out var val)
+                    || HasNativeOrUnstorable(val) && FieldHandleToken(val) is null) continue;
                 if (val is LocalExpr le && le.Local == phiLocal) continue;
-                if (ChooseSlotPhiType([new LocalExpr(phiLocal), val]) is null) continue;
+                if (FieldHandleToken(val) is null
+                    && ChooseSlotPhiType([new LocalExpr(phiLocal), val]) is null) continue;
                 EmitSlotPhiValue(ctx, val, phiLocal.VariableType);
                 ctx.IL.Add(CilOpCodes.Stloc, phiLocal); NotePhiStore(phiLocal);
                 RecordLocalProvenance(phiLocal, val);
@@ -390,7 +405,31 @@ public sealed partial class RegisterTracker
     /// </summary>
     private bool TryDeferredSlotPhi(NativeBlock block, long k, List<Expr> vals, List<SlotExitRecord> records)
     {
-        if (vals.Count == 0 || vals.Any(HasNativeOrUnstorable))
+        if (vals.Count == 0)
+            return false;
+        // Differing field tokens stored to one slot join exactly as
+        // they do in a register: each arm materializes its token as
+        // ldtoken into one RuntimeFieldHandle phi local, and later
+        // predecessors store into it through the entry map. An
+        // unresolvable marker declines and keeps the honest residue.
+        if (vals.All(IsFieldHandleValue))
+        {
+            var handleLocal = NewLocal(FieldHandleType);
+            (_entrySlotLocals.TryGetValue(block, out var handleEm) ? handleEm : _entrySlotLocals[block] = [])[k] = handleLocal;
+            foreach (var rec in records)
+            {
+                var val = rec.Slots[k];
+                if (val is LocalExpr le && le.Local == handleLocal) continue;
+                SpliceSlotPhiStore(rec, val, handleLocal);
+            }
+            _slots[k] = new LocalExpr(handleLocal);
+            _slotLocals[k] = handleLocal;
+            _slotArgs.Remove(k);
+            RecordPhiProvenance(handleLocal, vals);
+            _slotProvenance[k] = GetLocalProvenance(handleLocal);
+            return true;
+        }
+        if (vals.Any(HasNativeOrUnstorable))
             return false;
         if (vals.All(v => v is LocalExpr le && le.Local == ((LocalExpr)vals[0]).Local))
             return false; // already one local; the entry map carries later stores into it
@@ -545,6 +584,31 @@ public sealed partial class RegisterTracker
             {
                 _slots[k] = slotMarker;
                 _slotProvenance[k] = mergedProvenance;
+                continue;
+            }
+
+            // Differing field tokens in one slot: the slot form of the
+            // merged-handle register join above. Every arm must prove
+            // its token (or already be a handle local); anything else
+            // declines below exactly as before.
+            if (vals.All(IsFieldHandleValue))
+            {
+                var handleLocal = NewLocal(FieldHandleType);
+                (_entrySlotLocals.TryGetValue(block, out var handleEm) ? handleEm : _entrySlotLocals[block] = [])[k] = handleLocal;
+                foreach (var rec in records)
+                {
+                    var val = rec.Slots[k];
+                    if (val is LocalExpr le && le.Local == handleLocal) continue;
+                    SpliceSlotPhiStore(rec, val, handleLocal);
+                }
+                _slots[k] = new LocalExpr(handleLocal);
+                _slotLocals[k] = handleLocal;
+                _slotArgs.Remove(k);
+                RecordPhiProvenance(handleLocal, vals);
+                _slotProvenance[k] = GetLocalProvenance(handleLocal);
+                if (records.All(r => r.SlotWidths.TryGetValue(k, out var w) && w > 0)
+                    && records.Select(r => r.SlotWidths[k]).Distinct().ToList() is [var handleWidth])
+                    _slotWidths[k] = handleWidth;
                 continue;
             }
 
@@ -931,7 +995,34 @@ public sealed partial class RegisterTracker
         return _regs.Values.Any(e => Hits(e, 0)) || _slots.Values.Any(e => Hits(e, 0));
     }
 
-    private static void EmitSlotPhiValue(EmitContext ctx, Expr val, TypeSignature targetType) =>
+    private TypeSignature FieldHandleType =>
+        corlib.CorLibScope.CreateTypeReference("System", "RuntimeFieldHandle").ToTypeSignature(true);
+
+    /// <summary>The proven field token a value carries, or null: a
+    /// field-info marker whose token the creating reader resolved, or
+    /// one resolvable through the metadata here. Unresolvable markers
+    /// decline everywhere a handle value is required.</summary>
+    private AsmResolver.DotNet.IFieldDescriptor? FieldHandleToken(Expr val) => val switch
+    {
+        MarkerExpr { Marker: MarkerKind.FieldInfo, FieldToken: { } token } => token,
+        MarkerExpr { Marker: MarkerKind.FieldInfo, Usage: { Kind: Registration.MetadataUsageKind.FieldInfo or Registration.MetadataUsageKind.FieldRva } usage } =>
+            Mem?.ResolveFieldRefDescriptor(usage.Index),
+        _ => null,
+    };
+
+    private bool IsFieldHandleValue(Expr val) =>
+        FieldHandleToken(val) is not null
+        || val is LocalExpr local && SignatureComparer.Default.Equals(local.Local.VariableType, FieldHandleType);
+
+    private void EmitSlotPhiValue(EmitContext ctx, Expr val, TypeSignature targetType)
+    {
+        if (FieldHandleToken(val) is { } token
+            && SignatureComparer.Default.Equals(targetType, FieldHandleType))
+        {
+            ctx.IL.Add(CilOpCodes.Ldtoken, token);
+            return;
+        }
         JoinPhiHelpers.EmitPhiValue(ctx, val, targetType);
+    }
 
 }

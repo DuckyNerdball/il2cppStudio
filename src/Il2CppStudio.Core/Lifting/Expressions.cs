@@ -327,6 +327,20 @@ public abstract class Expr
             || e is FloatExpr { Value: var fv } && BitConverter.DoubleToInt64Bits(fv) == 0;
         if (isZero && tk == ValueKind.Ref)
         {
+            // An all-zero value for an unconstrained type parameter is
+            // default(T), not null: ldnull alone does not verify against
+            // !T, and ldnull/unbox.any throws when T is a value type.
+            // An initobj temp is the exact default for every
+            // instantiation; without a local factory the unbox form
+            // at least verifies and renders as the default.
+            if (target is GenericParameterSignature && ctx.NewLocal is { } newDefaultLocal)
+            {
+                var temp = newDefaultLocal(target);
+                ctx.IL.Add(CilOpCodes.Ldloca, temp);
+                ctx.IL.Add(CilOpCodes.Initobj, TypeToken(target));
+                ctx.IL.Add(CilOpCodes.Ldloc, temp);
+                return;
+            }
             ctx.IL.Add(CilOpCodes.Ldnull);
             if (target is GenericParameterSignature)
                 ctx.IL.Add(CilOpCodes.Unbox_Any, TypeToken(target));
@@ -1638,6 +1652,10 @@ public sealed class MarkerExpr(MarkerKind marker, int index, string text, Expr? 
     public Expr? Base => baseExpr;
     public Registration.MetadataUsage? Usage => usage;
     internal bool IsEntryMethodInfo { get; init; }
+    /// <summary>Resolved field token for a field-info marker, when the
+    /// creating reader could prove it: the marker then materializes
+    /// exactly as <c>ldtoken</c> wherever a handle value is needed.</summary>
+    internal AsmResolver.DotNet.IFieldDescriptor? FieldToken { get; init; }
     internal MarkerExpr? Origin { get; init; }
     internal TypeSignature? ResolvedType { get; init; }
     public override bool IsMarker => true;
