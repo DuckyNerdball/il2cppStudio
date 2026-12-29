@@ -440,9 +440,15 @@ public sealed partial class MemoryResolver
     /// carry a typed struct source), the field must start at the chunk
     /// offset, match the read width exactly, and be the only field of that
     /// width at that offset — a union overlap of the same width declines
-    /// instead of guessing which field the source named.
+    /// instead of guessing which field the source named. A reference field
+    /// is read only for a typed consumer asking for that exact reference
+    /// type (<paramref name="exactReferenceTarget"/>): the consumer type is
+    /// the proof the low pointer-sized lane held that field, so a numeric
+    /// consumer of the same lane still declines instead of reinterpreting
+    /// a reference as bits.
     /// </summary>
-    internal Expr? TryReadChunkField(StructChunkExpr chunk, int width)
+    internal Expr? TryReadChunkField(StructChunkExpr chunk, int width,
+        TypeSignature? exactReferenceTarget = null)
     {
         if (width < 1 || width > chunk.Size || chunk.Offset < 0) return null;
         var value = chunk.Coverage == "whole" ? chunk.ProvenValue : null;
@@ -456,8 +462,7 @@ public sealed partial class MemoryResolver
             if (f.Offset != chunk.Offset) continue;
             var fieldType = FieldType(f, structType);
             if (ValueSize(fieldType) != width
-                || Expr.KindOf(fieldType) is not (ValueKind.I4 or ValueKind.I8
-                    or ValueKind.R4 or ValueKind.R8))
+                || !ChunkFieldMatchesConsumer(fieldType, exactReferenceTarget, width, _ptr))
                 continue;
             if (match is not null) return null;
             if (FieldRef(f, structType) is not { } fieldRef) return null;
@@ -468,11 +473,30 @@ public sealed partial class MemoryResolver
         return match;
     }
 
-    /// <summary>Emits a chunk's proven low field into a primitive slot of the
-    /// field's exact width (see <see cref="TryReadChunkField"/>).</summary>
-    internal bool TryEmitChunkFieldValue(EmitContext ctx, StructChunkExpr chunk, TypeSignature target)
-    {
-        var width = target.ElementType switch
+    /// <summary>Whether a chunk's low field can serve the consumer: a
+    /// primitive field for a primitive read of its exact width, or a
+    /// reference field only when the consumer asks for that exact reference
+    /// type at pointer width. A base/interface-typed field, a by-reference
+    /// target, and every other kind decline.</summary>
+    internal static bool ChunkFieldMatchesConsumer(
+        TypeSignature fieldType, TypeSignature? exactReferenceTarget, int width, int pointerSize) =>
+        Expr.KindOf(fieldType) switch
+        {
+            ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8 =>
+                exactReferenceTarget is null,
+            ValueKind.Ref => exactReferenceTarget is not null
+                && exactReferenceTarget is not ByReferenceTypeSignature
+                && width == pointerSize
+                && SignatureComparer.Default.Equals(fieldType, exactReferenceTarget),
+            _ => false,
+        };
+
+    /// <summary>Native width a typed consumer reads from a chunk's low lane,
+    /// or 0 when the consumer kind cannot be proven from one field (struct,
+    /// by-reference, and void consumers decline).</summary>
+    internal static int ChunkFieldConsumerWidth(TypeSignature target, int pointerSize) =>
+        target is ByReferenceTypeSignature ? 0
+        : target.ElementType switch
         {
             AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Boolean
                 or AsmResolver.PE.DotNet.Metadata.Tables.ElementType.I1
@@ -483,11 +507,18 @@ public sealed partial class MemoryResolver
             _ => Expr.KindOf(target) switch
             {
                 ValueKind.I4 or ValueKind.R4 => 4,
-                ValueKind.I8 or ValueKind.R8 or ValueKind.Native => _ptr,
+                ValueKind.I8 or ValueKind.R8 or ValueKind.Native or ValueKind.Ref => pointerSize,
                 _ => 0,
             },
         };
-        if (width == 0 || TryReadChunkField(chunk, width) is not { } field)
+
+    /// <summary>Emits a chunk's proven low field into a slot of the
+    /// field's exact width (see <see cref="TryReadChunkField"/>).</summary>
+    internal bool TryEmitChunkFieldValue(EmitContext ctx, StructChunkExpr chunk, TypeSignature target)
+    {
+        var width = ChunkFieldConsumerWidth(target, _ptr);
+        var exactReferenceTarget = Expr.KindOf(target) == ValueKind.Ref ? target : null;
+        if (width == 0 || TryReadChunkField(chunk, width, exactReferenceTarget) is not { } field)
             return false;
         var targetKind = Expr.KindOf(target);
         var fieldIsFloat = field.Kind is ValueKind.R4 or ValueKind.R8;

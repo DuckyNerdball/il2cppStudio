@@ -187,11 +187,49 @@ public sealed partial class RegisterTracker
     /// duplication of a join/loop-header block bypasses the predecessor's
     /// <see cref="SaveSlots"/> (the inlined copy is lifted in place instead of
     /// branching), so without this the phi local keeps its entry value and every
-    /// back-edge update to a stack-slot accumulator is lost.
+    /// back-edge update to a stack-slot accumulator is lost. A join inlined
+    /// before it was ever entered normally has no entry map yet: the first
+    /// inlined edge creates it from the current slot state (a local slot
+    /// registers itself, a scalar/reference slot mints a phi local and stores
+    /// into it here), exactly as <see cref="RestoreSlots"/> would at a normal
+    /// entry, so later inlined edges store their own values into the same
+    /// locals instead of the downstream body reading the first edge's value
+    /// on every path. Shapes a phi local cannot faithfully carry (markers,
+    /// packed lanes, struct chunks, native residue) stay unregistered.
     /// </summary>
     internal void EmitEntrySlotPhiStores(EmitContext ctx, NativeBlock target)
     {
-        if (!_entrySlotLocals.TryGetValue(target, out var entryMap)) return;
+        if (!_entrySlotLocals.TryGetValue(target, out var entryMap))
+        {
+            if (target.Predecessors.Count <= 1) return;
+            entryMap = _entrySlotLocals[target] = [];
+            foreach (var (k, val) in _slots.Where(kv => kv.Key >= -RspDelta).ToList())
+            {
+                if (val is LocalExpr local)
+                {
+                    entryMap[k] = local.Local;
+                    continue;
+                }
+                if (!IsStorable(val) || val is NativeExpr or MarkerExpr
+                    or PackedFloatsExpr or PackedFloat4Expr or PackedIntsExpr or PackedLanesExpr
+                    or StructChunkExpr or NewObjExpr or AddressExpr or StackAddrPlaceholder)
+                    continue;
+                var scalar = val.Kind is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8;
+                var reference = val.Kind == ValueKind.Ref || val is StringExpr;
+                if (!scalar && !reference) continue;
+                if (ChooseSlotPhiType([val]) is not { } phiType) continue;
+                var phiLocal = NewLocal(phiType);
+                EmitSlotPhiValue(ctx, val, phiType);
+                ctx.IL.Add(CilOpCodes.Stloc, phiLocal); NotePhiStore(phiLocal);
+                RecordLocalProvenance(phiLocal, val);
+                entryMap[k] = phiLocal;
+                _slots[k] = new LocalExpr(phiLocal);
+                _slotLocals[k] = phiLocal;
+                _slotArgs.Remove(k);
+                _slotProvenance[k] = GetLocalProvenance(phiLocal);
+            }
+            return;
+        }
         foreach (var (k, phiLocal) in entryMap)
         {
             if (!_slots.TryGetValue(k, out var val) || !IsStorable(val) || val is NativeExpr) continue;

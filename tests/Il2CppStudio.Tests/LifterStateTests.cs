@@ -199,6 +199,57 @@ public sealed class LifterStateTests
     }
 
     [Fact]
+    public void InlinedJoinHeader_CreatesSlotPhiOnFirstEdgeAndStoresOnLaterEdges()
+    {
+        // A join/loop header inlined before any normal entry has no entry
+        // slot map: the first inlined edge must create the phi locals from
+        // the current slot state, or the downstream body reads the first
+        // edge's accumulator value on every iteration.
+        var (regs, _, _) = NewTracker();
+        var (ctx, il) = NewEmitContext(out var module);
+        var header = NewBlock();
+        header.Predecessors.AddRange([NewBlock(), NewBlock()]);
+
+        var initial = regs.NewLocal(module.CorLibTypeFactory.String);
+        regs.SetSlot(24, new LocalExpr(initial));
+        regs.SetSlot(32, new StringExpr("seed", module.CorLibTypeFactory.String));
+        regs.EmitEntrySlotPhiStores(ctx, header);
+
+        // The local slot registers itself; the literal slot mints a phi.
+        Assert.Same(initial, Assert.IsType<LocalExpr>(regs.GetSlot(24)).Local);
+        var phi = Assert.IsType<LocalExpr>(regs.GetSlot(32));
+        Assert.Contains(il, i => i.OpCode == CilOpCodes.Stloc
+            && i.Operand is CilLocalVariable local && local == phi.Local);
+
+        // A later inlined edge (the back edge) stores its updated values
+        // into both locals instead of dropping them.
+        var updated = regs.NewLocal(module.CorLibTypeFactory.String);
+        regs.SetSlot(24, new LocalExpr(updated));
+        regs.SetSlot(32, new LocalExpr(updated));
+        var (backCtx, backIl) = NewEmitContext(out _);
+        regs.EmitEntrySlotPhiStores(backCtx, header);
+        Assert.Contains(backIl, i => i.OpCode == CilOpCodes.Stloc
+            && i.Operand is CilLocalVariable local && local == initial);
+        Assert.Contains(backIl, i => i.OpCode == CilOpCodes.Stloc
+            && i.Operand is CilLocalVariable local && local == phi.Local);
+    }
+
+    [Fact]
+    public void InlinedSinglePredecessorBlock_CreatesNoSlotPhi()
+    {
+        var (regs, _, _) = NewTracker();
+        var (ctx, il) = NewEmitContext(out var module);
+        var block = NewBlock();
+        block.Predecessors.Add(NewBlock());
+
+        regs.SetSlot(24, new StringExpr("seed", module.CorLibTypeFactory.String));
+        regs.EmitEntrySlotPhiStores(ctx, block);
+
+        Assert.IsType<StringExpr>(regs.GetSlot(24));
+        Assert.Empty(il);
+    }
+
+    [Fact]
     public void MutableStackSlotReuse_RequiresTypeIdentityAcrossPaths()
     {
         var module = new ModuleDefinition("SlotIdentity", KnownCorLibs.SystemRuntime_v8_0_0_0);

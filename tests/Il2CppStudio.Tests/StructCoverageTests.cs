@@ -120,6 +120,36 @@ public sealed class StructCoverageTests
     }
 
     [Fact]
+    public void ChunkLowField_ReferenceConsumer_RequiresExactReferenceType()
+    {
+        var module = new ModuleDefinition("StructCoverageRef", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+
+        // A wider chunk whose low lane is a reference field: only a consumer
+        // asking for that exact type at pointer width proves the lane.
+        Assert.Equal(8, MemoryResolver.ChunkFieldConsumerWidth(corlib.String, pointerSize: 8));
+        Assert.True(MemoryResolver.ChunkFieldMatchesConsumer(
+            corlib.String, corlib.String, width: 8, pointerSize: 8));
+        // A base-typed field does not prove a derived consumer, and a
+        // numeric consumer never reinterprets the reference lane as bits.
+        Assert.False(MemoryResolver.ChunkFieldMatchesConsumer(
+            corlib.Object, corlib.String, width: 8, pointerSize: 8));
+        Assert.False(MemoryResolver.ChunkFieldMatchesConsumer(
+            corlib.String, exactReferenceTarget: null, width: 8, pointerSize: 8));
+        Assert.False(MemoryResolver.ChunkFieldMatchesConsumer(
+            corlib.String, corlib.String, width: 4, pointerSize: 8));
+        // Primitive lanes keep serving primitive consumers only.
+        Assert.True(MemoryResolver.ChunkFieldMatchesConsumer(
+            corlib.Int32, exactReferenceTarget: null, width: 4, pointerSize: 8));
+        Assert.False(MemoryResolver.ChunkFieldMatchesConsumer(
+            corlib.Int64, corlib.String, width: 8, pointerSize: 8));
+        // Struct and by-reference consumers have no single-field proof.
+        Assert.Equal(0, MemoryResolver.ChunkFieldConsumerWidth(StructType(module), pointerSize: 8));
+        Assert.Equal(0, MemoryResolver.ChunkFieldConsumerWidth(
+            new ByReferenceTypeSignature(corlib.String), pointerSize: 8));
+    }
+
+    [Fact]
     public void PartialStructChunk_BareValueConsumer_StaysNativeResidue()
     {
         var (ctx, il, module) = NewEmitContext();

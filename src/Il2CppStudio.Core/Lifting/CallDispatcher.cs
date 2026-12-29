@@ -135,10 +135,18 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                 var candidates = sym.Map.CandidatesAt(target);
                 // Generic bodies can fold across declaring types. The address map retains only one display symbol
                 // for those bodies, but the hidden MethodInfo argument identifies the exact managed instantiation.
-                var maxMethodInfoPos = ArgumentLocations.Abi == NativeAbi.Win32 ? 12 : 3;
+                // Enough parameters put the hidden MethodInfo in an outgoing
+                // stack slot (Win64 position >= 4); the reader proves that
+                // slot fresh and pointer-wide before it counts as evidence.
+                var maxMethodInfoPos = ArgumentLocations.Abi switch
+                {
+                    NativeAbi.Win32 => 12,
+                    NativeAbi.Win64 => 7,
+                    _ => 3,
+                };
                 for (var pos = 0; pos <= maxMethodInfoPos; pos++)
                 {
-                    if (!ArgumentLocations.TryReadHelperArg(regs, pos, out var arg)
+                    if (!TryReadHiddenMethodInfoArg(regs, pos, out var arg)
                         || arg is not MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { Kind: Registration.MetadataUsageKind.MethodRef } usage }
                         || (uint)usage.Index >= (uint)sym.Registration.MethodSpecs.Count)
                         continue;
@@ -152,14 +160,34 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                     // identifies the instantiation and the spec body is token-identical to the call target.
                     var genericBody = !exactBody && !existingCandidate
                         && MatchesGenericBody(methodIndex, usage.Index, target);
-                    if (!exactBody && !existingCandidate && !genericBody) continue;
                     var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module, methodIndex, usage.Index);
                     var expectedPos = ArgumentLocations.Abi == NativeAbi.Win32
                         ? shape.Win32Layout(emitter.Mem)[^1]
                         : shape.FirstParameterPosition + shape.Parameters.Count;
+                    // A folded value-type constructor can have no spec body
+                    // or donor at all (the address map retains one concrete
+                    // lookalike), so no body proof exists to check. The
+                    // call site itself then carries the proof: a fresh
+                    // hidden marker in the outgoing stack slot at exactly
+                    // the predicted position, a stack-slot receiver,
+                    // arguments whose recovered types match the spec's
+                    // parameters exactly, and a retained candidate that is
+                    // a value-type constructor with the same native
+                    // parameter kinds — the folded body stores the same
+                    // lanes either way, and the marker names the identity.
+                    var stackMarkerProof = !exactBody && !existingCandidate && !genericBody
+                        && pos >= 4 && pos == expectedPos
+                        && ArgumentLocations.Abi == NativeAbi.Win64
+                        && shape is { IsStatic: false, DeclaringIsValueType: true, HasReturnBuffer: false }
+                        && Expr.KindOf(shape.ReturnType) == ValueKind.Void
+                        && sym.Metadata.GetString(sym.Metadata.Methods[methodIndex].NameIndex) == ".ctor"
+                        && ArgumentLocations.ReadHelperArg(regs, shape.ThisPosition) is StackAddrPlaceholder
+                        && HiddenMarkerArgumentsMatch(shape, regs)
+                        && candidates.Any(c => IsSameLayoutValueCtor(c, shape));
+                    if (!exactBody && !existingCandidate && !genericBody && !stackMarkerProof) continue;
                     if (pos == expectedPos
                         && (existingCandidate || HasCompatibleReceiver(shape)
-                            || (exactBody || genericBody) && ArgumentLocations.ReadHelperArg(regs, shape.ThisPosition) is StackAddrPlaceholder)
+                            || (exactBody || genericBody || stackMarkerProof) && ArgumentLocations.ReadHelperArg(regs, shape.ThisPosition) is StackAddrPlaceholder)
                         && emitter.Emit(ctx, methodIndex, usage.Index, null)) return false;
                 }
                 var recv = ArgumentLocations.Abi == NativeAbi.Win32 ? emitter.Win32ThisCandidate() : regs.Get(ArgumentLocations.IntArg(0));

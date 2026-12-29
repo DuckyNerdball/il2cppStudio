@@ -12,6 +12,103 @@ namespace Il2CppStudio.Core.Lifting;
 
 public sealed partial class CallDispatcher
 {
+    /// <summary>
+    /// Reads the argument at a native position for the hidden-MethodInfo
+    /// scan. Register positions read the register; a Win64 position at or
+    /// past 4 lives in the outgoing stack area and is accepted only from a
+    /// pointer-width slot written after the most recent call boundary — a
+    /// stale slot could still hold a previous call's marker for a different
+    /// target. Positions past 7 decline: the scan bound matches the
+    /// labelled-marker path, and the caller still requires the position to
+    /// equal receiver+parameters exactly with a proven body.
+    /// </summary>
+    internal static bool TryReadHiddenMethodInfoArg(RegisterTracker regs, int position, out Expr? arg)
+    {
+        arg = null;
+        if (position < 0) return false;
+        if (ArgumentLocations.Abi == NativeAbi.Win64 && position >= 4)
+        {
+            if (position >= 8 || EnvSwitches.IsOn(EnvSwitches.NoRgctxStackMarker)) return false;
+            var key = regs.SlotKey(8L * position);
+            if (regs.GetSlotWidth(key) != sizeof(long) || !regs.IsSlotFresh(key)) return false;
+            arg = regs.GetSlot(key);
+            return arg is not null;
+        }
+        if (ArgumentLocations.Abi != NativeAbi.Win32 && position >= 4) return false;
+        return ArgumentLocations.TryReadHelperArg(regs, position, out arg);
+    }
+
+    /// <summary>
+    /// Exact argument evidence for a hidden-marker call whose body proof is
+    /// unavailable: every parameter argument must be recovered with the
+    /// parameter's exact type, or as a constant of the parameter's exact
+    /// native kind (an enum argument arrives as its underlying constant).
+    /// A null constant, a marker, native residue, a by-reference or struct
+    /// parameter, or a merely kind-compatible reference all decline — the
+    /// marker alone does not prove which lanes the folded body stores.
+    /// </summary>
+    internal static bool HiddenMarkerArgumentsMatch(
+        IReadOnlyList<TypeSignature> parameters, IReadOnlyList<Expr?> arguments)
+    {
+        if (parameters.Count != arguments.Count) return false;
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            var parameter = parameters[i];
+            var argument = arguments[i];
+            if (parameter is ByReferenceTypeSignature || argument is null
+                or MarkerExpr or NativeExpr or StackAddrPlaceholder or AddressExpr)
+                return false;
+            var kind = Expr.KindOf(parameter);
+            if (kind is ValueKind.Struct or ValueKind.Void) return false;
+            if (argument.Type is { } argumentType
+                && SignatureComparer.Default.Equals(argumentType, parameter))
+                continue;
+            if (argument is ConstExpr constant && constant.Value != 0 && constant.Kind == kind
+                && kind is ValueKind.I4 or ValueKind.I8)
+                continue;
+            // An enum lane can arrive as an unfolded constant sum; only a
+            // proven nonzero constant value counts, never a computed lane.
+            if (argument.Kind == kind && kind is ValueKind.I4 or ValueKind.I8
+                && TryConstSlot(argument, out var constantValue) && constantValue != 0)
+                continue;
+            if (argument is FloatExpr && argument.Kind == kind
+                && kind is ValueKind.R4 or ValueKind.R8)
+                continue;
+            return false;
+        }
+        return true;
+    }
+
+    private bool HiddenMarkerArgumentsMatch(MethodShape shape, RegisterTracker tracker)
+    {
+        var arguments = new Expr?[shape.Parameters.Count];
+        for (var i = 0; i < arguments.Length; i++)
+            if (!TryReadHiddenMethodInfoArg(tracker, shape.FirstParameterPosition + i, out arguments[i]))
+                return false;
+        return HiddenMarkerArgumentsMatch(shape.Parameters, arguments);
+    }
+
+    /// <summary>
+    /// The retained symbol at a folded target is a value-type constructor
+    /// whose parameters occupy the same native kinds as the spec's, so the
+    /// shared body stores the same lanes for either identity.
+    /// </summary>
+    private bool IsSameLayoutValueCtor(Analysis.NativeSymbol candidate, MethodShape shape)
+    {
+        if ((uint)candidate.MethodIndex >= (uint)sym.Metadata.Methods.Length) return false;
+        if (sym.Metadata.GetString(sym.Metadata.Methods[candidate.MethodIndex].NameIndex) != ".ctor")
+            return false;
+        var candidateShape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs,
+            emitter.Mem, emitter.Module, candidate.MethodIndex, candidate.MethodSpecIndex);
+        return candidateShape is { IsStatic: false, DeclaringIsValueType: true, HasReturnBuffer: false }
+            && Expr.KindOf(candidateShape.ReturnType) == ValueKind.Void
+            && candidateShape.Parameters.Count == shape.Parameters.Count
+            && candidateShape.Parameters.Zip(shape.Parameters)
+                .All(pair => Expr.KindOf(pair.First) == Expr.KindOf(pair.Second)
+                    && pair.First is not ByReferenceTypeSignature
+                    && pair.Second is not ByReferenceTypeSignature);
+    }
+
     private bool MatchesGenericBody(int methodIndex, int specIndex, ulong target)
     {
         var va = sym.Map.GetMethodSpecVa(specIndex);
