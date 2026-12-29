@@ -23,6 +23,7 @@ public sealed partial class RuntimeHelperMap
     private readonly Dictionary<ulong, RuntimeHelperInfo> _byVa = [];
     private readonly Dictionary<ulong, int> _interfaceTailArities = [];
     private readonly Dictionary<ulong, int> _fixedVirtSlots = [];
+    private readonly Dictionary<ulong, int> _fixedIfaceSlots = [];
     private readonly HashSet<ulong> _classInitReturnsKlass = [];
     private readonly Dictionary<ulong, (string Op, int Width)> _interlockedInteger = [];
     private readonly HashSet<ulong> _interfaceInvokeDataLookups = [];
@@ -65,6 +66,9 @@ public sealed partial class RuntimeHelperMap
 
     /// <summary>Baked-in vtable slot for a fixed-slot <see cref="RuntimeHelperKind.VirtSlotTailCall"/>, or -1.</summary>
     internal int FixedVirtSlot(ulong va) => _fixedVirtSlots.GetValueOrDefault(va, -1);
+
+    /// <summary>Baked-in interface slot for a fixed-slot <see cref="RuntimeHelperKind.IfaceSlotTailCall"/>, or -1.</summary>
+    internal int FixedIfaceSlot(ulong va) => _fixedIfaceSlots.GetValueOrDefault(va, -1);
 
     /// <summary>Whether this ClassInit helper provably returns its klass argument in RAX.</summary>
     internal bool ClassInitReturnsKlass(ulong va) => _classInitReturnsKlass.Contains(va);
@@ -443,6 +447,8 @@ public sealed partial class RuntimeHelperMap
                 var instructions = disasm.Disassemble(va, 0x180).Instructions;
                 if (ProveInterfaceTailArity(instructions, ifaceCountOff, vtableOff) is >= 0 and var arity)
                     map._interfaceTailArities.Add(va, arity);
+                if (ExtractFixedIfaceSlot(instructions, ifaceCountOff) is >= 0 and var fixedSlot)
+                    map._fixedIfaceSlots[va] = fixedSlot;
             }
         }
 

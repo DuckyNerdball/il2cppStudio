@@ -364,7 +364,7 @@ public sealed partial class CallDispatcher
     {
         if (isCall && TryEmitDelegateCtorFusion(ctx, target)) return false;
         if (helperMap?.InterfaceTailArity(target) is >= 0 and var arity
-            && (arity < 2 || isCall && (!IsIteratorMoveNext || arity == 2)) && TryEmitInterfaceTailCall(ctx, arity))
+            && (arity < 2 || isCall && (!IsIteratorMoveNext || arity == 2)) && TryEmitInterfaceTailCall(ctx, arity, target))
             return false;
         if (helperMap is not null
             && helperMap.KindOf(target) is Runtime.RuntimeHelperKind.IfaceSlotTailCall or Runtime.RuntimeHelperKind.VirtSlotCall
@@ -375,12 +375,15 @@ public sealed partial class CallDispatcher
             {
                 // The helper tail-jumps to the implementation, so the caller's registers still hold the member's own
                 // arguments: only a 0-parameter member can be re-emitted without reading arguments that are not there.
-                if (ArgumentLocations.ReadHelperArg(regs, 0) is ConstExpr { Value: >= 0 and var tailSlotLong }
+                var fixedIfaceSlot = helperMap?.FixedIfaceSlot(target) ?? -1;
+                if ((fixedIfaceSlot >= 0
+                        || ArgumentLocations.ReadHelperArg(regs, 0) is ConstExpr { Value: >= 0 })
                     && ArgumentLocations.ReadHelperArg(regs, 1) is MarkerExpr { Marker: MarkerKind.TypeInfo } tailIface
                     && (uint)tailIface.Index < (uint)sym.Metadata.TypeDefinitions.Length)
                 {
                     var tailDef = sym.Metadata.TypeDefinitions[tailIface.Index];
-                    var tailSlot = (int)tailSlotLong;
+                    var tailSlot = fixedIfaceSlot >= 0 ? fixedIfaceSlot
+                        : (int)((ConstExpr)ArgumentLocations.ReadHelperArg(regs, 0)).Value;
                     // A literal receiver is a value the lifter lost (a null constant, typically): dispatching on it would
                     // print a call on `default(T)` instead of the honest native call.
                     var tailReceiver = ArgumentLocations.ReadHelperArg(regs, 2);

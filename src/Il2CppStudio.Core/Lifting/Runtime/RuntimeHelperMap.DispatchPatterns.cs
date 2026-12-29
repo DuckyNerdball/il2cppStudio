@@ -411,6 +411,42 @@ public sealed partial class RuntimeHelperMap
             && (ifaceCountOffset != 0x12E || hasIfaceTable);
     }
 
+    /// <summary>
+    /// Fixed-slot interface tail helper: the slot is baked into the body
+    /// (<c>add eax, slot</c> before the vtable <c>shl 4</c>) and arg0 carries
+    /// no slot. A dynamic helper reads the slot from <c>cx</c>; that form
+    /// declines here so the call-site constant stays authoritative.
+    /// </summary>
+    internal static int ExtractFixedIfaceSlot(IReadOnlyList<Instruction> fn, int ifaceCountOffset)
+    {
+        if (!IsIfaceTailDispatchInstructions(fn, ifaceCountOffset)) return -1;
+        var shl = -1;
+        for (var i = 0; i < fn.Count; i++)
+        {
+            if (fn[i].Mnemonic == Mnemonic.Movzx && fn[i].Op1Kind == OpKind.Register
+                && fn[i].Op1Register is Register.CX or Register.ECX or Register.RCX)
+                return -1;
+            if (shl < 0 && fn[i].Mnemonic == Mnemonic.Shl
+                && fn[i].Op1Kind == OpKind.Immediate8 && fn[i].Immediate8 == 4)
+                shl = i;
+        }
+        if (shl < 0) return -1;
+        var slot = -1;
+        for (var i = 0; i < shl; i++)
+        {
+            var ins = fn[i];
+            if (ins.Mnemonic != Mnemonic.Add || ins.Op0Kind != OpKind.Register
+                || ins.Op0Register is not (Register.EAX or Register.RAX)
+                || ins.Op1Kind is not (OpKind.Immediate8to64 or OpKind.Immediate32to64
+                    or OpKind.Immediate8 or OpKind.Immediate32))
+                continue;
+            var imm = (long)ins.GetImmediate(1);
+            if (imm is < 0 or > 128 || slot >= 0) return -1;
+            slot = (int)imm;
+        }
+        return slot;
+    }
+
     internal static int ProveInterfaceTailArity(IReadOnlyList<Instruction> instructions, int countOffset, int vtableOffset)
     {
         var body = instructions.TakeWhile(ins => ins.Mnemonic != Mnemonic.Int3).ToArray();

@@ -23,6 +23,7 @@ internal static class ReinterpretFixups
     /// <summary>The passes that must run together, in this order, when declarations are still being fixed up.</summary>
     public static void Apply(SyntaxTree tree)
     {
+        FoldArrayReadCursors(tree);
         FoldArrayDataReinterprets(tree);
         FoldConvertibleDispatch(tree);
         UnaddressReinterpretArguments(tree);
@@ -140,6 +141,85 @@ internal static class ReinterpretFixups
             inv.ReplaceWith(arrayExpr.Detach());
         }
     }
+
+    /// <summary>
+    /// x64 read cursor over array data:
+    /// <c>long cur = Reinterpret&lt;long&gt;(array) + 32; … *(ushort*)cur … cur += 2; i++</c>
+    /// is <c>array[i]</c> — indexed access also restores the element
+    /// signedness the pointer cast may have lost. Folds only with exactly
+    /// one dereference, one cursor stride equal to the element size, and
+    /// one unit index increment in the method; anything else declines.
+    /// </summary>
+    private static void FoldArrayReadCursors(SyntaxTree tree)
+    {
+        foreach (var method in AstWalk.Collect<MethodDeclaration>(tree))
+        {
+            if (method.Body is null) continue;
+            foreach (var decl in AstWalk.Collect<VariableDeclarationStatement>(method.Body))
+            {
+                if (decl.Variables.Count != 1) continue;
+                var variable = decl.Variables.Single();
+                if (variable.Initializer is null
+                    || UnwrapParens(variable.Initializer) is not BinaryOperatorExpression
+                        { Operator: BinaryOperatorType.Add } add)
+                    continue;
+                var (pointerSide, offsetSide) = UnwrapParens(add.Right!) is PrimitiveExpression
+                    ? (add.Left!, add.Right!) : (add.Right!, add.Left!);
+                if (UnwrapParens(offsetSide) is not PrimitiveExpression { Value: 32 or 32L }
+                    || UnwrapParens(pointerSide) is not InvocationExpression inner
+                    || inner.Arguments.Count != 1
+                    || inner.Target is not MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } innerMember
+                    || !NativeIntrinsicsAst.IsTarget(innerMember.Target)
+                    || innerMember.TypeArguments.Single() is not PrimitiveType { Keyword: "long" or "nint" })
+                    continue;
+                var arrayExpr = UnwrapParens(inner.Arguments.Single());
+                if (arrayExpr is not IdentifierExpression arrayId
+                    || arrayId.Annotation<ResolveResult>()?.Type is not ArrayType { Dimensions: 1 } arrayType)
+                    continue;
+                var elemSize = ElementSize(arrayType.ElementType);
+                if (elemSize <= 0) continue;
+                var cursor = variable.Name;
+                var derefs = AstWalk.Collect<UnaryOperatorExpression>(method.Body)
+                    .Where(u => u.Operator == UnaryOperatorType.Dereference
+                        && UnwrapParens(u.Expression) is CastExpression cast
+                        && cast.Type is ComposedType { PointerRank: > 0 }
+                        && UnwrapParens(cast.Expression) is IdentifierExpression id && id.Identifier == cursor)
+                    .ToList();
+                var strides = AstWalk.Collect<AssignmentExpression>(method.Body)
+                    .Where(a => a.Operator == AssignmentOperatorType.Add
+                        && UnwrapParens(a.Left!) is IdentifierExpression id && id.Identifier == cursor
+                        && UnwrapParens(a.Right!) is PrimitiveExpression p
+                        && Convert.ToInt64(p.Value) == elemSize)
+                    .ToList();
+                var indexIncrements = AstWalk.Collect<UnaryOperatorExpression>(method.Body)
+                    .Where(u => u.Operator is UnaryOperatorType.PostIncrement or UnaryOperatorType.Increment
+                        && UnwrapParens(u.Expression) is IdentifierExpression)
+                    .Select(u => ((IdentifierExpression)UnwrapParens(u.Expression)).Identifier)
+                    .Distinct().ToList();
+                var cursorUses = AstWalk.Collect<IdentifierExpression>(method.Body)
+                    .Count(id => id.Identifier == cursor);
+                if (derefs.Count != 1 || strides.Count != 1 || indexIncrements.Count != 1
+                    || cursorUses != 2)
+                    continue;
+                var indexer = new IndexerExpression
+                {
+                    Target = new IdentifierExpression(arrayId.Identifier),
+                };
+                indexer.Arguments.Add(new IdentifierExpression(indexIncrements[0]));
+                derefs[0].ReplaceWith(indexer);
+            }
+        }
+    }
+
+    private static int ElementSize(IType type) => type.FullName switch
+    {
+        "System.SByte" or "System.Byte" or "System.Boolean" => 1,
+        "System.Int16" or "System.UInt16" or "System.Char" => 2,
+        "System.Int32" or "System.UInt32" or "System.Single" => 4,
+        "System.Int64" or "System.UInt64" or "System.Double"
+            or "System.IntPtr" or "System.UIntPtr" => 8,
+        _ => 0,
+    };
 
     private static readonly HashSet<string> ConvertibleMethods =
     [

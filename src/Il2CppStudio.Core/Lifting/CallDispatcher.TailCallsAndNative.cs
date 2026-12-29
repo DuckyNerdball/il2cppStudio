@@ -12,9 +12,13 @@ namespace Il2CppStudio.Core.Lifting;
 
 public sealed partial class CallDispatcher
 {
-    private bool TryEmitInterfaceTailCall(EmitContext ctx, int arity)
+    private bool TryEmitInterfaceTailCall(EmitContext ctx, int arity, ulong target = 0)
     {
-        if (!TryConstSlot(ArgumentLocations.ReadHelperArg(regs, 0), out var slot)
+        // Fixed-slot helpers bake the slot into the body; arg0 is stale.
+        var fixedSlot = target != 0 ? helperMap?.FixedIfaceSlot(target) ?? -1 : -1;
+        long slot;
+        if (!(fixedSlot >= 0 ? (slot = fixedSlot) >= 0
+                : TryConstSlot(ArgumentLocations.ReadHelperArg(regs, 0), out slot))
             || ArgumentLocations.ReadHelperArg(regs, 1) is not MarkerExpr { Marker: MarkerKind.TypeInfo } iface
             || (uint)iface.Index >= (uint)sym.Metadata.TypeDefinitions.Length
             || (sym.Metadata.TypeDefinitions[iface.Index].Flags & (uint)System.Reflection.TypeAttributes.Interface) == 0)

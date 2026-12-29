@@ -240,6 +240,34 @@ public sealed class SharedIrPassesTests
     }
 
     [Theory]
+    [InlineData("83C008", 8)]   // add eax, 8 — baked-in slot
+    [InlineData("0FB7C1", -1)]  // movzx eax, cx — dynamic slot declines
+    public void FixedIfaceSlot_ExtractsBakedInSlotOnly(string slotSetup, int expectedSlot)
+    {
+        var code = Convert.FromHexString(
+            "498BE9"
+            + "450FB7982E010000" // movzx r11d, word ptr [r8+12Eh]
+            + "4D8B90B0000000"   // mov r10, [r8+0B0h]
+            + slotSetup
+            + "48C1E004"         // shl rax, 4
+            + "480538010000"     // add rax, 138h
+            + "E800000000"       // call slow lookup
+            + "4C8B4008"
+            + "488BD5"
+            + "488BCF"           // mov rcx, rdi
+            + "48FF20");         // jmp [rax]
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var instruction);
+            instructions.Add(instruction);
+        }
+
+        Assert.Equal(expectedSlot, RuntimeHelperMap.ExtractFixedIfaceSlot(instructions, 0x12E));
+    }
+
+    [Theory]
     [InlineData(5, true, 5)]
     [InlineData(0, true, 0)]
     [InlineData(-1, false, 0)]
