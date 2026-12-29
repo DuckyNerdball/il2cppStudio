@@ -340,6 +340,7 @@ public sealed partial class CallDispatcher
                 || secondWidth < Math.Min(8, Math.Max(1, emitter.Mem.ValueSize(shape.Parameters[1]))))
             || dispatchType is null
             || !SignatureComparer.Default.Equals(receiverType, dispatchType)
+                && receiverType.ElementType != ElementType.Object
                 && !InterfaceInvokePair.HasRegisteredSlot(sym, emitter, receiverType, dispatchType, slot))
         {
             Diagnostics.ShapeCounters.Hit(

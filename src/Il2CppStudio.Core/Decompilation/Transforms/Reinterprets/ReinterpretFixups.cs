@@ -23,6 +23,8 @@ internal static class ReinterpretFixups
     /// <summary>The passes that must run together, in this order, when declarations are still being fixed up.</summary>
     public static void Apply(SyntaxTree tree)
     {
+        FoldArrayDataReinterprets(tree);
+        FoldConvertibleDispatch(tree);
         UnaddressReinterpretArguments(tree);
         FixRefLikeReinterprets(tree);
         RebindChunkReinterprets(tree);
@@ -96,6 +98,110 @@ internal static class ReinterpretFixups
     /// parameter — <c>(nint)(&amp;local)</c> — is pure pointer syntax: it forces <c>unsafe</c> and is illegal outright in an
     /// iterator method. Pass the value instead.
     /// </summary>
+    /// <summary>
+    /// <c>Reinterpret&lt;T[]&gt;(Reinterpret&lt;long&gt;(array) + 32)</c> is the
+    /// array-data pointer marshalling supplies for an array parameter; the
+    /// managed argument is the array itself. Only the exact 64-bit data
+    /// offset folds, and only when the base expression's resolved type is
+    /// the reinterpreted array type. A subarray offset or a differently
+    /// typed base stays visible residue.
+    /// </summary>
+    private static void FoldArrayDataReinterprets(SyntaxTree tree)
+    {
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (inv.Parent is null || inv.Arguments.Count != 1
+                || inv.Target is not MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } member
+                || !NativeIntrinsicsAst.IsTarget(member.Target))
+                continue;
+            var targetType = member.TypeArguments.Single();
+            if (targetType is not ComposedType { ArraySpecifiers.Count: 1 } composed
+                || composed.ArraySpecifiers.Single().Dimensions != 1)
+                continue;
+            if (UnwrapParens(inv.Arguments.Single()) is not BinaryOperatorExpression
+                { Operator: BinaryOperatorType.Add } add)
+                continue;
+            var (pointerSide, offsetSide) = UnwrapParens(add.Right!) is PrimitiveExpression
+                ? (add.Left!, add.Right!)
+                : (add.Right!, add.Left!);
+            if (UnwrapParens(offsetSide) is not PrimitiveExpression { Value: 32 or 32L })
+                continue;
+            if (UnwrapParens(pointerSide) is not InvocationExpression inner
+                || inner.Arguments.Count != 1
+                || inner.Target is not MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } innerMember
+                || !NativeIntrinsicsAst.IsTarget(innerMember.Target)
+                || innerMember.TypeArguments.Single() is not PrimitiveType { Keyword: "long" or "nint" })
+                continue;
+            var arrayExpr = UnwrapParens(inner.Arguments.Single());
+            var arrayType = arrayExpr.Annotation<ResolveResult>()?.Type;
+            var wantedType = targetType.Annotation<TypeResolveResult>()?.Type;
+            if (arrayType is null || wantedType is null || !arrayType.Equals(wantedType))
+                continue;
+            inv.ReplaceWith(arrayExpr.Detach());
+        }
+    }
+
+    private static readonly HashSet<string> ConvertibleMethods =
+    [
+        "ToBoolean", "ToChar", "ToSByte", "ToByte", "ToInt16", "ToUInt16",
+        "ToInt32", "ToUInt32", "ToInt64", "ToUInt64", "ToSingle", "ToDouble",
+        "ToDecimal", "ToDateTime", "ToString",
+    ];
+
+    /// <summary>
+    /// <c>((IConvertible)value).ToInt32(provider)</c> preceded by the
+    /// inlined conversion type-check residue is the source
+    /// <c>Convert.ToInt32(value, provider)</c>: the static helper performs
+    /// exactly that check and dispatch, including null handling at its
+    /// call sites. Only a cast receiver typed as the interface, a known
+    /// conversion method, and a single provider argument fold; the
+    /// preceding type-check placeholder statements in the same block are
+    /// the check the helper now performs, so they go with it.
+    /// </summary>
+    private static void FoldConvertibleDispatch(SyntaxTree tree)
+    {
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (inv.Parent is null || inv.Arguments.Count != 1
+                || inv.Target is not MemberReferenceExpression { MemberName: var name } member
+                || !ConvertibleMethods.Contains(name)
+                || UnwrapParens(member.Target) is not CastExpression cast
+                || cast.Type.Annotation<TypeResolveResult>()?.Type.FullName != "System.IConvertible")
+                continue;
+            var receiver = UnwrapParens(cast.Expression);
+            if (receiver.Annotation<ResolveResult>()?.Type is not { } receiverType
+                || receiverType.FullName != "System.Object")
+                continue;
+            var convert = new InvocationExpression(
+                new MemberReferenceExpression(
+                    new TypeReferenceExpression(
+                        new MemberType(new SimpleType("System"), "Convert")), name),
+                receiver.Detach(), inv.Arguments.Single().Detach());
+            // Drop the inlined type-check residue immediately before the
+            // enclosing statement: an Asm placeholder naming the interface
+            // type info and an empty if comparing it.
+            Statement? statement = inv.Ancestors.OfType<Statement>().FirstOrDefault();
+            if (statement?.Parent is BlockStatement block)
+            {
+                var index = block.Statements.IndexOf(statement);
+                for (var i = index - 1; i >= 0 && i >= index - 2; i--)
+                {
+                    var sibling = block.Statements[i];
+                    var isTypeCheckResidue = sibling.Descendants
+                        .OfType<PrimitiveExpression>()
+                        .Any(p => p.Value is string s
+                            && s.Contains("IConvertible_TypeInfo", StringComparison.Ordinal));
+                    if (isTypeCheckResidue
+                        && (sibling is ExpressionStatement or IfElseStatement))
+                        sibling.Remove();
+                    else
+                        break;
+                }
+            }
+            inv.ReplaceWith(convert);
+        }
+    }
+
     private static void UnaddressReinterpretArguments(SyntaxTree tree)
     {
         var addrs = new List<UnaryOperatorExpression>();

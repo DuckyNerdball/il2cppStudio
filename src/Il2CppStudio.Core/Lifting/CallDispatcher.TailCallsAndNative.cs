@@ -77,7 +77,11 @@ public sealed partial class CallDispatcher
             return emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, [first, second!]);
         }
 
-        if (shape.ReturnType.ElementType != AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Void
+        // A non-void return is fine when it is a plain register value: the
+        // emitter stores it like any other call result. Struct/by-ref/generic
+        // returns stay declined (return-buffer layout is not proven here).
+        if (shape.ReturnType is ByReferenceTypeSignature or GenericParameterSignature
+            || Expr.KindOf(shape.ReturnType) is ValueKind.Struct
             || shape.Parameters[0] is ByReferenceTypeSignature or GenericParameterSignature
             || !ArgumentLocations.TryReadHelperArg(regs, 3, out var value) || value is MarkerExpr or NativeExpr)
             return false;
@@ -88,7 +92,21 @@ public sealed partial class CallDispatcher
             ValueKind.I4 or ValueKind.I8 => value.Kind is ValueKind.I4 or ValueKind.I8,
             _ => false,
         };
-        return matchesArgument && emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, [value]);
+        if (!matchesArgument) return false;
+        // A receiver typed as plain object reaches an interface dispatch only
+        // through a cast the source conversion performed; the dispatch itself
+        // (slot + interface type info) proves the cast target.
+        var castType = (TypeSignature?)interfaceType
+            ?? emitter.Stubs.TypeRefFor(emitter.Module, iface.Index)?.ToTypeSignature(false);
+        if (castType is not null && receiver.Type is { } recvType
+            && !SignatureComparer.Default.Equals(recvType, castType))
+        {
+            if (recvType.ElementType != ElementType.Object
+                && !InterfaceInvokePair.HasRegisteredSlot(sym, emitter, recvType, castType, (int)slot))
+                return false;
+            receiver = new InterfaceCastExpr(receiver, castType);
+        }
+        return emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, [value]);
     }
 
     internal static bool TryReadCachedInternalCallMarker(Expr? target, ReadOnlySpan<Il2CppMethodDefinition> methods,

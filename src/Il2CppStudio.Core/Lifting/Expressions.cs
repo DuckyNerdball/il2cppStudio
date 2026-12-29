@@ -281,6 +281,16 @@ public abstract class Expr
                 && ctx.TryEmitChunkFieldValue?.Invoke(ctx, chunk, target) == true)
                 return;
         }
+        // An array-data pointer reaching an array-typed consumer is the array itself:
+        // marshalling supplies `array + ArrayDataOffset` (null when the array is null)
+        // for an array parameter, so the proven base is the managed argument. Only the
+        // exact data offset of an expression already typed as the target array folds;
+        // a subarray offset or a differently typed base stays visible residue.
+        if (target is SzArrayTypeSignature arrayTarget && TryArrayDataBase(e, arrayTarget, out var arrayBase))
+        {
+            arrayBase!.Emit(ctx);
+            return;
+        }
         var tk = KindOf(target);
         // A ref-like struct flowing into a numeric slot is passed by its native address,
         // never boxed: emit the address of the lvalue instead of the value. This must be
@@ -397,6 +407,46 @@ public abstract class Expr
                 + $":from={sk}:to={tk}");
         e.Emit(ctx);
         Convert(ctx, sk, tk, target, e.Type, producer: e.GetType().Name, producerExpr: e);
+    }
+
+    /// <summary>
+    /// Recognizes the array-data pointer form <c>array + ArrayDataOffset</c>
+    /// (optionally null-guarded by a conditional select against zero, the
+    /// <c>cmove</c> marshalling shape) where the base expression is already
+    /// typed as <paramref name="target"/>. Anything else declines.
+    /// </summary>
+    internal static bool TryArrayDataBase(Expr e, SzArrayTypeSignature target, out Expr? arrayBase)
+    {
+        arrayBase = null;
+        var offset = ArgumentLocations.PointerSize == 8
+            ? MemoryResolver.ArrayDataOffset64
+            : 0x10;
+        switch (e)
+        {
+            case ConvExpr conv:
+                return TryArrayDataBase(conv.Operand, target, out arrayBase);
+            case CondSelectExpr select
+                when select.FalseVal is ConstExpr { Value: 0 }:
+                return TryArrayDataBase(select.TrueVal, target, out arrayBase);
+            case CondSelectExpr select
+                when select.TrueVal is ConstExpr { Value: 0 }:
+                return TryArrayDataBase(select.FalseVal, target, out arrayBase);
+            case BinaryExpr { Op.Code: CilCode.Add } binary:
+                var (baseExpr, other) = binary.Right is ConstExpr
+                    ? (binary.Left, binary.Right)
+                    : (binary.Right, binary.Left);
+                if (other is not ConstExpr { Value: var value } || value != offset)
+                    return false;
+                if (baseExpr is ConvExpr inner) baseExpr = inner.Operand;
+                if (baseExpr.Kind != ValueKind.Ref
+                    || baseExpr.Type is not SzArrayTypeSignature
+                    || !SignatureComparer.Default.Equals(baseExpr.Type, target))
+                    return false;
+                arrayBase = baseExpr;
+                return true;
+            default:
+                return false;
+        }
     }
 
     /// <summary>
