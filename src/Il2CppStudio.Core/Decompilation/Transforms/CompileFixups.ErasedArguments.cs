@@ -317,6 +317,9 @@ public static partial class CompileFixups
                     if (dir.FieldDirection == FieldDirection.Out && method is not null
                         && dir.Expression is IdentifierExpression outId)
                         TryRetargetOutLocal(inv, method, named, outId, i, compilation, enclosingNs, usings);
+                    else if (dir.FieldDirection == FieldDirection.Out && method is not null
+                        && dir.Expression is OutVarDeclarationExpression outVar)
+                        TryRetargetOutVar(inv, method, named, outVar, i, compilation, enclosingNs, usings);
                     continue;
                 }
                 var inner = dir?.Expression ?? named?.Expression ?? arg;

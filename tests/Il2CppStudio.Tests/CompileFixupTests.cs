@@ -3276,6 +3276,42 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void GotoTailDuplicationDoesNotCrossLambdaBoundary()
+    {
+        // Independent bodies reuse IL_xxxx label names: a goto inside a
+        // lambda must not receive the outer label's tail (its locals are
+        // out of scope there) nor make the outer label look targeted.
+        static ExpressionStatement Call(string name) =>
+            new(new InvocationExpression(new IdentifierExpression(name)));
+        var lambda = new LambdaExpression
+        {
+            Body = new BlockStatement
+            {
+                new GotoStatement("IL_0001"),
+                Call("InnerSink"),
+                new LabelStatement("IL_0001"),
+                Call("InnerTail"),
+                new ReturnStatement(),
+            },
+        };
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("callback"), lambda)),
+            new ReturnStatement(),
+            new LabelStatement("IL_0001"),
+            Call("OuterSink"),
+            new ReturnStatement());
+        var method = (MethodDeclaration)((TypeDeclaration)tree.Members.First()).Members.First();
+
+        InlinedCallReconstructor.DuplicateSingleStatementGotoTails(method.Body!);
+
+        var output = Render(tree);
+        Assert.Contains("goto IL_0001;", output);
+        Assert.Equal(1, output.Split("OuterSink()").Length - 1);
+        Assert.Equal(1, output.Split("InnerTail()").Length - 1);
+    }
+
+    [Fact]
     public void CastIncompatibleCollectionMismatchesLeavesLambdaReturnAlone()
     {
         var lambda = new LambdaExpression

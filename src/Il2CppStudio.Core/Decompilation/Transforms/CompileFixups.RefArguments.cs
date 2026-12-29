@@ -118,7 +118,7 @@ public static partial class CompileFixups
             // return there is no point after the call that always runs before the value is
             // observed. Refuse those instead of losing or delaying the write.
             if (storageCopyBack && !wholeStatement) continue;
-            if (!wholeStatement && dir.Expression is not PrimitiveExpression && !readonlyRef
+            if (!wholeStatement && dir.Expression is not (PrimitiveExpression or NullReferenceExpression or DefaultValueExpression) && !readonlyRef
                 && !(materializeAllNonAssignable && dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out && dir.Expression is not NullReferenceExpression))
             {
                 // An `in` parameter accepts a plain expression (the compiler makes its own

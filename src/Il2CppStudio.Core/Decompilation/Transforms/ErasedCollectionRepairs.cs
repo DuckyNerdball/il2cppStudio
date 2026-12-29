@@ -625,8 +625,41 @@ internal static class ErasedCollectionRepairs
     /// </summary>
     private static readonly ConditionalWeakTable<AstNode, Dictionary<string, AstType?>> FieldTypesByRoot = new();
 
+    // A cast spelled with a type parameter the enclosing declaration does
+    // not declare (the generic definition's parameter leaking into a
+    // non-generic body through a specialized annotation) does not bind;
+    // likewise a ref struct cannot pass through object at all. Both
+    // decline and leave the printed shape untouched.
+    private static bool CastTargetBinds(AstType targetAst, AstNode site)
+    {
+        var head = SimpleNameOf(targetAst);
+        if (head is "Span" or "ReadOnlySpan") return false;
+        var declared = new HashSet<string>(StringComparer.Ordinal);
+        for (var anc = site.Parent; anc is not null; anc = anc.Parent)
+        {
+            if (anc is TypeDeclaration type)
+                foreach (var parameter in type.TypeParameters) declared.Add(parameter.Name);
+            if (anc is MethodDeclaration method)
+                foreach (var parameter in method.TypeParameters) declared.Add(parameter.Name);
+        }
+        // A declaration in the same body already spelling this exact type
+        // proves the parameter is in scope there (a generic class body
+        // whose declaration the walk above did not reach).
+        var spelled = site.Ancestors.OfType<MethodDeclaration>().FirstOrDefault()?.Body?
+            .Descendants.OfType<VariableDeclarationStatement>()
+            .Any(v => v.Type.ToString() == targetAst.ToString()) == true;
+        return spelled || targetAst.DescendantsAndSelf.OfType<SimpleType>()
+            .Where(simple => simple.TypeArguments.Count == 0
+                && simple.Identifier is { Length: >= 1 and <= 2 } identifier
+                && char.IsUpper(identifier[0]))
+            .All(simple => simple.Identifier is { } name && declared.Contains(name)
+                || simple.Annotation<TypeResolveResult>()?.Type?.Kind != TypeKind.TypeParameter
+                    && !IsTypeParameterAst(simple));
+    }
+
     private static Expression? WrapErasedCollection(AstType targetAst, Expression source, AstNode site)
     {
+        if (!CastTargetBinds(targetAst, site)) return null;
         var targetKind = ShapeOfAst(targetAst);
         if (targetKind == CollectionShape.None
             && targetAst is not (SimpleType { TypeArguments.Count: > 0 } or MemberType { TypeArguments.Count: > 0 }))

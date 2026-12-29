@@ -63,6 +63,83 @@ public static partial class CompileFixups
         return new CastExpression(elemAst, operandClone);
     }
 
+    // `dictionary.TryGetValue(k, out object v)` against a
+    // Dictionary<string, T> receiver: the slot local was erased to object,
+    // but the parameter is out T. Retype the out-var declaration to the
+    // parameter type; when the same name is reused by a later out use of a
+    // different type, rename this declaration and its uses inside the
+    // enclosing statement so the later use keeps its own local.
+    private static void TryRetargetOutVar(InvocationExpression callInv, IMethod resolvedMethod,
+        NamedArgumentExpression? namedArg, OutVarDeclarationExpression outVar, int argIndex,
+        ICompilation? comp, string ns, IReadOnlyList<UsingDeclaration> callUsings)
+    {
+        var paramIndex = argIndex;
+        if (namedArg is not null && !string.IsNullOrEmpty(namedArg.Name))
+        {
+            var byName = resolvedMethod.Parameters.Select((p, idx) => (p, idx))
+                .FirstOrDefault(x => x.p.Name == namedArg.Name);
+            if (byName.p is null) return;
+            paramIndex = byName.idx;
+        }
+        if (paramIndex >= resolvedMethod.Parameters.Count) return;
+        var paramType = resolvedMethod.Parameters[paramIndex].Type;
+        var elemType = paramType is ByReferenceType byRef ? byRef.ElementType : paramType;
+        if (elemType is ITypeParameter tp && resolvedMethod.DeclaringType?.GetDefinition() is { } declaringDef)
+        {
+            var receiverType = ReceiverTypeOf(callInv, comp, ns, callUsings);
+            if (receiverType is ParameterizedType pt && pt.GetDefinition() is { } ptDef
+                && ptDef.Equals(declaringDef) && tp.Index < pt.TypeArguments.Count)
+                elemType = pt.TypeArguments[tp.Index];
+        }
+        // The annotation may already be the erased instantiation
+        // (Dictionary<string, object>.TryGetValue) while the printed
+        // receiver is Dictionary<string, T>: the definition parameter
+        // names the declaring type parameter to read off the receiver.
+        if (elemType.IsKnownType(KnownTypeCode.Object)
+            && (resolvedMethod.MemberDefinition as IMethod)?.Parameters.ElementAtOrDefault(paramIndex)?.Type
+                is ByReferenceType definitionByRef
+            && definitionByRef.ElementType is ITypeParameter definitionParam
+            && resolvedMethod.DeclaringType?.GetDefinition() is { } definitionDeclaring
+            && ReceiverTypeOf(callInv, comp, ns, callUsings) is ParameterizedType receiverPt
+            && receiverPt.GetDefinition() is { } receiverDef
+            && receiverDef.Equals(definitionDeclaring)
+            && definitionParam.Index < receiverPt.TypeArguments.Count)
+            elemType = receiverPt.TypeArguments[definitionParam.Index];
+        if (elemType.Kind == TypeKind.Unknown) return;
+        if (elemType is ITypeParameter leaked
+            && callInv.GetParent<TypeDeclaration>()?.TypeParameters.All(p => p.Name != leaked.Name) != false
+            && callInv.GetParent<MethodDeclaration>()?.TypeParameters.All(p => p.Name != leaked.Name) != false)
+            return;
+        var printed = outVar.Type?.ToString();
+        if (printed is null || printed == elemType.FullName
+            || printed == elemType.Name) return;
+        if (outVar.Type is not PrimitiveType
+            && printed is not ("object" or "System.Object")) return;
+        var methodDecl = callInv.GetParent<MethodDeclaration>();
+        if (methodDecl?.Body is null) return;
+        var name = outVar.Variable.Name;
+        var enclosing = callInv.Ancestors.OfType<Statement>()
+            .FirstOrDefault(s => s.Parent is BlockStatement);
+        var outsideUses = methodDecl.Body.Descendants.OfType<IdentifierExpression>()
+            .Where(id => id.Identifier == name
+                && (enclosing is null || !id.Ancestors.Contains(enclosing)))
+            .ToList();
+        if (outsideUses.Count > 0)
+        {
+            if (enclosing is null) return;
+            var fresh = name + "_typed";
+            var suffix = 1;
+            var taken = methodDecl.Body.Descendants.OfType<IdentifierExpression>()
+                .Select(id => id.Identifier).ToHashSet(StringComparer.Ordinal);
+            while (taken.Contains(fresh)) fresh = name + "_typed" + suffix++;
+            foreach (var id in enclosing.Descendants.OfType<IdentifierExpression>()
+                         .Where(id => id.Identifier == name))
+                id.Identifier = fresh;
+            outVar.Variable.Name = fresh;
+        }
+        outVar.Type = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(elemType);
+    }
+
     private static void TryRetargetOutLocal(InvocationExpression callInv, IMethod resolvedMethod, NamedArgumentExpression? namedArg,
         IdentifierExpression outId, int argIndex, ICompilation? comp, string ns, IReadOnlyList<UsingDeclaration> callUsings)
     {
@@ -84,28 +161,91 @@ public static partial class CompileFixups
                 && ptDef.Equals(declaringDef) && tp.Index < pt.TypeArguments.Count)
                 elemType = pt.TypeArguments[tp.Index];
         }
-        if (elemType.Kind is TypeKind.TypeParameter or TypeKind.Unknown) return;
+        // A type parameter the enclosing declaration itself declares is a
+        // bindable out type (Dictionary<string, T>.TryGetValue in a generic
+        // class); only an undeclared leaked parameter declines.
+        if (elemType.Kind == TypeKind.Unknown) return;
+        if (elemType is ITypeParameter leaked
+            && callInv.GetParent<TypeDeclaration>()?.TypeParameters.All(p => p.Name != leaked.Name) != false
+            && callInv.GetParent<MethodDeclaration>()?.TypeParameters.All(p => p.Name != leaked.Name) != false)
+            return;
         var methodDecl = callInv.GetParent<MethodDeclaration>();
         if (methodDecl is null || methodDecl.Body is null) return;
+        // An erased receiver (`Dictionary<string, T> dictionary =
+        // (Dictionary<string, T>)(object)dic; dictionary.TryGetValue(k,
+        // out object v)`) is the object instantiation at runtime: calling
+        // through the pre-cast local binds the out local as printed,
+        // where retyping it to T would break its other object uses.
+        if (elemType is ITypeParameter
+            && callInv.Target is MemberReferenceExpression receiverMember
+            && UnwrapParens(receiverMember.Target) is IdentifierExpression receiverId)
+        {
+            var receiverDecl = methodDecl.Body.Descendants.OfType<VariableDeclarationStatement>()
+                .FirstOrDefault(v => v.Variables.Any(x => x.Name == receiverId.Identifier));
+            var initializer = receiverDecl?.Variables
+                .FirstOrDefault(x => x.Name == receiverId.Identifier)?.Initializer;
+            Expression? inner = initializer;
+            while (inner is CastExpression or ParenthesizedExpression)
+                inner = inner is CastExpression cast ? cast.Expression
+                    : ((ParenthesizedExpression)inner).Expression;
+            if (inner is IdentifierExpression sourceId
+                && methodDecl.Body.Descendants.OfType<VariableDeclarationStatement>()
+                    .Any(v => v.Variables.Any(x => x.Name == sourceId.Identifier)
+                        && v.Type.ToString().Contains("object")))
+            {
+                receiverMember.Target = new IdentifierExpression(sourceId.Identifier);
+                return;
+            }
+        }
         var declarations = methodDecl.Body.Descendants.OfType<VariableDeclarationStatement>()
             .Where(v => v.Variables.Count == 1 && v.Variables.Single().Name == outId.Identifier).ToList();
         if (declarations.Count != 1) return;
         var declaration = declarations[0];
         var variable = declaration.Variables.Single();
-        if (!IsNullOrDefaultObject(variable.Initializer)) return;
+        static bool Defaultish(Expression? e)
+        {
+            while (e is CastExpression cast) e = cast.Expression;
+            return e is null || UnwrapParens(e) is
+                NullReferenceExpression or DefaultValueExpression
+                or PrimitiveExpression { Value: 0 or 0L or false };
+        }
+        if (!Defaultish(variable.Initializer)) return;
         var declaredType = TypeFromPrinted(declaration.Type, comp, ns);
-        if (!(declaration.Type is PrimitiveType { Keyword: "object" }
+        if (!(declaration.Type is PrimitiveType
             || declaration.Type.ToString() is "object" or "System.Object"
             || declaredType?.IsKnownType(KnownTypeCode.Object) == true))
             return;
-        var dirUses = methodDecl.Body.Descendants.OfType<DirectionExpression>()
-            .Count(d => d.Expression is IdentifierExpression id && id.Identifier == outId.Identifier);
-        if (dirUses != 1) return;
-        if (methodDecl.Body.Descendants.OfType<AssignmentExpression>()
-            .Any(a => a.Left is IdentifierExpression id && id.Identifier == outId.Identifier)) return;
+        if (declaration.Type.ToString() == elemType.FullName) return;
+        // Repeated out uses of one slot local are fine when every resolved
+        // use asks for the same element type; a resolved use asking for a
+        // different type declines rather than breaking that site.
+        foreach (var dir in methodDecl.Body.Descendants.OfType<DirectionExpression>()
+                     .Where(d => d.Expression is IdentifierExpression id && id.Identifier == outId.Identifier))
+        {
+            AstNode? node = dir;
+            while (node is not null and not InvocationExpression) node = node.Parent;
+            if (node is not InvocationExpression useInv) continue;
+            var useMethod = (useInv.Annotation<InvocationResolveResult>()?.Member
+                ?? useInv.Target.Annotation<MemberResolveResult>()?.Member
+                ?? useInv.Target.GetSymbol()) as IMethod;
+            if (useMethod is null) continue;
+            var useIndex = useInv.Arguments.TakeWhile(a => !a.DescendantsAndSelf.Contains(dir)).Count();
+            if (useIndex >= useMethod.Parameters.Count) continue;
+            var useParam = useMethod.Parameters[useIndex].Type;
+            var useElem = useParam is ByReferenceType useByRef ? useByRef.ElementType : useParam;
+            if (useElem.FullName != elemType.FullName
+                && useElem.Kind != TypeKind.TypeParameter) return;
+        }
+        // Slot-phi stores of a default value are the only assignments a
+        // retyped local may carry; they are respelled as default(new type).
+        var assignments = methodDecl.Body.Descendants.OfType<AssignmentExpression>()
+            .Where(a => a.Left is IdentifierExpression id && id.Identifier == outId.Identifier).ToList();
+        if (assignments.Any(a => !Defaultish(a.Right))) return;
         var newTypeAst = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(elemType);
         declaration.Type = newTypeAst;
         variable.Initializer = new DefaultValueExpression(newTypeAst.Clone());
+        foreach (var assignment in assignments)
+            assignment.Right = new DefaultValueExpression(newTypeAst.Clone());
     }
 
     private static IType? FieldTypeInContainingType(InvocationExpression inv, string fieldName,

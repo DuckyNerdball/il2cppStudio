@@ -1036,6 +1036,26 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void UndeclaredNamedLocalDeclaredWithVisiblePlaceholder()
+    {
+        // A named capture whose declaration block was inlined away carries
+        // no numeric suffix and is declared nowhere in the body: it still
+        // earns a placeholder typed by its numbered sibling.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value2"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"),
+                new MemberReferenceExpression(new IdentifierExpression("value"), "x"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Vec value = ", output);
+        Assert.Contains("Asm(\"value\")", output);
+        Assert.Contains("Use(value.x);", output);
+    }
+
+    [Fact]
     public void NumberedForeachVariableReadsRetargetToIterationVariable()
     {
         // The second loop's declaration was uniquified to item3 because the

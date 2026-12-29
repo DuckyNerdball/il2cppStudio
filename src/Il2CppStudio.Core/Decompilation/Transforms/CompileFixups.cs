@@ -288,6 +288,7 @@ public static partial class CompileFixups
         Pass("PurgeDiscardsAndDeadStatements", () => PurgeDiscardsAndDeadStatements(tree));
         Pass("RepairBoolLiteralNullableMembers", () => RepairBoolLiteralNullableMembers(tree));
         Pass("RepairOutVarUseBeforeDeclaration", () => RepairOutVarUseBeforeDeclaration(tree));
+        Pass("RetypeErasedOutVars", () => RetypeErasedOutVars(tree));
         Pass("RepairCallNativeArguments", () => RepairCallNativeArguments(tree));
         Pass("RepairUndeclaredSiblingLocals", () => RepairUndeclaredSiblingLocals(tree, compilation));
         Pass("RemoveUnbindableStructLayoutAttributes", () => RemoveUnbindableStructLayoutAttributes(tree, compilation));

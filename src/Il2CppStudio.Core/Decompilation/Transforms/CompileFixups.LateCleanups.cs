@@ -40,6 +40,7 @@ public static partial class CompileFixups
         RewriteMissingCorlibApis(tree, compilation);
         RepairBoolLiteralNullableMembers(tree);
         RepairOutVarUseBeforeDeclaration(tree);
+        RetypeErasedOutVars(tree);
         DefiniteAssignment.HoistBypassedDeconstructions(tree);
         RepairCallNativeArguments(tree);
         RepairUndeclaredSiblingLocals(tree, compilation);
@@ -614,8 +615,17 @@ public static partial class CompileFixups
                 // call, not a lost delegate local.
                 if (id.Parent is InvocationExpression inv && inv.Target == id
                     && inv.Annotation<InvocationResolveResult>()?.Member is not null) continue;
-                var stem = name.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
-                if (stem.Length == name.Length || stem.Length == 0) continue;
+                // A lost local need not carry a numeric suffix (a named
+                // capture whose declaration block was inlined away); the
+                // context proof below still gates the placeholder type.
+                // But an unsuffixed name declared elsewhere in the body is
+                // a sibling-scope read, not a lost declaration: only the
+                // numbered form earns a placeholder there, and a write to
+                // a read-only iteration variable must stay declined
+                // rather than move to an invented local.
+                if (declaredNames.Contains(name)
+                    && name.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9') == name)
+                    continue;
                 if (!usesByName.TryGetValue(name, out var uses))
                     usesByName[name] = uses = [];
                 uses.Add(id);
@@ -1096,6 +1106,87 @@ public static partial class CompileFixups
     /// operators swap the same way: the call demonstrably ran before the read,
     /// so it was not short-circuited by the read.
     /// </summary>
+    // `Dictionary<string, T> d; d.TryGetValue(k, out object v)` does not
+    // bind: the slot local was erased to object while the receiver kept
+    // its type parameter. Retype the out-var to the receiver's value type
+    // argument, renaming it when a later out use of the same name needs
+    // its own object local.
+    internal static void RetypeErasedOutVars(SyntaxTree tree)
+    {
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (inv.Parent is null) continue;
+            if (inv.Target is not MemberReferenceExpression { MemberName: "TryGetValue" } member) continue;
+            if (UnwrapParens(member.Target) is not IdentifierExpression receiver) continue;
+            var methodDecl = inv.GetParent<MethodDeclaration>();
+            if (methodDecl?.Body is null) continue;
+            var receiverDecl = methodDecl.Body.Descendants.OfType<VariableDeclarationStatement>()
+                .FirstOrDefault(v => v.Variables.Any(x => x.Name == receiver.Identifier));
+            var receiverType = receiverDecl?.Type;
+            var typeArgs = receiverType switch
+            {
+                SimpleType simple => simple.TypeArguments,
+                MemberType memberType => memberType.TypeArguments,
+                _ => null,
+            };
+            if (typeArgs is null || typeArgs.Count < 2) continue;
+            var valueArg = typeArgs.Last();
+            if (valueArg is not SimpleType { TypeArguments.Count: 0 } parameter
+                || parameter.Identifier is not { Length: >= 1 and <= 2 } parameterName
+                || !char.IsUpper(parameterName[0])) continue;
+            if (inv.GetParent<TypeDeclaration>()?.TypeParameters
+                    .All(p => p.Name != parameterName) != false) continue;
+            foreach (var argument in inv.Arguments)
+            {
+                var node = argument is NamedArgumentExpression named ? named.Expression : argument;
+                if (node is DirectionExpression { FieldDirection: FieldDirection.Out } dir)
+                    node = dir.Expression;
+                AstType? printedType;
+                string name;
+                Action<AstType> setType;
+                Action<string> setName;
+                switch (node)
+                {
+                    case OutVarDeclarationExpression outVar:
+                        printedType = outVar.Type;
+                        name = outVar.Variable.Name;
+                        setType = t => outVar.Type = t;
+                        setName = n => outVar.Variable.Name = n;
+                        break;
+                    case DeclarationExpression declaration
+                        when declaration.Designation is SingleVariableDesignation designation:
+                        printedType = declaration.Type;
+                        name = designation.Identifier;
+                        setType = t => declaration.Type = t;
+                        setName = n => designation.Identifier = n;
+                        break;
+                    default:
+                        continue;
+                }
+                if (printedType?.ToString() is not ("object" or "System.Object")) continue;
+                var enclosing = inv.Ancestors.OfType<Statement>()
+                    .FirstOrDefault(s => s.Parent is BlockStatement);
+                var outside = methodDecl.Body.Descendants.OfType<IdentifierExpression>()
+                    .Any(id => id.Identifier == name
+                        && (enclosing is null || !id.Ancestors.Contains(enclosing)));
+                if (outside)
+                {
+                    if (enclosing is null) continue;
+                    var fresh = name + "_typed";
+                    var suffix = 1;
+                    var taken = methodDecl.Body.Descendants.OfType<IdentifierExpression>()
+                        .Select(id => id.Identifier).ToHashSet(StringComparer.Ordinal);
+                    while (taken.Contains(fresh)) fresh = name + "_typed" + suffix++;
+                    foreach (var id in enclosing.Descendants.OfType<IdentifierExpression>()
+                                 .Where(id => id.Identifier == name))
+                        id.Identifier = fresh;
+                    setName(fresh);
+                }
+                setType((AstType)valueArg.Clone());
+            }
+        }
+    }
+
     internal static void RepairOutVarUseBeforeDeclaration(SyntaxTree tree)
     {
         foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree))
