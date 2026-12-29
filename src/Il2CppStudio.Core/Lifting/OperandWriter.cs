@@ -126,6 +126,8 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
 
     private void WriteAt(EmitContext ctx, in Instruction ins, long extra, int size, Expr value)
     {
+        if (size is 1 or 2 && value is BinaryExpr or ConvExpr && value.Kind is ValueKind.I4 or ValueKind.I8)
+            value = DemandedBits.Simplify(value, DemandedBits.MaskForWidth(size));
         var rawDisp = unchecked((long)ins.MemoryDisplacement64);
         if (ArgumentLocations.PointerSize == 4 && rawDisp > int.MaxValue) rawDisp = unchecked((int)ins.MemoryDisplacement32);
         var disp = rawDisp + extra;

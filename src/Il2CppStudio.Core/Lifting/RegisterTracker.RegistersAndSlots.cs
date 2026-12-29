@@ -518,6 +518,11 @@ public sealed partial class RegisterTracker
             && high.Type is CorLibTypeSignature { ElementType: ElementType.U2 }
             && ReferenceEquals(low is FieldExpr lf ? lf.Instance : null, high is FieldExpr hf ? hf.Instance : null))
             return low;
+        if (r.IsGPR() && !r.IsGPR64() && e is BinaryExpr or ConvExpr && e.Kind is ValueKind.I4 or ValueKind.I8)
+        {
+            var mask = r.IsGPR8() ? 0xFFUL : r.IsGPR16() ? 0xFFFFUL : 0xFFFFFFFFUL;
+            e = DemandedBits.Simplify(e, mask);
+        }
         if (!r.IsGPR() || r.IsGPR64() || e.Kind != ValueKind.I8 || e is StructChunkExpr or PackedFloatsExpr) return e;
         if (e is ConstExpr c) return new ConstExpr(r.IsGPR32() ? (int)c.Value : r.IsGPR16() ? (short)c.Value : (sbyte)c.Value, ValueKind.I4, c.FromFloatBits);
         return new ConvExpr(e, corlib.Int32);

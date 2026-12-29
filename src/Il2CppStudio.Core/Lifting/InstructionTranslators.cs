@@ -43,6 +43,12 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             case Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd:
             {
                 var extSrc = ops.Read(ins, 1);
+                if (extSrc is BinaryExpr or ConvExpr && extSrc.Kind is ValueKind.I4 or ValueKind.I8)
+                {
+                    var srcWidth = ins.Op1Kind == OpKind.Register ? ins.Op1Register.GetSize() : ins.MemorySize.GetSize();
+                    if (srcWidth is 1 or 2 or 4)
+                        extSrc = DemandedBits.Simplify(extSrc, DemandedBits.MaskForWidth(srcWidth));
+                }
                 Write(ctx, ins, m == Mnemonic.Movzx && (extSrc is PackedBytesExpr || extSrc.Kind == ValueKind.Struct) && !ins.Op0Register.IsGPR64()
                     ? extSrc
                     : new ConvExpr(extSrc, ins.Op0Register.IsGPR64() ? f.Int64 : f.Int32));
@@ -83,8 +89,10 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
                 }
                 var mulLhs = regs.Get(Register.EAX);
                 regs.Set(Register.EAX, new BinaryExpr(CilOpCodes.Mul, mulLhs, mulRhs, ValueKind.I4));
-                var wideProd = new BinaryExpr(CilOpCodes.Mul, new ConvExpr(mulLhs, f.Int64), new ConvExpr(mulRhs, f.Int64), ValueKind.I8);
-                regs.Set(Register.EDX, new ConvExpr(new BinaryExpr(m == Mnemonic.Imul ? CilOpCodes.Shr : CilOpCodes.Shr_Un, wideProd, new ConstExpr(32, ValueKind.I4), ValueKind.I8), f.Int32));
+                var isSignedMul = m == Mnemonic.Imul;
+                var wideType = isSignedMul ? f.Int64 : f.UInt64;
+                var wideProd = new BinaryExpr(CilOpCodes.Mul, new ConvExpr(mulLhs, wideType), new ConvExpr(mulRhs, wideType), ValueKind.I8);
+                regs.Set(Register.EDX, new ConvExpr(new BinaryExpr(isSignedMul ? CilOpCodes.Shr : CilOpCodes.Shr_Un, wideProd, new ConstExpr(32, ValueKind.I4), ValueKind.I8), f.Int32));
                 return true;
             }
             case Mnemonic.Imul when ins.OpCount == 2: return Binary(ctx, ins, CilOpCodes.Mul);
@@ -367,7 +375,12 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             Write(ctx, ins, LastResult = folded);
             return true;
         }
-        Write(ctx, ins, LastResult = new BinaryExpr(op, left, right, kind));
+        Expr result = new BinaryExpr(op, left, right, kind);
+        if (op.Code == CilCode.And && (left is ConstExpr || right is ConstExpr) && kind is ValueKind.I4 or ValueKind.I8)
+            result = DemandedBits.Simplify(result, kind == ValueKind.I4 ? 0xFFFFFFFFUL : ulong.MaxValue);
+        else if (op.Code is CilCode.Add or CilCode.Sub or CilCode.Shr or CilCode.Shr_Un)
+            result = ConstantDivisions.TryFold(result, f) ?? result;
+        Write(ctx, ins, LastResult = result);
         return true;
     }
 
