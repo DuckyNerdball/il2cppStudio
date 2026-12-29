@@ -457,8 +457,118 @@ public sealed partial class CallDispatcher
         return true;
     }
 
+    /// <summary>
+    /// Handles ICF-folded identity thunks (<c>mov rax, rcx; ret</c> on Win64, or
+    /// <c>push ebp; mov ebp, esp; mov eax, [ebp+8]; pop ebp; ret</c> / <c>mov eax, [esp+4]; ret</c> on Win32)
+    /// when called with a <see cref="MarkerKind.MethodInfo"/> argument (such as Unity 6000.7
+    /// <c>TypeManagerV2.RegisterFactory</c> factory pointer registration). Passing a MethodInfo*
+    /// through an identity function preserves the marker so the consumer emits <c>ldftn</c>
+    /// instead of mistakenly invoking an ICF-aliased <c>Locale.GetText(string)</c>.
+    /// </summary>
+    internal static bool IsIdentityReturnArg0Bytes(ReadOnlySpan<byte> code, NativeAbi abi) => abi switch
+    {
+        NativeAbi.Win64 =>
+            code.StartsWith((ReadOnlySpan<byte>)[0x48, 0x8B, 0xC1, 0xC3])
+            || code.StartsWith((ReadOnlySpan<byte>)[0x48, 0x89, 0xC8, 0xC3]),
+        NativeAbi.Win32 =>
+            code.StartsWith((ReadOnlySpan<byte>)[0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x5D, 0xC3])
+            || code.StartsWith((ReadOnlySpan<byte>)[0x8B, 0x44, 0x24, 0x04, 0xC3]),
+        _ => false,
+    };
+
+    private bool TryEmitIdentityMethodInfoCall(ulong target)
+    {
+        if (ArgumentLocations.ReadHelperArg(regs, 0) is not MarkerExpr { Marker: MarkerKind.MethodInfo } methodInfoArg)
+            return false;
+        var span = sym.Registration.Reader.SliceMemory(target, 8).Span;
+        if (!IsIdentityReturnArg0Bytes(span, ArgumentLocations.Abi))
+            return false;
+        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
+        regs.Set(Register.RAX, methodInfoArg);
+        Elided++;
+        return true;
+    }
+
+    /// <summary>
+    /// Checks whether a native body (following at most one direct tail jump) is strictly pure
+    /// metadata/class initialization followed by return — no managed calls, no non-frame/non-init-flag
+    /// stores, and no side effects. Used to elide empty base-constructor copies (e.g.
+    /// <c>Behaviour..ctor</c> / <c>UnityEngine.Object..ctor</c>) called on a fresh allocation.
+    /// </summary>
+    internal static bool IsPureInitAndRet(X64Disassembler disasm, ulong target, Func<ulong, Runtime.RuntimeHelperKind> helperKind) =>
+        IsPureInitAndRet(va => disasm.Disassemble(va, 0x80).Instructions, target, helperKind);
+
+    internal static bool IsPureInitAndRet(Func<ulong, IReadOnlyList<Instruction>> disassemble, ulong target, Func<ulong, Runtime.RuntimeHelperKind> helperKind)
+    {
+        var cur = target;
+        var total = 0;
+        for (var hop = 0; hop < 3; hop++)
+        {
+            var insns = disassemble(cur);
+            if (insns.Count == 0) return false;
+            var tailTarget = 0UL;
+            for (var i = 0; i < insns.Count; i++)
+            {
+                if (++total > 32) return false;
+                var ins = insns[i];
+                if (ins.Mnemonic is Mnemonic.Nop or Mnemonic.Int3 or Mnemonic.Push or Mnemonic.Pop) continue;
+                if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf) return true;
+                if (ins.Mnemonic == Mnemonic.Jmp && ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
+                {
+                    if (ins.NearBranchTarget >= insns[0].IP && ins.NearBranchTarget <= insns[^1].IP) continue;
+                    tailTarget = ins.NearBranchTarget;
+                    break;
+                }
+                if (ins.FlowControl == FlowControl.ConditionalBranch) continue;
+                if (ins.FlowControl == FlowControl.Call)
+                {
+                    if (ins.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)) return false;
+                    var kind = helperKind(ins.NearBranchTarget);
+                    if (kind is not (Runtime.RuntimeHelperKind.MetadataInit or Runtime.RuntimeHelperKind.ClassInit)) return false;
+                    continue;
+                }
+                if (ins.Mnemonic is Mnemonic.Cmp or Mnemonic.Test) continue;
+                if (ins.Mnemonic is Mnemonic.Lea or Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Xor or Mnemonic.Sub or Mnemonic.Add)
+                {
+                    if (ins.Op0Kind == OpKind.Memory)
+                    {
+                        var isFrame = ins.MemoryBase is Register.RSP or Register.RBP or Register.ESP or Register.EBP;
+                        var isInitByte = ins.MemorySize == MemorySize.UInt8
+                            && ins.Op1Kind == OpKind.Immediate8 && ins.Immediate8 == 1
+                            && (ins.IsIPRelativeMemoryOperand || ins.MemoryBase == Register.None);
+                        if (!isFrame && !isInitByte) return false;
+                    }
+                    continue;
+                }
+                return false;
+            }
+            if (tailTarget == 0) return false;
+            if (helperKind(tailTarget) is Runtime.RuntimeHelperKind.MetadataInit or Runtime.RuntimeHelperKind.ClassInit)
+                return true;
+            cur = tailTarget;
+        }
+        return false;
+    }
+
+    private bool TryElideEmptyInitCtorCall(ulong target, bool? returnValueUsed)
+    {
+        if (returnValueUsed == true || helperMap is null) return false;
+        if (ArgumentLocations.Abi is not (NativeAbi.Win64 or NativeAbi.Win32)) return false;
+        var recv = ArgumentLocations.Abi == NativeAbi.Win32 ? emitter.Win32ThisCandidate() : regs.Get(ArgumentLocations.IntArg(0));
+        var isFresh = recv is NewObjExpr
+            || recv is LocalExpr freshLocal && regs.FreshAllocationType(freshLocal.Local) is not null
+            || InConstructor && recv is ArgExpr { Parameter.Index: -1 };
+        if (!isFresh) return false;
+        var disasm = new X64Disassembler(sym);
+        if (!IsPureInitAndRet(disasm, target, helperMap.KindOf)) return false;
+        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
+        Elided++;
+        return true;
+    }
+
     private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested, ValueKind? tailFloatKind, bool isCall, bool stelemProven = false)
     {
+        if (TryElideEmptyInitCtorCall(target, returnValueUsed: null)) return false;
         if (isCall && TryEmitDelegateCtorFusion(ctx, target)) return false;
         if (helperMap?.InterfaceTailArity(target) is >= 0 and var arity
             && (arity < 2 || isCall && (!IsIteratorMoveNext || arity == 2)) && TryEmitInterfaceTailCall(ctx, arity, target))

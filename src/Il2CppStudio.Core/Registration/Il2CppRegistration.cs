@@ -53,6 +53,7 @@ public sealed partial class Il2CppRegistration
     public IReadOnlyDictionary<ulong, MetadataUsage> MetadataUsages { get; private set; } = new Dictionary<ulong, MetadataUsage>();
 
     private readonly Dictionary<ulong, int> _typeIndexByVa = [];
+    private readonly List<(ulong Start, ulong End)> _excludedUsageRanges = [];
     private readonly Dictionary<ulong, int> _typeDefByTypeVa = [];
     private readonly Dictionary<ulong, int> _typeDefByTypeData = [];
     private readonly ConcurrentDictionary<ulong, Il2CppTypeRecord> _typeCache = new();
@@ -585,6 +586,22 @@ public sealed partial class Il2CppRegistration
             TypeSizeTableVas = [];
             _flatTypeInstanceSizes = ReadArray(typeSizeVa, typeSizeCount, 16, s => BitConverter.ToInt32(s));
         }
+        _excludedUsageRanges.Clear();
+        AddExcludedRange(va, 16);
+        if (_md.Version.HasV108EmbeddedGenerics)
+        {
+            AddExcludedRange(F(5), (int)Math.Min(F(4), 2_000_000));
+            AddExcludedRange(F(3), (int)Math.Min(F(2), 1_000_000));
+            AddExcludedRange(fieldOffVa, fieldOffCount);
+            AddExcludedRange(typeSizeVa, typeSizeCount);
+            foreach (var gInstVa in GenericInstVas)
+            {
+                if (gInstVa == 0 || !Reader.IsMapped(gInstVa)) continue;
+                var argc = Reader.ReadU32(gInstVa);
+                if (argc is > 0 and <= 64)
+                    AddExcludedRange(P(gInstVa + (ulong)Ptr), (int)argc);
+            }
+        }
         for (var i = 0; i < TypeVas.Count; i++) _typeIndexByVa.TryAdd(TypeVas[i], i);
         DetectMetadataVa();
         IndexTypeDefinitions();
@@ -902,8 +919,69 @@ public sealed partial class Il2CppRegistration
             if (Ptr == 8) ScanUsageWords(Words64(aligned, end), aligned, limits, map);
             else ScanUsageWords(Words32(aligned, end), aligned, limits, map);
         }
+        if (_md.Version.HasV108EmbeddedGenerics && _typeIndexByVa.Count > 0 && map.Count > 0)
+        {
+            var encodedVas = map.Keys.Order().ToArray();
+            var excluded = _excludedUsageRanges.OrderBy(r => r.Start).ToArray();
+            foreach (var (start, end, writable) in Reader.DataRanges())
+            {
+                if (!writable) continue;
+                var aligned = AlignUp(start);
+                if (aligned >= end) continue;
+                if (Ptr == 8) ScanV108DirectTypeUsages(Words64(aligned, end), aligned, encodedVas, excluded, map);
+                else ScanV108DirectTypeUsages(Words32(aligned, end), aligned, encodedVas, excluded, map);
+            }
+        }
         MetadataUsages = map;
         EmitMetadataUsagesDiagnostic(map, fromV24Table: false);
+    }
+
+    private void AddExcludedRange(ulong start, int wordCount)
+    {
+        if (start == 0 || wordCount <= 0) return;
+        var end = start + (ulong)wordCount * (ulong)Ptr;
+        if (end > start) _excludedUsageRanges.Add((start, end));
+    }
+
+    internal static bool IsWithinExcludedRange(ulong va, ReadOnlySpan<(ulong Start, ulong End)> excluded)
+    {
+        for (var i = 0; i < excluded.Length; i++)
+        {
+            if (va < excluded[i].Start) break;
+            if (va < excluded[i].End) return true;
+        }
+        return false;
+    }
+
+    internal static bool IsNearAnySortedVa(ulong va, ulong[] sortedVas, ulong window)
+    {
+        var idx = Array.BinarySearch(sortedVas, va);
+        if (idx >= 0) return true;
+        idx = ~idx;
+        if (idx > 0 && va - sortedVas[idx - 1] <= window) return true;
+        if (idx < sortedVas.Length && sortedVas[idx] - va <= window) return true;
+        return false;
+    }
+
+    private void ScanV108DirectTypeUsages<TWord>(ReadOnlySpan<TWord> words, ulong start, ulong[] encodedVas,
+        ReadOnlySpan<(ulong Start, ulong End)> excluded, Dictionary<ulong, MetadataUsage> map)
+        where TWord : unmanaged
+    {
+        const ulong proximityWindow = 0x2000;
+        var ptrSize = (ulong)Ptr;
+        for (var i = 0; i < words.Length; i++)
+        {
+            var v = WordToU64(words[i]);
+            if (v == 0 || (v & 1) != 0) continue;
+            if (!_typeIndexByVa.TryGetValue(v, out var typeIndex)) continue;
+            var va = start + (ulong)(i * Ptr);
+            if (map.ContainsKey(va)) continue;
+            if (IsWithinExcludedRange(va, excluded)) continue;
+            // Never tag an Il2CppType struct's own data field (e.g. PTR/SZARRAY element pointer).
+            if (_typeIndexByVa.ContainsKey(va) || (va >= ptrSize && _typeIndexByVa.ContainsKey(va - ptrSize))) continue;
+            if (!IsNearAnySortedVa(va, encodedVas, proximityWindow)) continue;
+            map[va] = new MetadataUsage(va, MetadataUsageKind.Il2CppType, typeIndex);
+        }
     }
 
     private void ScanUsageWords<TWord>(ReadOnlySpan<TWord> words, ulong start, int[] limits, Dictionary<ulong, MetadataUsage> map)

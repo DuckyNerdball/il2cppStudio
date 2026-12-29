@@ -130,6 +130,7 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
         {
             var target = ResolveThunkChain(ins.NearBranchTarget);
             if (ElidedCall?.Invoke(target, ins.IP) == true) { Elided++; BoilerplateCallSites.Add(ins.IP); return false; }
+            if (TryEmitIdentityMethodInfoCall(target)) return false;
             if (sym.Map.SymbolAt(target) is { } primary)
             {
                 var candidates = sym.Map.CandidatesAt(target);
