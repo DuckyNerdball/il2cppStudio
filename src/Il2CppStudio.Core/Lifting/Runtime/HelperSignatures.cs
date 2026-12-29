@@ -37,7 +37,11 @@ public enum HelperSignatureMatchStatus
 public sealed record HelperSignatureMatch(
     HelperSignatureMatchStatus Status,
     RuntimeHelperKind Role,
-    IReadOnlyList<RuntimeHelperKind> Candidates);
+    IReadOnlyList<RuntimeHelperKind> Candidates)
+{
+    /// <summary>Matching tier that produced the verdict: exact, relaxed, prefix, relaxed-prefix, or none.</summary>
+    public string Tier { get; init; } = "none";
+}
 
 /// <summary>
 /// Result of generating a signature library from helpers whose identity was already
@@ -75,9 +79,12 @@ public sealed record HelperSignatureLibraryStatus(
             ? "signature library: empty (no entries); role discovery only"
             : $"signature library: {Entries} entr{(Entries == 1 ? "y" : "ies")} " +
               $"for Unity [{string.Join(", ", UnityVersions)}] arch [{string.Join(", ", Architectures)}]; " +
-              (ExactKeyEntries > 0
-                  ? $"{ExactKeyEntries} match this binary's Unity {RequestedUnityVersion ?? "?"} / {RequestedArchitecture ?? "?"} exactly"
-                  : $"none match this binary's Unity {RequestedUnityVersion ?? "?"} / {RequestedArchitecture ?? "?"} exactly" +
+              (RequestedUnityVersion is null
+                  ? "this binary's Unity version is unknown, so no entry keys exactly " +
+                    "and signatures are not applied (an unknown version is not a wildcard)"
+                  : ExactKeyEntries > 0
+                  ? $"{ExactKeyEntries} match this binary's Unity {RequestedUnityVersion} / {RequestedArchitecture ?? "?"} exactly"
+                  : $"none match this binary's Unity {RequestedUnityVersion} / {RequestedArchitecture ?? "?"} exactly" +
                     (ClosestUnityVersion is not null
                         ? $"; closest library version is {ClosestUnityVersion} and is NOT applied silently " +
                           "(pass --signatures-closest to use it as an explicit fallback)"
@@ -118,6 +125,22 @@ public sealed class HelperSignatureLibrary(IReadOnlyList<HelperSignatureEntry> e
     /// </summary>
     internal const int MinExactInstructions = 3;
     internal const int MinRelaxedInstructions = 8;
+
+    /// <summary>
+    /// Prefix tier length: per-instance helper bodies (interface dispatch
+    /// thunks, exception constructors) diverge after a shared prologue/dispatch
+    /// shape, so a whole-body pattern almost never re-identifies a held-out
+    /// instance of the same role. The first this many instructions are the
+    /// shape; the tier identifies only when exactly one role in the library
+    /// carries that prefix.
+    /// </summary>
+    internal const int PrefixInstructions = 12;
+
+    /// <summary>
+    /// Bodies at or below this length can be shape-identical between the
+    /// confusable throw/interface-tail pair; longer dispatch bodies cannot.
+    /// </summary>
+    internal const int ConfusableMaxInstructions = 8;
 
     /// <summary>Provenance stamped on entries generated from role-proven helpers.</summary>
     public const string ProvenSource = "proven-by-role-discovery";
@@ -333,7 +356,7 @@ public sealed class HelperSignatureLibrary(IReadOnlyList<HelperSignatureEntry> e
                 case HelperSignatureMatchStatus.Matched when match.Role == role: correct++; break;
                 case HelperSignatureMatchStatus.Matched:
                     wrong++;
-                    var pair = $"{role}->{match.Role}";
+                    var pair = $"{role}->{match.Role}@{match.Tier}";
                     wrongPairs[pair] = wrongPairs.GetValueOrDefault(pair) + 1;
                     break;
                 case HelperSignatureMatchStatus.Ambiguous: ambiguous++; break;
@@ -371,11 +394,13 @@ public sealed class HelperSignatureLibrary(IReadOnlyList<HelperSignatureEntry> e
         Match(body, unityVersion, architecture, calleeRole, null);
 
     /// <summary>
-    /// Match with callee evidence, mirroring generation. Two tiers: the exact
-    /// pattern first; if it matches nothing, the relaxed pattern (register
-    /// identity / internal branch offsets dropped) may identify only when
-    /// exactly one role matches it. Ambiguity at either tier declines.
-    /// Patterns below the specificity floor decline at both tiers: a generic
+    /// Match with callee evidence, mirroring generation. Tiers, strongest
+    /// first: the exact pattern; the relaxed pattern (register identity /
+    /// internal branch offsets dropped); then the exact and relaxed
+    /// <see cref="PrefixInstructions"/>-instruction prefixes, for per-instance
+    /// bodies that share a dispatch shape and diverge afterwards. A tier may
+    /// identify only when exactly one role matches it; ambiguity declines.
+    /// Patterns below the specificity floor decline at every tier: a generic
     /// stub shape is not identity evidence.
     /// </summary>
     public HelperSignatureMatch Match(
@@ -395,42 +420,72 @@ public sealed class HelperSignatureLibrary(IReadOnlyList<HelperSignatureEntry> e
         if (instructions < MinExactInstructions && !hasEvidence)
             return NoMatch();
         var exact = RolesMatching(e => e.Pattern == pattern, unityVersion, architecture);
-        if (exact.Count > 0) return Verdict(exact);
+        if (exact.Count > 0) return Verdict(exact, "exact");
         if (instructions < MinRelaxedInstructions)
             return NoMatch();
         var relaxed = NormalizePattern(body, calleeRole, calleeFingerprint, relaxed: true);
         var relaxedRoles = RolesMatching(
             e => e.RelaxedPattern is not null && e.RelaxedPattern == relaxed,
             unityVersion, architecture);
-        return Verdict(relaxedRoles);
+        if (relaxedRoles.Count > 0) return Verdict(relaxedRoles, "relaxed");
+        if (instructions < PrefixInstructions)
+            return NoMatch();
+        var prefix = PatternPrefix(pattern, PrefixInstructions);
+        var prefixRoles = RolesMatching(
+            e => PatternPrefix(e.Pattern, PrefixInstructions) == prefix,
+            unityVersion, architecture);
+        if (prefixRoles.Count > 0) return Verdict(prefixRoles, "prefix");
+        var relaxedPrefix = PatternPrefix(relaxed, PrefixInstructions);
+        var relaxedPrefixRoles = RolesMatching(
+            e => e.RelaxedPattern is not null
+                && PatternPrefix(e.RelaxedPattern, PrefixInstructions) == relaxedPrefix,
+            unityVersion, architecture);
+        return Verdict(relaxedPrefixRoles, "relaxed-prefix");
 
         HelperSignatureMatch NoMatch() => new(
             HelperSignatureMatchStatus.NoMatch, RuntimeHelperKind.Unknown, []);
-        HelperSignatureMatch Verdict(List<RuntimeHelperKind> roles)
+        HelperSignatureMatch Verdict(List<RuntimeHelperKind> roles, string tier)
         {
-            // ThrowHelper and IfaceSlotTailCall bodies can be shape-identical
-            // (same normalized pattern, no distinguishing direct-call evidence):
-            // held-out validation produced exactly that wrong-role match.
-            // Without a proven-callee token naming the role itself, decline as
-            // ambiguous rather than guess between the confusable pair. A callee
-            // fingerprint does not discriminate here: both roles can tail into
-            // the same callee, and held-out validation produced exactly that
-            // wrong-role match with fingerprint evidence present.
+            // Short ThrowHelper and IfaceSlotTailCall bodies can be
+            // shape-identical (same normalized pattern, no distinguishing
+            // direct-call evidence): held-out validation produced exactly
+            // that wrong-role match. Without a proven-callee token naming
+            // the role itself, decline as ambiguous rather than guess
+            // between the confusable pair. A callee fingerprint does not
+            // discriminate here: both roles can tail into the same callee.
+            // Held-out validation also produced a long throw body whose
+            // whole pattern exactly equals an interface-tail entry, so the
+            // decline applies at the whole-body tiers at any length. The
+            // prefix tiers are exempt: a unique-role dispatch prefix over
+            // twelve instructions is shape evidence the whole-body collision
+            // does not erase, and applying the decline there turned most
+            // held-out interface-tail matches into ambiguous declines.
             if (roles.Count == 1
+                && (instructions <= ConfusableMaxInstructions || tier is "exact" or "relaxed")
                 && roles[0] is RuntimeHelperKind.ThrowHelper or RuntimeHelperKind.IfaceSlotTailCall
                 && !HasOperandToken(pattern, $"C{roles[0]}"))
             {
                 return new HelperSignatureMatch(
                     HelperSignatureMatchStatus.Ambiguous, RuntimeHelperKind.Unknown,
-                    [RuntimeHelperKind.ThrowHelper, RuntimeHelperKind.IfaceSlotTailCall]);
+                    [RuntimeHelperKind.ThrowHelper, RuntimeHelperKind.IfaceSlotTailCall]) { Tier = tier };
             }
             return roles.Count switch
             {
-                0 => new HelperSignatureMatch(HelperSignatureMatchStatus.NoMatch, RuntimeHelperKind.Unknown, roles),
-                1 => new HelperSignatureMatch(HelperSignatureMatchStatus.Matched, roles[0], roles),
-                _ => new HelperSignatureMatch(HelperSignatureMatchStatus.Ambiguous, RuntimeHelperKind.Unknown, roles),
+                0 => new HelperSignatureMatch(HelperSignatureMatchStatus.NoMatch, RuntimeHelperKind.Unknown, roles) { Tier = tier },
+                1 => new HelperSignatureMatch(HelperSignatureMatchStatus.Matched, roles[0], roles) { Tier = tier },
+                _ => new HelperSignatureMatch(HelperSignatureMatchStatus.Ambiguous, RuntimeHelperKind.Unknown, roles) { Tier = tier },
             };
         }
+    }
+
+    /// <summary>First <paramref name="count"/> instruction tokens of a pattern, or null when shorter.</summary>
+    private static string? PatternPrefix(string pattern, int count)
+    {
+        var seen = 0;
+        for (var i = 0; i < pattern.Length; i++)
+            if (pattern[i] == ';' && ++seen == count)
+                return pattern[..(i + 1)];
+        return null;
     }
 
     /// <summary>True when an operand token in a normalized pattern starts with <paramref name="token"/>.</summary>
@@ -462,9 +517,14 @@ public sealed class HelperSignatureLibrary(IReadOnlyList<HelperSignatureEntry> e
             .Distinct(StringComparer.Ordinal).OrderBy(v => v, StringComparer.Ordinal).ToList();
         var architectures = entries.Select(e => e.Architecture)
             .Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal).ToList();
-        var exact = entries.Count(e =>
-            (unityVersion is null || e.UnityVersion == unityVersion)
-            && (architecture is null || e.Architecture == architecture));
+        // An unknown version keys nothing exactly: it is not a wildcard over
+        // every library version. (A null architecture likewise only matches
+        // when the caller states one; production keying always does.)
+        var exact = unityVersion is null
+            ? 0
+            : entries.Count(e =>
+                e.UnityVersion == unityVersion
+                && (architecture is null || e.Architecture == architecture));
         string? closest = null;
         if (exact == 0 && unityVersion is not null && versions.Count > 0)
             closest = versions
