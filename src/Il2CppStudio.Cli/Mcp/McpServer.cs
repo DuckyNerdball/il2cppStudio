@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Il2CppStudio.Core;
+using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Provenance;
 using Il2CppStudio.Core.Metadata;
@@ -206,13 +207,15 @@ public sealed class McpServer : IDisposable
             ToolSchema("decompile_type", "Decompile an entire type to C#, IL, or C++ header view.",
                 Props(
                     ("type", "string", "Type name or full name."),
-                    ("view", "string", "Output view: csharp, il, or cpp (default: csharp).")),
+                    ("view", "string", "Output view: csharp, il, or cpp (default: csharp)."),
+                    ("csharp_version", "string", $"Optional C# language version ({CSharpLanguageVersions.SupportedValuesText}).")),
                 "type"),
             ToolSchema("decompile_method", "Decompile a specific method to C#, IL, or C++ declaration view.",
                 Props(
                     ("type", "string", "Declaring type name or full name."),
                     ("method", "string", "Method name or signature."),
-                    ("view", "string", "Output view: csharp, il, or cpp (default: csharp).")),
+                    ("view", "string", "Output view: csharp, il, or cpp (default: csharp)."),
+                    ("csharp_version", "string", $"Optional C# language version ({CSharpLanguageVersions.SupportedValuesText}).")),
                 "type", "method"),
             ToolSchema("disassemble_method", "Disassemble the native machine code of a method.",
                 Props(
@@ -223,7 +226,9 @@ public sealed class McpServer : IDisposable
                 Props(
                     ("assembly", "string", "Assembly name or image filename (e.g. Assembly-CSharp)."),
                     ("output_dir", "string", "Destination output directory."),
-                    ("include_il", "boolean", "Include IL listings (default: false).")),
+                    ("include_il", "boolean", "Include IL listings (default: false)."),
+                    ("csharp_version", "string", $"Optional C# language version ({CSharpLanguageVersions.SupportedValuesText})."),
+                    ("sanitize_names", "boolean", "Rewrite illegal/obfuscated C# identifiers deterministically and emit name-map.tsv (default: false).")),
                 "assembly", "output_dir"),
             ToolSchema("find_callers", "Find callers of a managed method by type/method name or RVA using the lazy cross-reference index.",
                 Props(
@@ -274,7 +279,9 @@ public sealed class McpServer : IDisposable
             ToolSchema("validate", "Compile-check an exported C# tree under an allowed root (CLI validate parity): syntax vs binding errors, fallback markers, strict verdict.",
                 Props(
                     ("path", "string", "Exported C# tree directory (must be under an allowed root)."),
-                    ("strict", "boolean", "Report the strict verdict (binding errors and fallback markers fail) in addition to the syntax verdict (default: false).")),
+                    ("strict", "boolean", "Report the strict verdict (binding errors and fallback markers fail) in addition to the syntax verdict (default: false)."),
+                    ("langversion", "string", $"Optional C# language version passed to Roslyn ({CSharpLanguageVersions.SupportedValuesText})."),
+                    ("csharp_version", "string", "Alias for langversion.")),
                 "path"),
             ToolSchema("apply_write", "Controlled write into an export tree under an allowed root: confined, size-capped, refuse-overwrite unless allow_overwrite (snapshots previous content), dry-run by default.",
                 Props(
@@ -667,7 +674,11 @@ public sealed class McpServer : IDisposable
         var ws = RequireWorkspace();
         var type = ResolveType(ws, RequireString(args, "type"));
         var view = ParseView(OptionalString(args, "view"));
-        return TextResult(ws.Render(type, null, view));
+        var requestedLang = ParseOptionalCSharpVersion(args);
+        var prev = ws.CSharpLanguageVersion;
+        if (requestedLang is { } lv) ws.CSharpLanguageVersion = lv;
+        try { return TextResult(ws.Render(type, null, view)); }
+        finally { if (requestedLang is not null) ws.CSharpLanguageVersion = prev; }
     }
 
     private McpToolResult ToolDecompileMethod(JsonObject args)
@@ -676,7 +687,11 @@ public sealed class McpServer : IDisposable
         var type = ResolveType(ws, RequireString(args, "type"));
         var methods = ResolveMethods(type, RequireString(args, "method"));
         var view = ParseView(OptionalString(args, "view"));
-        return TextResult(string.Join(Environment.NewLine + Environment.NewLine, methods.Select(m => ws.Render(type, m, view))));
+        var requestedLang = ParseOptionalCSharpVersion(args);
+        var prev = ws.CSharpLanguageVersion;
+        if (requestedLang is { } lv) ws.CSharpLanguageVersion = lv;
+        try { return TextResult(string.Join(Environment.NewLine + Environment.NewLine, methods.Select(m => ws.Render(type, m, view)))); }
+        finally { if (requestedLang is not null) ws.CSharpLanguageVersion = prev; }
     }
 
     private McpToolResult ToolDisassembleMethod(JsonObject args)
@@ -693,6 +708,8 @@ public sealed class McpServer : IDisposable
         var ws = RequireWorkspace();
         var asmQuery = RequireString(args, "assembly");
         var includeIl = OptionalBool(args, "include_il", defaultValue: false);
+        var requestedLang = ParseOptionalCSharpVersion(args);
+        var sanitizeNames = OptionalBool(args, "sanitize_names", defaultValue: false);
 
         var target = ws.Model.Assemblies.FirstOrDefault(a =>
             a.Name.Equals(asmQuery, StringComparison.OrdinalIgnoreCase)
@@ -704,7 +721,12 @@ public sealed class McpServer : IDisposable
             ws,
             outDir,
             includeIl: includeIl,
-            filter: a => a.Index == target.Index);
+            filter: a => a.Index == target.Index,
+            options: new ExportOptions
+            {
+                CSharpLanguageVersion = requestedLang,
+                SanitizeNames = sanitizeNames,
+            });
         return JsonResult(JsonSerializer.Serialize(summary, McpJsonContext.Default.ExportSummary));
     }
 
@@ -969,7 +991,15 @@ public sealed class McpServer : IDisposable
     {
         var path = RequireAllowedPath(RequireString(args, "path"));
         var strict = OptionalBool(args, "strict", defaultValue: false);
-        var result = CompileGate.ValidateDirectory(path);
+        string? resolvedLang = null;
+        var rawLang = OptionalString(args, "langversion") ?? OptionalString(args, "csharp_version");
+        if (!string.IsNullOrWhiteSpace(rawLang))
+        {
+            if (!CSharpLanguageVersions.TryResolveRoslynLangVersion(rawLang, out var rl))
+                throw new McpToolException($"Invalid langversion '{rawLang}'. Supported: {CSharpLanguageVersions.SupportedValuesText}.");
+            resolvedLang = rl;
+        }
+        var result = CompileGate.ValidateDirectory(path, langVersion: resolvedLang);
         var data = JsonNode.Parse(JsonSerializer.Serialize(
             result, WorkspaceSerializer.JsonContext.ValidateResult))!.AsObject();
         data["passed"] = result.Passed;
@@ -1069,6 +1099,15 @@ public sealed class McpServer : IDisposable
         if (matches.Count == 0)
             throw new McpToolException($"Method '{methodName}' not found on {type.FullName}. Methods: {string.Join(", ", type.Methods.Select(m => m.Name).Distinct().Take(30))}");
         return matches;
+    }
+
+    private static ICSharpCode.Decompiler.CSharp.LanguageVersion? ParseOptionalCSharpVersion(JsonObject args)
+    {
+        var raw = OptionalString(args, "csharp_version");
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        if (!CSharpLanguageVersions.TryParse(raw, out var version))
+            throw new McpToolException($"Invalid csharp_version '{raw}'. Supported: {CSharpLanguageVersions.SupportedValuesText}.");
+        return version;
     }
 
     private static CodeView ParseView(string? raw) => (raw ?? "csharp").ToLowerInvariant() switch

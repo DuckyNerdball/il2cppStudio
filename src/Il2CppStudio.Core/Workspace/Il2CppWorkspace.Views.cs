@@ -30,6 +30,7 @@ public sealed partial class Il2CppWorkspace
         {
             BodyProvider = BodyProvider,
             RelaxInlinedAccess = Options.RelaxInlinedAccess,
+            LanguageVersion = Options.CSharpLanguageVersion,
         };
         d.Annotations = new AnnotationContext
         {
@@ -87,10 +88,23 @@ public sealed partial class Il2CppWorkspace
         set => Decompiler.RelaxInlinedAccess = value;
     }
 
+    /// <summary>Target C# language version for decompilation and export. Changing it affects subsequent renders.</summary>
+    public ICSharpCode.Decompiler.CSharp.LanguageVersion CSharpLanguageVersion
+    {
+        get => _decompiler?.LanguageVersion ?? Options.CSharpLanguageVersion;
+        set => Decompiler.LanguageVersion = value;
+    }
+
     /// <summary>Renders a type (method == null) or a single method in the requested representation.</summary>
     private const int RenderCacheCapacity = 128;
 
-    private readonly record struct RenderCacheKey(int TypeIndex, int MethodIndex, CodeView View, bool SubstituteBcl, bool RelaxInlinedAccess);
+    private readonly record struct RenderCacheKey(
+        int TypeIndex,
+        int MethodIndex,
+        CodeView View,
+        bool SubstituteBcl,
+        bool RelaxInlinedAccess,
+        ICSharpCode.Decompiler.CSharp.LanguageVersion NormalizedLangVersion);
 
     private readonly Lock _renderGate = new();
     private readonly Lock _renderCacheGate = new();
@@ -107,7 +121,13 @@ public sealed partial class Il2CppWorkspace
     public string Render(TypeModel type, MethodModel? method, CodeView view, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var key = new RenderCacheKey(type.Index, method?.Index ?? -1, view, SubstituteBcl, RelaxInlinedAccess);
+        var key = new RenderCacheKey(
+            type.Index,
+            method?.Index ?? -1,
+            view,
+            SubstituteBcl,
+            RelaxInlinedAccess,
+            CSharpLanguageVersions.Normalize(CSharpLanguageVersion));
         lock (_renderCacheGate)
         {
             if (_renderCache.TryGetValue(key, out var node))

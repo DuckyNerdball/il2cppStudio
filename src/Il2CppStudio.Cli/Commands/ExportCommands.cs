@@ -1,5 +1,6 @@
 using System.CommandLine;
 using System.Text.Json;
+using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Plugins;
 using Il2CppStudio.Core.Provenance;
 using Il2CppStudio.Core.Workspace;
@@ -21,13 +22,25 @@ internal static class ExportCommands
             { Description = "Fail on binding errors and any fallback marker, not just syntax errors." };
         var references = new Option<string[]>("--reference")
             { Description = "Reference DLL or directory of DLLs (repeatable). Default: _references/ in the tree; SDK refs only when that set has no corlib.", AllowMultipleArgumentsPerToken = true };
+        var langVersion = new Option<string?>("--langversion", "--csharp")
+            { Description = $"C# language version passed to Roslyn ({CSharpLanguageVersions.SupportedValuesText}). Default: latest." };
         var cmd = new Command("validate",
             "Compile-check an exported C# tree: syntax and binding errors separated, fallback markers counted.")
-            { path, strict, references };
+            { path, strict, references, langVersion };
         cmd.SetAction(pr =>
         {
+            string? resolvedLang = null;
+            if (pr.GetValue(langVersion) is { Length: > 0 } rawLang)
+            {
+                if (!CSharpLanguageVersions.TryResolveRoslynLangVersion(rawLang, out var rl))
+                {
+                    Console.Error.WriteLine($"Invalid --langversion value '{rawLang}'. Supported: {CSharpLanguageVersions.SupportedValuesText}.");
+                    return 2;
+                }
+                resolvedLang = rl;
+            }
             var refs = pr.GetValue(references) is { Length: > 0 } r ? r : null;
-            var result = CompileGate.ValidateDirectory(pr.GetValue(path)!, refs);
+            var result = CompileGate.ValidateDirectory(pr.GetValue(path)!, refs, langVersion: resolvedLang);
             if (pr.GetValue(json))
                 CliHost.WriteJson(result, WorkspaceSerializer.JsonContext.ValidateResult);
             else

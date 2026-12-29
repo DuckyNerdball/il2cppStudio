@@ -109,7 +109,8 @@ internal static class CliHost
 
     public static Il2CppWorkspace Load(string path, DiagnosticCollector sink, bool substituteBcl, string? bclDir = null, string? switchKeysetPath = null, string? ps4Passcode = null, bool useBuildBackup = true, string? metadataXorKey = null, bool relaxInlinedAccess = false,
         bool isMemoryDump = false, ulong? imageBaseOverride = null, CpuArchitecture archOverride = CpuArchitecture.Unknown, ulong? codeRegVa = null, ulong? metaRegVa = null,
-        string? signaturesPath = null, bool signaturesClosest = false)
+        string? signaturesPath = null, bool signaturesClosest = false,
+        ICSharpCode.Decompiler.CSharp.LanguageVersion csharpLanguageVersion = ICSharpCode.Decompiler.CSharp.LanguageVersion.Latest)
     {
         Core.Lifting.Runtime.HelperSignatureLibrary? signatures = null;
         if (signaturesPath is { Length: > 0 })
@@ -135,6 +136,7 @@ internal static class CliHost
             MetadataRegistrationVa = metaRegVa,
             HelperSignatures = signatures,
             HelperSignaturesClosestFallback = signaturesClosest,
+            CSharpLanguageVersion = csharpLanguageVersion,
         };
         var ws = t_warmWorkspaceProvider is { } warmProvider
             ? warmProvider(path, loadOptions, sink)

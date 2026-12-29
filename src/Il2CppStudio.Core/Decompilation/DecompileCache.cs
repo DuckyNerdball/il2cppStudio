@@ -18,7 +18,7 @@ internal readonly record struct CachedErrorEntry(int TypeIndex, DecompilationErr
 internal static class DecompileCache
 {
     private const uint Magic = 0x43444C49; // "ILDC"
-    private const int FormatVersion = 4;
+    private const int FormatVersion = 5;
     private const long MaxDecompressedBytes = 1L << 30; // 1 GiB decompression cap
 
     public static bool IsDisabled => EnvSwitches.IsOn(EnvSwitches.NoCache);
@@ -41,15 +41,19 @@ internal static class DecompileCache
         bool substituteBcl,
         bool showTokens,
         string? bclRefDir,
-        bool relaxInlinedAccess = false)
+        bool relaxInlinedAccess = false,
+        ICSharpCode.Decompiler.CSharp.LanguageVersion languageVersion = ICSharpCode.Decompiler.CSharp.LanguageVersion.Latest,
+        bool sanitizeNames = false)
     {
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        Span<byte> hdr = stackalloc byte[8];
+        Span<byte> hdr = stackalloc byte[13];
         BinaryPrimitives.WriteInt32LittleEndian(hdr[0..4], FormatVersion);
         hdr[4] = includeIl ? (byte)1 : (byte)0;
         hdr[5] = substituteBcl ? (byte)1 : (byte)0;
         hdr[6] = showTokens ? (byte)1 : (byte)0;
         hdr[7] = relaxInlinedAccess ? (byte)1 : (byte)0;
+        BinaryPrimitives.WriteInt32LittleEndian(hdr[8..12], (int)CSharpLanguageVersions.Normalize(languageVersion));
+        hdr[12] = sanitizeNames ? (byte)1 : (byte)0;
         hasher.AppendData(hdr);
 
         // Both the transform assembly (deterministic MVID for this build) and the decompiler

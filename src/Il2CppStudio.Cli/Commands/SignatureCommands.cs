@@ -1,4 +1,5 @@
 using System.CommandLine;
+using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Lifting.Runtime;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Provenance;
@@ -101,14 +102,20 @@ internal static class SignatureCommands
         var resume = new Option<bool>("--resume") { Description = "Skip assemblies whose checkpoint fingerprint and tree hash verify." };
         var signatures = SignaturesOption();
         var closest = ClosestOption();
+        var csharp = new Option<string?>("--csharp") { Description = $"Target C# language version ({CSharpLanguageVersions.SupportedValuesText}). Default: latest." };
+        var sanitizeNames = new Option<bool>("--sanitize-names") { Description = "Rewrite illegal/obfuscated C# identifiers deterministically in exported source and emit name-map.tsv." };
         var cmd = new Command("decompile",
             "Decompile to C# + IL + stub DLLs with census bundle (alias of load --export-all; --checkpoint/--resume for whole-game).")
-            { path, output, only, checkpoint, resume, signatures, closest };
+            { path, output, only, checkpoint, resume, signatures, closest, csharp, sanitizeNames };
         cmd.SetAction(pr => CliHost.Run(pr.GetValue(verbose), sink =>
         {
+            var langVersion = CSharpLanguageVersions.Default;
+            if (pr.GetValue(csharp) is { Length: > 0 } csRaw && !CSharpLanguageVersions.TryParse(csRaw, out langVersion))
+            { Console.Error.WriteLine($"Invalid --csharp value '{csRaw}'. Supported: {CSharpLanguageVersions.SupportedValuesText}."); return 2; }
             using var ws = CliHost.Load(pr.GetValue(path)!, sink, substituteBcl: false,
                 relaxInlinedAccess: true,
-                signaturesPath: pr.GetValue(signatures), signaturesClosest: pr.GetValue(closest));
+                signaturesPath: pr.GetValue(signatures), signaturesClosest: pr.GetValue(closest),
+                csharpLanguageVersion: langVersion);
             WorkspaceSetup.Attach(ws);
             var filter = pr.GetValue(only) is { Length: > 0 } names
                 ? (Func<AssemblyModel, bool>)(a => names.Any(n =>
@@ -121,6 +128,8 @@ internal static class SignatureCommands
                 {
                     Checkpoint = pr.GetValue(checkpoint),
                     Resume = pr.GetValue(resume),
+                    CSharpLanguageVersion = langVersion,
+                    SanitizeNames = pr.GetValue(sanitizeNames),
                 });
             if (pr.GetValue(json)) CliHost.WriteJson(summary, CliHost.JsonContext.ExportSummary);
             else

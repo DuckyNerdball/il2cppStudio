@@ -390,8 +390,9 @@ internal sealed class DaemonServer : IDisposable
                     Field("missing");
             }
 
-            Field("daemon-options-v2");
+            Field("daemon-options-v3");
             Field(switchIdentity);
+            Field(Core.Decompilation.CSharpLanguageVersions.Normalize(options.CSharpLanguageVersion).ToString());
             Bool(options.SubstituteBcl);
             PathIdentity(options.BclReferenceDirectory);
             Bool(options.UseBuildBackup);

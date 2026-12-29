@@ -26,8 +26,11 @@ public static class ProjectFileWriter
     public static string Write(string assemblyDir, string assemblyName, IEnumerable<string> referencePaths,
         bool defineUnscopedRef = false,
         IReadOnlyList<string>? projectReferencePaths = null,
-        IReadOnlyList<string>? internalsVisibleTo = null)
+        IReadOnlyList<string>? internalsVisibleTo = null,
+        ICSharpCode.Decompiler.CSharp.LanguageVersion languageVersion = ICSharpCode.Decompiler.CSharp.LanguageVersion.Latest)
     {
+        var normalizedLang = Decompilation.CSharpLanguageVersions.Normalize(languageVersion);
+        var roslynLang = Decompilation.CSharpLanguageVersions.GetOption(languageVersion).RoslynLangVersion;
         // One corlib identity per project: mscorlib and System.Private.CoreLib both
         // define the predefined types, so referencing both is CS0433 on every use.
         // First corlib in caller order wins; duplicate simple names collapse too.
@@ -58,7 +61,7 @@ public static class ProjectFileWriter
                     new XElement("DisableImplicitFrameworkReferences", "true"),
                     new XElement("NoStdLib", "true"),
                     new XElement("NoConfig", "true"),
-                    new XElement("LangVersion", "latest"),
+                    new XElement("LangVersion", roslynLang),
                     new XElement("ImplicitUsings", "disable"),
                     new XElement("Nullable", "disable"),
                     new XElement("AllowUnsafeBlocks", "true"),
@@ -86,7 +89,10 @@ public static class ProjectFileWriter
                     : null));
         var path = SafePath.ContainedPath(assemblyDir, SafePath.SanitizeSegment(assemblyName) + ".csproj");
         File.WriteAllText(path, doc.ToString());
-        var shim = SupportsByRefLikeGenerics(refList) ? NativeShimByRefLike : NativeShim;
+        var shim = SupportsByRefLikeGenerics(refList)
+            && normalizedLang >= ICSharpCode.Decompiler.CSharp.LanguageVersion.CSharp13_0
+            ? NativeShimByRefLike
+            : NativeShim;
         if (defineUnscopedRef) shim += Environment.NewLine + UnscopedRefDefinition;
         // IL2CPP metadata strips compiler-only attribute types (MethodImplAttribute
         // & friends) that reconstructed sources still name; when no reference
@@ -341,7 +347,7 @@ public static class ProjectFileWriter
             internal sealed class MethodImplAttribute : global::System.Attribute
             {
                 public MethodImplAttribute(MethodImplOptions methodImplOptions) { }
-                public MethodImplOptions Value => default;
+                public MethodImplOptions Value { get { return default(MethodImplOptions); } }
             }
         }
         """;

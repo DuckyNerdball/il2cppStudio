@@ -6,6 +6,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Il2CppStudio.Core;
 using Il2CppStudio.Core.Analysis;
+using Il2CppStudio.Core.Decompilation;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Workspace;
@@ -49,6 +50,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<RuntimeLogEntry> RuntimeLogs { get; } = [];
     public IReadOnlyList<RuntimeLogFilter> LogFilters { get; } = Enum.GetValues<RuntimeLogFilter>();
     public IReadOnlyList<int> IntervalChoices { get; } = [1, 2, 5, 10, 15, 30, 60];
+    public IReadOnlyList<CSharpLanguageVersionOption> CSharpLanguageVersions { get; } = Core.Decompilation.CSharpLanguageVersions.All;
+
+    internal bool PersistUserSettings { get; set; } = true;
 
     internal RuntimeDiagnosticsLog RuntimeLog => _runtimeLog;
     internal PerformanceMonitorService PerfMonitor => _perfMonitor;
@@ -71,8 +75,21 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _substituteBcl = true;
     [ObservableProperty] private bool _skipBuildBackup;
     [ObservableProperty] private bool _includeAnnotationScripts;
+    [ObservableProperty] private bool _sanitizeExportNames = UserSettings.Load().SanitizeExportNames;
+    [ObservableProperty] private CSharpLanguageVersionOption _selectedCSharpLanguageVersion = ResolveInitialCSharpVersion();
     [ObservableProperty] private string? _metadataXorKey = UserSettings.Load().MetadataXorKey;
-    [ObservableProperty] private int _selectedCodeTabIndex;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(IsCSharpTabSelected))] private int _selectedCodeTabIndex;
+
+    public bool IsCSharpTabSelected => SelectedCodeTabIndex == 2;
+
+    private static CSharpLanguageVersionOption ResolveInitialCSharpVersion()
+    {
+        var saved = UserSettings.Load().CSharpLanguageVersion;
+        if (!string.IsNullOrWhiteSpace(saved)
+            && Core.Decompilation.CSharpLanguageVersions.TryParse(saved, out var parsed))
+            return Core.Decompilation.CSharpLanguageVersions.GetOption(parsed);
+        return Core.Decompilation.CSharpLanguageVersions.All[^1];
+    }
     [ObservableProperty] private int _selectedBottomTabIndex;
     [ObservableProperty] private string _usagesSummary = "Right-click a type, method, field, or string literal and choose Find Usages.";
     [ObservableProperty] private UsageItemViewModel? _selectedUsage;
@@ -563,6 +580,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 ExplicitMetadataPath = explicitMetadataPath,
                 CodeRegistrationVa = codeRegistrationVa,
                 MetadataRegistrationVa = metadataRegistrationVa,
+                CSharpLanguageVersion = SelectedCSharpLanguageVersion.Version,
             });
             WorkspaceSetup.Attach(ws);
             _searchIndex = WorkspaceSearchIndex.Build(ws.Model);
@@ -672,7 +690,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         ExportSummary? summary = null;
         await RunBusy("Exporting…", () => summary = ExportService.ExportAll(_ws!, dir, includeIl: true,
-            progress: new Progress<string>(m => Ui?.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts), activity: "Exporting");
+            progress: new Progress<string>(m => Ui?.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts,
+            options: new ExportOptions
+            {
+                CSharpLanguageVersion = SelectedCSharpLanguageVersion.Version,
+                SanitizeNames = SanitizeExportNames,
+            }), activity: "Exporting");
         if (summary is null) return null;
         ShowArtifacts(summary.Artifacts);
         return $"Exported {summary.Assemblies.Count} assemblies to {dir} in {summary.Elapsed.TotalSeconds:F1}s. " +
@@ -703,7 +726,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 var set = withReferences ? AssemblyClosure.Of(_ws!.Model, asm) : [asm];
                 ExportSummary? summary = null;
                 await RunBusy($"Exporting {asm.Name}…", () => summary = ExportService.ExportAll(_ws!, dir, includeIl: true,
-                    AssemblyClosure.Filter(set), new Progress<string>(m => Ui?.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts), activity: "Exporting");
+                    AssemblyClosure.Filter(set), new Progress<string>(m => Ui?.Post(() => Status = m)), includeScripts: IncludeAnnotationScripts,
+                    options: new ExportOptions
+                    {
+                        CSharpLanguageVersion = SelectedCSharpLanguageVersion.Version,
+                        SanitizeNames = SanitizeExportNames,
+                    }), activity: "Exporting");
                 if (summary is null) return null;
                 ShowArtifacts(summary.Artifacts);
                 return $"Exported {summary.Assemblies.Count} assemblies ({string.Join(", ", set.Select(a => a.Name).Take(6))}{(set.Count > 6 ? ", …" : "")}) to {dir} in {summary.Elapsed.TotalSeconds:F1}s. " +
@@ -756,6 +784,40 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _renderedTabs = (0, null, null, null);
         if (SelectedNode?.Type is not null)
             TriggerRender(SelectedNode, isTabSwitch: true);
+    }
+
+    partial void OnSelectedCSharpLanguageVersionChanged(CSharpLanguageVersionOption value)
+    {
+        if (value is null) return;
+        if (PersistUserSettings)
+        {
+            var settings = UserSettings.Load();
+            settings.CSharpLanguageVersion = value.CliToken;
+            settings.Save();
+        }
+        if (_ws is null)
+        {
+            Status = $"C# language version: {value.DisplayName}";
+            return;
+        }
+        _ws.CSharpLanguageVersion = value.Version;
+        _renderedTabs.Cs = null;
+        Status = $"C# language version: {value.DisplayName}";
+        if (SelectedNode?.Type is not null && ActiveCodeView == CodeView.CSharp)
+            TriggerRender(SelectedNode, isTabSwitch: true);
+    }
+
+    partial void OnSanitizeExportNamesChanged(bool value)
+    {
+        if (PersistUserSettings)
+        {
+            var settings = UserSettings.Load();
+            settings.SanitizeExportNames = value;
+            settings.Save();
+        }
+        Status = value
+            ? "Export will sanitize obfuscated names and emit name-map.tsv."
+            : "Export will preserve original identifier names.";
     }
 
     // ------------------------------------------------------------------ tree & filtered search

@@ -12,6 +12,10 @@ public sealed class UserSettings
 {
     public string? SwitchKeysetPath { get; set; }
 
+    public string? CSharpLanguageVersion { get; set; }
+
+    public bool SanitizeExportNames { get; set; }
+
     [JsonIgnore]
     public string? MetadataXorKey { get; set; }
 

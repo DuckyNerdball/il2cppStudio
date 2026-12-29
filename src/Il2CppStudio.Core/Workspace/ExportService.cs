@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Threading.Channels;
 using Il2CppStudio.Core.Decompilation;
+using Il2CppStudio.Core.Decompilation.Transforms;
 using Il2CppStudio.Core.Diagnostics;
 using Il2CppStudio.Core.Metadata;
 using Il2CppStudio.Core.Provenance;
@@ -43,6 +44,12 @@ public sealed record ExportOptions
 
     /// <summary>Also write script.json, static-fields.json and headers/.</summary>
     public bool Interop { get; init; }
+
+    /// <summary>Optional C# language version override for this export (null uses workspace setting).</summary>
+    public ICSharpCode.Decompiler.CSharp.LanguageVersion? CSharpLanguageVersion { get; init; }
+
+    /// <summary>Rewrite illegal/obfuscated C# identifiers deterministically in exported source and emit name-map.tsv.</summary>
+    public bool SanitizeNames { get; init; }
 }
 
 /// <summary>
@@ -142,6 +149,26 @@ public static class ExportService
             .Where(a => filter is null || filter(a))
             .ToList();
 
+        var previousLangVersion = ws.Decompiler.LanguageVersion;
+        var previousSanitization = ws.Decompiler.SanitizationContext;
+        ExportSanitizationContext? sanitizeCtx = null;
+        if (options.CSharpLanguageVersion is { } requestedLangVersion)
+            ws.Decompiler.LanguageVersion = requestedLangVersion;
+        if (options.SanitizeNames)
+        {
+            sanitizeCtx = ExportSanitizationContext.Build(ws, assemblies);
+            ws.Decompiler.SanitizationContext = sanitizeCtx;
+        }
+        var activeLangVersion = ws.Decompiler.LanguageVersion;
+
+        var usedRelativePaths = new Dictionary<string, (Dictionary<int, string> ByTypeIndex, HashSet<string> Used)>(StringComparer.OrdinalIgnoreCase);
+        string RelativeTypePath(AssemblyPlan p, TypeModel type)
+        {
+            if (sanitizeCtx is null)
+                return Path.Combine(type.Namespace.Length == 0 ? "-" : WorkspaceSerializer.Sanitize(type.Namespace), WorkspaceSerializer.Sanitize(type.Name));
+            return sanitizeCtx.SanitizeRelativePath(type);
+        }
+
         // Pre-lift all selected non-BCL assemblies in one pass so StubModules stay immutable during parallel export.
         var preLifted = false;
         if (ws.BodyProvider is { } provider)
@@ -201,7 +228,8 @@ public static class ExportService
             if (p.Image < 0 || (filter is null && p.Substituted)) continue;
             foreach (var type in p.TopLevel)
             {
-                var nsDir = type.Namespace.Length == 0 ? "-" : WorkspaceSerializer.Sanitize(type.Namespace);
+                var relPath = RelativeTypePath(p, type);
+                var nsDir = Path.GetDirectoryName(relPath) ?? "-";
                 EnsureDir(Path.Combine(p.CsDir, nsDir));
                 if (includeIl && !p.Substituted)
                     EnsureDir(Path.Combine(p.IlDir, nsDir));
@@ -335,7 +363,32 @@ public static class ExportService
                 ws.Decompiler.DecompileImagesBatch(requests, (reqIdx, type, cs, il) =>
                 {
                     var plan = batchPlans[reqIdx];
-                    var rel = Path.Combine(type.Namespace.Length == 0 ? "-" : WorkspaceSerializer.Sanitize(type.Namespace), WorkspaceSerializer.Sanitize(type.Name));
+                    var rel = RelativeTypePath(plan, type);
+                    if (sanitizeCtx is not null)
+                    {
+                        lock (usedRelativePaths)
+                        {
+                            if (!usedRelativePaths.TryGetValue(plan.Asm.Name, out var state))
+                                usedRelativePaths[plan.Asm.Name] = state = (new Dictionary<int, string>(), new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                            if (state.ByTypeIndex.TryGetValue(type.Index, out var existingRel))
+                            {
+                                rel = existingRel;
+                            }
+                            else
+                            {
+                                if (!state.Used.Add(rel))
+                                {
+                                    var dirPart = Path.GetDirectoryName(rel) ?? "-";
+                                    var stem = Path.GetFileName(rel);
+                                    var hash = ExportIdentifierSanitizer.ShortHash(type.FullName);
+                                    rel = Path.Combine(dirPart, $"{stem}_{hash}");
+                                    var n = 2;
+                                    while (!state.Used.Add(rel)) rel = Path.Combine(dirPart, $"{stem}_{hash}_{n++}");
+                                }
+                                state.ByTypeIndex[type.Index] = rel;
+                            }
+                        }
+                    }
                     if (cs.Contains(ProjectFileWriter.UnscopedRefUsage, StringComparison.Ordinal)) Volatile.Write(ref plan.UsesUnscopedRef, true);
                     if (!plan.Substituted)
                     {
@@ -360,7 +413,7 @@ public static class ExportService
                     var links = projectLinks.GetValueOrDefault(p.Asm.Name, ExportProjectGraph.Links.None);
                     ProjectFileWriter.Write(p.Dir, p.Asm.Name, DropProjectReferencedStubs(refs, links),
                         p.UsesUnscopedRef && NeedsUnscopedRefDefinition(ws),
-                        links.ProjectReferencePaths, links.InternalsVisibleTo);
+                        links.ProjectReferencePaths, links.InternalsVisibleTo, activeLangVersion);
                     ExportProfiler.RecordProjectRefs(tRefs);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -378,6 +431,8 @@ public static class ExportService
         }
         finally
         {
+            ws.Decompiler.SanitizationContext = previousSanitization;
+            ws.Decompiler.LanguageVersion = previousLangVersion;
             writeChannel.Writer.TryComplete();
             try
             {
@@ -388,6 +443,13 @@ public static class ExportService
                 // The producer already threw its real exception; do not replace it with a
                 // secondary writer/shutdown failure while draining the channel.
             }
+        }
+
+        if (sanitizeCtx is not null)
+        {
+            var tsvPath = sanitizeCtx.WriteTsv(outDir);
+            ws.Sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExportCompleted,
+                $"Name map written: {tsvPath}", new() { File = tsvPath });
         }
 
         var results = new List<ExportedAssembly>(plans.Length);
@@ -466,6 +528,19 @@ public static class ExportService
             .Where(a => filter is null || filter(a))
             .ToList();
 
+        var previousLangVersion = ws.Decompiler.LanguageVersion;
+        var previousSanitization = ws.Decompiler.SanitizationContext;
+        ExportSanitizationContext? sanitizeCtx = null;
+        if (options.CSharpLanguageVersion is { } requestedLangVersion)
+            ws.Decompiler.LanguageVersion = requestedLangVersion;
+        if (options.SanitizeNames)
+        {
+            sanitizeCtx = ExportSanitizationContext.Build(ws, assemblies);
+            ws.Decompiler.SanitizationContext = sanitizeCtx;
+        }
+        try
+        {
+
         // Reference copies first, exactly as the batch path: cross-assembly symbols must
         // bind from the same files whether an assembly is exported now or resumed later.
         ProjectReferences.WarmAll(ws, assemblies, refsDir, sharedBcl, materializedRefs);
@@ -489,7 +564,7 @@ public static class ExportService
             ct.ThrowIfCancellationRequested();
             var segment = segments[asmIndex];
             var dir = Path.Combine(outDir, segment);
-            var fingerprint = ExportCheckpoint.InputFingerprint(ws, asm.Name, includeIl);
+            var fingerprint = ExportCheckpoint.InputFingerprint(ws, asm.Name, includeIl, options.SanitizeNames);
             if (options.Resume && checkpoint.TryGetComplete(asm.Name, fingerprint, out var entry))
             {
                 resumed++;
@@ -507,7 +582,7 @@ public static class ExportService
             progress?.Report($"Exporting {asm.Name}…");
             var exported = ExportAssemblyCore(ws, asm, dir, refsDir, sharedBcl, materializedRefs,
                 includeIl, preLifted: false, maxDecompileDegree: null, ct,
-                projectLinks.GetValueOrDefault(asm.Name, ExportProjectGraph.Links.None));
+                projectLinks.GetValueOrDefault(asm.Name, ExportProjectGraph.Links.None), sanitizeCtx);
             results.Add(exported);
 
             var fragment = WorkspaceCensus.Build(ws, a => a.Name == asm.Name, ct: ct);
@@ -560,11 +635,23 @@ public static class ExportService
         };
         WorkspaceSerializer.WriteJson(Path.Combine(outDir, "export-summary.json"), summary,
             WorkspaceSerializer.JsonContext.ExportSummary);
+        if (sanitizeCtx is not null)
+        {
+            var tsvPath = sanitizeCtx.WriteTsv(outDir);
+            ws.Sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExportCompleted,
+                $"Name map written: {tsvPath}", new() { File = tsvPath });
+        }
         ws.Sink.Info(DiagnosticCategory.Workspace, DiagnosticCodes.ExportCompleted,
             $"Exported {results.Count} assemblies ({resumed} resumed) to '{outDir}' in {sw.Elapsed.TotalSeconds:F1}s.",
             new() { File = outDir });
         ExportProfiler.Report(sw.Elapsed);
         return summary;
+        }
+        finally
+        {
+            ws.Decompiler.SanitizationContext = previousSanitization;
+            ws.Decompiler.LanguageVersion = previousLangVersion;
+        }
     }
 
     private static CensusReport ReadCensusFragment(string path) =>
@@ -664,7 +751,8 @@ public static class ExportService
         bool preLifted,
         int? maxDecompileDegree,
         CancellationToken ct,
-        ExportProjectGraph.Links? projectLinks = null)
+        ExportProjectGraph.Links? projectLinks = null,
+        ExportSanitizationContext? sanitizeCtx = null)
     {
         Directory.CreateDirectory(dir);
         var timer = new PhaseTimer();
@@ -710,9 +798,13 @@ public static class ExportService
         if (image >= 0)
         {
             var createdDirs = new HashSet<string>(StringComparer.Ordinal);
+            string RelPath(TypeModel type) => sanitizeCtx is not null
+                ? sanitizeCtx.SanitizeRelativePath(type)
+                : Path.Combine(type.Namespace.Length == 0 ? "-" : WorkspaceSerializer.Sanitize(type.Namespace), WorkspaceSerializer.Sanitize(type.Name));
             foreach (var type in topLevel)
             {
-                var nsDir = type.Namespace.Length == 0 ? "-" : WorkspaceSerializer.Sanitize(type.Namespace);
+                var relPath = RelPath(type);
+                var nsDir = Path.GetDirectoryName(relPath) ?? "-";
                 var cDir = Path.Combine(csDir, nsDir);
                 if (createdDirs.Add(cDir)) Directory.CreateDirectory(cDir);
                 if (includeIl && !substituted)
@@ -723,10 +815,35 @@ public static class ExportService
             }
 
             var usesUnscopedRef = false;
+            var usedRelByType = sanitizeCtx is not null ? new Dictionary<int, string>() : null;
+            var usedRelPaths = sanitizeCtx is not null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
             var decompileWatch = Stopwatch.StartNew();
             ws.Decompiler.DecompileImage(image, topLevel, includeIl && !substituted, (type, cs, il) =>
             {
-                var rel = Path.Combine(type.Namespace.Length == 0 ? "-" : WorkspaceSerializer.Sanitize(type.Namespace), WorkspaceSerializer.Sanitize(type.Name));
+                var rel = RelPath(type);
+                if (usedRelPaths is not null && usedRelByType is not null)
+                {
+                    lock (usedRelPaths)
+                    {
+                        if (usedRelByType.TryGetValue(type.Index, out var existingRel))
+                        {
+                            rel = existingRel;
+                        }
+                        else
+                        {
+                            if (!usedRelPaths.Add(rel))
+                            {
+                                var dirPart = Path.GetDirectoryName(rel) ?? "-";
+                                var stem = Path.GetFileName(rel);
+                                var hash = ExportIdentifierSanitizer.ShortHash(type.FullName);
+                                rel = Path.Combine(dirPart, $"{stem}_{hash}");
+                                var n = 2;
+                                while (!usedRelPaths.Add(rel)) rel = Path.Combine(dirPart, $"{stem}_{hash}_{n++}");
+                            }
+                            usedRelByType[type.Index] = rel;
+                        }
+                    }
+                }
                 var tIo = ExportProfiler.Start();
                 if (cs.Contains(ProjectFileWriter.UnscopedRefUsage, StringComparison.Ordinal)) Volatile.Write(ref usesUnscopedRef, true);
                 File.WriteAllText(Path.Combine(csDir, rel + ".cs"), cs);
@@ -743,7 +860,7 @@ public static class ExportService
                     var links = projectLinks ?? ExportProjectGraph.Links.None;
                     ProjectFileWriter.Write(dir, asm.Name, DropProjectReferencedStubs(refs, links),
                         usesUnscopedRef && NeedsUnscopedRefDefinition(ws),
-                        links.ProjectReferencePaths, links.InternalsVisibleTo);
+                        links.ProjectReferencePaths, links.InternalsVisibleTo, ws.Decompiler.LanguageVersion);
                     ExportProfiler.RecordProjectRefs(tRefs);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

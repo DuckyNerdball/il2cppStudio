@@ -176,11 +176,17 @@ public sealed class ExportCheckpoint
     /// contents when they are plain files (archives fall back to inventory + mode),
     /// plus the export options that change output bytes.
     /// </summary>
-    public static string InputFingerprint(Il2CppWorkspace ws, string assembly, bool includeIl)
+    public static string InputFingerprint(
+        Il2CppWorkspace ws,
+        string assembly,
+        bool includeIl,
+        bool sanitizeNames = false)
     {
         var sb = new StringBuilder();
         sb.Append(ws.ModeLabel).Append('|').Append(ws.SubstituteBcl).Append('|')
             .Append(includeIl).Append('|').Append(assembly).Append('|')
+            .Append((int)Decompilation.CSharpLanguageVersions.Normalize(ws.CSharpLanguageVersion)).Append('|')
+            .Append(sanitizeNames ? '1' : '0').Append('|')
             .Append(ws.Model.Statistics.Types).Append('|').Append(ws.Model.Statistics.Methods);
         foreach (var path in new[] { ws.Files.BinaryPath, ws.Files.MetadataPath })
         {

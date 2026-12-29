@@ -100,7 +100,7 @@ public static partial class CompileGate
     /// compiler is reported so a binding total is never quoted without its reference set.
     /// </summary>
     public static ValidateResult ValidateDirectory(
-        string directory, IReadOnlyList<string>? referencePaths = null, int maxFiles = 20_000)
+        string directory, IReadOnlyList<string>? referencePaths = null, int maxFiles = 20_000, string? langVersion = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         var root = Path.GetFullPath(directory);
@@ -134,7 +134,7 @@ public static partial class CompileGate
         }
 
         var references = ResolveReferences(root, referencePaths);
-        var gate = Check(sources, references);
+        var gate = Check(sources, references, langVersion);
         return new ValidateResult(files.Count, gate.CompilerAvailable, gate.SyntaxErrors,
             gate.BindingErrors, fallback, throwNull, gate.ReferencesUsed, gate.Diagnostics, gate.Note)
         {
@@ -184,7 +184,7 @@ public static partial class CompileGate
     /// <summary>Compiles the given sources (file name → text) as one library, optionally
     /// against extra reference assemblies (referenced mode).</summary>
     public static CompileGateResult Check(
-        IReadOnlyDictionary<string, string> sources, IReadOnlyList<string>? extraReferences = null)
+        IReadOnlyDictionary<string, string> sources, IReadOnlyList<string>? extraReferences = null, string? langVersion = null)
     {
         if (FindCompiler() is not { } compiler)
             return new CompileGateResult(false, -1, -1, [],
@@ -202,11 +202,12 @@ public static partial class CompileGate
                 files.Add(path);
             }
             var (references, dropped) = ResolveCompilerReferences(compiler.References, extraReferences);
+            var effectiveLang = string.IsNullOrWhiteSpace(langVersion) ? "latest" : langVersion.Trim();
             var rspLines = new List<string>(references.Count + files.Count + 8)
             {
                 "/nologo",
                 "/target:library",
-                "/langversion:latest",
+                $"/langversion:{effectiveLang}",
                 "/nullable:enable",
                 "/unsafe",
                 "/nostdlib",

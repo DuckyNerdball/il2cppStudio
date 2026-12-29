@@ -2,6 +2,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:Il2CppStudio.Gui.ViewModels"
              xmlns:diag="using:Il2CppStudio.Core.Diagnostics"
+             xmlns:decomp="using:Il2CppStudio.Core.Decompilation"
              xmlns:ae="using:AvaloniaEdit"
              x:Class="Il2CppStudio.Gui.Views.MainView"
              x:DataType="vm:MainViewModel"
@@ -33,6 +34,7 @@
             <MenuItem Header="Substitute BCL (Clean/Fast)" ToggleType="CheckBox" IsChecked="{Binding SubstituteBcl}" />
             <MenuItem Header="Skip Build Backup (Pure Native)" ToggleType="CheckBox" IsChecked="{Binding SkipBuildBackup}" />
             <MenuItem Header="Include IDA/Ghidra Scripts in Export" ToggleType="CheckBox" IsChecked="{Binding IncludeAnnotationScripts}" />
+            <MenuItem Header="Sanitize Obfuscated Names on Export" ToggleType="CheckBox" IsChecked="{Binding SanitizeExportNames, Mode=TwoWay}" />
             <Separator />
             <MenuItem Header="_Debug &amp; Perf Monitor" ToggleType="CheckBox" IsChecked="{Binding IsDebugPanelOpen}" InputGesture="F12" />
           </MenuItem>
@@ -75,6 +77,7 @@
                   <MenuItem Header="Substitute BCL (Clean/Fast)" ToggleType="CheckBox" IsChecked="{Binding SubstituteBcl}" />
                   <MenuItem Header="Skip Build Backup (Pure Native)" ToggleType="CheckBox" IsChecked="{Binding SkipBuildBackup}" />
                   <MenuItem Header="Include IDA/Ghidra Scripts in Export" ToggleType="CheckBox" IsChecked="{Binding IncludeAnnotationScripts}" />
+            <MenuItem Header="Sanitize Obfuscated Names on Export" ToggleType="CheckBox" IsChecked="{Binding SanitizeExportNames, Mode=TwoWay}" />
                   <Separator />
                   <MenuItem Header="Debug &amp; Perf Monitor" ToggleType="CheckBox" IsChecked="{Binding IsDebugPanelOpen}" />
                 </MenuFlyout>
@@ -267,8 +270,57 @@
         <GridSplitter Grid.Column="1" ResizeDirection="Columns" />
 
         <Grid Grid.Column="2" RowDefinitions="*,4,260">
-          <!-- Central 3-tab code viewer -->
+          <!-- Central 3-tab code viewer with ILSpy-style C# language version selector -->
           <TabControl Grid.Row="0" SelectedIndex="{Binding SelectedCodeTabIndex, Mode=TwoWay}">
+            <TabControl.ItemsPanel>
+              <ItemsPanelTemplate>
+                <StackPanel Orientation="Horizontal" Spacing="2" />
+              </ItemsPanelTemplate>
+            </TabControl.ItemsPanel>
+            <TabControl.Template>
+              <ControlTemplate TargetType="TabControl">
+                <Border Background="{TemplateBinding Background}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}">
+                  <DockPanel>
+                    <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Margin="0,0,6,0">
+                      <ScrollViewer Grid.Column="0"
+                                    HorizontalScrollBarVisibility="Auto"
+                                    VerticalScrollBarVisibility="Disabled">
+                        <ItemsPresenter Name="PART_ItemsPresenter"
+                                        ItemsPanel="{TemplateBinding ItemsPanel}" />
+                      </ScrollViewer>
+                      <StackPanel Grid.Column="1"
+                                  Orientation="Horizontal"
+                                  Spacing="6"
+                                  VerticalAlignment="Center"
+                                  Margin="6,2,0,2">
+                        <ComboBox ItemsSource="{Binding CSharpLanguageVersions}"
+                                  SelectedItem="{Binding SelectedCSharpLanguageVersion, Mode=TwoWay}"
+                                  IsEnabled="{Binding IsCSharpTabSelected}"
+                                  MinWidth="175"
+                                  MaxDropDownHeight="320"
+                                  FontSize="12"
+                                  VerticalAlignment="Center"
+                                  ToolTip.Tip="Target C# language version (re-decompiles active C# view and applies to exports)">
+                          <ComboBox.ItemTemplate>
+                            <DataTemplate x:DataType="decomp:CSharpLanguageVersionOption">
+                              <TextBlock Text="{Binding DisplayName}" />
+                            </DataTemplate>
+                          </ComboBox.ItemTemplate>
+                        </ComboBox>
+                      </StackPanel>
+                    </Grid>
+                    <ContentPresenter Name="PART_SelectedContentHost"
+                                      Margin="{TemplateBinding Padding}"
+                                      HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                      VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"
+                                      Content="{TemplateBinding SelectedContent}"
+                                      ContentTemplate="{TemplateBinding SelectedContentTemplate}" />
+                  </DockPanel>
+                </Border>
+              </ControlTemplate>
+            </TabControl.Template>
             <TabItem Header="C/C++">
               <ae:TextEditor x:Name="CppEditor" IsReadOnly="True" ShowLineNumbers="True" Background="#1E1E1E" Foreground="#D4D4D4" FontFamily="Cascadia Code,Consolas,Menlo,monospace" FontSize="13" />
             </TabItem>

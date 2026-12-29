@@ -54,7 +54,7 @@ public sealed class DecompilerService : IDisposable
     private readonly Lazy<IReadOnlySet<string>> _coreReferenceTypeNames;
     private readonly Lazy<IReadOnlySet<string>> _allReferenceTypeNames;
     private readonly Lazy<IReadOnlySet<string>> _allReferenceNestedTypeNames;
-    private readonly ConcurrentDictionary<(int ImageIndex, bool IsPristine), (MetadataFile File, DecompilerTypeSystem TypeSystem)> _typeSystems = new();
+    private readonly ConcurrentDictionary<(int ImageIndex, bool IsPristine, LanguageVersion NormalizedVersion), (MetadataFile File, DecompilerTypeSystem TypeSystem)> _typeSystems = new();
     private readonly ConcurrentDictionary<int, byte> _preLiftedImages = new();
     private sealed class TemplateCacheEntry(IReadOnlyList<Transforms.CalleeTemplate> templates)
     {
@@ -72,6 +72,28 @@ public sealed class DecompilerService : IDisposable
 
     /// <summary>When true, widens private/protected members accessed cross-type by inlined native code to internal.</summary>
     public bool RelaxInlinedAccess { get; set; } = false;
+
+    private LanguageVersion _languageVersion = CSharpLanguageVersions.Default;
+
+    /// <summary>Target C# language version for decompilation. Changing it invalidates cached templates.</summary>
+    public LanguageVersion LanguageVersion
+    {
+        get => _languageVersion;
+        set
+        {
+            if (CSharpLanguageVersions.Normalize(value) == CSharpLanguageVersions.Normalize(_languageVersion))
+            {
+                _languageVersion = value;
+                return;
+            }
+            _languageVersion = value;
+            _inlinedTemplateCache.Clear();
+            _inlinedTemplateOrder.Clear();
+        }
+    }
+
+    /// <summary>Optional export-only AST identifier sanitization context (active when <c>--sanitize-names</c> is enabled).</summary>
+    internal Transforms.ExportSanitizationContext? SanitizationContext { get; set; }
 
     /// <summary>Token/RVA annotations and fallback explanations (null = plain output).</summary>
     public AnnotationContext? Annotations { get; set; }
@@ -350,6 +372,8 @@ public sealed class DecompilerService : IDisposable
             ExportProfiler.RecordHygDefAssign(tSub);
 
             tSub = ExportProfiler.Start();
+            if (SanitizationContext is { } sanitizeCtx)
+                Transforms.ExportIdentifierSanitizer.Apply(tree, sanitizeCtx, declaringTypeFullName ?? "");
             if (Transforms.PassSwitch.IsEnabled("IdentifierEscaper.Apply")) Transforms.IdentifierEscaper.Apply(tree);   // last: earlier passes match compiler-generated names
             if (Transforms.PassSwitch.IsEnabled("LocalNameCollisionRepair.Apply")) Transforms.LocalNameCollisionRepair.Apply(tree);
             if (Transforms.PassSwitch.IsEnabled("ReturnPathRepair.Apply")) Transforms.ReturnPathRepair.Apply(tree);
@@ -363,7 +387,9 @@ public sealed class DecompilerService : IDisposable
         // Last of all, on the node that is about to be printed: the coroutine and loop passes synthesize `default(T)`
         // initializers, and `select` re-roots the tree for the single-member view.
         if (Transforms.PassSwitch.IsEnabled("DefaultValueLiterals.Apply")) Transforms.DefaultValueLiterals.Apply(tree);
-        if (Transforms.PassSwitch.IsEnabled("AnonymousMethodToLambda.Apply")) Transforms.AnonymousMethodToLambda.Apply(tree);
+        if (CSharpLanguageVersions.Normalize(LanguageVersion) >= LanguageVersion.CSharp3
+            && Transforms.PassSwitch.IsEnabled("AnonymousMethodToLambda.Apply"))
+            Transforms.AnonymousMethodToLambda.Apply(tree);
         // Declaration-level, so it has to follow the coroutine passes that synthesize the display classes which read
         // these members through the concrete type.
         if (Transforms.PassSwitch.IsEnabled("ExplicitInterfaceFlattening.Apply")) Transforms.ExplicitInterfaceFlattening.Apply(tree);
@@ -398,6 +424,8 @@ public sealed class DecompilerService : IDisposable
                 Transforms.AmbiguousTypeQualification.Apply(tree, compilation, _model, _coreReferenceTypeNames.Value, declaringTypeFullName, _allReferenceTypeNames.Value, _allReferenceNestedTypeNames.Value);
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.ApplyLateCleanups")) Transforms.CompileFixups.ApplyLateCleanups(tree, compilation, _model);
         }
+        if (SanitizationContext is { } sanitizeCtxLate)
+            Transforms.ExportIdentifierSanitizer.Apply(tree, sanitizeCtxLate, declaringTypeFullName ?? "");
         var writer = new StringWriter();
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.InsertParenthesesVisitor { InsertParenthesesForReadability = true });
         tree.AcceptVisitor(new ICSharpCode.Decompiler.CSharp.OutputVisitor.CSharpOutputVisitor(
@@ -515,11 +543,9 @@ public sealed class DecompilerService : IDisposable
 
     private readonly Resolver _sharedResolver;
 
-    // Unity compiles scripts as C# 9.0, and the exported project must recompile there, so pin
-    // the language version instead of inheriting the library's Latest (= newest). On 11.x that
-    // default also enables modern-syntax output (C# 10+ primary constructors, inline arrays,
-    // field keyword, ...) that the target compilers of these games cannot parse.
-    public static DecompilerSettings CreateSettings() => new(LanguageVersion.CSharp9_0)
+    public static DecompilerSettings CreateSettings() => CreateSettings(CSharpLanguageVersions.Default);
+
+    public static DecompilerSettings CreateSettings(LanguageVersion languageVersion) => new(CSharpLanguageVersions.Normalize(languageVersion))
     {
         ThrowOnAssemblyResolveErrors = false,
         ShowXmlDocumentation = false,
@@ -537,11 +563,15 @@ public sealed class DecompilerService : IDisposable
         AutomaticProperties = false,
         GetterOnlyAutomaticProperties = false,
         DefaultLiterals = false,
+        FieldKeyword = false,
+        FileScopedNamespaces = false,
     };
 
-    public static DecompilerSettings CreateBclSettings()
+    public static DecompilerSettings CreateBclSettings() => CreateBclSettings(CSharpLanguageVersions.Default);
+
+    public static DecompilerSettings CreateBclSettings(LanguageVersion languageVersion)
     {
-        var s = CreateSettings();
+        var s = CreateSettings(languageVersion);
         s.AggressiveInlining = false;
         return s;
     }
@@ -741,7 +771,7 @@ public sealed class DecompilerService : IDisposable
             var peReader = new PEReader(ImmutableCollectionsMarshal.AsImmutableArray(bytes));
             var file = new PEFile(stub.Module.Name ?? stub.AssemblyName + ".dll", peReader);
             _images[imageIndex] = (stub.LiftedMethods.Count, file);
-            _typeSystems.TryRemove((imageIndex, false), out _);
+            _typeSystems.TryRemove((imageIndex, false, CSharpLanguageVersions.Normalize(LanguageVersion)), out _);
             ExportProfiler.RecordStubPe(tStub);
             return file;
         }
@@ -782,7 +812,8 @@ public sealed class DecompilerService : IDisposable
         _ = Mapper();
         if (includeIl && pristine is null) _ = TypeMapFor(file);
         var isPristine = pristine is not null;
-        var settings = isPristine ? CreateBclSettings() : CreateSettings();
+        var activeLang = LanguageVersion;
+        var settings = isPristine ? CreateBclSettings(activeLang) : CreateSettings(activeLang);
         var typeSystem = new DecompilerTypeSystem(file, _sharedResolver, settings);
         var templateProvider = isPristine ? null : new TemplateProvider(this, imageIndex, typeSystem, ct);
         var options = new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism ?? ExportDegree(), CancellationToken = ct };
@@ -806,7 +837,7 @@ public sealed class DecompilerService : IDisposable
         Array.Reverse(ordered);
 
         Parallel.ForEach(Partitioner.Create(ordered, EnumerablePartitionerOptions.NoBuffering), options,
-            () => CreateDecompiler(typeSystem, isPristine ? CreateBclSettings() : CreateSettings(), isPristine),
+            () => CreateDecompiler(typeSystem, isPristine ? CreateBclSettings(activeLang) : CreateSettings(activeLang), isPristine),
             (i, _, decompiler) =>
             {
                 ct.ThrowIfCancellationRequested();
@@ -894,7 +925,9 @@ public sealed class DecompilerService : IDisposable
         var fingerprint = Annotations?.Fingerprint;
         var bclDir = _bcl.SearchDirectories.Count > 0 ? _bcl.SearchDirectories[0] : "";
         var showTokens = Annotations is not null;
-        var useCache = !DecompileCache.IsDisabled && !noAstTransforms && !string.IsNullOrEmpty(fingerprint);
+        var activeLang = LanguageVersion;
+        var sanitizeActive = SanitizationContext is not null;
+        var useCache = !DecompileCache.IsDisabled && !noAstTransforms && !sanitizeActive && !string.IsNullOrEmpty(fingerprint);
 
         var options = new ParallelOptions
         {
@@ -917,7 +950,7 @@ public sealed class DecompilerService : IDisposable
             }
             var effectiveIl = req.IncludeIl && !req.Substituted;
             var key = useCache
-                ? DecompileCache.ComputeKey(fingerprint!, req.ImageName, effectiveIl, SubstituteBcl, showTokens, bclDir, RelaxInlinedAccess)
+                ? DecompileCache.ComputeKey(fingerprint!, req.ImageName, effectiveIl, SubstituteBcl, showTokens, bclDir, RelaxInlinedAccess, activeLang, sanitizeActive)
                 : null;
             cacheKeys[reqIdx] = key;
             if (key is null || !DecompileCache.TryReadMap(key, out var cachedMap, out var cachedErrors) || cachedMap.Count == 0)
@@ -1005,7 +1038,7 @@ public sealed class DecompilerService : IDisposable
                 MetadataFile file = pristine ?? GetStubFile(req.ImageIndex);
                 var crossTypeTokens = RelaxInlinedAccess && !isPristine && CachedStubBytes(req.ImageIndex) is { } bytes ? CrossTypeTokens(bytes) : null;
                 if (effectiveIl && !isPristine) _ = TypeMapFor(file);
-                var settings = isPristine ? CreateBclSettings() : CreateSettings();
+                var settings = isPristine ? CreateBclSettings(activeLang) : CreateSettings(activeLang);
                 var typeSystem = new DecompilerTypeSystem(file, _sharedResolver, settings);
                 var templateProvider = isPristine ? null : new TemplateProvider(this, req.ImageIndex, typeSystem, ct);
 
@@ -1037,7 +1070,7 @@ public sealed class DecompilerService : IDisposable
                     Parallel.ForEach(
                         Partitioner.Create(ordered, EnumerablePartitionerOptions.NoBuffering),
                         options,
-                        () => CreateDecompiler(typeSystem, isPristine ? CreateBclSettings() : CreateSettings(), isPristine),
+                        () => CreateDecompiler(typeSystem, isPristine ? CreateBclSettings(activeLang) : CreateSettings(activeLang), isPristine),
                         (slot, _, decompiler) =>
                         {
                             ct.ThrowIfCancellationRequested();
@@ -1088,7 +1121,7 @@ public sealed class DecompilerService : IDisposable
                     MetadataFile file = pristine ?? GetStubFile(req.ImageIndex);
                     var crossTypeTokens = RelaxInlinedAccess && !isPristine && CachedStubBytes(req.ImageIndex) is { } bytes ? CrossTypeTokens(bytes) : null;
                     if (effectiveIl && !isPristine) _ = TypeMapFor(file);
-                    var settings = isPristine ? CreateBclSettings() : CreateSettings();
+                    var settings = isPristine ? CreateBclSettings(activeLang) : CreateSettings(activeLang);
                     var typeSystem = new DecompilerTypeSystem(file, _sharedResolver, settings);
                     var templateProvider = isPristine ? null : new TemplateProvider(this, req.ImageIndex, typeSystem, ct);
                     var decompiler = CreateDecompiler(typeSystem, settings, isPristine);
@@ -1438,7 +1471,7 @@ public sealed class DecompilerService : IDisposable
 
                     try
                     {
-                        var decompiler = CreateDecompiler(ts, CreateSettings(), isPristine: false, ct);
+                        var decompiler = CreateDecompiler(ts, CreateSettings(owner.LanguageVersion), isPristine: false, ct);
                         var tDec = ExportProfiler.Start();
                         var syntax = DecompileTopLevelType(decompiler, owner.GetStubFile(imageIndex), TopLevelOf(tm));
                         ExportProfiler.RecordTemplateDecompile(tDec);
@@ -1600,16 +1633,20 @@ public sealed class DecompilerService : IDisposable
 
     private DecompilerTypeSystem GetOrCreateTypeSystem(int imageIndex, MetadataFile file, bool isPristine)
     {
-        var key = (imageIndex, isPristine);
+        var normalized = CSharpLanguageVersions.Normalize(LanguageVersion);
+        var key = (imageIndex, isPristine, normalized);
         if (_typeSystems.TryGetValue(key, out var cached) && ReferenceEquals(cached.File, file))
             return cached.TypeSystem;
-        var ts = new DecompilerTypeSystem(file, _sharedResolver, isPristine ? CreateBclSettings() : CreateSettings());
+        var ts = new DecompilerTypeSystem(file, _sharedResolver, isPristine ? CreateBclSettings(normalized) : CreateSettings(normalized));
         _typeSystems[key] = (file, ts);
         return ts;
     }
 
-    private CSharpDecompiler NewDecompiler(int imageIndex, MetadataFile file, bool isPristine, CancellationToken ct = default) =>
-        CreateDecompiler(GetOrCreateTypeSystem(imageIndex, file, isPristine), isPristine ? CreateBclSettings() : CreateSettings(), isPristine, ct);
+    private CSharpDecompiler NewDecompiler(int imageIndex, MetadataFile file, bool isPristine, CancellationToken ct = default)
+    {
+        var normalized = CSharpLanguageVersions.Normalize(LanguageVersion);
+        return CreateDecompiler(GetOrCreateTypeSystem(imageIndex, file, isPristine), isPristine ? CreateBclSettings(normalized) : CreateSettings(normalized), isPristine, ct);
+    }
 
     private static CSharpDecompiler CreateDecompiler(
         DecompilerTypeSystem typeSystem, DecompilerSettings settings, bool isPristine, CancellationToken ct = default)
@@ -1770,7 +1807,7 @@ public sealed class DecompilerService : IDisposable
     private string? DeclarationShell(int image, MetadataFile file, TypeModel type,
         IDecompilerTypeSystem typeSystem, Exception cause, CSharpDecompiler? decompiler = null)
     {
-        var dc = decompiler ?? new CSharpDecompiler(typeSystem, CreateSettings());
+        var dc = decompiler ?? new CSharpDecompiler(typeSystem, CreateSettings(LanguageVersion));
         var tree = DecompileTopLevelType(dc, file, type);
         if (!Transforms.AstWalk.Collect<ICSharpCode.Decompiler.CSharp.Syntax.TypeDeclaration>(tree).Any())
             return null;

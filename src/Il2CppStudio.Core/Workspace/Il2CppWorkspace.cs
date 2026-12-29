@@ -70,6 +70,9 @@ public sealed record WorkspaceOptions
     /// <c>info</c>; never enabled silently.
     /// </summary>
     public bool HelperSignaturesClosestFallback { get; init; }
+
+    /// <summary>Target C# language version used when decompiling types/methods and generating projects.</summary>
+    public ICSharpCode.Decompiler.CSharp.LanguageVersion CSharpLanguageVersion { get; init; } = Decompilation.CSharpLanguageVersions.Default;
 }
 
 /// <summary>
