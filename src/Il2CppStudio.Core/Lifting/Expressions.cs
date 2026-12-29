@@ -209,10 +209,40 @@ public abstract class Expr
         };
     }
 
+    // Diagnostic only: the first caller outside this file, so an
+    // unbound stack address can be ranked by the consumer that
+    // demanded it. Never called unless shape counters are enabled.
+    private static string StackAddrCaller()
+    {
+        var trace = new System.Diagnostics.StackTrace(2, false);
+        for (var i = 0; i < trace.FrameCount; i++)
+        {
+            if (trace.GetFrame(i) is not { } frame) continue;
+            var info = System.Diagnostics.DiagnosticMethodInfo.Create(frame);
+            if (info is not null && info.DeclaringTypeName != typeof(Expr).FullName)
+                return info.DeclaringTypeName + "." + info.Name;
+        }
+        return "unknown";
+    }
+
     /// <summary>Emits <paramref name="e"/> converted to <paramref name="target"/> (numeric conversions or reinterpretation).</summary>
     /// <param name="numeric">True only for explicit conversions (cvt*): int?float is then a value conversion, not a bit move.</param>
     public static void EmitAs(EmitContext ctx, Expr e, TypeSignature target, bool numeric = false)
     {
+        // An unbound stack address reaching a typed consumer: which
+        // slot category demands the address ranks a binding proof
+        // (by-reference and struct consumers already bind upstream,
+        // so what survives here is the unbound remainder).
+        if (e is StackAddrPlaceholder && Diagnostics.ShapeCounters.Enabled)
+            Diagnostics.ShapeCounters.Hit(
+                $"stackaddr-emit-as:caller={StackAddrCaller()}"
+                + $":target={KindOf(target)}/{target.ElementType}"
+                + $":cat={(target.FullName == "System.IntPtr" ? "intptr"
+                    : target.FullName == "System.UIntPtr" ? "uintptr"
+                    : target is ByReferenceTypeSignature ? "byref"
+                    : target is GenericParameterSignature ? "typeparam"
+                    : target.IsValueType ? "value" : "ref")}");
+
         // Full-coverage struct chunk: the chunk provably is the whole struct value or
         // exactly one field, so a consumer asking for that exact type gets the proven
         // value, not native residue. Any other target type declines to the chunk's
@@ -250,6 +280,16 @@ public abstract class Expr
             if (!match && target is not ByReferenceTypeSignature
                 && ctx.TryEmitChunkFieldValue?.Invoke(ctx, chunk, target) == true)
                 return;
+        }
+        // An array-data pointer reaching an array-typed consumer is the array itself:
+        // marshalling supplies `array + ArrayDataOffset` (null when the array is null)
+        // for an array parameter, so the proven base is the managed argument. Only the
+        // exact data offset of an expression already typed as the target array folds;
+        // a subarray offset or a differently typed base stays visible residue.
+        if (target is SzArrayTypeSignature arrayTarget && TryArrayDataBase(e, arrayTarget, out var arrayBase))
+        {
+            arrayBase!.Emit(ctx);
+            return;
         }
         var tk = KindOf(target);
         // A ref-like struct flowing into a numeric slot is passed by its native address,
@@ -370,6 +410,46 @@ public abstract class Expr
     }
 
     /// <summary>
+    /// Recognizes the array-data pointer form <c>array + ArrayDataOffset</c>
+    /// (optionally null-guarded by a conditional select against zero, the
+    /// <c>cmove</c> marshalling shape) where the base expression is already
+    /// typed as <paramref name="target"/>. Anything else declines.
+    /// </summary>
+    internal static bool TryArrayDataBase(Expr e, SzArrayTypeSignature target, out Expr? arrayBase)
+    {
+        arrayBase = null;
+        var offset = ArgumentLocations.PointerSize == 8
+            ? MemoryResolver.ArrayDataOffset64
+            : 0x10;
+        switch (e)
+        {
+            case ConvExpr conv:
+                return TryArrayDataBase(conv.Operand, target, out arrayBase);
+            case CondSelectExpr select
+                when select.FalseVal is ConstExpr { Value: 0 }:
+                return TryArrayDataBase(select.TrueVal, target, out arrayBase);
+            case CondSelectExpr select
+                when select.TrueVal is ConstExpr { Value: 0 }:
+                return TryArrayDataBase(select.FalseVal, target, out arrayBase);
+            case BinaryExpr { Op.Code: CilCode.Add } binary:
+                var (baseExpr, other) = binary.Right is ConstExpr
+                    ? (binary.Left, binary.Right)
+                    : (binary.Right, binary.Left);
+                if (other is not ConstExpr { Value: var value } || value != offset)
+                    return false;
+                if (baseExpr is ConvExpr inner) baseExpr = inner.Operand;
+                if (baseExpr.Kind != ValueKind.Ref
+                    || baseExpr.Type is not SzArrayTypeSignature
+                    || !SignatureComparer.Default.Equals(baseExpr.Type, target))
+                    return false;
+                arrayBase = baseExpr;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
     /// Constraint-style consumer provenance for a reference value flowing
     /// into a primitive slot (the Reinterpret&lt;primitive&gt; residue
     /// family): which producer form carries the reference (field load,
@@ -478,7 +558,8 @@ public abstract class Expr
             };
             Diagnostics.ShapeCounters.Hit(
                 $"convert-reinterpret:from={from}:to={to}:src={Category(src)}:target={Category(reinterpTarget)}"
-                + $":same={(src is not null && SignatureComparer.Default.Equals(src, reinterpTarget) ? "yes" : "no")}");
+                + $":same={(src is not null && SignatureComparer.Default.Equals(src, reinterpTarget) ? "yes" : "no")}"
+                + $":producer={producer}");
         }
         if (from == ValueKind.Struct && to == ValueKind.Struct)
         {
@@ -1229,7 +1310,11 @@ public sealed class BinaryExpr(CilOpCode op, Expr left, Expr right, ValueKind ki
         if (right.Kind == ValueKind.Ref && kind != ValueKind.Ref)
             CountRefPrimitiveConsumer($"binary:{op.Code}", right, left);
         foreach (var operand in new[] { left, right })
-            if (operand is NativeExpr nativeOperand)
+            if (operand is StackAddrPlaceholder)
+                Diagnostics.ShapeCounters.Hit(
+                    $"stackaddr-binary:{op.Code}:kind={kind}"
+                    + $":other={(ReferenceEquals(operand, left) ? right : left).GetType().Name}");
+            else if (operand is NativeExpr nativeOperand)
                 Diagnostics.ShapeCounters.Hit(
                     $"native-consumer:binary:{op.Code}"
                     + $":producer={nativeOperand.Producer ?? "untagged"}:kind={kind}");
@@ -1399,7 +1484,11 @@ public sealed class CompareExpr(Condition cond, Expr left, Expr right) : Expr
                 CountRefPrimitiveConsumer($"compare:{cond}", right, left);
         }
         foreach (var operand in new[] { left, right })
-            if (operand is NativeExpr nativeOperand)
+            if (operand is StackAddrPlaceholder)
+                Diagnostics.ShapeCounters.Hit(
+                    $"stackaddr-compare:{cond}:kind={k}"
+                    + $":other={(ReferenceEquals(operand, left) ? right : left).GetType().Name}");
+            else if (operand is NativeExpr nativeOperand)
                 Diagnostics.ShapeCounters.Hit(
                     $"native-consumer:compare:{cond}"
                     + $":producer={nativeOperand.Producer ?? "untagged"}:kind={k}");
@@ -1505,7 +1594,8 @@ public sealed class NativeExpr(string text, ValueKind kind = ValueKind.I8) : Exp
     {
         if (Diagnostics.ShapeCounters.Enabled)
             Diagnostics.ShapeCounters.Hit(
-                $"native-producer:{Producer ?? "untagged"}:kind={kind}:text={TextClass(AsmText ?? text)}");
+                $"native-producer:{Producer ?? "untagged"}:kind={kind}:text={TextClass(AsmText ?? text)}"
+                + (ProducerDetail is null ? "" : $":{ProducerDetail}"));
         ctx.Native(AsmText ?? text);
         if (kind is ValueKind.I4) ctx.IL.Add(CilOpCodes.Conv_I4);
         else if (kind is ValueKind.Native) ctx.IL.Add(CilOpCodes.Conv_I);
@@ -1602,4 +1692,4 @@ public sealed class Const128Expr(ulong lo, ulong hi) : Expr
     public override string Describe() => $"0x{hi:X16}_{lo:X16}";
 }
 
-public enum MarkerKind { TypeInfo, StaticFields, MethodInfo, Klass, VTableEntry, FieldInfo, Il2CppType, ElementClass, InitFlag, RgctxData, MethodPointer }
+public enum MarkerKind { TypeInfo, StaticFields, MethodInfo, Klass, VTableEntry, FieldInfo, Il2CppType, ElementClass, InitFlag, RgctxData, MethodPointer, StackSlotSize }

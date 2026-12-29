@@ -19,6 +19,10 @@ public static class CrtMath
         ["acos"] = ("Acos", 1, false), ["acosf"] = ("Acos", 1, true), ["atan"] = ("Atan", 1, false), ["atanf"] = ("Atan", 1, true),
         ["atan2"] = ("Atan2", 2, false), ["atan2f"] = ("Atan2", 2, true), ["pow"] = ("Pow", 2, false), ["powf"] = ("Pow", 2, true),
         ["exp"] = ("Exp", 1, false), ["expf"] = ("Exp", 1, true), ["log"] = ("Log", 1, false), ["logf"] = ("Log", 1, true),
+        // exp2 is 2^x (no System.Math.Exp2; BuildFromDoubleArgs
+        // supplies the constant base to Pow), log2 is Math.Log2.
+        ["exp2"] = ("Pow", 1, false), ["exp2f"] = ("Pow", 1, true),
+        ["log2"] = ("Log2", 1, false), ["log2f"] = ("Log2", 1, true),
         ["log10"] = ("Log10", 1, false), ["log10f"] = ("Log10", 1, true), ["floor"] = ("Floor", 1, false), ["floorf"] = ("Floor", 1, true),
         ["ceil"] = ("Ceiling", 1, false), ["ceilf"] = ("Ceiling", 1, true), ["fabs"] = ("Abs", 1, false), ["fabsf"] = ("Abs", 1, true),
         ["round"] = ("Round", 1, false), ["roundf"] = ("Round", 1, true),
@@ -66,7 +70,7 @@ public static class CrtMath
         var resultLocal = regs.NewLocal(name == "_aullshr" ? f.UInt64 : f.Int64);
         Expr.EmitAs(ctx, shifted, resultLocal.VariableType);
         ctx.IL.Add(CilOpCodes.Stloc, resultLocal);
-        regs.ClobberVolatiles(CallEmitter.Volatile);
+        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
 
         var resExpr = new LocalExpr(resultLocal);
         regs.Set(Register.RAX, new ConvExpr(resExpr, f.Int32));
@@ -127,7 +131,7 @@ public static class CrtMath
         diff.Emit(ctx);
         ctx.IL.Add(CilOpCodes.Stloc, fracLocal);
 
-        regs.ClobberVolatiles(CallEmitter.Volatile);
+        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
         regs.Set(isWin32 ? Register.ST0 : Register.XMM0, new LocalExpr(fracLocal));
         return true;
     }
@@ -187,6 +191,10 @@ public static class CrtMath
     {
         if (name is "fmod" or "fmodf")
             return args.Count == 2 ? new BinaryExpr(CilOpCodes.Rem, args[0], args[1], ValueKind.R8) : null;
+        if (name is "exp2" or "exp2f")
+            return args.Count == 1
+                ? new MathCallExpr("Pow", f.Double, new FloatExpr(2.0, false), args[0])
+                : null;
         if (!Functions.TryGetValue(name, out var fn) || args.Count != fn.Args) return null;
         return new MathCallExpr(fn.Math, f.Double, args.ToArray())
         {

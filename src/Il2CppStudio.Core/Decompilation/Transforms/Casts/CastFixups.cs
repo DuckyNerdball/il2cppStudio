@@ -419,7 +419,7 @@ internal static class CastFixups
             // Casting a ValueTuple<T1, ...> to a scalar/enum/primitive (e.g. `(int)(userRank)` on `(int, int)`)
             // comes from reading the low register of a register-returned tuple: recover `operand.Item1`.
             if (targetIsScalarOrValue
-                && TryGetTupleFirstElement(source, out var firstTupleElem)
+                && TryGetRegisterTupleFirstElement(source, target, out var firstTupleElem)
                 && IsScalarOrEnum(firstTupleElem))
             {
                 var receiver = operand is IdentifierExpression or MemberReferenceExpression or InvocationExpression
@@ -451,7 +451,7 @@ internal static class CastFixups
             }
 
             if (targetIsScalarOrValue
-                && source is { IsReferenceType: true, Kind: TypeKind.Class or TypeKind.Array or TypeKind.Delegate }
+                && source is { IsReferenceType: true, Kind: TypeKind.Class or TypeKind.Array or TypeKind.Delegate or TypeKind.Interface }
                 && !source.IsKnownType(KnownTypeCode.Object)
                 && source.FullName is not ("System.ValueType" or "System.Enum")
                 && !HasUserConversion(source, target))
@@ -610,21 +610,35 @@ internal static class CastFixups
               ?? CompileFixups.TypeFromPrinted(astType, comp, ns);
     }
 
-    private static bool TryGetTupleFirstElement(IType? type, out IType first)
+    // Only a two-element tuple whose elements fit one register can be the
+    // low-register read this respell recovers; wider tuples are memory
+    // returned, and a widening cast would sign-extend Item1 instead of
+    // preserving the packed bits. Both decline visibly.
+    private static bool TryGetRegisterTupleFirstElement(IType? type, IType? target, out IType first)
     {
-        if (type is TupleType { ElementTypes.Length: >= 1 } tt)
+        IReadOnlyList<IType>? elements = type switch
         {
-            first = tt.ElementTypes[0];
-            return true;
-        }
-        if (type is ParameterizedType { Namespace: "System", Name: "ValueTuple", TypeArguments.Count: >= 1 } vt)
-        {
-            first = vt.TypeArguments[0];
-            return true;
-        }
+            TupleType tt => tt.ElementTypes,
+            ParameterizedType { Namespace: "System", Name: "ValueTuple" } vt => vt.TypeArguments,
+            _ => null,
+        };
         first = SpecialType.UnknownType;
-        return false;
+        if (elements is not { Count: 2 }) return false;
+        if (!elements.All(IsScalarOrEnum)) return false;
+        if (elements.Sum(ScalarWidth) > 8) return false;
+        if (target is not null && ScalarWidth(target) > ScalarWidth(elements[0])) return false;
+        first = elements[0];
+        return true;
     }
+
+    private static int ScalarWidth(IType t) => t.GetDefinition()?.KnownTypeCode switch
+    {
+        KnownTypeCode.Boolean or KnownTypeCode.SByte or KnownTypeCode.Byte => 1,
+        KnownTypeCode.Int16 or KnownTypeCode.UInt16 or KnownTypeCode.Char => 2,
+        KnownTypeCode.Int32 or KnownTypeCode.UInt32 or KnownTypeCode.Single => 4,
+        KnownTypeCode.Int64 or KnownTypeCode.UInt64 or KnownTypeCode.Double => 8,
+        _ => t.FullName is "System.IntPtr" or "System.UIntPtr" ? 8 : 8,
+    };
 
     private static bool IsScalarOrEnum(IType t) =>
         t.Kind == TypeKind.Enum

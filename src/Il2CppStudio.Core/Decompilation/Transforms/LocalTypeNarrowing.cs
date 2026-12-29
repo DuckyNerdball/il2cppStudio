@@ -74,8 +74,26 @@ public static class LocalTypeNarrowing
         (name.StartsWith('_') || name.StartsWith('<')) && name.Contains("d__");
 
     /// <summary>
+    /// Late re-run of the enumerator widening below: hoisting, definite-assignment
+    /// and cast-repair passes after <see cref="Apply"/> can mint the machine-typed
+    /// declaration (or strip the narrowing cast from one factory store, leaving a
+    /// bare <c>IEnumerator</c> store into a machine local, CS0266) after the first
+    /// widening already ran.
+    /// </summary>
+    internal static void WidenEnumeratorLocals(SyntaxTree tree)
+    {
+        var enumeratorMachines = EnumeratorMachineTypes(tree);
+        foreach (var type in AstWalk.Collect<TypeDeclaration>(tree))
+            foreach (var method in AstWalk.Collect<EntityDeclaration>(type))
+                if (method is MethodDeclaration or ConstructorDeclaration or DestructorDeclaration)
+                    WidenEnumeratorLocals(method, enumeratorMachines);
+    }
+
+    /// <summary>
     /// Widens such a local to <c>IEnumerator</c> when a store into it is a call (the caller's real shape) and it is
     /// never used as a member receiver or a cast operand — the two uses that need the machine type itself.
+    /// A factory store wrapped in a cast to the machine type itself counts too: the cast is the
+    /// lifter narrowing the interface value to the slot it typed, and widening drops it.
     /// </summary>
     private static void WidenEnumeratorLocals(EntityDeclaration method, HashSet<string> machines)
     {
@@ -91,11 +109,15 @@ public static class LocalTypeNarrowing
             foreach (var variable in statement.Variables)
             {
                 var name = variable.Name;
-                var storesCall = false;
+                bool IsFactoryStore(Expression? value) => value is InvocationExpression
+                    || value is CastExpression cast
+                        && TypeName(cast.Type) == declared
+                        && UnwrapLocal(cast.Expression) is InvocationExpression;
+                var storesCall = IsFactoryStore(variable.Initializer);
                 foreach (var assignment in AstWalk.Collect<AssignmentExpression>(body))
                     if (assignment.Operator == AssignmentOperatorType.Assign
                         && assignment.Left is IdentifierExpression { Identifier: var left } && left == name
-                        && assignment.Right is InvocationExpression)
+                        && IsFactoryStore(assignment.Right))
                     {
                         storesCall = true;
                         break;
@@ -114,6 +136,23 @@ public static class LocalTypeNarrowing
                 if (needsMachine) continue;
 
                 statement.Type = new SimpleType("IEnumerator");
+                // The narrowing cast on a factory store and a default(machine)
+                // initializer name the slot type the lifter chose, not the value:
+                // both go with the widening so no machine spelling remains.
+                if (variable.Initializer is CastExpression initCast
+                    && TypeName(initCast.Type) == declared
+                    && UnwrapLocal(initCast.Expression) is InvocationExpression)
+                    variable.Initializer = initCast.Expression.Detach();
+                else if (variable.Initializer is DefaultValueExpression defaultInit
+                    && defaultInit.Type is not null && TypeName(defaultInit.Type) == declared)
+                    defaultInit.Type = new SimpleType("IEnumerator");
+                foreach (var assignment in AstWalk.Collect<AssignmentExpression>(body))
+                    if (assignment.Operator == AssignmentOperatorType.Assign
+                        && assignment.Left is IdentifierExpression { Identifier: var target } && target == name
+                        && assignment.Right is CastExpression storeCast
+                        && TypeName(storeCast.Type) == declared
+                        && UnwrapLocal(storeCast.Expression) is InvocationExpression)
+                        assignment.Right = storeCast.Expression.Detach();
                 break;
             }
         }
@@ -248,8 +287,25 @@ public static class LocalTypeNarrowing
                     PointerReferenceExpression pr => CompileFixups.UnwrapParens(pr.Target),
                     _ => null,
                 };
+                // A bare call (`IEnumerator routine = Build(); routine.__4__this`)
+                // is an implicit-this call: the machine is nested in the
+                // enclosing type, exactly as for `this.Build()`. Prove that
+                // spelling before treating it as one: the name must be an
+                // instance method of the enclosing type (matching arity, not
+                // shadowed by a local or parameter delegate), and the local
+                // must never be reassigned or passed by reference, so the
+                // narrowed declaration only ever holds this call's machine.
+                string? bareMethodName = null;
+                if (init.Target is IdentifierExpression bare)
+                {
+                    if (!IsImplicitThisMachineCall(method, bare.Identifier, init.Arguments.Count, name))
+                        continue;
+                    bareMethodName = bare.Identifier;
+                }
                 IType? receiverType = null;
-                if (receiver is CastExpression cast)
+                if (bareMethodName is not null)
+                    receiverType = method.GetParent<TypeDeclaration>()?.GetSymbol() as IType;
+                else if (receiver is CastExpression cast)
                     receiverType = CompileFixups.TypeFromPrinted(cast.Type, compilation, ns);
                 else if (receiver is IdentifierExpression rid)
                 {
@@ -269,8 +325,10 @@ public static class LocalTypeNarrowing
                     .Where(t => t.GetFields(f => f.Name is "__4__this" or "<>4__this").Any())
                     .Where(t => accessedNames.All(member => HasMember(t, member)))
                     .ToList();
-                if (candidates.Count > 1 && init.Target is MemberReferenceExpression targetMr)
-                    candidates = candidates.Where(t => t.Name.Contains(targetMr.MemberName, StringComparison.Ordinal)).ToList();
+                var calledName = bareMethodName
+                    ?? (init.Target is MemberReferenceExpression targetMr ? targetMr.MemberName : null);
+                if (candidates.Count > 1 && calledName is not null)
+                    candidates = candidates.Where(t => IsMachineForMethod(t.Name, calledName)).ToList();
                 if (candidates.Count != 1) continue;
                 var candidateAst = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(candidates[0]);
                 foreach (var id in candidateAst.Descendants.OfType<Identifier>())
@@ -279,6 +337,47 @@ public static class LocalTypeNarrowing
                 variable.Initializer = new CastExpression(candidateAst.Clone(), variable.Initializer.Detach());
             }
         }
+    }
+
+    /// <summary>
+    /// The compiler names an iterator/async machine for method <c>M</c>
+    /// <c>&lt;M&gt;d__N</c> (printed <c>_M_d__N</c> after escaping). Matching
+    /// that whole prefix, rather than a substring, keeps <c>Get</c> from
+    /// claiming the machine of <c>GetDetails</c>.
+    /// </summary>
+    private static bool IsMachineForMethod(string typeName, string methodName) =>
+        typeName.StartsWith($"<{methodName}>d__", StringComparison.Ordinal)
+        || typeName.StartsWith($"_{methodName}_d__", StringComparison.Ordinal)
+        // Explicit-interface iterators embed the qualified name:
+        // `<Ns.IFace.M>d__N` (printed with underscores for the brackets).
+        || typeName.Contains($".{methodName}>d__", StringComparison.Ordinal)
+        || typeName.Contains($".{methodName}_d__", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Proof for the bare-call spelling in
+    /// <see cref="RetargetStateMachineInterfaceLocals"/>: an instance method
+    /// of that name and arity is declared on the enclosing type, no local or
+    /// parameter shadows the name (a delegate variable would make the call
+    /// someone else's), and the interface local is never reassigned or
+    /// passed by reference after its initializer.
+    /// </summary>
+    private static bool IsImplicitThisMachineCall(
+        MethodDeclaration method, string calledName, int argumentCount, string localName)
+    {
+        if (method.Body is null) return false;
+        if (method.Parameters.Any(p => p.Name == calledName)) return false;
+        if (method.Body.Descendants.OfType<VariableDeclarationStatement>()
+            .Any(v => v.Variables.Any(x => x.Name == calledName))) return false;
+        if (method.Body.Descendants.OfType<AssignmentExpression>()
+            .Any(a => a.Left is IdentifierExpression id && id.Identifier == localName)) return false;
+        if (method.Body.Descendants.OfType<DirectionExpression>()
+            .Any(d => d.Expression is IdentifierExpression id && id.Identifier == localName)) return false;
+        var owner = method.GetParent<TypeDeclaration>();
+        if (owner is null) return false;
+        return owner.Members.OfType<MethodDeclaration>().Any(m =>
+            m.Name == calledName
+            && m.Parameters.Count == argumentCount
+            && (m.Modifiers & Modifiers.Static) == 0);
     }
 
     /// <summary>

@@ -447,7 +447,7 @@ public static class Arm64TraitCensus
             var first = insns.FirstOrDefault(x =>
                 x.Ins.Mnemonic is not (Arm64Mnemonic.BTI or Arm64Mnemonic.PACIASP
                     or Arm64Mnemonic.HINT or Arm64Mnemonic.NOP));
-            if (first.Ins.Mnemonic == Arm64Mnemonic.B && first.Ins.OperandCount == 1
+            if (first is not null && first.Ins.Mnemonic == Arm64Mnemonic.B && first.Ins.OperandCount == 1
                 && Arm64Lifter.BranchTarget(first.Address, first.Ins, 0) is var target && target != 0 && target != va)
             {
                 va = target;

@@ -17,8 +17,29 @@
     <StripSymbols>true</StripSymbols>
     <NativeDebugSymbols Condition="'$(NativeDebugSymbols)' == ''">false</NativeDebugSymbols>
     <IlcGenerateStackTraceData>true</IlcGenerateStackTraceData>
-    <!-- Default to AVX2 on x64 for higher throughput; pass -p:Il2CppCpuBaseline=generic for pre-AVX2 x64 CPUs or override -p:IlcInstructionSet directly. -->
-    <Il2CppCpuBaseline Condition="'$(Il2CppCpuBaseline)' == ''">avx2</Il2CppCpuBaseline>
+    <PublishTrimmed>true</PublishTrimmed>
+    <!-- Trimming/feature switches: no EventSource, HTTP activity propagation,
+         or hot-reload metadata updater is used by either executable; disabling
+         them lets the trimmer drop that runtime code instead of rooting it.
+         Resource strings become keys (smaller); stack-trace data stays on. -->
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <EventSourceSupport>false</EventSourceSupport>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+    <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
+    <!-- Local NativeAOT publishes on an x64 host default to native, tuning
+         for the build machine's CPU; such a binary may not run on other CPUs.
+         Portable release artifacts must not inherit that default: the release
+         workflow passes -p:Il2CppCpuBaseline=x86-64-v3 explicitly (AVX2/BMI2/
+         FMA/F16C/LZCNT/MOVBE, Haswell/Excavator and later; the binary refuses
+         to start on pre-v3 CPUs). Cross-publishing to x64 from a non-x64 host
+         also falls back to x86-64-v3, since native would describe the wrong
+         architecture. Pass -p:Il2CppCpuBaseline=generic for a portable
+         pre-v3 binary, =avx2 for the narrower AVX2 bundle, =x86-64-v3 for
+         the release baseline, or override -p:IlcInstructionSet directly
+         (a global property always wins). -->
+    <Il2CppCpuBaseline Condition="'$(Il2CppCpuBaseline)' == '' and $(NETCoreSdkRuntimeIdentifier.EndsWith('-x64'))">native</Il2CppCpuBaseline>
+    <Il2CppCpuBaseline Condition="'$(Il2CppCpuBaseline)' == ''">x86-64-v3</Il2CppCpuBaseline>
     <IlcInstructionSet Condition="'$(IlcInstructionSet)' == '' and '$(Il2CppCpuBaseline)' != 'generic' and ($(RuntimeIdentifier.EndsWith('-x64')) or ('$(RuntimeIdentifier)' == '' and $(NETCoreSdkRuntimeIdentifier.EndsWith('-x64'))))">$(Il2CppCpuBaseline)</IlcInstructionSet>
   </PropertyGroup>
 

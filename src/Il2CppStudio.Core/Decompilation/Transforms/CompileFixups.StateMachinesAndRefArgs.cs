@@ -241,6 +241,37 @@ public static partial class CompileFixups
                     dir.ReplaceWith(dir.Expression.Detach());
                     continue;
                 }
+                // A by-ref argument whose storage type derives from the parameter's
+                // element type does not bind (CS1503): ref identity is exact in C#,
+                // even though the IL local was declared with the base type and the
+                // native address is the same slot. Unsafe.As<Derived, Base>(ref slot)
+                // spells that same managed reference with the parameter's type;
+                // writes through it still land in the original storage.
+                if (dir.FieldDirection is FieldDirection.Ref or FieldDirection.In
+                    && method.Parameters[i].Type is ByReferenceType paramByRef
+                    && paramByRef.ElementType is { IsReferenceType: true } paramElement
+                    && paramElement.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter)
+                    && RefArgumentSourceType(dir.Expression, compilation, enclosingNs, usings) is { IsReferenceType: true } sourceType
+                    && sourceType.FullName != paramElement.FullName
+                    && sourceType.GetAllBaseTypes().Any(b => b.Equals(paramElement) || b.FullName == paramElement.FullName)
+                    && (compilation is null || CanCallRuntimeUnsafeAs(compilation)))
+                {
+                    var unsafeType = new MemberType(
+                        new MemberType(
+                            new MemberType(
+                                new MemberType(new SimpleType("global"), "System") { IsDoubleColon = true },
+                                "Runtime"),
+                            "CompilerServices"),
+                        "Unsafe");
+                    var asTarget = new MemberReferenceExpression(
+                        new TypeReferenceExpression(unsafeType), "As");
+                    asTarget.TypeArguments.Add(new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(sourceType));
+                    asTarget.TypeArguments.Add(new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(paramElement));
+                    var asCall = new InvocationExpression(asTarget,
+                        new DirectionExpression(FieldDirection.Ref, dir.Expression.Detach()));
+                    dir.Expression = asCall;
+                    continue;
+                }
                 // The IL operand resolved to a by-ref instantiation variant of shared generic code whose
                 // constraints the actual type arguments violate (e.g. Value: struct instantiated with a
                 // class), while a by-value overload of the same shape exists: source-level overload
@@ -255,6 +286,153 @@ public static partial class CompileFixups
                 dir.ReplaceWith(dir.Expression.Detach());
             }
         }
+    }
+
+    private static IType? RefArgumentSourceType(Expression expression, ICompilation? compilation, string enclosingNs, IReadOnlyList<UsingDeclaration> usings)
+    {
+        expression = UnwrapParens(expression);
+        var type = expression.Annotation<ResolveResult>()?.Type
+            ?? expression.Annotation<LocalResolveResult>()?.Type;
+        if (type is ByReferenceType byRef) type = byRef.ElementType;
+        if (type is { Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) }) return type;
+        var memberType = expression switch
+        {
+            InvocationExpression inv => (inv.Annotation<InvocationResolveResult>()?.Member as IMethod)?.ReturnType
+                ?? (inv.Target.Annotation<MemberResolveResult>()?.Member as IMethod)?.ReturnType
+                ?? (inv.Target.GetSymbol() as IMethod)?.ReturnType
+                ?? InstanceMethodReturnType(inv, compilation, enclosingNs, usings),
+            MemberReferenceExpression mr => (mr.Annotation<MemberResolveResult>()?.Member as IField)?.ReturnType
+                ?? (mr.Annotation<MemberResolveResult>()?.Member as IProperty)?.ReturnType,
+            _ => null,
+        };
+        return memberType is ByReferenceType memberByRef ? memberByRef.ElementType : memberType;
+    }
+
+    /// <summary>
+    /// The return type of an instance call whose annotations were stripped,
+    /// resolved from the receiver's declared type when exactly one overload
+    /// of that name and arity exists on it. Anything ambiguous declines.
+    /// </summary>
+    private static IType? InstanceMethodReturnType(InvocationExpression inv, ICompilation? compilation, string enclosingNs, IReadOnlyList<UsingDeclaration> usings)
+    {
+        if (compilation is null
+            || inv.Target is not MemberReferenceExpression member
+            || UnwrapParens(member.Target) is not IdentifierExpression receiver)
+            return null;
+        var declared = DeclaredTypeTextFor(inv, receiver.Identifier);
+        if (declared is null) return null;
+        var receiverType = TypeFromPrintedText(declared, compilation, enclosingNs);
+        if (receiverType is null || receiverType.Kind == TypeKind.Unknown)
+        {
+            foreach (var usingDecl in usings)
+            {
+                if (usingDecl.Namespace is null) continue;
+                receiverType = TypeFromPrintedText(declared, compilation, usingDecl.Namespace);
+                if (receiverType is not null && receiverType.Kind != TypeKind.Unknown) break;
+            }
+        }
+        if (receiverType is null || receiverType.Kind == TypeKind.Unknown) return null;
+        var returns = receiverType.GetMethods(m => m.Name == member.MemberName
+                && m.Parameters.Count == inv.Arguments.Count)
+            .Select(m => m.ReturnType)
+            .GroupBy(t => t.FullName)
+            .ToList();
+        return returns.Count == 1 ? returns[0].First() : null;
+    }
+
+    private static bool CanCallRuntimeUnsafeAs(ICompilation compilation) =>
+        compilation.FindType(new FullTypeName("System.Runtime.CompilerServices.Unsafe"))
+            .GetMethods(m => m is { Name: "As", IsStatic: true, TypeParameters.Count: 2, Parameters.Count: 1 }
+                && m.Parameters[0].ReferenceKind is ReferenceKind.Ref or ReferenceKind.RefReadOnly
+                && m.ReturnType.Kind == TypeKind.ByReference)
+            .Any();
+
+    /// <summary>
+    /// A <c>null</c> argument whose resolved overload has a sibling overload that
+    /// <c>null</c> also converts to, with neither parameter type converting to the
+    /// other, is ambiguous at source level (CS0121) even though the IL call target
+    /// is exact. This happens when an internal sibling (for example a task-builder
+    /// <c>SetResult(Task&lt;T&gt;)</c> beside <c>SetResult(T)</c>) is publicized in the
+    /// exported reference set. Casting the <c>null</c> to the resolved parameter
+    /// type spells the exact target the native code called; no semantics change.
+    /// Only the shape where every other parameter is identical between the two
+    /// overloads is repaired, so no other argument could already disambiguate.
+    /// </summary>
+    internal static void CastAmbiguousNullArguments(SyntaxTree tree)
+    {
+        var hosts = new List<(AstNodeCollection<Expression> Arguments, IMethod? Method)>();
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (!inv.Arguments.Any(a => (a as NamedArgumentExpression)?.Expression is NullReferenceExpression
+                    || a is NullReferenceExpression))
+                continue;
+            var method = (inv.Annotation<InvocationResolveResult>()?.Member
+                ?? inv.Target.Annotation<MemberResolveResult>()?.Member
+                ?? inv.Target.GetSymbol()) as IMethod;
+            hosts.Add((inv.Arguments, method));
+        }
+        foreach (var oce in AstWalk.Collect<ObjectCreateExpression>(tree))
+        {
+            if (!oce.Arguments.Any(a => (a as NamedArgumentExpression)?.Expression is NullReferenceExpression
+                    || a is NullReferenceExpression))
+                continue;
+            var method = (oce.Annotation<InvocationResolveResult>()?.Member
+                ?? oce.GetSymbol()) as IMethod;
+            hosts.Add((oce.Arguments, method));
+        }
+        foreach (var (arguments, method) in hosts)
+        {
+            if (method is null || method.Parameters.Count != arguments.Count) continue;
+            var definition = method.MemberDefinition as IMethod ?? method;
+            var declaring = definition.DeclaringTypeDefinition;
+            if (declaring is null) continue;
+            for (var i = 0; i < arguments.Count; i++)
+            {
+                var arg = arguments.ElementAt(i);
+                var named = arg as NamedArgumentExpression;
+                if ((named?.Expression ?? arg) is not NullReferenceExpression) continue;
+                // Named arguments may be reordered against the parameter
+                // list; resolve the parameter by its label, not position.
+                var parameterIndex = named is not null
+                    ? method.Parameters.ToList().FindIndex(p => p.Name == named.Name)
+                    : i;
+                if (parameterIndex < 0) continue;
+                var paramType = method.Parameters[parameterIndex].Type;
+                if (paramType.Kind is TypeKind.Unknown or TypeKind.TypeParameter
+                    or TypeKind.Pointer or TypeKind.ByReference
+                    || paramType.IsReferenceType != true && !NullableType.IsNullable(paramType))
+                    continue;
+                bool IsAmbiguousSibling(IMethod other)
+                {
+                    if (other.Equals(definition) || other.Name != definition.Name
+                        || other.IsStatic != definition.IsStatic
+                        || other.Parameters.Count != definition.Parameters.Count)
+                        return false;
+                    var siblingType = other.Parameters[parameterIndex].Type;
+                    return siblingType.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter
+                            or TypeKind.Pointer or TypeKind.ByReference)
+                        && (siblingType.IsReferenceType == true || NullableType.IsNullable(siblingType))
+                        && !siblingType.Equals(paramType)
+                        && !ConvertsTo(paramType, siblingType)
+                        && !ConvertsTo(siblingType, paramType)
+                        && other.Parameters.Where((_, j) => j != parameterIndex)
+                            .Select(p => p.Type)
+                            .SequenceEqual(definition.Parameters.Where((_, j) => j != parameterIndex).Select(p => p.Type));
+                }
+                var ambiguous = declaring.Methods.Any(IsAmbiguousSibling);
+                if (!ambiguous) continue;
+                var cast = new CastExpression(
+                    new TypeSystemAstBuilder().ConvertType(paramType),
+                    new NullReferenceExpression());
+                if (named is not null) named.Expression = cast;
+                else arg.ReplaceWith(cast);
+            }
+        }
+
+        static bool ConvertsTo(IType from, IType to) =>
+            from.Equals(to)
+            || from.GetAllBaseTypes().Any(b => b.Equals(to))
+            || to.IsKnownType(KnownTypeCode.Object);
     }
 
     /// <summary>

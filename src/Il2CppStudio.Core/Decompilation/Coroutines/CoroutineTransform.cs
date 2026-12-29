@@ -408,7 +408,9 @@ public static class CoroutineTransform
     private static bool StillReferenced(AstNode root, TypeDeclaration machine) =>
         root.Descendants.Any(n => !n.Ancestors.Contains(machine) && n != machine
             && (n is SimpleType { Identifier: var id } && id == machine.Name
-                || n is MemberType { MemberName: var memberName } && memberName == machine.Name));
+                || n is MemberType { MemberName: var memberName } && memberName == machine.Name
+                || n is IdentifierExpression { Identifier: var ident } && ident == machine.Name
+                || n is MemberReferenceExpression { MemberName: var memberRef } && memberRef == machine.Name));
 
     private static void RemoveWithComments(AstNode node)
     {

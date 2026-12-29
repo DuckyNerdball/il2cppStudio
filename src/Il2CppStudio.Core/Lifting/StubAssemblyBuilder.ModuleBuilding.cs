@@ -81,7 +81,8 @@ public sealed partial class StubAssemblyBuilder
 
         // Pass 2: base types, interfaces, members.
         for (var t = start; t < end; t++) PopulateType(module, t, attrTargets);
-        if (asmName == _corlibName) EnsureCompilerBclMembers(module);
+        if (asmName == _corlibName)
+            EnsureCompilerBclMembers(module, HasDefaultInterfaceImplementations());
         // Accessibility is a declaration property of the stub itself: a public/protected member whose
         // signature names a private nested type would be CS0050/CS0052 after ILSpy prints it. Widen
         // here so the decompilation tree never has to recover it from printed C# type names.
@@ -115,6 +116,41 @@ public sealed partial class StubAssemblyBuilder
         return stub;
     }
 
+    private bool? _hasDefaultInterfaceImplementations;
+
+    /// <summary>
+    /// True when any interface in the model carries a non-abstract method: the
+    /// binary itself then proves the runtime executes default interface
+    /// implementations, so the corlib stub may declare that capability (see
+    /// <see cref="EnsureCompilerBclMembers"/>). Without such proof nothing is
+    /// declared and a default implementation in the output stays an honest
+    /// CS8701 instead of a capability invented for the reference set.
+    /// </summary>
+    private bool HasDefaultInterfaceImplementations()
+    {
+        if (_hasDefaultInterfaceImplementations is { } cached) return cached;
+        var found = false;
+        for (var t = 0; t < _md.TypeDefinitions.Length && !found; t++)
+        {
+            var def = _md.TypeDefinitions[t];
+            if (!def.IsInterface) continue;
+            for (var m = def.MethodStart; m < def.MethodStart + def.MethodCount; m++)
+            {
+                if ((uint)m >= (uint)_md.Methods.Length) break;
+                var method = _md.Methods[m];
+                // MethodAttributes.Abstract; a static constructor on an
+                // interface needs no default-implementation support.
+                if ((method.Flags & 0x0400) != 0) continue;
+                var name = _md.GetString(method.NameIndex);
+                if (name is ".ctor" or ".cctor") continue;
+                found = true;
+                break;
+            }
+        }
+        _hasDefaultInterfaceImplementations = found;
+        return found;
+    }
+
     /// <summary>
     /// IL2CPP metadata strips compiler-only BCL members that reconstructed code
     /// still names: <c>MethodImplAttribute</c>/<c>MethodImplOptions</c> (printed
@@ -126,8 +162,24 @@ public sealed partial class StubAssemblyBuilder
     /// diagnostics in csc, hiding the true count. The exact BCL shapes are
     /// restored on the corlib stub only when the model lacks them; a pristine
     /// BCL reference that already defines them is untouched.
+    /// When the model proves default interface implementations exist,
+    /// <c>RuntimeFeature.DefaultImplementationsOfInterfaces</c> is restored the
+    /// same way: csc reads that marker off the corlib to decide whether the
+    /// target runtime supports them, and without it every default
+    /// implementation is a declaration-phase CS8701 that masks all body
+    /// diagnostics in the exported project and in validation.
+    /// The interop layout types (<c>StructLayoutAttribute</c>,
+    /// <c>LayoutKind</c>, <c>CharSet</c>, <c>FieldOffsetAttribute</c>) are
+    /// restored the same way: explicit-layout types print
+    /// <c>[StructLayout(LayoutKind.Explicit)]</c> beside their
+    /// <c>[FieldOffset]</c> members, and without the attribute types in the
+    /// corlib stub every such declaration is CS0246 plus CS0636, again
+    /// masking all body diagnostics. A few exact-shape BCL methods that
+    /// reconstructed bodies name (<c>BitConverter</c> bit conversions,
+    /// <c>Math.Truncate</c>) are restored on their existing stub types.
     /// </summary>
-    internal static void EnsureCompilerBclMembers(ModuleDefinition module)
+    internal static void EnsureCompilerBclMembers(
+        ModuleDefinition module, bool declareDefaultInterfaceImplementations = false)
     {
         const string ns = "System.Runtime.CompilerServices";
         TypeDefinition? Find(string name) => module.TopLevelTypes.FirstOrDefault(
@@ -218,6 +270,39 @@ public sealed partial class StubAssemblyBuilder
             }
         }
 
+        if (declareDefaultInterfaceImplementations)
+        {
+            var feature = Find("RuntimeFeature");
+            if (feature is null)
+            {
+                feature = new TypeDefinition(ns, "RuntimeFeature",
+                    TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed)
+                {
+                    BaseType = module.CorLibTypeFactory.CorLibScope
+                        .CreateTypeReference("System", "Object"),
+                };
+                module.TopLevelTypes.Add(feature);
+            }
+            else
+            {
+                // csc only honours the marker on the public static BCL shape;
+                // a stripped stub copy may have lost either property.
+                feature.Attributes = (feature.Attributes & ~TypeAttributes.VisibilityMask)
+                    | TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed;
+            }
+            if (!feature.Fields.Any(f => f.Name == "DefaultImplementationsOfInterfaces"))
+            {
+                feature.Fields.Add(new FieldDefinition("DefaultImplementationsOfInterfaces",
+                    FieldAttributes.Public | FieldAttributes.Static
+                    | FieldAttributes.Literal | FieldAttributes.HasDefault,
+                    new FieldSignature(module.CorLibTypeFactory.String))
+                {
+                    Constant = AsmResolver.DotNet.Constant.FromValue(
+                        "DefaultImplementationsOfInterfaces"),
+                });
+            }
+        }
+
         if (!helpers.Methods.Any(m => m.Name == "GetUninitializedObject"))
         {
             var typeRef = module.CorLibTypeFactory.CorLibScope
@@ -229,6 +314,211 @@ public sealed partial class StubAssemblyBuilder
             SetPlaceholderBody(method);
             helpers.Methods.Add(method);
         }
+
+        EnsureInteropLayoutTypes(module);
+        EnsureAttributeUsageTypes(module);
+        EnsureStrippedBclMethods(module);
+    }
+
+    /// <summary>
+    /// Restores the exact BCL shapes of the interop layout types on the
+    /// corlib stub when the model lacks them. csc recognises
+    /// <c>StructLayoutAttribute</c> by full name in the corlib: with the
+    /// type present, <c>[StructLayout(LayoutKind.Explicit)]</c> beside
+    /// <c>[FieldOffset]</c> members binds and the explicit layout the
+    /// offsets describe is legal instead of CS0246/CS0636.
+    /// </summary>
+    private static void EnsureInteropLayoutTypes(ModuleDefinition module)
+    {
+        const string ns = "System.Runtime.InteropServices";
+        TypeDefinition? Find(string name) => module.TopLevelTypes.FirstOrDefault(
+            t => t.Namespace == ns && t.Name == name);
+        var f = module.CorLibTypeFactory;
+
+        TypeDefinition EnsureEnum(string name, (string Name, int Value)[] values)
+        {
+            var existing = Find(name);
+            if (existing is not null) return existing;
+            var definition = new TypeDefinition(ns, name,
+                TypeAttributes.Public | TypeAttributes.Sealed)
+            {
+                BaseType = f.CorLibScope.CreateTypeReference("System", "Enum"),
+            };
+            definition.Fields.Add(new FieldDefinition("value__",
+                FieldAttributes.Public | FieldAttributes.SpecialName,
+                new FieldSignature(f.Int32)));
+            foreach (var (valueName, value) in values)
+            {
+                definition.Fields.Add(new FieldDefinition(valueName,
+                    FieldAttributes.Public | FieldAttributes.Static
+                    | FieldAttributes.Literal | FieldAttributes.HasDefault,
+                    new FieldSignature(definition.ToTypeSignature()))
+                { Constant = AsmResolver.DotNet.Constant.FromValue(value) });
+            }
+            module.TopLevelTypes.Add(definition);
+            return definition;
+        }
+
+        var layoutKind = EnsureEnum("LayoutKind",
+            [("Sequential", 0), ("Explicit", 2), ("Auto", 3)]);
+        var charSet = EnsureEnum("CharSet",
+            [("None", 1), ("Ansi", 2), ("Unicode", 3), ("Auto", 4)]);
+
+        if (Find("StructLayoutAttribute") is null)
+        {
+            var attribute = new TypeDefinition(ns, "StructLayoutAttribute",
+                TypeAttributes.Public | TypeAttributes.Sealed)
+            {
+                BaseType = f.CorLibScope.CreateTypeReference("System", "Attribute"),
+            };
+            var ctor = new MethodDefinition(".ctor",
+                MethodAttributes.Public | MethodAttributes.HideBySig
+                | MethodAttributes.SpecialName,
+                MethodSignature.CreateInstance(
+                    f.Void, [layoutKind.ToTypeSignature()]));
+            SetPlaceholderBody(ctor);
+            attribute.Methods.Add(ctor);
+            attribute.Fields.Add(new FieldDefinition("Value",
+                FieldAttributes.Public | FieldAttributes.InitOnly,
+                new FieldSignature(layoutKind.ToTypeSignature())));
+            attribute.Fields.Add(new FieldDefinition("Pack",
+                FieldAttributes.Public, new FieldSignature(f.Int32)));
+            attribute.Fields.Add(new FieldDefinition("Size",
+                FieldAttributes.Public, new FieldSignature(f.Int32)));
+            attribute.Fields.Add(new FieldDefinition("CharSet",
+                FieldAttributes.Public,
+                new FieldSignature(charSet.ToTypeSignature())));
+            module.TopLevelTypes.Add(attribute);
+        }
+
+        if (Find("FieldOffsetAttribute") is null)
+        {
+            var attribute = new TypeDefinition(ns, "FieldOffsetAttribute",
+                TypeAttributes.Public | TypeAttributes.Sealed)
+            {
+                BaseType = f.CorLibScope.CreateTypeReference("System", "Attribute"),
+            };
+            var ctor = new MethodDefinition(".ctor",
+                MethodAttributes.Public | MethodAttributes.HideBySig
+                | MethodAttributes.SpecialName,
+                MethodSignature.CreateInstance(f.Void, [f.Int32]));
+            SetPlaceholderBody(ctor);
+            attribute.Methods.Add(ctor);
+            attribute.Fields.Add(new FieldDefinition("Value",
+                FieldAttributes.Public | FieldAttributes.InitOnly,
+                new FieldSignature(f.Int32)));
+            module.TopLevelTypes.Add(attribute);
+        }
+    }
+
+    /// <summary>
+    /// Restores <c>AttributeUsageAttribute</c>/<c>AttributeTargets</c> on the
+    /// corlib stub when the model lacks them: csc requires the type to bind
+    /// any attribute application at all (CS0656), including the layout
+    /// attributes restored above.
+    /// </summary>
+    private static void EnsureAttributeUsageTypes(ModuleDefinition module)
+    {
+        var f = module.CorLibTypeFactory;
+        TypeDefinition? Find(string name) => module.TopLevelTypes.FirstOrDefault(
+            t => t.Namespace == "System" && t.Name == name);
+
+        var targets = Find("AttributeTargets");
+        if (targets is null)
+        {
+            targets = new TypeDefinition("System", "AttributeTargets",
+                TypeAttributes.Public | TypeAttributes.Sealed)
+            {
+                BaseType = f.CorLibScope.CreateTypeReference("System", "Enum"),
+            };
+            targets.Fields.Add(new FieldDefinition("value__",
+                FieldAttributes.Public | FieldAttributes.SpecialName,
+                new FieldSignature(f.Int32)));
+            (string Name, int Value)[] values =
+            [
+                ("Assembly", 1), ("Module", 2), ("Class", 4), ("Struct", 8),
+                ("Enum", 16), ("Constructor", 32), ("Method", 64),
+                ("Property", 128), ("Field", 256), ("Event", 512),
+                ("Interface", 1024), ("Parameter", 2048), ("Delegate", 4096),
+                ("ReturnValue", 8192), ("GenericParameter", 16384),
+                ("All", 32767),
+            ];
+            foreach (var (name, value) in values)
+            {
+                targets.Fields.Add(new FieldDefinition(name,
+                    FieldAttributes.Public | FieldAttributes.Static
+                    | FieldAttributes.Literal | FieldAttributes.HasDefault,
+                    new FieldSignature(targets.ToTypeSignature()))
+                { Constant = AsmResolver.DotNet.Constant.FromValue(value) });
+            }
+            module.TopLevelTypes.Add(targets);
+        }
+
+        if (Find("AttributeUsageAttribute") is not null) return;
+        var usage = new TypeDefinition("System", "AttributeUsageAttribute",
+            TypeAttributes.Public | TypeAttributes.Sealed)
+        {
+            BaseType = f.CorLibScope.CreateTypeReference("System", "Attribute"),
+        };
+        var ctor = new MethodDefinition(".ctor",
+            MethodAttributes.Public | MethodAttributes.HideBySig
+            | MethodAttributes.SpecialName,
+            MethodSignature.CreateInstance(f.Void, [targets.ToTypeSignature()]));
+        usage.Methods.Add(ctor);
+        SetPlaceholderBody(ctor);
+        foreach (var propertyName in new[] { "AllowMultiple", "Inherited" })
+        {
+            var getter = new MethodDefinition("get_" + propertyName,
+                MethodAttributes.Public | MethodAttributes.HideBySig
+                | MethodAttributes.SpecialName,
+                MethodSignature.CreateInstance(f.Boolean));
+            usage.Methods.Add(getter);
+            SetPlaceholderBody(getter);
+            var setter = new MethodDefinition("set_" + propertyName,
+                MethodAttributes.Public | MethodAttributes.HideBySig
+                | MethodAttributes.SpecialName,
+                MethodSignature.CreateInstance(f.Void, [f.Boolean]));
+            usage.Methods.Add(setter);
+            SetPlaceholderBody(setter);
+            var property = new PropertyDefinition(propertyName,
+                PropertyAttributes.None,
+                PropertySignature.CreateInstance(f.Boolean, []));
+            property.Semantics.Add(new MethodSemantics(getter, MethodSemanticsAttributes.Getter));
+            property.Semantics.Add(new MethodSemantics(setter, MethodSemanticsAttributes.Setter));
+            usage.Properties.Add(property);
+        }
+        module.TopLevelTypes.Add(usage);
+    }
+
+    /// <summary>
+    /// Restores exact-shape BCL methods that reconstructed bodies name but
+    /// IL2CPP metadata stripped from the stub types. Only members are added
+    /// to types the model already defines; nothing is invented for a type
+    /// the model does not have.
+    /// </summary>
+    private static void EnsureStrippedBclMethods(ModuleDefinition module)
+    {
+        var f = module.CorLibTypeFactory;
+        void EnsureMethod(string typeName, string methodName,
+            TypeSignature returnType, TypeSignature[] parameters)
+        {
+            var type = module.TopLevelTypes.FirstOrDefault(
+                t => t.Namespace == "System" && t.Name == typeName);
+            if (type is null || type.Methods.Any(m => m.Name == methodName))
+                return;
+            var method = new MethodDefinition(methodName,
+                MethodAttributes.Public | MethodAttributes.Static
+                | MethodAttributes.HideBySig,
+                MethodSignature.CreateStatic(returnType, parameters));
+            SetPlaceholderBody(method);
+            type.Methods.Add(method);
+        }
+
+        EnsureMethod("BitConverter", "Int64BitsToDouble", f.Double, [f.Int64]);
+        EnsureMethod("BitConverter", "DoubleToInt64Bits", f.Int64, [f.Double]);
+        EnsureMethod("BitConverter", "UInt32BitsToSingle", f.Single, [f.UInt32]);
+        EnsureMethod("BitConverter", "SingleToUInt32Bits", f.UInt32, [f.Single]);
+        EnsureMethod("Math", "Truncate", f.Double, [f.Double]);
     }
 
     /// <summary>

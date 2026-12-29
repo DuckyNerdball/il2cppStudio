@@ -52,6 +52,29 @@ public sealed class ReferencePublicizerTests
     }
 
     [Fact]
+    public void TopLevelCompilerGeneratedTypeNameIsEscapedInStubReference()
+    {
+        // Generated C# calls _PrivateImplementationDetails_.ComputeStringHash;
+        // the reference copy must carry that spelling, not the metadata name.
+        var bytes = BuildModule("Game", module =>
+        {
+            var type = AddType(module, "", "<PrivateImplementationDetails>",
+                TypeAttributes.NotPublic | TypeAttributes.Sealed | TypeAttributes.Abstract);
+            var f = module.CorLibTypeFactory;
+            type.Methods.Add(new MethodDefinition("ComputeStringHash",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                MethodSignature.CreateStatic(f.UInt32, [f.String])));
+        });
+
+        var published = ModuleDefinition.FromBytes(
+            ReferencePublicizer.Publicize(bytes, null, null, isIl2CppStub: true));
+
+        var type = published.TopLevelTypes.Single(t => t.Name?.Value == "_PrivateImplementationDetails_");
+        Assert.Equal(TypeAttributes.Public, type.Attributes & TypeAttributes.VisibilityMask);
+        Assert.Contains(type.Methods, m => m.Name?.Value == "ComputeStringHash");
+    }
+
+    [Fact]
     public void UnsafeAsGetsAllowByRefLikeAntiConstraint()
     {
         var bytes = BuildModule("mscorlib", module =>

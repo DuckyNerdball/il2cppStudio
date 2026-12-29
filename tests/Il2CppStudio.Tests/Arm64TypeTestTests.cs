@@ -28,10 +28,11 @@ public sealed class Arm64TypeTestTests
 
     private static (List<Arm64Insn> Insns, List<Arm64Block> Blocks,
         Arm64Block Header, Arm64Block Second, Arm64Block Fail) Build(
-        uint[]? header = null, uint[]? second = null, bool eqForm = false)
+        uint[]? header = null, uint[]? second = null, bool eqForm = false,
+        uint[]? tail = null)
     {
         var words = (header ?? Header).Concat(second ?? Second)
-            .Concat([Ret, Ret, Ret]).ToArray();
+            .Concat(tail ?? [Ret, Ret, Ret]).ToArray();
         var insns = words.Select((w, i) =>
             new Arm64Insn(0x1000UL + (ulong)(4 * i), Arm64Instruction.Decode(w))).ToList();
         var headerBlock = new Arm64Block(0, 0x1000) { End = 5 };
@@ -159,18 +160,87 @@ public sealed class Arm64TypeTestTests
     }
 
     [Fact]
-    public void LiveDepthAfterSecondStage_Declines()
+    public void DepthReadAfterSecondStage_Declines()
     {
-        var (insns, blocks, _, second, _) = Build();
-        second.LiveOut.Add(9); // target depth still read by a successor
+        // Success block reads the target depth (cmp w9,w9) before
+        // redefining it: skipping the walk would delete that value.
+        var (insns, blocks, _, _, _) = Build(tail: [0x6B09013F, Ret, Ret]);
         Assert.Empty(Arm64TypeTestRecovery.Annotate(insns, blocks, Depth, Hierarchy));
     }
 
     [Fact]
-    public void LiveScratchIntoFailBlock_Declines()
+    public void ScratchReadInFailBlock_Declines()
     {
-        var (insns, blocks, header, _, fail) = Build();
-        fail.LiveIn.Add(9); // target depth still read on the fail path
+        // Fail block reads the hierarchy register (cmp w8,w8): its
+        // value differs between the depth-fail and entry-fail edges,
+        // so the recovered branch cannot reproduce it.
+        var (insns, blocks, _, _, _) = Build(tail: [Ret, Ret, 0x6B08011F]);
+        Assert.Empty(Arm64TypeTestRecovery.Annotate(insns, blocks, Depth, Hierarchy));
+    }
+
+    [Fact]
+    public void ConservativeLivenessAlone_Annotates()
+    {
+        // A call in the fail block marks argument registers live-in
+        // whether or not the scratch is read; with no real operand
+        // read before redefinition the walk is still proven.
+        var (insns, blocks, _, second, fail) = Build();
+        fail.LiveIn.Add(8);
+        fail.LiveIn.Add(9);
+        second.LiveOut.Add(9);
+        Assert.Single(Arm64TypeTestRecovery.Annotate(insns, blocks, Depth, Hierarchy));
+    }
+
+    [Fact]
+    public void CompareBlockJoin_Annotates()
+    {
+        // cbnz x2, cmpBlock; header loads; cmpBlock: cmp; b.lo fail;
+        // second stage in the same block; ret; fail: ret. The compare
+        // block is a join whose fallthrough predecessor carries the
+        // whole header shape; emission re-proves identity from the
+        // joined state, so annotation is safe.
+        uint[] words =
+        [
+            0xB5000082, // cbnz x2, +0x10
+            0xF9400288, 0x3944C10A, 0x3944C029, // header loads
+            0x6B09015F, // cmp w10,w9
+            0x540000E3, // b.lo +0x1C (fail)
+            0xF9406508, 0x8B090D08, 0xF85F8108, 0xEB01011F,
+            0x54000041, // b.ne +0x8 (fail)
+            Ret,
+            Ret,
+        ];
+        var insns = words.Select((w, i) =>
+            new Arm64Insn(0x1000UL + (ulong)(4 * i), Arm64Instruction.Decode(w))).ToList();
+        var guard = new Arm64Block(0, 0x1000) { End = 1 };
+        var loads = new Arm64Block(1, 0x1004) { End = 4 };
+        var cmpBlock = new Arm64Block(4, 0x1010) { End = 12 };
+        var fail = new Arm64Block(12, 0x1030) { End = 13 };
+        guard.Successors.Add(cmpBlock);
+        guard.Successors.Add(loads);
+        loads.Successors.Add(cmpBlock);
+        cmpBlock.Successors.Add(fail);
+        cmpBlock.Predecessors.Add(guard);
+        cmpBlock.Predecessors.Add(loads);
+        fail.Predecessors.Add(cmpBlock);
+        var tests = Arm64TypeTestRecovery.Annotate(
+            insns, [guard, loads, cmpBlock, fail], Depth, Hierarchy);
+        var test = Assert.Single(tests);
+        Assert.Equal(5, test.HeaderBranchIdx);
+        Assert.Equal(6, test.SecondStartIdx);
+    }
+
+    [Fact]
+    public void EntryAtDepthLoad_Declines()
+    {
+        // A block starting at a depth load reaches the walk without
+        // the descriptor load: not the compare join, so it declines.
+        var (insns, blocks, header, second, fail) = Build();
+        var loadBlock = new Arm64Block(2, 0x1008) { End = 5 };
+        loadBlock.Predecessors.Add(header);
+        loadBlock.Successors.Add(second);
+        loadBlock.Successors.Add(fail);
+        blocks.Add(loadBlock);
         Assert.Empty(Arm64TypeTestRecovery.Annotate(insns, blocks, Depth, Hierarchy));
     }
 }

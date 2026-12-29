@@ -343,6 +343,61 @@ internal sealed partial class Arm64BlockTranslator
         return Arm64HelperKind.Unknown;
     }
 
+    /// <summary>
+    /// The class-initialisation implementation's fast path, exactly:
+    /// load the initialisation flag from the descriptor argument
+    /// (x0) at a flag offset, test it against zero, and return
+    /// before any call when it is set; the cold path behind the
+    /// return contains a call. A flag load from any other register
+    /// or offset, a call before the return, or no cold call at all
+    /// declines — that body is some other helper that happens to
+    /// read a field.
+    /// </summary>
+    internal static bool IsClassInitImplShape(Binary.VirtualReader reader, ulong impl)
+    {
+        var body = reader.Slice(impl, 224);
+        var flagReg = -1;
+        var tested = false;
+        var returned = false;
+        for (var off = 0; off + 4 <= body.Length; off += 4)
+        {
+            var ins = Arm64Instruction.Decode(
+                BinaryPrimitives.ReadUInt32LittleEndian(body.Slice(off, 4)));
+            if (ins.Id == Arm64InstructionId.Invalid) return false;
+            if (!returned)
+            {
+                if (off > 64) return false;
+                switch (ins.Mnemonic)
+                {
+                    case Arm64Mnemonic.BL or Arm64Mnemonic.BLR:
+                        return false;
+                    case Arm64Mnemonic.LDR when ins.OperandCount >= 2
+                        && ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                        && ((Arm64RegisterOperand)ins.GetOperand(0)).Value.Kind == Arm64RegisterKind.W
+                        && ins.GetOperand(1).Kind == Arm64OperandKind.Memory
+                        && ((Arm64MemoryOperand)ins.GetOperand(1)).Accessor is
+                            { BaseRegister.Kind: Arm64RegisterKind.X, BaseRegister.Index: 0 } acc
+                        && IsInitFlagLoad(acc.Immediate, 4):
+                        flagReg = Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0));
+                        break;
+                    case Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ when flagReg >= 0
+                        && ins.OperandCount >= 1
+                        && ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                        && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0)) == flagReg:
+                        tested = true;
+                        break;
+                    case Arm64Mnemonic.RET:
+                        if (!tested) return false;
+                        returned = true;
+                        break;
+                }
+            }
+            else if (ins.Mnemonic is Arm64Mnemonic.BL or Arm64Mnemonic.BLR)
+                return true;
+        }
+        return false;
+    }
+
     internal static bool IsCompactArm64ClassInitStub(ReadOnlySpan<byte> body)
     {
         if (body.Length < 16) return false;

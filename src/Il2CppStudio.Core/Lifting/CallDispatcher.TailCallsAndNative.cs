@@ -12,75 +12,123 @@ namespace Il2CppStudio.Core.Lifting;
 
 public sealed partial class CallDispatcher
 {
-    private bool TryEmitInterfaceTailCall(EmitContext ctx, int arity)
+    /// <summary>The interface identity a fixed-interface tail helper bakes into
+    /// its body, as the marker a caller-supplied TypeInfo would have produced.</summary>
+    private MarkerExpr? FixedInterfaceMarker(ulong target) =>
+        target != 0 && helperMap?.FixedInterface(target) is { } fixedInterface
+            ? new MarkerExpr(MarkerKind.TypeInfo, fixedInterface.TypeDefIndex,
+                sym.DescribeUsage(fixedInterface.Usage), usage: fixedInterface.Usage)
+            : null;
+
+    private bool TryEmitInterfaceTailCall(EmitContext ctx, int arity, ulong target = 0)
     {
-        if (!TryConstSlot(ArgumentLocations.ReadHelperArg(regs, 0), out var slot)
-            || ArgumentLocations.ReadHelperArg(regs, 1) is not MarkerExpr { Marker: MarkerKind.TypeInfo } iface
+        bool Decline(string stage)
+        {
+            Diagnostics.ShapeCounters.Hit($"iface-tail-arity{arity}-decline:{stage}");
+            return false;
+        }
+        // Fixed-slot helpers bake the slot into the body; arg0 is stale.
+        // Fixed-interface helpers likewise bake the interface; arg1 is stale,
+        // so a caller marker there is trusted only when it agrees with the
+        // body-proven identity.
+        var fixedSlot = target != 0 ? helperMap?.FixedIfaceSlot(target) ?? -1 : -1;
+        var callerIface = ArgumentLocations.ReadHelperArg(regs, 1) as MarkerExpr;
+        if (callerIface is not { Marker: MarkerKind.TypeInfo }) callerIface = null;
+        var fixedIface = FixedInterfaceMarker(target);
+        if (callerIface is not null && fixedIface is not null && callerIface.Index != fixedIface.Index)
+            return Decline("iface-disagree");
+        var iface = fixedIface ?? callerIface;
+        long slot;
+        if (!(fixedSlot >= 0 ? (slot = fixedSlot) >= 0
+                : TryConstSlot(ArgumentLocations.ReadHelperArg(regs, 0), out slot))
+            || iface is null
             || (uint)iface.Index >= (uint)sym.Metadata.TypeDefinitions.Length
             || (sym.Metadata.TypeDefinitions[iface.Index].Flags & (uint)System.Reflection.TypeAttributes.Interface) == 0)
-            return false;
+            return Decline("slot-or-iface");
 
         var receiver = ArgumentLocations.ReadHelperArg(regs, 2);
         if (receiver.Kind != ValueKind.Ref || receiver is NativeExpr
             || VTableResolver.Resolve(sym.Metadata, iface.Index, (int)slot, sym.Registration, sym.Names) is not
                 { MethodIndex: >= 0 and var methodIndex, SpecIndex: < 0 })
-            return false;
+            return Decline("receiver-or-vtable");
         var method = sym.Metadata.Methods[methodIndex];
         if (method.DeclaringType != iface.Index || method.GenericContainerIndex >= 0 || method.ParameterCount != arity)
-            return false;
+            return Decline("method");
         var interfaceType = iface.Usage is { Kind: Registration.MetadataUsageKind.TypeInfo } usage
             ? emitter.Stubs.ToSig(emitter.Module, usage.Index) as GenericInstanceTypeSignature
             : null;
         if (sym.Metadata.TypeDefinitions[iface.Index].GenericContainerIndex >= 0
             && (interfaceType is null || emitter.Mem.TypeDefOf(interfaceType) != iface.Index
                 || interfaceType.TypeArguments.Any(t => t is GenericParameterSignature)))
-            return false;
+            return Decline("generic-iface");
 
         var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
             methodIndex, -1, classArgsOverride: interfaceType?.TypeArguments.ToArray());
         if (shape.IsStatic || shape.HasReturnBuffer || shape.ReturnType is ByReferenceTypeSignature or GenericParameterSignature)
-            return false;
+            return Decline("shape");
         if (arity == 0) return emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, null);
 
         if (arity == 2)
         {
-            if (shape.ReturnType.ElementType != ElementType.Void
-                || shape.Parameters[1].ElementType != ElementType.Boolean
-                || shape.Parameters[0] is ByReferenceTypeSignature || ContainsGenericParameter(shape.Parameters[0])
-                || Expr.KindOf(shape.Parameters[0]) is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8)
+            // Both arguments must prove their exact parameter type (the first
+            // in the fourth register, the second in the first outgoing stack
+            // slot the helper forwards from its incoming home). An argument
+            // that arrives typed System.Object (its refinement was lost at a
+            // join) still binds to a reference parameter: the emitter's
+            // conversion restores the cast the source access had, and a
+            // well-typed original call guarantees the value satisfies it on
+            // every path reaching the call. Literal null/boolean constants
+            // are unambiguous for their parameter kinds.
+            bool ArgumentMatches(Expr? value, TypeSignature parameter) =>
+                value is not (null or MarkerExpr or NativeExpr)
+                && parameter is not ByReferenceTypeSignature
+                && !ContainsGenericParameter(parameter)
+                && Expr.KindOf(parameter) is ValueKind.Ref or ValueKind.I4 or ValueKind.I8
+                && (SignatureComparer.Default.Equals(value.Type, parameter)
+                    || value.Type?.ElementType == ElementType.Object
+                        && Expr.KindOf(parameter) == ValueKind.Ref
+                    || value is ConstExpr { Value: 0 } && Expr.KindOf(parameter) == ValueKind.Ref
+                    || value is ConstExpr { Value: 0 or 1, FromFloatBits: false }
+                        && parameter.ElementType == ElementType.Boolean);
+            if (shape.Parameters.Count != 2
+                || Expr.KindOf(shape.ReturnType) is ValueKind.Struct
                 || !ArgumentLocations.TryReadHelperArg(regs, 3, out var first)
-                // An argument that arrives typed System.Object (its refinement was lost at a
-                // join) still binds: the emitter's conversion to the parameter type restores
-                // the cast the source access had, and a well-typed original call guarantees
-                // the value satisfies it on every path reaching the call.
-                || !(SignatureComparer.Default.Equals(first.Type, shape.Parameters[0])
-                    || (first.Type?.ElementType == ElementType.Object && Expr.KindOf(shape.Parameters[0]) == ValueKind.Ref)))
-                return false;
+                || !ArgumentMatches(first, shape.Parameters[0]))
+                return Decline("arity2-first");
 
-            var second = regs.GetSlot(regs.SlotKey(4 * sizeof(long)));
-            if (second is not ConstExpr { Value: 0 or 1, FromFloatBits: false }
-                && second?.Type?.ElementType != ElementType.Boolean)
-                return false;
+            var secondKey = regs.SlotKey(4 * sizeof(long));
+            var second = regs.GetSlot(secondKey);
+            var secondWidth = regs.GetSlotWidth(secondKey);
+            if (!ArgumentMatches(second, shape.Parameters[1])
+                || secondWidth is not (1 or 2 or 4 or 8)
+                || secondWidth < Math.Min(8, Math.Max(1, emitter.Mem.ValueSize(shape.Parameters[1]))))
+                return Decline("arity2-second");
             // Iterator bodies lift without home-slot carry-over, so only a constant second
             // argument (whose proof does not depend on slot state at a join) is trusted there.
             if (IsIteratorMoveNext && (second is not ConstExpr { Value: 0 or 1, FromFloatBits: false }
                 || first is MarkerExpr or NativeExpr || receiver is MarkerExpr))
-                return false;
+                return Decline("arity2-iterator");
 
             var dispatchType = (TypeSignature?)interfaceType ?? emitter.Stubs.TypeRefFor(emitter.Module, iface.Index)?.ToTypeSignature(false);
-            if (dispatchType is null || receiver.Type is not { } receiverType) return false;
+            if (dispatchType is null || receiver.Type is not { } receiverType) return Decline("arity2-receiver-type");
             if (!SignatureComparer.Default.Equals(receiverType, dispatchType))
             {
-                if (!InterfaceInvokePair.HasRegisteredSlot(sym, emitter, receiverType, dispatchType, (int)slot)) return false;
+                if (receiverType.ElementType != ElementType.Object
+                    && !InterfaceInvokePair.ReceiverImplementsInterface(sym, emitter, receiverType, dispatchType, (int)slot))
+                    return Decline("arity2-receiver-cast");
                 receiver = new InterfaceCastExpr(receiver, dispatchType);
             }
             return emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, [first, second!]);
         }
 
-        if (shape.ReturnType.ElementType != AsmResolver.PE.DotNet.Metadata.Tables.ElementType.Void
+        // A non-void return is fine when it is a plain register value: the
+        // emitter stores it like any other call result. Struct/by-ref/generic
+        // returns stay declined (return-buffer layout is not proven here).
+        if (shape.ReturnType is ByReferenceTypeSignature or GenericParameterSignature
+            || Expr.KindOf(shape.ReturnType) is ValueKind.Struct
             || shape.Parameters[0] is ByReferenceTypeSignature or GenericParameterSignature
             || !ArgumentLocations.TryReadHelperArg(regs, 3, out var value) || value is MarkerExpr or NativeExpr)
-            return false;
+            return Decline("arity1-shape");
         var kind = Expr.KindOf(shape.Parameters[0]);
         var matchesArgument = kind switch
         {
@@ -88,7 +136,21 @@ public sealed partial class CallDispatcher
             ValueKind.I4 or ValueKind.I8 => value.Kind is ValueKind.I4 or ValueKind.I8,
             _ => false,
         };
-        return matchesArgument && emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, [value]);
+        if (!matchesArgument) return Decline("arity1-argument");
+        // A receiver typed as plain object reaches an interface dispatch only
+        // through a cast the source conversion performed; the dispatch itself
+        // (slot + interface type info) proves the cast target.
+        var castType = (TypeSignature?)interfaceType
+            ?? emitter.Stubs.TypeRefFor(emitter.Module, iface.Index)?.ToTypeSignature(false);
+        if (castType is not null && receiver.Type is { } recvType
+            && !SignatureComparer.Default.Equals(recvType, castType))
+        {
+            if (recvType.ElementType != ElementType.Object
+                && !InterfaceInvokePair.ReceiverImplementsInterface(sym, emitter, recvType, castType, (int)slot))
+                return Decline("arity1-receiver-cast");
+            receiver = new InterfaceCastExpr(receiver, castType);
+        }
+        return emitter.Emit(ctx, methodIndex, -1, receiver, interfaceType, [value]);
     }
 
     internal static bool TryReadCachedInternalCallMarker(Expr? target, ReadOnlySpan<Il2CppMethodDefinition> methods,

@@ -49,7 +49,7 @@ public sealed partial class CallDispatcher
         var dispatchType = (TypeSignature?)interfaceType ?? emitter.Stubs.TypeRefFor(emitter.Module, iface)?.ToTypeSignature(false);
         if (dispatchType is null) return -1;
         var castReceiver = !comparer.Equals(receiverType, dispatchType);
-        if (castReceiver && !InterfaceInvokePair.HasRegisteredSlot(sym, emitter, receiverType, dispatchType, (int)slot))
+        if (castReceiver && !InterfaceInvokePair.ReceiverImplementsInterface(sym, emitter, receiverType, dispatchType, (int)slot))
             return -1;
 
         var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
@@ -180,7 +180,7 @@ public sealed partial class CallDispatcher
         ctx.IL.Add(CilOpCodes.Newobj, new MemberReference(delegateType.ToTypeDefOrRef(), ".ctor", ctorSignature));
         var local = regs.NewLocal(delegateType);
         ctx.IL.Add(CilOpCodes.Stloc, local);
-        regs.ClobberVolatiles(CallEmitter.Volatile);
+        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
         regs.Set(pair.SavedDelegate, new LocalExpr(local));
         Elided++;
         return pair.Constructor;

@@ -110,7 +110,8 @@ internal sealed class InternalCallSignatures
         else if (s.StartsWith("in ", StringComparison.Ordinal)) s = s[3..].Trim() + "&";
         var suffixIndex = s.IndexOfAny(['&', '*', '[']);
         var suffix = suffixIndex < 0 ? "" : s[suffixIndex..];
-        var head = suffixIndex < 0 ? s : s[..suffixIndex].TrimEnd();
+        // Nested type names in icall signatures use '/' where the model prints '.'.
+        var head = (suffixIndex < 0 ? s : s[..suffixIndex].TrimEnd()).Replace('/', '.');
         return (head switch
         {
             "System.Void" => "void",

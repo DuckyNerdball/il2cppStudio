@@ -14,16 +14,24 @@ namespace Il2CppStudio.Core.Lifting.Arm64;
 
 internal sealed partial class Arm64BlockTranslator
 {
-    private void SpillLiveOut(EmitContext ctx, Arm64Block block, int branchReadReg = -1)
+    private void SpillLiveOut(EmitContext ctx, Arm64Block block, int branchReadReg = -1,
+        IReadOnlyCollection<int>? excludeRegs = null)
     {
         var exit = _exit[block] = [];
+        var exitMarkers = _exitMarkers[block] = [];
         _exitSpDelta[block] = _spDelta;
-        var liveOutList = block.LiveOut.ToList();
+        // Excluded registers carry proven walk scratch (a descriptor
+        // depth or interface-offset count) whose value no successor
+        // reads before redefinition; spilling it would emit the
+        // descriptor load as residue for a dead value.
+        var liveOutList = block.LiveOut
+            .Where(r => excludeRegs is null || !excludeRegs.Contains(r)).ToList();
         for (var idx = 0; idx < liveOutList.Count; idx++)
         {
             var r = liveOutList[idx];
             if (!_regs.TryGetValue(r, out var e)) continue;
             exit[r] = e;
+            exitMarkers[r] = MarkerIdentityOf(e);
             if (e is MarkerExpr or ArgExpr) _lastRemat[r] = e; else _lastRemat.Remove(r);
             var hasJoinSucc = block.Successors.Any(s => s.Predecessors.Count > 1 && s.LiveIn.Contains(r));
             if (hasJoinSucc && e is BinaryExpr
@@ -53,6 +61,88 @@ internal sealed partial class Arm64BlockTranslator
                 exit[r] = _regs[r] = new LocalExpr(existingBiasLocal);
                 continue;
             }
+            // A dynamic stack buffer address live across a join is
+            // the address of its bound generic local, not stack
+            // arithmetic: spill it as a by-reference local of the
+            // parameter the size marker names, so the successor's
+            // copy and place accesses keep the identity. Only when
+            // the register's single reaching definition (the buffer
+            // allocation) dominates every join successor can every
+            // predecessor agree; a definition on one incoming path
+            // or a second definition could carry a different value
+            // into the same join local, so that shape keeps the
+            // plain integer spill and its visible residue.
+            if (hasJoinSucc && DynamicBufferKey(e) is { } bufferKey
+                && (GenericParamFromSizeMarker(DynamicBufferSizeLike(e))
+                    ?? (_dynamicBuffers.TryGetValue(bufferKey, out var boundBuffer)
+                        ? boundBuffer.Type as GenericParameterSignature
+                        : null)) is { } bufferParam
+                && SingleDefDominatesJoinSuccessors(r, block)
+                && block.Successors.Where(s => s.Predecessors.Count > 1)
+                    .Select(s => _joinLocals.GetValueOrDefault((s, r)))
+                    .All(l => l is null
+                        || SignatureComparer.Default.Equals(
+                            l.VariableType, bufferParam.MakeByReferenceType())))
+            {
+                var bufferLocal = _dynamicBuffers.TryGetValue(bufferKey, out var existingBuffer)
+                    ? existingBuffer.Local
+                    : NewLocal(bufferParam);
+                _dynamicBuffers[bufferKey] = (bufferLocal, bufferParam);
+                if (!_bufferAddressLocals.TryGetValue((r, bufferKey), out var bufferAddressLocal))
+                {
+                    bufferAddressLocal = block.Successors
+                        .Where(s => s.Predecessors.Count > 1)
+                        .Select(s => _joinLocals.GetValueOrDefault((s, r)))
+                        .FirstOrDefault(l => l is not null)
+                        ?? NewLocal(bufferParam.MakeByReferenceType());
+                    _bufferAddressLocals[(r, bufferKey)] = bufferAddressLocal;
+                }
+                foreach (var s in block.Successors)
+                    if (s.Predecessors.Count > 1 && s.LiveIn.Contains(r))
+                        _joinLocals.TryAdd((s, r), bufferAddressLocal);
+                ctx.IL.Add(CilOpCodes.Ldloca, bufferLocal);
+                ctx.IL.Add(CilOpCodes.Stloc, bufferAddressLocal);
+                exit[r] = _regs[r] = new LocalExpr(bufferAddressLocal);
+                Counter("arm64-copy:buffer-address-join-local");
+                continue;
+            }
+            // A scalar float definition zeroes every lane above
+            // lane 0, so a scalar arm of a vector join is exactly
+            // the pair (value, 0): spill it through the pair locals
+            // a packed arm uses, or the join entry can only carry
+            // lane 0 and a lane-1/pair read becomes residue. An
+            // argument, field or call-result scalar carries no
+            // upper-lane proof and keeps the plain scalar spill.
+            // Only when a packed arm already created the pair
+            // locals: converting every scalar join spill to a pair
+            // breaks consumers the scalar local served (measured
+            // Asm increases), so a scalar-first mixed join keeps
+            // the scalar spill and declines lane 1 honestly.
+            if (r >= 32 && hasJoinSucc
+                && ScalarPairSpillProven(e,
+                    e is LocalExpr upperZeroLocal
+                        && _upperZeroFloatLocals.Contains(upperZeroLocal.Local),
+                    block.Successors.Any(s => _packedJoinSpills.Contains((s, r)))))
+            {
+                var pair = block.Successors
+                    .Select(s => _entryFloatPairs.GetValueOrDefault(s) is { } m && m.TryGetValue(r, out var ep)
+                        ? ep : default((CilLocalVariable Lo, CilLocalVariable Hi)?))
+                    .FirstOrDefault(p => p is not null) ?? SpillFloatPairFor(r, _f.Single);
+                if (e is not LocalExpr scalarLocal || scalarLocal.Local != pair.Lo)
+                {
+                    Expr.EmitAs(ctx, e, pair.Lo.VariableType);
+                    ctx.IL.Add(CilOpCodes.Stloc, pair.Lo);
+                }
+                ctx.IL.Add(CilOpCodes.Ldc_R4, 0f);
+                ctx.IL.Add(CilOpCodes.Stloc, pair.Hi);
+                exit[r] = _regs[r] = new PackedFloatsExpr(
+                    new LocalExpr(pair.Lo), new LocalExpr(pair.Hi), _f.Single);
+                Counter($"arm64-vector-join:scalar-pair-spill:{e.GetType().Name}");
+                continue;
+            }
+            if (r >= 32 && hasJoinSucc && e.Kind == ValueKind.R4
+                && e is not PackedFloatsExpr and not PackedFloat4Expr)
+                Counter($"arm64-vector-join:scalar-spill-unproven:{ExprForm(e)}");
             if (e is PackedFloatsExpr pf)
             {
                 var single = pf.Type ?? _f.Single;
@@ -71,6 +161,9 @@ internal sealed partial class Arm64BlockTranslator
                     ctx.IL.Add(CilOpCodes.Stloc, pair.Hi);
                 }
                 exit[r] = _regs[r] = new PackedFloatsExpr(new LocalExpr(pair.Lo), new LocalExpr(pair.Hi), single);
+                foreach (var s in block.Successors)
+                    if (s.Predecessors.Count > 1 && s.LiveIn.Contains(r))
+                        _packedJoinSpills.Add((s, r));
                 continue;
             }
             if (e is PackedFloat4Expr pf4)
@@ -160,8 +253,16 @@ internal sealed partial class Arm64BlockTranslator
                     AddressExpr { Target: FieldExpr { Type: { } ft and not ByReferenceTypeSignature } } => ft,
                     AddressExpr { Target: ArrayElementExpr { Type: { } aet and not ByReferenceTypeSignature } } => aet,
                     AddressExpr { Target: LocalExpr { Local.VariableType: { } lt and not ByReferenceTypeSignature } } => lt,
+                    AddressExpr { Target: ThisStructExpr { Type: { } tt and not ByReferenceTypeSignature } } => tt,
+                    // Address of an argument or static field is not
+                    // spilled as a by-reference local: measured
+                    // intrinsic increases in consumers the integer
+                    // join local served, so those keep the plain
+                    // spill and decline here.
                     _ => null,
                 };
+                if (hasJoinSucc && e is AddressExpr addrDecline && addrElemType is null)
+                    Counter($"arm64-address-join-spill:decline:{ExprForm(addrDecline)}");
                 var needsBaseRebase = e is AddressExpr { Target: FieldExpr }
                     && block.Successors.Any(s => s.Predecessors.Count > 1 && s.LiveIn.Contains(r) && s.NonZeroDispRegs.Contains(r));
                 if (addrElemType is not null && hasJoinSucc && !needsBaseRebase)
@@ -211,6 +312,19 @@ internal sealed partial class Arm64BlockTranslator
             foreach (var s in block.Successors)
                 if (s.Predecessors.Count > 1 && s.LiveIn.Contains(r))
                     _joinLocals.TryAdd((s, r), local);
+            if (hasJoinSucc)
+            {
+                if (!_joinLocalSources.TryGetValue(local, out var sources))
+                    _joinLocalSources[local] = sources = [];
+                if (sources.Count < 8) sources.Add(ExprForm(e));
+            }
+            if (e.Kind == ValueKind.R4
+                && (ScalarFloatUpperZero(e)
+                    || e is LocalExpr upperSrc
+                        && _upperZeroFloatLocals.Contains(upperSrc.Local)))
+                _upperZeroFloatLocals.Add(local);
+            else if (e.Kind == ValueKind.R4)
+                _upperZeroFloatLocals.Remove(local);
             if (e is LocalExpr le && le.Local == local) continue;
 
             // Preserve `local` if any flag operand, branch register, or later live-out still reads it before we overwrite `local`.
@@ -259,7 +373,7 @@ internal sealed partial class Arm64BlockTranslator
             if (isGot)
                 _gotLocals.Add(local);
             var gotMarker = e as MarkerExpr ?? (e is LocalExpr srcGot && _gotLocalValues.TryGetValue(srcGot.Local, out var gmVal) ? gmVal : null);
-            if (isGot && gotMarker is not null)
+            if (gotMarker is not null)
             {
                 if (_gotLocalValues.TryGetValue(local, out var existingGm) && !SameValue(existingGm, gotMarker))
                     _gotLocalValues.Remove(local);
@@ -277,6 +391,11 @@ internal sealed partial class Arm64BlockTranslator
                 if (_flagRight is not null) _flagRight = RewriteExact(_flagRight, e, spilled);
             }
         }
+        // NZCV is machine state a branch does not change: record the
+        // flag producer at block exit, after spill rewrites have
+        // replaced its operands with the locals that hold them, so a
+        // successor whose predecessors all agree can keep using it.
+        RecordExitFlags(ctx, block);
     }
 
     private ulong[] ComputeLiveAfterMap(List<Arm64Insn> insns, Arm64Block b)
@@ -537,6 +656,162 @@ internal sealed partial class Arm64BlockTranslator
         }
     }
 
+    // Retype a join local to the reference type every predecessor
+    // value proves, rewriting the stores already emitted into it.
+    // A store is provable only when its producer is a literal zero
+    // (becomes ldnull) or a reference-typed producer behind at most
+    // a reinterpretation/conversion chain (the chain is removed,
+    // or narrowed to a cast when the producer type is wider than
+    // the proven type). A prior load is provable only when it fed
+    // a reinterpretation to a reference type or a zero comparison.
+    // Anything else declines with the local untouched: the phi
+    // proof covers the predecessor values, not an unproven store
+    // or an integer consumer that already read the local.
+    private bool TryRetypeJoinLocal(CilLocalVariable local, TypeSignature target)
+    {
+        var insns = _body.Instructions;
+        var rewrites = new List<Action>();
+        var stores = 0;
+        string? decline = null;
+        for (var i = 0; i < insns.Count && decline is null; i++)
+        {
+            var ins = insns[i];
+            if (ins.OpCode.Code == CilCode.Ldloca && ReferenceEquals(ins.Operand, local))
+                decline = "address-taken";
+            else if (ins.OpCode.Code == CilCode.Stloc && ReferenceEquals(ins.Operand, local))
+            {
+                stores++;
+                var chain = new List<int>();
+                var j = i - 1;
+                while (j >= 0 && insns[j].OpCode.Code == CilCode.Nop) j--;
+                while (j >= 0 && (IsReinterpretCall(insns[j]) is not null
+                        || insns[j].OpCode.Code is CilCode.Conv_I8 or CilCode.Conv_I or CilCode.Conv_U8))
+                {
+                    chain.Add(j);
+                    j--;
+                    while (j >= 0 && insns[j].OpCode.Code == CilCode.Nop) j--;
+                }
+                if (j < 0) { decline = "store-no-producer"; break; }
+                var producer = insns[j];
+                if (IsZeroProducer(producer))
+                {
+                    var p = producer;
+                    rewrites.Add(() => { p.OpCode = CilOpCodes.Ldnull; p.Operand = null; });
+                    foreach (var c in chain) { var ci = insns[c]; rewrites.Add(() => NopInsn(ci)); }
+                }
+                else if (ProducerRefType(producer, local) is { } producerType)
+                {
+                    var reinterpret = chain.FirstOrDefault(c => IsReinterpretCall(insns[c]) is not null, -1);
+                    foreach (var c in chain)
+                    {
+                        var ci = insns[c];
+                        if (c == reinterpret
+                            && !SignatureComparer.Default.Equals(producerType, target)
+                            && target.FullName != "System.Object")
+                            rewrites.Add(() => { ci.OpCode = CilOpCodes.Castclass; ci.Operand = Expr.TypeToken(target); });
+                        else
+                            rewrites.Add(() => NopInsn(ci));
+                    }
+                    if (reinterpret < 0 && chain.Count == 0
+                        && !SignatureComparer.Default.Equals(producerType, target)
+                        && target.FullName != "System.Object")
+                        decline = "store-no-chain";
+                }
+                else decline = "store-producer-" + producer.OpCode.Code;
+            }
+            else if (ins.OpCode.Code == CilCode.Ldloc && ReferenceEquals(ins.Operand, local))
+            {
+                var j = i + 1;
+                while (j < insns.Count && insns[j].OpCode.Code == CilCode.Nop) j++;
+                if (j >= insns.Count) { decline = "load-at-end"; break; }
+                var next = insns[j];
+                if (IsReinterpretCall(next) is { } loadTarget
+                    && Expr.KindOf(loadTarget) == ValueKind.Ref)
+                {
+                    if (SignatureComparer.Default.Equals(loadTarget, target)
+                        || loadTarget.FullName == "System.Object")
+                        rewrites.Add(() => NopInsn(next));
+                    else
+                        rewrites.Add(() => { next.OpCode = CilOpCodes.Castclass; next.Operand = Expr.TypeToken(loadTarget); });
+                }
+                else if (IsZeroProducer(next) && j + 1 < insns.Count
+                    && insns[j + 1].OpCode.Code is CilCode.Ceq or CilCode.Clt_Un or CilCode.Cgt_Un)
+                {
+                    rewrites.Add(() => { next.OpCode = CilOpCodes.Ldnull; next.Operand = null; });
+                }
+                else decline = "prior-load-" + next.OpCode.Code;
+            }
+        }
+        if (decline is null && stores == 0) decline = "no-stores";
+        if (decline is not null)
+        {
+            Counter($"arm64-join-retype-decline:{decline}:target={_mem.SpecialTypeCategory(target)}");
+            return false;
+        }
+        foreach (var rewrite in rewrites) rewrite();
+        local.VariableType = target;
+        // The local no longer holds plain integers: a later integer
+        // spill for this register must allocate its own local
+        // instead of reusing this one through the spill cache.
+        foreach (var key in _spillLocals.Where(kv => ReferenceEquals(kv.Value, local))
+                     .Select(kv => kv.Key).ToList())
+            _spillLocals.Remove(key);
+        Counter($"arm64-join-retype:target={_mem.SpecialTypeCategory(target)}:stores{Math.Min(stores, 8)}");
+        return true;
+    }
+
+    private static void NopInsn(CilInstruction ins)
+    {
+        ins.OpCode = CilOpCodes.Nop;
+        ins.Operand = null;
+    }
+
+    internal static bool IsZeroProducer(CilInstruction ins) => ins.OpCode.Code switch
+    {
+        CilCode.Ldc_I4_0 => true,
+        CilCode.Ldc_I4 or CilCode.Ldc_I8 => ins.Operand is 0 or 0L,
+        _ => false,
+    };
+
+    private TypeSignature? IsReinterpretCall(CilInstruction ins)
+    {
+        if (ins.OpCode.Code != CilCode.Call
+            || ins.Operand is not MethodSpecification spec
+            || spec.Method?.Name != "Reinterpret"
+            || spec.Method?.DeclaringType?.FullName != "Il2CppStudio.Native.NativeIntrinsics"
+            || spec.Signature?.TypeArguments.Count != 1)
+            return null;
+        return spec.Signature.TypeArguments[0];
+    }
+
+    // The reference type a store producer proves, or null when the
+    // producer form proves none (integer arithmetic, native
+    // residue, a load of the local itself).
+    private TypeSignature? ProducerRefType(CilInstruction ins, CilLocalVariable self)
+    {
+        var type = ins.OpCode.Code switch
+        {
+            CilCode.Ldnull => _f.Object,
+            CilCode.Ldstr => _f.String,
+            CilCode.Ldloc when ins.Operand is CilLocalVariable other && !ReferenceEquals(other, self)
+                => other.VariableType,
+            CilCode.Ldarg when ins.Operand is AsmResolver.DotNet.Collections.Parameter parameter
+                => parameter.ParameterType,
+            CilCode.Ldfld or CilCode.Ldsfld when ins.Operand is IFieldDescriptor field
+                => field.Signature?.FieldType,
+            CilCode.Call or CilCode.Callvirt when ins.Operand is IMethodDescriptor method
+                && IsReinterpretCall(ins) is null
+                => method.Signature?.ReturnType,
+            CilCode.Newobj when ins.Operand is IMethodDescriptor ctor
+                => ctor.DeclaringType?.ToTypeSignature(null),
+            CilCode.Castclass or CilCode.Isinst when ins.Operand is ITypeDefOrRef castType
+                => castType.ToTypeSignature(false),
+            CilCode.Box => _f.Object,
+            _ => null,
+        };
+        return type is not null && Expr.KindOf(type) == ValueKind.Ref ? type : null;
+    }
+
     private bool SameSpillFamily(TypeSignature existing, TypeSignature candidate, Expr e)
     {
         if (existing is ByReferenceTypeSignature && candidate is ByReferenceTypeSignature)
@@ -588,6 +863,54 @@ internal sealed partial class Arm64BlockTranslator
 
     private static bool IsRematerializable(Expr e) =>
         e is AddressExpr or StackAddrPlaceholder or MarkerExpr or ConstExpr or FloatExpr or StringExpr or ArgExpr or StructChunkExpr { Source: LocalExpr };
+
+    // Generic form of a predecessor exit value for join ranking:
+    // expression class and kind, plus the identity class that
+    // decides whether the join can carry it (marker kind, chunk
+    // source class, packed lane count). No names or values.
+    internal static string JoinValueForm(Expr e) => e switch
+    {
+        MarkerExpr m => $"Marker/{m.Marker}",
+        StructChunkExpr sc => $"Chunk/{sc.Source.GetType().Name}/{sc.Kind}",
+        PackedFloatsExpr => "Packed2",
+        PackedFloat4Expr => "Packed4",
+        VectorConstExpr => "VectorConst",
+        LocalExpr l => $"Local/{l.Kind}",
+        ArgExpr a => $"Arg/{a.Kind}",
+        _ => $"{e.GetType().Name}/{e.Kind}",
+    };
+
+    // Marker identity carried by a value: the marker itself, or a
+    // spill local whose provenance is a proven marker. Anything
+    // else carries none, so a join over it declines.
+    private MarkerExpr? MarkerIdentityOf(Expr e) => e switch
+    {
+        MarkerExpr marker => marker,
+        LocalExpr local => _gotLocalValues.GetValueOrDefault(local.Local),
+        _ => null,
+    };
+
+    // A join keeps marker identity only when every predecessor
+    // carries the same marker; a missing or different identity on
+    // any predecessor poisons the join (null here, and the caller
+    // clears any stale local provenance).
+    internal static MarkerExpr? JoinMarkerDecision(IReadOnlyList<MarkerExpr?> predMarkers)
+    {
+        if (predMarkers.Count == 0 || predMarkers[0] is not { } first) return null;
+        return predMarkers.All(m => m is not null && SameMarkerIdentity(m, first))
+            ? first
+            : null;
+    }
+
+    internal static bool SameMarkerIdentity(MarkerExpr a, MarkerExpr b) =>
+        a.Marker == b.Marker && a.Index == b.Index
+        && a.Usage?.Kind == b.Usage?.Kind && a.Usage?.Index == b.Usage?.Index
+        && (a.ResolvedType?.FullName == b.ResolvedType?.FullName)
+        && ((a.Base is null && b.Base is null)
+            || (a.Base is not null && b.Base is not null && SameValue(a.Base, b.Base)))
+        && ((a.Origin is null && b.Origin is null)
+            || (a.Origin is not null && b.Origin is not null
+                && SameMarkerIdentity(a.Origin, b.Origin)));
 
     private static bool SameValue(Expr a, Expr b) => ReferenceEquals(a, b) || (a, b) switch
     {

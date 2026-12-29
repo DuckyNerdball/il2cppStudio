@@ -119,7 +119,12 @@ public sealed partial class MemoryResolver
     {
         if (value.Kind != ValueKind.Struct || value.Type is not { } sourceType
             || TypeDefOf(sourceType) is not (var td and >= 0))
+        {
+            Diagnostics.ShapeCounters.Hit(
+                $"struct-field-value-decline:kind={value.Kind}:typed={(value.Type is null ? "no" : "yes")}"
+                + $":producer={value.GetType().Name}:target={Expr.KindOf(target)}");
             return false;
+        }
         var size = ValueSize(sourceType);
         var targetSize = Expr.KindOf(target) switch
         {
@@ -127,7 +132,13 @@ public sealed partial class MemoryResolver
             ValueKind.I8 or ValueKind.R8 or ValueKind.Native => _ptr,
             _ => 0,
         };
-        if (targetSize == 0 || size is < 1 or > 16) return false;
+        if (targetSize == 0 || size is < 1 or > 16)
+        {
+            Diagnostics.ShapeCounters.Hit(
+                $"struct-field-value-decline:size{size}:producer={value.GetType().Name}"
+                + $":target={Expr.KindOf(target)}");
+            return false;
+        }
         // Place-typed primitive load from a struct place: a wider slot
         // zero-extends the struct's bytes (narrow register write), a
         // narrower slot reads exactly the low bytes. Bytes beyond the
@@ -228,6 +239,26 @@ public sealed partial class MemoryResolver
     /// </summary>
     public bool Store(EmitContext ctx, Expr baseExpr, Expr? index, int scale, long disp, int size, Expr value)
     {
+        // A stack address stored as a value, ranked by the storing
+        // path and place form: a bound-slot interception can only
+        // live where the lifter that owns the slot table calls in.
+        if (value is StackAddrPlaceholder && Diagnostics.ShapeCounters.Enabled)
+        {
+            var trace = new System.Diagnostics.StackTrace(1, false);
+            var caller = "unknown";
+            for (var i = 0; i < trace.FrameCount; i++)
+            {
+                var info = System.Diagnostics.DiagnosticMethodInfo.Create(trace.GetFrame(i)!);
+                if (info is not null && info.DeclaringTypeName != typeof(MemoryResolver).FullName)
+                { caller = info.DeclaringTypeName + "." + info.Name; break; }
+            }
+            Diagnostics.ShapeCounters.Hit(
+                $"stackaddr-store-value:caller={caller}:size{size}"
+                + $":base={baseExpr.GetType().Name}/{baseExpr.Kind}"
+                + $":basetype={SpecialTypeCategory(baseExpr.Type)}"
+                + $":disp{(disp is >= 0 and <= 0x100 ? disp.ToString("X") : "other")}"
+                + $":idx={(index is null ? "none" : index.GetType().Name)}");
+        }
         if (value is PackedFloatsExpr packed && size == 8)
             return Store(ctx, baseExpr, index, scale, disp, 4, packed.Lane0)
                 && Store(ctx, baseExpr, index, scale, disp + 4, 4, packed.Lane1);

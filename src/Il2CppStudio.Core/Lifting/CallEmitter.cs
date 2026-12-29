@@ -125,7 +125,7 @@ public sealed class CallEmitter(
             var local = slots.GetOrCreate(slot.Key, nullable, size, isMutableLvalue: true);
             ctx.IL.Add(CilOpCodes.Stloc, local);
             regs.SetSlotLocal(slot.Key, local);
-            regs.ClobberVolatiles(Volatile);
+            regs.ClobberVolatiles(Volatile, clearOutBuffers: false);
             return true;
         }
 
@@ -140,7 +140,7 @@ public sealed class CallEmitter(
             inlinedLocal.Emit(ctx);
             for (var i = 0; i < shape.Parameters.Count; i++) EmitParameter(ctx, shape.Parameters[i], shape.FirstParameterPosition + i);
             ctx.IL.Add(CilOpCodes.Call, target);
-            regs.ClobberVolatiles(Volatile);
+            regs.ClobberVolatiles(Volatile, clearOutBuffers: false);
             return true;
         }
         if (thisValue is NewObjExpr { IsMaterialized: false } pending2 && md.GetString(md.Methods[methodIndex].NameIndex) == ".ctor")
@@ -173,7 +173,7 @@ public sealed class CallEmitter(
         var useCallvirt = !shape.IsStatic && !shape.DeclaringIsValueType && !isBaseCall;
         if (!shape.IsStatic || !RvaArrayInitializer.TryEmit(ctx, target, argumentStart))
             ctx.IL.Add(useCallvirt ? CilOpCodes.Callvirt : CilOpCodes.Call, target);
-        regs.ClobberVolatiles(Volatile);
+        regs.ClobberVolatiles(Volatile, clearOutBuffers: false);
         StoreResult(ctx, shape, retPtr);
         return true;
     }
@@ -226,7 +226,7 @@ public sealed class CallEmitter(
 
     private void StoreConstructedObject(EmitContext ctx, NewObjExpr pending)
     {
-        regs.ClobberVolatiles(Volatile);
+        regs.ClobberVolatiles(Volatile, clearOutBuffers: false);
         var obj = regs.NewLocal(pending.Type);
         ctx.IL.Add(CilOpCodes.Stloc, obj);
         regs.ReplaceAll(pending, new LocalExpr(obj));

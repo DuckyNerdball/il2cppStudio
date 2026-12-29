@@ -114,6 +114,7 @@ internal static class ExportProfiler
         Interlocked.Exchange(ref _fixOtherTicks, 0);
         Interlocked.Exchange(ref _tmplPrewarmEmpty, 0);
         PassTicks.Clear();
+        Transforms.FixupCounters.Reset();
     }
 
     public static long Start() => Enabled ? Stopwatch.GetTimestamp() : 0;
@@ -225,5 +226,7 @@ internal static class ExportProfiler
         Console.Error.WriteLine($"      · Fix split: CompileFixups={Sec(Volatile.Read(ref _fixCompileFixupsTicks)):F2}s Qualification={Sec(Volatile.Read(ref _fixQualificationTicks)):F2}s Other={Sec(Volatile.Read(ref _fixOtherTicks)):F2}s");
         foreach (var (name, ticks) in PassTicks.OrderByDescending(kv => kv.Value).Take(14))
             Console.Error.WriteLine($"      · Pass {name}: {Sec(ticks):F2}s CPU");
+        foreach (var line in Transforms.FixupCounters.ReportLines())
+            Console.Error.WriteLine(line);
     }
 }

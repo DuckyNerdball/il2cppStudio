@@ -62,20 +62,49 @@ internal sealed partial class Arm64BlockTranslator
                 SetReg(RegOp(ins, 0), new ConstExpr(imm, dst.Value.Kind == Arm64RegisterKind.W ? ValueKind.I4 : ValueKind.I8));
                 return;
             }
-            case Arm64Mnemonic.MOVI:
+            case Arm64Mnemonic.MOVI or Arm64Mnemonic.MVNI:
             {
                 var dst = (Arm64RegisterOperand)ins.GetOperand(0);
                 var imm = ins.OperandCount >= 2 && ins.GetOperand(1).Kind == Arm64OperandKind.Immediate ? ImmOp(ins, 1) : 0;
-                if (imm == 0)
+                Counter($"arm64-vector-imm:{m.ToString().ToLowerInvariant()}"
+                    + $":vkind={dst.Value.VKind}:count{dst.Value.ElementCount}"
+                    + $":imm{(imm == 0 ? "zero" : imm is > 0 and <= 0xFF ? "byte" : $"other-pop{System.Numerics.BitOperations.PopCount((ulong)imm)}-bytes{Enumerable.Range(0, 8).Select(b => (imm >> (b * 8)) & 0xFF).Distinct().Count()}")}"
+                    + $":ops{ins.OperandCount}"
+                    + (ins.OperandCount >= 3
+                        ? $":op2={ins.GetOperand(2).Kind}"
+                          + (ins.GetOperand(2).Kind == Arm64OperandKind.Shift
+                              ? $"-{((Arm64ShiftOperand)ins.GetOperand(2)).ShiftKind}-{((Arm64ShiftOperand)ins.GetOperand(2)).Amount}"
+                              : "")
+                        : ""));
+                // A vector immediate is an exact constant: the
+                // byte immediate shifted into each lane (inverted
+                // for MVNI), or the decoder-expanded 64-bit pattern
+                // for the D forms. Any form the lane proof does
+                // not cover declines to visible residue instead of
+                // silently dropping the definition, which would
+                // leave later lane reads unknown or stale.
+                var shift = 0;
+                var shiftOk = true;
+                if (ins.OperandCount >= 3)
                 {
-                    var zero = new FloatExpr(0, true);
-                    Expr val = dst.Value.VKind == Arm64RegisterVKind.S && dst.Value.ElementCount == 2
-                        ? new PackedFloatsExpr(zero, zero, _f.Single)
-                        : new VectorConstExpr([0u, 0u, 0u, 0u], _f.Single);
-                    SetReg(Arm64Lifter.RegKey(dst), val);
-                    return;
+                    if (ins.GetOperand(2).Kind == Arm64OperandKind.Shift
+                        && ((Arm64ShiftOperand)ins.GetOperand(2)).ShiftKind == Arm64ShiftKind.LSL)
+                        shift = ((Arm64ShiftOperand)ins.GetOperand(2)).Amount;
+                    else
+                        shiftOk = false;
                 }
-                break;
+                var words = shiftOk
+                    ? VectorImmediateWords(dst.Value.VKind, dst.Value.ElementCount, imm, shift,
+                        invert: m == Arm64Mnemonic.MVNI)
+                    : null;
+                if (words is null) goto default;
+                Expr val = dst.Value.VKind == Arm64RegisterVKind.S && dst.Value.ElementCount == 2
+                    ? new PackedFloatsExpr(
+                        new FloatExpr(BitConverter.UInt32BitsToSingle(words[0]), true),
+                        new FloatExpr(BitConverter.UInt32BitsToSingle(words[1]), true), _f.Single)
+                    : new VectorConstExpr(words, _f.Single);
+                SetReg(Arm64Lifter.RegKey(dst), val);
+                return;
             }
             case Arm64Mnemonic.DUP:
             {
@@ -318,6 +347,25 @@ internal sealed partial class Arm64BlockTranslator
                 }
                 var rhs = ReadShifted(ins, 2);
                 var kind = dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4;
+                // A stack address plus a proven constant is the stack
+                // address at the displaced slot, exactly as the
+                // immediate form already folds; leaving it as binary
+                // arithmetic loses the slot identity every later
+                // binding proof keys on.
+                if (leftVal is StackAddrPlaceholder addSp && rhs is ConstExpr addConst)
+                {
+                    SetReg(Arm64Lifter.RegKey(dst),
+                        new StackAddrPlaceholder(addSp.Key + addConst.Value));
+                    if (m == Arm64Mnemonic.ADDS) SetFlagUnknown();
+                    return;
+                }
+                if (rhs is StackAddrPlaceholder addSpR && leftVal is ConstExpr addConstL)
+                {
+                    SetReg(Arm64Lifter.RegKey(dst),
+                        new StackAddrPlaceholder(addSpR.Key + addConstL.Value));
+                    if (m == Arm64Mnemonic.ADDS) SetFlagUnknown();
+                    return;
+                }
                 var sum = new BinaryExpr(CilOpCodes.Add, leftVal, rhs, kind);
                 SetReg(Arm64Lifter.RegKey(dst), sum);
                 if (m == Arm64Mnemonic.ADDS) SetFlagResult(sum, logical: false);
@@ -337,11 +385,22 @@ internal sealed partial class Arm64BlockTranslator
                     _flagKind = FlagKind.Compare;
                     _flagLeft = GetReg(lhs);
                     _flagRight = ReadShifted(ins, 2);
+                    _flagPrior = null;
                     return;
                 }
                 var leftVal = GetReg(lhs);
                 var rightVal = ReadShifted(ins, 2);
                 var kind = dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4;
+                // Stack address minus a proven constant folds to the
+                // displaced slot (see the add form); a non-constant
+                // subtrahend is real arithmetic and stays binary.
+                if (leftVal is StackAddrPlaceholder subSp && rightVal is ConstExpr subConst)
+                {
+                    SetReg(Arm64Lifter.RegKey(dst),
+                        new StackAddrPlaceholder(subSp.Key - subConst.Value));
+                    if (m == Arm64Mnemonic.SUBS) SetFlagUnknown();
+                    return;
+                }
                 var diff = new BinaryExpr(CilOpCodes.Sub, leftVal, rightVal, kind);
                 SetReg(Arm64Lifter.RegKey(dst), diff);
                 if (m == Arm64Mnemonic.SUBS) SetFlagCompare(leftVal, rightVal);
@@ -358,6 +417,7 @@ internal sealed partial class Arm64BlockTranslator
                     _flagKind = FlagKind.Test;
                     _flagLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(1));
                     _flagRight = ReadShifted(ins, 2);
+                    _flagPrior = null;
                     return;
                 }
                 var l = GetReg((Arm64RegisterOperand)ins.GetOperand(1));
@@ -817,11 +877,28 @@ internal sealed partial class Arm64BlockTranslator
                 _flagKind = FlagKind.Compare;
                 _flagLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
                 _flagRight = ReadShifted(ins, 1);
+                _flagPrior = null;
                 return;
-            case Arm64Mnemonic.CCMP:
-                // Conditional compare: the flags depend on the prior condition, which is not modeled.
-                SetFlagUnknown();
+            case Arm64Mnemonic.CCMP or Arm64Mnemonic.CCMN:
+            {
+                // Conditional compare/add: flags are the new
+                // compare's when the prior condition holds, else
+                // the NZCV immediate. Both halves are retained
+                // exactly; an inexact prior declines to unknown.
+                var ccLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
+                var ccRight = ReadOpOrImm(ins, 1);
+                var ccNzcv = (int)ImmOp(ins, 2);
+                var ccCond = ((Arm64EnumOperand)ins.GetOperand(3)).AsConditional;
+                if (m == Arm64Mnemonic.CCMP)
+                    SetConditionalFlags(FlagKind.ConditionalCompare, ccLeft, ccRight, ccCond, ccNzcv);
+                else
+                {
+                    var ccSum = new BinaryExpr(CilOpCodes.Add, ccLeft, ccRight,
+                        ccLeft.Kind == ValueKind.I8 ? ValueKind.I8 : ValueKind.I4);
+                    SetConditionalFlags(FlagKind.ConditionalAdd, ccSum, ZeroLike(ccSum), ccCond, ccNzcv);
+                }
                 return;
+            }
             case Arm64Mnemonic.CMN:
             {
                 // Flags come from the sum; only its sign/zero are modeled exactly.
@@ -835,15 +912,22 @@ internal sealed partial class Arm64BlockTranslator
                 _flagKind = FlagKind.Test;
                 _flagLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
                 _flagRight = ReadShifted(ins, 1);
+                _flagPrior = null;
                 return;
             case Arm64Mnemonic.FCMP or Arm64Mnemonic.FCMPE:
                 _flagKind = FlagKind.FloatCompare;
                 _flagLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
                 _flagRight = ReadOpOrImm(ins, 1);
+                _flagPrior = null;
                 return;
-            case Arm64Mnemonic.FCCMP:
-                SetFlagUnknown();
+            case Arm64Mnemonic.FCCMP or Arm64Mnemonic.FCCMPE:
+            {
+                var fcLeft = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
+                var fcRight = ReadOpOrImm(ins, 1);
+                SetConditionalFlags(FlagKind.ConditionalFloatCompare, fcLeft, fcRight,
+                    ((Arm64EnumOperand)ins.GetOperand(3)).AsConditional, (int)ImmOp(ins, 2));
                 return;
+            }
             case Arm64Mnemonic.CSET:
             {
                 var dst = RegOp(ins, 0);
@@ -1007,7 +1091,7 @@ internal sealed partial class Arm64BlockTranslator
             {
                 _inPrologue = false;
                 var target = Arm64Lifter.BranchTarget(pc, ins, 0);
-                EmitCallTarget(ctx, target, pc);
+                EmitCallTargetCounted(ctx, target, pc);
                 SetFlagUnknown();
                 return;
             }
@@ -1024,15 +1108,55 @@ internal sealed partial class Arm64BlockTranslator
                     return;
                 if (TryEmitDelegateCall(ctx, targetExpr))
                     return;
-                Counter($"arm64-call:indirect:unresolved:x0{GetRegRaw(0).GetType().Name}/{GetRegRaw(0).Kind}");
+                if (TryEmitInvokerCall(ctx, targetExpr))
+                    return;
+                if (TryEmitMethodPointerCall(ctx, targetExpr))
+                    return;
+                if (_invokerCandidates.TryGetValue(targetExpr, out var invokerMarker))
+                {
+                    Counter($"arm64-invoker-call:usage={(invokerMarker.Usage is { } iu ? iu.Kind.ToString() : "none")}"
+                        + $":index={(invokerMarker.Index >= 0 ? "yes" : "no")}"
+                        + $":x0={ExprForm(GetRegRaw(0))}:x1={ExprForm(GetRegRaw(1))}"
+                        + $":x2={ExprForm(GetRegRaw(2))}:x3={ExprForm(GetRegRaw(3))}"
+                        + $":x8={ExprForm(GetRegRaw(8))}");
+                    // The argument array the invoker reads: each
+                    // parameter's slot form decides whether the
+                    // managed call can be emitted from the array
+                    // (a stored value, an address of a place, or an
+                    // unbound stack slot whose content is tracked).
+                    if (invokerMarker.Usage is { Kind: MetadataUsageKind.MethodRef } specUsage
+                        && (uint)specUsage.Index < (uint)_sym.Registration.MethodSpecs.Count
+                        && GetRegRaw(3) is StackAddrPlaceholder argsArray)
+                    {
+                        var specDef = _sym.Registration.MethodSpecs[specUsage.Index].MethodDefinitionIndex;
+                        var specShape = MethodShape.Create(_sym.Metadata, _sym.Registration, _stubs, _mem, _module,
+                            specDef, specUsage.Index, forCallSite: true);
+                        var slotForms = new List<string>();
+                        for (var ai = 0; ai < specShape.Parameters.Count; ai++)
+                        {
+                            var pt = specShape.Parameters[ai];
+                            var slot = _slots.GetValueOrDefault(argsArray.Key + ai * 8);
+                            slotForms.Add($"{Expr.KindOf(pt)}/{(pt.IsValueType ? "value" : "ref")}"
+                                + $":{(slot is null ? "noslot" : ExprForm(slot))}");
+                        }
+                        Counter($"arm64-invoker-slots:static={(specShape.IsStatic ? "yes" : "no")}"
+                            + $":params{specShape.Parameters.Count}:ret={Expr.KindOf(specShape.ReturnType)}"
+                            + $":slots={string.Join(";", slotForms)}");
+                    }
+                }
+                Counter($"arm64-call:indirect:unresolved:x0{GetRegRaw(0).GetType().Name}/{GetRegRaw(0).Kind}:target={ExprForm(targetExpr)}:x1={ExprForm(GetRegRaw(1))}:v0={ExprForm(GetRegRaw(32))}");
                 Unresolved++;
                 ctx.IL.Add(CilOpCodes.Ldstr, $"arm64_indirect@{pc - _sym.Registration.Reader.ImageBase:X}");
                 EmitFourCallNativeArgs(ctx);
                 ctx.IL.Add(CilOpCodes.Call, ctx.Intrinsics.CallNative);
                 var tmp = NewLocal(_f.Int64);
+                _callNativeResultLocals.Add(tmp);
+                _callNativeResultKind[tmp] =
+                    $"indirect:x0={ExprForm(GetRegRaw(0))}:x1={ExprForm(GetRegRaw(1))}";
                 ctx.IL.Add(CilOpCodes.Stloc, tmp);
                 ClobberVolatiles();
                 _regs[0] = new LocalExpr(tmp);
+                ModelFloatReturn(tmp, "indirect");
                 return;
             }
             case var atomicMnemonic when Arm64PlaceAccess.ClassifyAtomic(atomicMnemonic) != Arm64AtomicForm.None:
@@ -1073,6 +1197,56 @@ internal sealed partial class Arm64BlockTranslator
                 SetFlagUnknown();
                 return;
             }
+        }
+    }
+
+    /// <summary>
+    /// The four 32-bit words a MOVI/MVNI vector immediate defines,
+    /// or null for a form this proof does not cover. Byte, halfword
+    /// and word lanes take the byte immediate shifted by the lane
+    /// shift (inverted within the lane for MVNI, which has no byte
+    /// or 64-bit form); the D forms carry the decoder-expanded
+    /// 64-bit pattern, duplicated for the two-lane form and with
+    /// the upper half zeroed for the scalar form. A 64-bit
+    /// arrangement zeroes the upper words exactly as the native
+    /// write does.
+    /// </summary>
+    internal static uint[]? VectorImmediateWords(
+        Arm64RegisterVKind vkind, int elementCount, long imm, int shift, bool invert)
+    {
+        switch (vkind)
+        {
+            case Arm64RegisterVKind.B when !invert && shift == 0
+                && elementCount is 8 or 16 && imm is >= 0 and <= 0xFF:
+            {
+                var word = (uint)imm * 0x01010101u;
+                return elementCount == 8 ? [word, word, 0, 0] : [word, word, word, word];
+            }
+            case Arm64RegisterVKind.H when elementCount is 4 or 8
+                && shift is 0 or 8 && imm is >= 0 and <= 0xFF:
+            {
+                var half = (uint)(imm << shift);
+                if (invert) half = ~half & 0xFFFFu;
+                var word = half | (half << 16);
+                return elementCount == 4 ? [word, word, 0, 0] : [word, word, word, word];
+            }
+            case Arm64RegisterVKind.S when elementCount is 2 or 4
+                && shift is 0 or 8 or 16 or 24 && imm is >= 0 and <= 0xFF:
+            {
+                var word = (uint)(imm << shift);
+                if (invert) word = ~word;
+                return elementCount == 2 ? [word, word, 0, 0] : [word, word, word, word];
+            }
+            case Arm64RegisterVKind.D when !invert && shift == 0 && elementCount == 2:
+            {
+                var lo = unchecked((uint)imm);
+                var hi = unchecked((uint)(imm >> 32));
+                return [lo, hi, lo, hi];
+            }
+            case Arm64RegisterVKind.D when !invert && shift == 0 && elementCount == 0:
+                return [unchecked((uint)imm), unchecked((uint)(imm >> 32)), 0, 0];
+            default:
+                return null;
         }
     }
 
@@ -1230,6 +1404,43 @@ internal sealed partial class Arm64BlockTranslator
             ? (dst.Value.VKind == Arm64RegisterVKind.D ? _f.Double : _f.Single)
             : (dst.Value.Kind == Arm64RegisterKind.X ? _f.Int64 : _f.Int32);
         var type = vTrue.Type ?? vFalse.Type ?? fallbackType;
+        if (vTrue is StackAddrPlaceholder || vFalse is StackAddrPlaceholder)
+        {
+            var spArm = (StackAddrPlaceholder)(vTrue is StackAddrPlaceholder ? vTrue : vFalse);
+            var otherArm = vTrue is StackAddrPlaceholder ? vFalse : vTrue;
+            Counter($"arm64-stackaddr-condselect:arm={(vTrue is StackAddrPlaceholder ? "true" : "false")}"
+                + $":slot={StackAddrSlotForm(spArm.Key)}"
+                + $":other={otherArm.GetType().Name}/{otherArm.Kind}"
+                + $":othertype={_mem.SpecialTypeCategory(otherArm.Type)}"
+                + $":type={_mem.SpecialTypeCategory(type)}");
+            // One arm is a stack address, the other a typed value:
+            // the select's own type decides which abstraction the
+            // address arm must take. A numeric select takes the
+            // proven bound address; a typed select whose slot holds
+            // exactly one value of the select type takes that value
+            // (the shared-generic form, where both arms name the
+            // storage of a value of that type and the other arm is
+            // already abstracted as the value). Anything else
+            // declines and stays visible residue.
+            Expr ResolveArm(Expr arm)
+            {
+                if (arm is not StackAddrPlaceholder sp) return arm;
+                if (Expr.KindOf(type) is ValueKind.I4 or ValueKind.I8 or ValueKind.Native
+                    && ResolveBoundStackAddr(ctx, arm, allowContent: false) is { } bound)
+                    return bound;
+                if (_slots.TryGetValue(sp.Key, out var held)
+                    && held is ArgExpr or LocalExpr
+                    && held.Type is { } heldType
+                    && SignatureComparer.Default.Equals(heldType, type))
+                {
+                    Counter("arm64-stackaddr-condselect:slot-content");
+                    return held;
+                }
+                return arm;
+            }
+            vTrue = ResolveArm(vTrue);
+            vFalse = ResolveArm(vFalse);
+        }
         if (vTrue is ConstExpr && vFalse is ConstExpr)
         {
             SetReg(Arm64Lifter.RegKey(dst), new CondSelectExpr(condExpr, vTrue, vFalse, type));

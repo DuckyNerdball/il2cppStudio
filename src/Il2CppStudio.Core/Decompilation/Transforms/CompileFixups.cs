@@ -38,6 +38,7 @@ public static partial class CompileFixups
         void Pass(string name, Action run)
         {
             if (!ExportProfiler.Enabled) { run(); return; }
+            FixupCounters.RecordRun(name);
             var tPass = ExportProfiler.Start();
             run();
             ExportProfiler.RecordPass(name, tPass);
@@ -210,7 +211,7 @@ public static partial class CompileFixups
                 dir.ReplaceWith(dir.Expression.Detach());
 
         Pass("CompilePatterns.Apply", () => CompilePatterns.Apply(tree, in flagsCopy, visibleInReference));
-        Pass("ErasedCollectionRepairs.ApplyEarly", () => ErasedCollectionRepairs.ApplyEarly(tree));
+        Pass("ErasedCollectionRepairs.ApplyEarly", () => ErasedCollectionRepairs.ApplyEarly(tree, compilation));
         Pass("CastFixups.StripObjectDelegateCasts", () => CastFixups.StripObjectDelegateCasts(tree));
         Pass("CastFixups.StripObjectAssignmentCasts", () => CastFixups.StripObjectAssignmentCasts(tree));
         Pass("CastFixups.RetargetOpaqueCasts", () => CastFixups.RetargetOpaqueCasts(tree));
@@ -229,6 +230,7 @@ public static partial class CompileFixups
         Pass("IteratorFixups.UnaddressIteratorAddressOf", () => IteratorFixups.UnaddressIteratorAddressOf(tree));
         Pass("IteratorFixups.StripThisStoreStatements", () => IteratorFixups.StripThisStoreStatements(tree));
         Pass("UnwrapRefArgumentsToValueParameters", () => UnwrapRefArgumentsToValueParameters(tree, compilation));
+        Pass("CastAmbiguousNullArguments", () => CastAmbiguousNullArguments(tree));
         Pass("DropProvenObjectReinterpretWrappers", () => DropProvenObjectReinterpretWrappers(tree));
         Pass("RepairErasedArguments", () => RepairErasedArguments(tree, compilation, model));
         // Pointer receiver and cast lowering (e.g. RetargetInvalidValueCasts below) can
@@ -238,8 +240,8 @@ public static partial class CompileFixups
         Pass("CastFixups.RetargetInvalidValueCasts", () => CastFixups.RetargetInvalidValueCasts(tree, compilation));
         Pass("RepairErasedArguments", () => RepairErasedArguments(tree, compilation, model));
         Pass("AlignErasedDelegateReceiverCasts", () => AlignErasedDelegateReceiverCasts(tree));
-        Pass("FoldIteratorFactoryStores", () => FoldIteratorFactoryStores(tree));
-        Pass("FoldBaseConstructorStores", () => FoldBaseConstructorStores(tree));
+        Pass("FoldIteratorFactoryStores", () => FoldIteratorFactoryStores(tree, compilation));
+        Pass("FoldBaseConstructorStores", () => FoldBaseConstructorStores(tree, compilation, model));
         Pass("TrimExcessBaseConstructorArguments", () => TrimExcessBaseConstructorArguments(tree));
         Pass("DropBaseCastThisReceivers", () => DropBaseCastThisReceivers(tree));
         Pass("QualifyHiddenMemberReceivers", () => QualifyHiddenMemberReceivers(tree));
@@ -282,6 +284,11 @@ public static partial class CompileFixups
         Pass("ReinterpretFixups.FixByRefLikeTypeArguments", () => ReinterpretFixups.FixByRefLikeTypeArguments(tree));
         Pass("FixLeakedTypeParameters", () => FixLeakedTypeParameters(tree));
         Pass("PurgeDiscardsAndDeadStatements", () => PurgeDiscardsAndDeadStatements(tree));
+        Pass("RepairBoolLiteralNullableMembers", () => RepairBoolLiteralNullableMembers(tree));
+        Pass("RepairOutVarUseBeforeDeclaration", () => RepairOutVarUseBeforeDeclaration(tree));
+        Pass("RepairCallNativeArguments", () => RepairCallNativeArguments(tree));
+        Pass("RepairUndeclaredSiblingLocals", () => RepairUndeclaredSiblingLocals(tree, compilation));
+        Pass("RemoveUnbindableStructLayoutAttributes", () => RemoveUnbindableStructLayoutAttributes(tree, compilation));
         Pass("EmptyIfRemover.Apply", () => EmptyIfRemover.Apply(tree));
         Pass("CompileHygiene.RefreshUnsafe", () => CompileHygiene.RefreshUnsafe(tree));
     }

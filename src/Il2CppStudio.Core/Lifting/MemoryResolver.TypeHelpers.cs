@@ -262,6 +262,55 @@ public sealed partial class MemoryResolver
         _ => false,
     };
 
+    /// <summary>
+    /// The single instance field at offset zero of a value type whose
+    /// type is exactly <paramref name="target"/>, or null. This is the
+    /// proof behind first-field extraction: the low bytes of the
+    /// struct value are that field, so a reinterpretation of the
+    /// struct to the field type is a field load, nothing invented.
+    /// An enum, a reference type, no offset-zero field, a union with
+    /// several offset-zero fields (which field the bits name is
+    /// ambiguous), or a first field of any other type declines.
+    /// </summary>
+    public IFieldDescriptor? FirstFieldOfType(TypeSignature source, TypeSignature target)
+    {
+        if (!source.IsValueType || target is ByReferenceTypeSignature) return null;
+        var td = TypeDefOf(source);
+        if (td < 0 || IsEnumType(source)) return null;
+        var atZero = FieldsOf(td, source)
+            .Where(f => !f.IsStatic && f.Offset == 0).ToList();
+        if (atZero.Count != 1) return null;
+        var field = atZero[0];
+        return SignatureComparer.Default.Equals(FieldType(field, source), target)
+            ? FieldRef(field, source) : null;
+    }
+
+    /// <summary>
+    /// The single instance field at offset zero of a value type when
+    /// that field is a proven primitive, with its type, or null.
+    /// Same layout proof as <see cref="FirstFieldOfType"/>; the
+    /// caller converts the field bits to the slot primitive exactly
+    /// or declines. A union, an enum, or a non-primitive first
+    /// field declines.
+    /// </summary>
+    public (IFieldDescriptor Field, TypeSignature Type)? FirstFieldPrimitive(TypeSignature source)
+    {
+        if (!source.IsValueType) return null;
+        var td = TypeDefOf(source);
+        if (td < 0 || IsEnumType(source)) return null;
+        var atZero = FieldsOf(td, source)
+            .Where(f => !f.IsStatic && f.Offset == 0).ToList();
+        if (atZero.Count != 1) return null;
+        var field = atZero[0];
+        var type = FieldType(field, source);
+        if (type.ElementType is not (ElementType.Boolean or ElementType.Char
+                or ElementType.I1 or ElementType.U1 or ElementType.I2 or ElementType.U2
+                or ElementType.I4 or ElementType.U4 or ElementType.I8 or ElementType.U8
+                or ElementType.R4 or ElementType.R8))
+            return null;
+        return FieldRef(field, source) is { } descriptor ? (descriptor, type) : null;
+    }
+
     public IFieldDescriptor? FieldRef(ResolvedField f) => _stubs.FieldRefFor(_module, f.FieldIndex, f.DeclaringTypeDef);
 
     /// <summary>

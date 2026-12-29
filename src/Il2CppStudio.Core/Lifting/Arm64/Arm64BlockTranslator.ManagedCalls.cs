@@ -211,6 +211,253 @@ internal sealed partial class Arm64BlockTranslator
         return true;
     }
 
+    /// <summary>
+    /// Generic invoker dispatch: the call target is the invoker word
+    /// (+0x10) of a method descriptor whose MethodRef usage names
+    /// the instantiation, x0 carries that descriptor's method
+    /// pointer, x1 the descriptor itself, x2 the receiver and x3
+    /// the argument array. Every leg must agree on the same usage
+    /// and every array slot must prove its parameter value (a stored
+    /// value of the parameter kind, the address of a place of the
+    /// parameter type, a by-reference local of it, or a tracked
+    /// stack slot holding it); an integer local holding an unproven
+    /// address, a missing slot, or a by-reference parameter declines
+    /// to the visible native-call residue. The invoker returns the
+    /// object itself for a reference result and a pointer to the
+    /// result storage otherwise, so a value result is modelled as
+    /// the address of its local.
+    /// </summary>
+    private bool TryEmitInvokerCall(EmitContext ctx, Expr targetExpr)
+    {
+        if (!_invokerCandidates.TryGetValue(targetExpr, out var marker)
+            || marker.Usage is not { Kind: MetadataUsageKind.MethodRef } usage
+            || (uint)usage.Index >= (uint)_sym.Registration.MethodSpecs.Count)
+            return false;
+        var spec = _sym.Registration.MethodSpecs[usage.Index];
+        bool SameUsage(Expr e, MarkerKind kind) =>
+            e is MarkerExpr m && m.Marker == kind
+            && m.Usage is { Kind: MetadataUsageKind.MethodRef } u && u.Index == usage.Index;
+        if (!SameUsage(GetRegRaw(0), MarkerKind.MethodPointer)
+            || !SameUsage(GetRegRaw(1), MarkerKind.MethodInfo)
+            || GetRegRaw(3) is not StackAddrPlaceholder argsArray)
+        {
+            Counter("arm64-invoker-call:decline:legs");
+            return false;
+        }
+        var shape = MethodShape.Create(_sym.Metadata, _sym.Registration, _stubs, _mem, _module,
+            spec.MethodDefinitionIndex, usage.Index, forCallSite: true);
+        var target = _stubs.MethodRefFor(_module, spec.MethodDefinitionIndex, usage.Index);
+        if (target is null) return false;
+        Expr? receiver = null;
+        if (!shape.IsStatic)
+        {
+            receiver = GetRegRaw(2);
+            if (receiver.Kind != ValueKind.Ref || receiver.Type is null
+                || receiver is MarkerExpr or NativeExpr or ConstExpr)
+            {
+                Counter("arm64-invoker-call:decline:receiver");
+                return false;
+            }
+        }
+        var paramValues = new List<Expr>();
+        for (var i = 0; i < shape.Parameters.Count; i++)
+        {
+            var pt = shape.Parameters[i];
+            if (pt is ByReferenceTypeSignature
+                || !_slots.TryGetValue(argsArray.Key + i * 8, out var slot))
+            {
+                Counter("arm64-invoker-call:decline:slot");
+                return false;
+            }
+            Expr? value = slot switch
+            {
+                AddressExpr addr when addr.Target.Type is { } at
+                    && SignatureComparer.Default.Equals(at, pt) => addr.Target,
+                LocalExpr local when local.Local.VariableType is ByReferenceTypeSignature br
+                    && SignatureComparer.Default.Equals(br.BaseType, pt) => new IndirectExpr(local, pt),
+                StackAddrPlaceholder sp when _mem.ValueSize(pt) is > 0 and <= 8
+                    => LoadStackSlot(sp.Key, Math.Max(1, _mem.ValueSize(pt)), MethodShape.IsFloat(pt)),
+                _ when slot.Kind == Expr.KindOf(pt) && slot is not (NativeExpr or MarkerExpr) => slot,
+                _ => null,
+            };
+            if (value is null || value is NativeExpr or MarkerExpr
+                || value.Kind != Expr.KindOf(pt))
+            {
+                Counter($"arm64-invoker-call:decline:param:{ExprForm(slot)}"
+                    + $":param={Expr.KindOf(pt)}/{_mem.SpecialTypeCategory(pt)}"
+                    + (slot is LocalExpr slotLocal
+                        && _joinLocalSources.TryGetValue(slotLocal.Local, out var slotSources)
+                        ? $":sources={string.Join("+", slotSources.Order())}"
+                        : ":sources=none"));
+                return false;
+            }
+            paramValues.Add(value);
+        }
+        if (receiver is not null)
+        {
+            var declSig = _stubs.TypeRefFor(_module,
+                    _sym.Metadata.Methods[spec.MethodDefinitionIndex].DeclaringType)
+                ?.ToTypeSignature(shape.DeclaringIsValueType);
+            if (declSig is null) return false;
+            Expr.EmitAs(ctx, receiver, declSig);
+            var declTd = _mem.TypeDefOf(declSig);
+            var actualTd = _mem.TypeDefOf(receiver.Type);
+            if (declTd >= 0 && actualTd >= 0 && declTd != actualTd
+                && !_mem.IsStrictDerivedFrom(actualTd, declTd))
+                ctx.IL.Add(CilOpCodes.Castclass, declSig.ToTypeDefOrRef());
+        }
+        for (var i = 0; i < paramValues.Count; i++)
+            Expr.EmitAs(ctx, paramValues[i], shape.Parameters[i]);
+        ctx.IL.Add(!shape.IsStatic && !shape.DeclaringIsValueType
+            ? CilOpCodes.Callvirt : CilOpCodes.Call, target);
+        ClobberVolatiles();
+        if (Expr.KindOf(shape.ReturnType) != ValueKind.Void)
+        {
+            var res = NewLocal(shape.ReturnType);
+            ctx.IL.Add(CilOpCodes.Stloc, res);
+            _regs[0] = Expr.KindOf(shape.ReturnType) == ValueKind.Ref
+                ? new LocalExpr(res)
+                : new AddressExpr(new LocalExpr(res));
+        }
+        Counter($"arm64-invoker-call:emitted:params{shape.Parameters.Count}"
+            + $":ret={Expr.KindOf(shape.ReturnType)}");
+        return true;
+    }
+
+    /// <summary>
+    /// Direct generic-context dispatch: the call target is the
+    /// method-pointer word of a method descriptor whose usage names
+    /// the instantiation, and the hidden method-info argument at
+    /// its layout position carries that same descriptor. Both legs
+    /// naming one usage prove the callee identity; a descriptor at
+    /// any other position, a receiver that is a marker or native
+    /// residue, or a parameter register holding a marker declines
+    /// to the visible native-call residue. The managed emission
+    /// models the return register (including the float register)
+    /// from the proven signature.
+    /// </summary>
+    internal static bool MethodPointerAgrees(Expr pointer, Expr? methodInfo) =>
+        pointer is MarkerExpr { Marker: MarkerKind.MethodPointer, Usage: { } pointerUsage }
+        && methodInfo is MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { } miUsage }
+        && miUsage.Kind == pointerUsage.Kind && miUsage.Index == pointerUsage.Index;
+
+    // A marker in a parameter register is proven only when the
+    // parameter type itself names the marker's managed form: a
+    // native-width parameter taking a method descriptor is a
+    // function pointer (ldftn), a runtime type handle taking a
+    // type descriptor is a type token, and a runtime field handle
+    // taking a field descriptor is a field token. EmitCallParam
+    // emits exactly those forms; every other marker/parameter
+    // pairing would need a reinterpretation to express, so it
+    // declines to the visible native-call residue.
+    private bool MarkerParamProven(MarkerExpr marker, TypeSignature parameter) =>
+        MarkerParamFormProven(marker.Marker, Expr.KindOf(parameter), parameter.FullName,
+            marker switch
+            {
+                { Marker: MarkerKind.MethodInfo, Usage: { } methodUsage } =>
+                    FunctionPointer(methodUsage) is not null,
+                { Marker: MarkerKind.Il2CppType, Usage: { Kind: MetadataUsageKind.Il2CppType } typeUsage } =>
+                    _stubs.ToSig(_module, typeUsage.Index) is not null,
+                { Marker: MarkerKind.FieldInfo, Usage: { Kind: MetadataUsageKind.FieldInfo or MetadataUsageKind.FieldRva } fieldUsage } =>
+                    _mem.ResolveFieldRefDescriptor(fieldUsage.Index) is not null,
+                _ => false,
+            });
+
+    // The marker/parameter pairing classification above, as a pure
+    // predicate over the proven forms so synthetic fixtures can pin
+    // the decline side without a binary.
+    internal static bool MarkerParamFormProven(
+        MarkerKind marker, ValueKind parameterKind, string? parameterFullName,
+        bool descriptorResolves) =>
+        descriptorResolves
+        && ((parameterKind == ValueKind.Native && marker == MarkerKind.MethodInfo)
+            || (parameterFullName == "System.RuntimeTypeHandle" && marker == MarkerKind.Il2CppType)
+            || (parameterFullName == "System.RuntimeFieldHandle" && marker == MarkerKind.FieldInfo));
+
+    private bool TryEmitMethodPointerCall(EmitContext ctx, Expr targetExpr)
+    {
+        if (targetExpr is not MarkerExpr { Marker: MarkerKind.MethodPointer } pointer)
+            return false;
+        int methodIndex, specIndex;
+        if (pointer.Usage is { Kind: MetadataUsageKind.MethodRef } usage
+            && (uint)usage.Index < (uint)_sym.Registration.MethodSpecs.Count)
+        {
+            specIndex = usage.Index;
+            methodIndex = _sym.Registration.MethodSpecs[specIndex].MethodDefinitionIndex;
+        }
+        else if (pointer.Usage is { Kind: MetadataUsageKind.MethodDef } defUsage
+            && (uint)defUsage.Index < (uint)_sym.Metadata.Methods.Length)
+        {
+            specIndex = -1;
+            methodIndex = defUsage.Index;
+        }
+        else
+        {
+            Counter($"arm64-methodpointer-call:decline:usage={(pointer.Usage?.Kind.ToString() ?? "none")}");
+            return false;
+        }
+        var shape = MethodShape.Create(_sym.Metadata, _sym.Registration, _stubs, _mem, _module,
+            methodIndex, specIndex, forCallSite: true);
+        var layout = Arm64NamedCall.Layout(!shape.IsStatic,
+            shape.Parameters.Select(pt => ArgShapeOf(pt)).ToList());
+        var miAlloc = layout[^1];
+        var miValue = miAlloc.Place switch
+        {
+            Arm64NamedCall.ArgPlace.XReg => _regs.GetValueOrDefault(miAlloc.Index),
+            Arm64NamedCall.ArgPlace.Stack => _slots.GetValueOrDefault(miAlloc.Index - _spDelta),
+            _ => null,
+        };
+        var miAgrees = MethodPointerAgrees(pointer, miValue);
+        if (!miAgrees)
+        {
+            Counter($"arm64-methodpointer-call:decline:methodinfo:alloc={miAlloc.Place}{miAlloc.Index}"
+                + $":value={(miValue is null ? "absent" : ExprForm(miValue))}"
+                + $":static={(shape.IsStatic ? "yes" : "no")}:params{Math.Min(shape.Parameters.Count, 9)}"
+                + $":ret={Expr.KindOf(shape.ReturnType)}");
+            return false;
+        }
+        if (!shape.IsStatic)
+        {
+            var receiver = GetRegRaw(0);
+            var receiverOk = shape.DeclaringIsValueType
+                ? receiver is AddressExpr or LocalExpr or ArgExpr or FieldExpr
+                    or StaticFieldExpr or ArrayElementExpr or StackAddrPlaceholder
+                : receiver.Kind == ValueKind.Ref && receiver.Type is not null
+                    && receiver is not (MarkerExpr or NativeExpr or ConstExpr);
+            if (!receiverOk)
+            {
+                Counter($"arm64-methodpointer-call:decline:receiver:{ExprForm(receiver)}"
+                    + $":valuedecl={(shape.DeclaringIsValueType ? "yes" : "no")}");
+                return false;
+            }
+        }
+        for (var i = 0; i < shape.Parameters.Count; i++)
+        {
+            var alloc = layout[(shape.IsStatic ? 0 : 1) + i];
+            var value = alloc.Place switch
+            {
+                Arm64NamedCall.ArgPlace.XReg => _regs.GetValueOrDefault(alloc.Index),
+                Arm64NamedCall.ArgPlace.VReg => _regs.GetValueOrDefault(32 + alloc.Index),
+                Arm64NamedCall.ArgPlace.Stack => _slots.GetValueOrDefault(alloc.Index - _spDelta),
+                _ => null,
+            };
+            if (value is MarkerExpr markerValue
+                && !MarkerParamProven(markerValue, shape.Parameters[i]))
+            {
+                Counter($"arm64-methodpointer-call:decline:param-marker:{i}:{ExprForm(value)}:param={Expr.KindOf(shape.Parameters[i])}/{_mem.SpecialTypeCategory(shape.Parameters[i])}");
+                return false;
+            }
+        }
+        if (!EmitManagedCall(ctx, methodIndex, specIndex, null))
+        {
+            Counter("arm64-methodpointer-call:decline:emit");
+            return false;
+        }
+        Counter($"arm64-methodpointer-call:emitted:static={(shape.IsStatic ? "yes" : "no")}"
+            + $":params{Math.Min(shape.Parameters.Count, 9)}:ret={Expr.KindOf(shape.ReturnType)}");
+        return true;
+    }
+
     private void EmitCallParam(EmitContext ctx, TypeSignature pt, Arm64NamedCall.ArgAlloc alloc)
     {
         if (pt is ByReferenceTypeSignature br)
@@ -220,6 +467,11 @@ internal sealed partial class Arm64BlockTranslator
             {
                 var loc = BindStackStruct(ctx, sp.Key, br.BaseType);
                 ctx.IL.Add(CilOpCodes.Ldloca, loc);
+                return;
+            }
+            if (TryDynamicBufferLocal(e, out var bufferLocal, out _))
+            {
+                ctx.IL.Add(CilOpCodes.Ldloca, bufferLocal);
                 return;
             }
             if (e is AddressExpr || e.Type is ByReferenceTypeSignature)
@@ -319,6 +571,13 @@ internal sealed partial class Arm64BlockTranslator
             if (x.Kind is ValueKind.I4 or ValueKind.I8 && TryEmitUnpackedSmallStruct(ctx, pt, x))
                 return;
         }
+        CountStackAddrConsumer("call-param", x, pt);
+        if (Expr.KindOf(pt) is ValueKind.Native or ValueKind.I8 or ValueKind.I4
+            && TryEmitBoundStackAddr(ctx, x))
+        {
+            if (Expr.KindOf(pt) == ValueKind.I4) ctx.IL.Add(CilOpCodes.Conv_I4);
+            return;
+        }
         Expr.EmitAs(ctx, x, pt);
         if (x.Kind == ValueKind.Ref && Expr.KindOf(pt) == ValueKind.Ref
             && x.Type is not null && _mem.IsStrictDerivedFrom(_mem.TypeDefOf(pt), _mem.TypeDefOf(x.Type)))
@@ -363,7 +622,13 @@ internal sealed partial class Arm64BlockTranslator
             ctx.IL.Add(CilOpCodes.Ret);
             return;
         }
-        Expr.EmitAs(ctx, retVal, ret);
+        CountStackAddrConsumer("return", retVal, ret);
+        if (k is ValueKind.Native or ValueKind.I8 or ValueKind.I4
+            && TryEmitBoundStackAddr(ctx, retVal))
+        {
+            if (k == ValueKind.I4) ctx.IL.Add(CilOpCodes.Conv_I4);
+        }
+        else Expr.EmitAs(ctx, retVal, ret);
         ctx.IL.Add(CilOpCodes.Ret);
     }
 
@@ -385,9 +650,21 @@ internal sealed partial class Arm64BlockTranslator
 
     private void EmitFourCallNativeArgs(EmitContext ctx)
     {
+        if (Enumerable.Range(0, 4).Any(i => _regs.TryGetValue(i, out var a) && a is StackAddrPlaceholder))
+            Counter("arm64-stackaddr-callnative-args:"
+                + string.Join(",", Enumerable.Range(0, 4).Select(i =>
+                    _regs.TryGetValue(i, out var a)
+                        ? $"{a.GetType().Name}/{a.Kind}/{_mem.SpecialTypeCategory(a.Type)}"
+                            + (a is MarkerExpr am ? $"/{am.Marker}" : "")
+                        : "none")));
         for (var i = 0; i < 4; i++)
         {
-            if (_regs.TryGetValue(i, out var e) && !e.IsMarker) Expr.EmitAs(ctx, e, _f.Int64);
+            if (_regs.TryGetValue(i, out var e) && !e.IsMarker)
+            {
+                CountStackAddrConsumer($"callnative-arg{i}", e, _f.Int64);
+                if (!TryEmitBoundStackAddr(ctx, e, allowContent: true))
+                    Expr.EmitAs(ctx, e, _f.Int64);
+            }
             else ctx.IL.Add(CilOpCodes.Ldc_I8, 0L);
         }
     }

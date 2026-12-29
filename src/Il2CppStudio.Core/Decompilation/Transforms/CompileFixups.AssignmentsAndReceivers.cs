@@ -34,6 +34,33 @@ public static partial class CompileFixups
             if (RepairValue(vds, leftType, variable.Initializer, preferLayout: true) is { } repaired) variable.Initializer = repaired;
         }
 
+        // Constructor arguments carry the same erased-instantiation
+        // mismatch as assignments (`new Param(map)` where the parameter
+        // is Map<string, object> and the shared-generic local prints as
+        // Map<string, T>: invariant, CS1503), but no inference machinery
+        // covers object creations, so the assignment repair applies
+        // against the proven constructor parameter type. Invocation
+        // arguments stay with the erased-argument inference pass.
+        foreach (var create in AstWalk.Collect<ObjectCreateExpression>(tree))
+        {
+            var ctor = create.GetSymbol() as IMethod
+                ?? create.Annotation<MemberResolveResult>()?.Member as IMethod;
+            if (ctor is null) continue;
+            var arguments = create.Arguments.ToList();
+            for (var i = 0; i < arguments.Count; i++)
+            {
+                var named = arguments[i] as NamedArgumentExpression;
+                var parameterType = named is not null
+                    ? ctor.Parameters.FirstOrDefault(p => p.Name == named.Name)?.Type
+                    : i < ctor.Parameters.Count ? ctor.Parameters[i].Type : null;
+                var value = named?.Expression ?? arguments[i];
+                if (RepairValue(create, parameterType, value, preferLayout: false) is not { } repaired)
+                    continue;
+                if (named is not null) named.Expression = repaired;
+                else arguments[i].ReplaceWith(repaired);
+            }
+        }
+
         Expression? RepairValue(AstNode context, IType? leftType, Expression value, bool preferLayout)
         {
             if (leftType is null or ByReferenceType) return null;
@@ -49,6 +76,14 @@ public static partial class CompileFixups
                     && ci.Method.ReturnType.Equals(leftType)))
                 return null;
             if (preferLayout && SameLayout(leftType, rightType)) return ReinterpretAs(leftType, value);
+            // Integral bits assigned to a reference local have no conversion
+            // C# can spell (CS0029): the native move stored a pointer in a
+            // wide integral slot. Spell the reinterpretation visibly instead
+            // of inventing a cast. Boxing to object needs no repair.
+            if ((IsIntegralType(rightType)
+                    || rightType.IsKnownType(KnownTypeCode.IntPtr) || rightType.IsKnownType(KnownTypeCode.UIntPtr))
+                && leftType.IsReferenceType == true && !leftType.IsKnownType(KnownTypeCode.Object))
+                return ReinterpretAs(leftType, value);
             var erased = rightType.IsKnownType(KnownTypeCode.Object);
             var floatToIntegral = (rightType.IsKnownType(KnownTypeCode.Single) || rightType.IsKnownType(KnownTypeCode.Double))
                 && IsIntegralType(leftType);
@@ -112,10 +147,14 @@ public static partial class CompileFixups
             if (lp.Kind is not (TypeKind.Class or TypeKind.Interface or TypeKind.Delegate)) return false;
             if (lp.GetDefinition() is not { } ldef || !ldef.Equals(rp.GetDefinition())) return false;
             if (lp.TypeArguments.Count == 0 || lp.TypeArguments.Count != rp.TypeArguments.Count) return false;
-            return lp.TypeArguments.Zip(rp.TypeArguments).Any(p => p.First.IsKnownType(KnownTypeCode.Object)
-                    && !p.Second.IsKnownType(KnownTypeCode.Object))
-                && lp.TypeArguments.Zip(rp.TypeArguments).All(p => p.First.IsKnownType(KnownTypeCode.Object)
-                    || p.First.Equals(p.Second));
+            // Nullable annotations on the parameter side (`Map<string,
+            // object!>`) do not change which conversions exist; compare
+            // the instantiations without them.
+            static IType Strip(IType t) => t.ChangeNullability(Nullability.Oblivious);
+            return lp.TypeArguments.Zip(rp.TypeArguments).Any(p => Strip(p.First).IsKnownType(KnownTypeCode.Object)
+                    && !Strip(p.Second).IsKnownType(KnownTypeCode.Object))
+                && lp.TypeArguments.Zip(rp.TypeArguments).All(p => Strip(p.First).IsKnownType(KnownTypeCode.Object)
+                    || Strip(p.First).Equals(Strip(p.Second)));
         }
 
         bool SameLayout(IType a, IType b)
@@ -176,59 +215,164 @@ public static partial class CompileFixups
     /// constructor body — <c>: base(game) { base.manager_ = manager; … }</c> — do not bind (CS7036).
     /// When every missing base parameter is stored from the first body statements, fold the stores
     /// back into the initializer.</summary>
-    private static void FoldBaseConstructorStores(SyntaxTree tree)
+    internal static void FoldBaseConstructorStores(SyntaxTree tree, ICompilation? compilation = null,
+        Il2CppStudio.Core.Metadata.MetadataModel? model = null)
     {
         foreach (var ctor in AstWalk.Collect<ConstructorDeclaration>(tree))
         {
             if (ctor.Initializer is null || ctor.Body is null) continue;
             if (ctor.Initializer is not { ConstructorInitializerType: ConstructorInitializerType.Base } init) continue;
             var td = ctor.GetParent<TypeDeclaration>();
-            var resolvedType = td?.Annotation<TypeResolveResult>()?.Type ?? td?.GetSymbol() as IType;
+            var resolvedType = td?.Annotation<TypeResolveResult>()?.Type ?? td?.GetSymbol() as IType
+                ?? ResolveDeclaredType(td, compilation);
             var baseType = resolvedType?.DirectBaseTypes.FirstOrDefault(b => b.Kind == TypeKind.Class && !b.IsKnownType(KnownTypeCode.Object));
-            if (baseType is null) continue;
-            var candidates = baseType.GetConstructors()
-                .Where(c => !c.IsStatic && c.Parameters.Count > init.Arguments.Count).ToList();
-            if (candidates.Count == 0) continue;
-            var paramNames = candidates.SelectMany(c => c.Parameters.Select(p => p.Name)).Distinct().ToList();
-            var stores = new Dictionary<string, (ExpressionStatement Stmt, Expression Rhs)>();
-            foreach (var s in ctor.Body.Statements)
+            // Candidate base constructors as parameter-name lists, plus the base
+            // field names a routed store may target. Try the resolved base type
+            // first, then the metadata model: the printed base name resolved
+            // uniquely in the enclosing namespace (or by full name), with its
+            // constructors and fields. Either source must agree fully with the
+            // routed stores before anything folds.
+            if (baseType is not null && TryFold(
+                    baseType.GetConstructors()
+                        .Where(c => !c.IsStatic && c.Parameters.Count > init.Arguments.Count)
+                        .Select(c => (IReadOnlyList<string>)c.Parameters.Select(p => p.Name).ToList()).ToList(),
+                    baseType.GetMembers().Select(m => m.Name).ToHashSet(StringComparer.Ordinal)))
+                continue;
+            if (td is not null && model is not null && ModelBaseType(td, model) is { } modelBase)
+                TryFold(
+                    modelBase.Methods
+                        .Where(m => m.Name == ".ctor" && !m.IsStatic && m.ParameterNames.Count > init.Arguments.Count)
+                        .Select(m => m.ParameterNames).ToList(),
+                    modelBase.Fields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal));
+
+            bool TryFold(List<IReadOnlyList<string>> candidates, HashSet<string> baseFields)
             {
-                if (IsNativeHousekeepingStatement(s)) continue;
-                string? fname = null;
-                if (s is ExpressionStatement { Expression: AssignmentExpression assign0 }
-                    && assign0.Operator == AssignmentOperatorType.Assign)
+                if (candidates.Count == 0 || ctor.Body is null) return false;
+                var paramNames = candidates.SelectMany(c => c).Distinct().ToList();
+                var stores = new Dictionary<string, (ExpressionStatement Stmt, Expression Rhs)>();
+                var prefixLocals = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var s in ctor.Body.Statements)
                 {
-                    fname = assign0.Left switch
+                    // Comment-only empty statements (decompiler diagnostics) carry
+                    // no semantics and do not break the routed-store prefix.
+                    if (s is EmptyStatement) continue;
+                    if (IsNativeHousekeepingStatement(s)) continue;
+                    // Pure leading local declarations (`float num = 0f; int dirType = 0;`)
+                    // precede the routed stores without observing or mutating anything;
+                    // they do not break the prefix. A store whose value reads such a
+                    // local cannot fold into the initializer, where the local is not
+                    // in scope, so those names are remembered and checked below.
+                    if (s is VariableDeclarationStatement declaration
+                        && declaration.Variables.All(v => v.Initializer is null
+                            or PrimitiveExpression or NullReferenceExpression or DefaultValueExpression))
                     {
-                        MemberReferenceExpression { MemberName: var mn } lm when lm.Target is BaseReferenceExpression or ThisReferenceExpression => mn,
-                        IdentifierExpression id => id.Identifier,
-                        _ => null,
-                    };
-                    if (fname is not null && paramNames.Any(pn => FieldMatchesParam(fname, pn))
-                        && baseType.GetMembers(m => m.Name == fname).Any()
-                        && !stores.ContainsKey(fname))
-                    {
-                        stores[fname] = ((ExpressionStatement)s, assign0.Right);
+                        foreach (var v in declaration.Variables) prefixLocals.Add(v.Name);
                         continue;
                     }
+                    string? fname = null;
+                    if (s is ExpressionStatement { Expression: AssignmentExpression assign0 }
+                        && assign0.Operator == AssignmentOperatorType.Assign)
+                    {
+                        fname = assign0.Left switch
+                        {
+                            MemberReferenceExpression { MemberName: var mn } lm when lm.Target is BaseReferenceExpression or ThisReferenceExpression => mn,
+                            IdentifierExpression id => id.Identifier,
+                            _ => null,
+                        };
+                        if (fname is not null && paramNames.Any(pn => FieldMatchesParam(fname, pn))
+                            && baseFields.Contains(fname)
+                            && !stores.ContainsKey(fname))
+                        {
+                            stores[fname] = ((ExpressionStatement)s, assign0.Right);
+                            continue;
+                        }
+                    }
+                    break;
                 }
-                break;
+                if (stores.Count == 0) return false;
+                var chosen = candidates.FirstOrDefault(c =>
+                    c.Count == init.Arguments.Count + stores.Count
+                    && c.Skip(init.Arguments.Count).All(p => stores.Keys.Any(f => FieldMatchesParam(f, p))));
+                if (chosen is null) return false;
+                if (prefixLocals.Count > 0 && stores.Values.Any(store =>
+                        store.Rhs is IdentifierExpression rootId && prefixLocals.Contains(rootId.Identifier)
+                        || AstWalk.HasAny(store.Rhs, n => n is IdentifierExpression id && prefixLocals.Contains(id.Identifier))))
+                    return false;
+                foreach (var p in chosen.Skip(init.Arguments.Count))
+                {
+                    var key = stores.Keys.First(f => FieldMatchesParam(f, p));
+                    init.Arguments.Add(stores[key].Rhs.Detach());
+                }
+                foreach (var (stmt, _) in stores.Values) stmt.Remove();
+                return true;
             }
-            if (stores.Count == 0) continue;
-            var chosen = candidates.FirstOrDefault(c =>
-                c.Parameters.Count == init.Arguments.Count + stores.Count
-                && c.Parameters.Skip(init.Arguments.Count).All(p => stores.Keys.Any(f => FieldMatchesParam(f, p.Name))));
-            if (chosen is null) continue;
-            foreach (var p in chosen.Parameters.Skip(init.Arguments.Count))
-            {
-                var key = stores.Keys.First(f => FieldMatchesParam(f, p.Name));
-                init.Arguments.Add(stores[key].Rhs.Detach());
-            }
-            foreach (var (stmt, _) in stores.Values) stmt.Remove();
         }
 
         static bool FieldMatchesParam(string field, string param) =>
             field == param || field == param + "_";
+    }
+
+    // Printed base name (`: Idle`, `: Ns.Base`) resolved against the metadata
+    // model: full-name match, else a unique same-namespace match. Ambiguity
+    // declines; the constructor/field agreement in the caller is the proof.
+    private static Il2CppStudio.Core.Metadata.TypeModel? ModelBaseType(
+        TypeDeclaration td, Il2CppStudio.Core.Metadata.MetadataModel model)
+    {
+        var printed = td.BaseTypes.FirstOrDefault()?.ToString()?.Trim();
+        if (string.IsNullOrEmpty(printed)) return null;
+        var cut = printed.IndexOfAny(['<', ' ', '(']);
+        if (cut > 0) printed = printed[..cut];
+        // Duplicate declarations of the same type (several images) are fine
+        // when every copy agrees on constructors and fields; disagreement
+        // declines.
+        static Il2CppStudio.Core.Metadata.TypeModel? Unique(
+            List<Il2CppStudio.Core.Metadata.TypeModel> matches)
+        {
+            if (matches.Count == 0) return null;
+            string Signature(Il2CppStudio.Core.Metadata.TypeModel t) =>
+                string.Join(";", t.Methods.Where(m => m.Name == ".ctor")
+                        .Select(m => string.Join(",", m.ParameterNames)).OrderBy(s => s, StringComparer.Ordinal))
+                + "|" + string.Join(",", t.Fields.Select(f => f.Name).OrderBy(s => s, StringComparer.Ordinal));
+            return matches.Select(Signature).Distinct(StringComparer.Ordinal).Count() == 1
+                ? matches[0] : null;
+        }
+        var byFullName = Unique(model.Types.Where(t => t.FullName == printed).ToList());
+        if (byFullName is not null) return byFullName;
+        if (printed.Contains('.')) return null;
+        var nsParts = new List<string>();
+        for (AstNode? node = td.Parent; node is not null; node = node.Parent)
+            if (node is NamespaceDeclaration ns) nsParts.Add(ns.Name);
+        nsParts.Reverse();
+        var enclosingNs = string.Join('.', nsParts);
+        return Unique(model.Types
+            .Where(t => t.DeclaringType is null && t.Name == printed && t.Namespace == enclosingNs).ToList());
+    }
+
+    // The printed tree's type declarations do not always carry a resolve
+    // annotation; the compilation still knows the declared type by its full
+    // name (namespace chain plus nesting chain).
+    private static IType? ResolveDeclaredType(TypeDeclaration? td, ICompilation? compilation)
+    {
+        if (td is null || compilation is null) return null;
+        var typeChain = new List<string>();
+        for (AstNode? node = td; node is TypeDeclaration decl; node = decl.Parent)
+            typeChain.Add(decl.Name);
+        typeChain.Reverse();
+        var nsParts = new List<string>();
+        for (AstNode? node = td.Parent; node is not null; node = node.Parent)
+            if (node is NamespaceDeclaration ns) nsParts.Add(ns.Name);
+        nsParts.Reverse();
+        var prefix = nsParts.Count > 0 ? string.Join('.', nsParts) + "." : "";
+        foreach (var candidate in new[]
+                 {
+                     prefix + string.Join('+', typeChain),
+                     prefix + string.Join('.', typeChain),
+                 })
+        {
+            var found = compilation.FindType(new FullTypeName(candidate));
+            if (found.Kind != TypeKind.Unknown) return found;
+        }
+        return null;
     }
 
     /// <summary>A base initializer carrying more arguments than any base constructor takes (CS1729) — the

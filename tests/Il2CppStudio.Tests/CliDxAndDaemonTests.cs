@@ -3,7 +3,9 @@ using Il2CppStudio.Cli;
 using Il2CppStudio.Cli.Daemon;
 using Il2CppStudio.Core;
 using Il2CppStudio.Core.Decompilation;
+using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Diagnostics;
+using Il2CppStudio.Core.Lifting.Runtime;
 using Il2CppStudio.Core.Workspace;
 
 namespace Il2CppStudio.Tests;
@@ -162,6 +164,73 @@ public sealed class CliDxAndDaemonTests
     }
 
     [Fact]
+    public void DaemonOptionsIdentity_DistinguishesEveryLoadOptionAndSignatureLibrary()
+    {
+        var baseline = new WorkspaceOptions();
+        var id = DaemonServer.ComputeOptionsIdentity(baseline, "switches-a");
+        Assert.NotEqual("", id);
+        Assert.Equal(id, DaemonServer.ComputeOptionsIdentity(new WorkspaceOptions(), "switches-a"));
+        Assert.NotEqual(id, DaemonServer.ComputeOptionsIdentity(baseline, "switches-b"));
+        Assert.NotEqual(id, DaemonServer.ComputeOptionsIdentity(
+            baseline with { RelaxInlinedAccess = true }, "switches-a"));
+        Assert.NotEqual(id, DaemonServer.ComputeOptionsIdentity(
+            baseline with { ArchitectureOverride = CpuArchitecture.Arm64 }, "switches-a"));
+        Assert.NotEqual(id, DaemonServer.ComputeOptionsIdentity(
+            baseline with { MetadataXorKey = "5A" }, "switches-a"));
+        Assert.NotEqual(id, DaemonServer.ComputeOptionsIdentity(
+            baseline with { AdditionalApkPaths = ["a.apk", "b.apk"] }, "switches-a"));
+        Assert.NotEqual(
+            DaemonServer.ComputeOptionsIdentity(
+                baseline with { AdditionalApkPaths = ["a.apk", "b.apk"] }, "switches-a"),
+            DaemonServer.ComputeOptionsIdentity(
+                baseline with { AdditionalApkPaths = ["b.apk", "a.apk"] }, "switches-a"));
+
+        HelperSignatureLibrary Library(string pattern) => new(
+            [new HelperSignatureEntry(RuntimeHelperKind.WriteBarrier, "6000.0.58f2", "x64", pattern, "test")]);
+        var sigA = DaemonServer.ComputeOptionsIdentity(
+            baseline with { HelperSignatures = Library("1:r0;") }, "switches-a");
+        Assert.NotEqual(id, sigA);
+        Assert.NotEqual(sigA, DaemonServer.ComputeOptionsIdentity(
+            baseline with { HelperSignatures = Library("2:r0;") }, "switches-a"));
+        Assert.NotEqual(sigA, DaemonServer.ComputeOptionsIdentity(
+            baseline with
+            {
+                HelperSignatures = Library("1:r0;"),
+                HelperSignaturesClosestFallback = true,
+            }, "switches-a"));
+    }
+
+    [Fact]
+    public void DaemonOptionsIdentity_PathOptionContentChangeInvalidates()
+    {
+        var dir = TempDir("il2cpp-daemon-opt-");
+        try
+        {
+            var keyset = Path.Combine(dir, "keys.txt");
+            File.WriteAllText(keyset, "aaaa");
+            var options = new WorkspaceOptions { SwitchKeysetPath = keyset };
+            var before = DaemonServer.ComputeOptionsIdentity(options, "s");
+            File.WriteAllText(keyset, "bbbb"); // same length, same path
+            Assert.NotEqual(before, DaemonServer.ComputeOptionsIdentity(options, "s"));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void DaemonEndpoint_UnixSocketPathStaysWithinLengthLimit()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var longRoot = Path.Combine(Path.GetTempPath(), new string('x', 120), "cache");
+        var endpoint = DaemonProtocol.EndpointName(longRoot);
+        Assert.True(Encoding.UTF8.GetByteCount(endpoint) < 104, endpoint);
+        Assert.Equal(endpoint, DaemonProtocol.EndpointName(longRoot));
+        Assert.NotEqual(endpoint, DaemonProtocol.EndpointName(longRoot + "-other"));
+    }
+
+    [Fact]
     public async Task DaemonServer_IpcRoundTrip_ReusesWarmWorkspaceAndInvalidatesOnContentChange()
     {
         var cacheRoot = TempDir("il2cpp-daemon-");
@@ -218,11 +287,31 @@ public sealed class CliDxAndDaemonTests
             Assert.True(r2.WorkspaceCacheHit);
             Assert.Equal(r1.Stdout, r2.Stdout);
 
+            // A request carrying client switches executes under them and does
+            // not reuse the switch-less warm workspace; repeating it hits.
+            var switched = new DaemonRequest(
+                "info", ["info", fixture.Root], Environment.CurrentDirectory,
+                false, false, false, false, cacheRoot,
+                new Dictionary<string, string> { [EnvSwitches.NoExactBox] = "1" });
+            var rSwitch1 = await DaemonClient.TrySendAsync(
+                switched, connectTimeoutMs: 500, readTimeoutMs: 15000,
+                cacheRootOverride: cacheRoot, ct: cts.Token);
+            Assert.NotNull(rSwitch1);
+            Assert.Equal(0, rSwitch1!.ExitCode);
+            Assert.False(rSwitch1.WorkspaceCacheHit);
+            var rSwitch2 = await DaemonClient.TrySendAsync(
+                switched, connectTimeoutMs: 500, readTimeoutMs: 15000,
+                cacheRootOverride: cacheRoot, ct: cts.Token);
+            Assert.NotNull(rSwitch2);
+            Assert.True(rSwitch2!.WorkspaceCacheHit);
+            // The daemon process environment is restored between requests.
+            Assert.Null(Environment.GetEnvironmentVariable(EnvSwitches.NoExactBox));
+
             var status = await DaemonClient.TrySendAsync(
                 new DaemonRequest(DaemonProtocol.StatusCommand, [], Environment.CurrentDirectory, false, false, false, false, cacheRoot),
                 connectTimeoutMs: 500, readTimeoutMs: 5000, cacheRootOverride: cacheRoot, ct: cts.Token);
             Assert.NotNull(status);
-            Assert.Equal(2, status!.RequestsServed);
+            Assert.Equal(4, status!.RequestsServed);
 
             // Same-length byte mutation in binary must invalidate the warm workspace immediately.
             using (var fs = new FileStream(fixture.BinaryPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))

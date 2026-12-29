@@ -70,7 +70,14 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
                 ZeroTestRegister = ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
                     && ins.Op0Register == ins.Op1Register && ins.Op0Register.IsGPR()
                     ? ins.Op0Register : Register.None;
-                _flags = DistrustStaleConstant(ins, new(FlagSource.Test, ops.Read(ins, 0), ops.Read(ins, 1)));
+                // Byte/word test: ZF/SF are decided by the low byte/word only, while the
+                // tracked operand may be the full zero-extended integer (`test al,al; js`
+                // after a byte load is a bit-7 test, not `value < 0`).
+                var testWidth = ins.Op0Kind == OpKind.Register ? ins.Op0Register.GetSize()
+                    : ins.Op0Kind == OpKind.Memory ? ins.MemorySize.GetSize() : 0;
+                var testSignBit = testWidth == 1 ? 0x80 : testWidth == 2 ? 0x8000 : 0;
+                _flags = DistrustStaleConstant(ins, new(FlagSource.Test, ops.Read(ins, 0), ops.Read(ins, 1),
+                    ResultSignBit: testSignBit));
                 return true;
             case Mnemonic.Comiss or Mnemonic.Ucomiss or Mnemonic.Comisd or Mnemonic.Ucomisd:
                 ZeroTestRegister = Register.None;
@@ -105,7 +112,7 @@ public sealed class BranchTranslator(RegisterTracker regs, OperandReader ops, In
     public void NoteResult(Register destination = Register.None)
     {
         ZeroTestRegister = Register.None;
-        var resultSignBit = destination.IsGPR16() ? 0x8000 : 0;
+        var resultSignBit = destination.IsGPR8() ? 0x80 : destination.IsGPR16() ? 0x8000 : 0;
         // The flags come from the value in <paramref name="destination"/>, so a literal result only means the lifter lost
         // the register (a stale constant). Branching on the register keeps the condition true to the code instead of
         // asserting a literal comparison the program never made.

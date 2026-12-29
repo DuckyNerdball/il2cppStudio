@@ -163,10 +163,11 @@ public static class WorkspaceCensus
         // Exception-region ceiling instrument: how many census methods carry
         // parseable handler metadata (try blocks / catch funclets), by category.
         // Generic counts only; sizes the region-recovery slice before it is built.
+        Binary.X64ExceptionInfo? eh = null;
         if (Diagnostics.ShapeCounters.Enabled && rva != 0
             && ws.Binary is Binary.PeBinaryImage pe)
         {
-            var eh = pe.GetExceptionInfo((uint)rva);
+            eh = pe.GetExceptionInfo((uint)rva);
             Diagnostics.ShapeCounters.Hit(eh is null
                 ? $"eh-funcinfo:none:{classified.Category}"
                 : $"eh-funcinfo:try{Math.Min(eh.TryBlocks.Count, 4)}:catch{Math.Min(eh.TryBlocks.Sum(t => t.Catches.Count), 4)}:{classified.Category}");
@@ -289,50 +290,73 @@ public static class WorkspaceCensus
                     }
                 }
             }
-            // Near-flip shape instrument: partials one intrinsic from complete,
-            // by intrinsic kind, reason set, and handler-metadata presence.
-            // Generic labels only; converts the exactly-one pool from a count
-            // into recurring last-blocker shapes.
-            var intrinsicTotal = intrinsicCounts.Values.Sum();
-            if (classified.Category == CensusCategory.Partial && intrinsicTotal == 1)
+        }
+        // Near-flip shape instrument: partials one intrinsic from complete,
+        // by intrinsic kind, reason set, and handler-metadata presence.
+        // Generic labels only; converts the exactly-one pool from a count
+        // into recurring last-blocker shapes.
+        var intrinsicTotal = intrinsicCounts.Values.Sum();
+        if (Diagnostics.ShapeCounters.Enabled && classified.Category == CensusCategory.Partial && intrinsicTotal == 1)
+        {
+            var kind = intrinsicCounts.First(pair => pair.Value == 1).Key;
+            var reasons = string.Join("+", classified.ReasonCodes.OrderBy(r => r, StringComparer.Ordinal));
+            Diagnostics.ShapeCounters.Hit(
+                $"exactly-one:kind={kind}:reasons={reasons}:eh={(eh is { TryBlocks.Count: > 0 } ? "try" : eh is not null ? "handler" : "none")}");
+            Diagnostics.ShapeCounters.Hit($"exactly-one-shape:{ExactlyOneShape(significant)}");
+            // Same shape by declaring root-type size (method count incl.
+            // nested types, exact for large types): separates the
+            // near-flip pool of a large priority class from the assembly
+            // average without naming any type.
+            var root = type;
+            while (root.DeclaringType is { } parent) root = parent;
+            var rootMethods = CountMethods(root);
+            Diagnostics.ShapeCounters.Hit(
+                $"exactly-one-by-typesize:{(rootMethods >= 40 ? rootMethods.ToString() : "small")}"
+                + $":{ExactlyOneShape(significant)}");
+            static int CountMethods(TypeModel t) =>
+                t.Methods.Count + t.NestedTypes.Sum(CountMethods);
+        }
+        // Two/three-intrinsic partials are the next flip pool: a shape
+        // recurring there flips methods when paired with its pool-mates,
+        // so count each shape by pool size and each two-shape pair.
+        if (Diagnostics.ShapeCounters.Enabled && classified.Category == CensusCategory.Partial && intrinsicTotal is 2 or 3)
+        {
+            var shapes = new List<string>();
+            for (var i = 0; i < significant.Count; i++)
+                if (CilFeatures.IsIntrinsicCall(significant[i]))
+                    shapes.Add(IntrinsicShape(significant, i));
+            foreach (var shape in shapes)
+                Diagnostics.ShapeCounters.Hit($"near-flip-shape:pool{intrinsicTotal}:{shape}");
+            if (intrinsicTotal == 2 && shapes.Count == 2)
             {
-                var kind = intrinsicCounts.First(pair => pair.Value == 1).Key;
-                var reasons = string.Join("+", classified.ReasonCodes.OrderBy(r => r, StringComparer.Ordinal));
-                Diagnostics.ShapeCounters.Hit(
-                    $"exactly-one:kind={kind}:reasons={reasons}:eh={(eh is { TryBlocks.Count: > 0 } ? "try" : eh is not null ? "handler" : "none")}");
-                Diagnostics.ShapeCounters.Hit($"exactly-one-shape:{ExactlyOneShape(significant)}");
-                // Same shape by declaring root-type size (method count incl.
-                // nested types, exact for large types): separates the
-                // near-flip pool of a large priority class from the assembly
-                // average without naming any type.
-                var root = type;
-                while (root.DeclaringType is { } parent) root = parent;
-                var rootMethods = CountMethods(root);
-                Diagnostics.ShapeCounters.Hit(
-                    $"exactly-one-by-typesize:{(rootMethods >= 40 ? rootMethods.ToString() : "small")}"
-                    + $":{ExactlyOneShape(significant)}");
-                static int CountMethods(TypeModel t) =>
-                    t.Methods.Count + t.NestedTypes.Sum(CountMethods);
-            }
-            // Two/three-intrinsic partials are the next flip pool: a shape
-            // recurring there flips methods when paired with its pool-mates,
-            // so count each shape by pool size and each two-shape pair.
-            if (classified.Category == CensusCategory.Partial && intrinsicTotal is 2 or 3)
-            {
-                var shapes = new List<string>();
-                for (var i = 0; i < significant.Count; i++)
-                    if (CilFeatures.IsIntrinsicCall(significant[i]))
-                        shapes.Add(IntrinsicShape(significant, i));
-                foreach (var shape in shapes)
-                    Diagnostics.ShapeCounters.Hit($"near-flip-shape:pool{intrinsicTotal}:{shape}");
-                if (intrinsicTotal == 2 && shapes.Count == 2)
-                {
-                    shapes.Sort(StringComparer.Ordinal);
-                    Diagnostics.ShapeCounters.Hit($"near-flip-pair:{shapes[0]} + {shapes[1]}");
-                }
+                shapes.Sort(StringComparer.Ordinal);
+                Diagnostics.ShapeCounters.Hit($"near-flip-pair:{shapes[0]} + {shapes[1]}");
             }
         }
+        // Generic-definition partials are their own pool: the donor body
+        // lifts in definition form, so its residue shapes (deref,
+        // stack-address, producer forms) rank separately from the
+        // concrete pool. Generic labels only, by intrinsic shape.
+        if (Diagnostics.ShapeCounters.Enabled
+            && classified.Category == CensusCategory.Partial
+            && (method.GenericParameters.Count > 0 || HasGenericDeclaringType(type)))
+        {
+            var pool = intrinsicTotal == 0 ? "0" : intrinsicTotal == 1 ? "1"
+                : intrinsicTotal <= 3 ? "2-3" : intrinsicTotal <= 6 ? "4-6" : "7+";
+            Diagnostics.ShapeCounters.Hit($"generic-partial:pool{pool}");
+            for (var i = 0; i < significant.Count; i++)
+                if (CilFeatures.IsIntrinsicCall(significant[i]))
+                    Diagnostics.ShapeCounters.Hit(
+                        $"generic-partial-shape:pool{pool}:{IntrinsicShape(significant, i)}");
+        }
         return classified;
+    }
+
+    private static bool HasGenericDeclaringType(TypeModel type)
+    {
+        for (var cur = type; cur is not null; cur = cur.DeclaringType)
+            if (cur.GenericParameters.Count > 0) return true;
+        return false;
     }
 
     /// <summary>
@@ -403,6 +427,11 @@ public static class WorkspaceCensus
         "edi", "esi", "ebp", "esp", "dil", "sil", "bpl", "spl", "win32_this", "none", "rip",
         "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
         "struct_chunk", "pack", "global", "stack", "init_flag", "true", "false", "null",
+        // ARM64 residue forms minted by the lifter itself: expression-form
+        // names and condition tags name no sample identifier.
+        "LocalExpr", "BinaryExpr", "FieldExpr", "NativeExpr", "ConstExpr", "ArgExpr",
+        "MarkerExpr", "StaticFieldExpr", "ConvExpr", "AddressExpr", "arm64", "cond",
+        "eq", "ne", "ge", "gt", "le", "lt", "hi", "hs", "lo", "ls", "mi", "pl",
     };
 
     private static string GenericTemplate(string payload)
@@ -438,6 +467,9 @@ public static class WorkspaceCensus
                     && word[prefix.Length..].All(c => char.IsDigit(c)
                         || prefix.EndsWith('_') && c is >= 'A' and <= 'F')
                     ? prefix + "N"
+                    : word.Length is >= 2 and <= 4 && word[0] is 'x' or 'w' or 's' or 'd' or 'v' or 'q' or 'b' or 'h'
+                        && word[1..].All(char.IsDigit)
+                        ? "regN"
                     : word.Length is >= 3 and <= 5 && word[0] == 'r'
                         && word[1..].TrimEnd('b', 'w', 'd').All(char.IsDigit)
                         && word[1..].TrimEnd('b', 'w', 'd').Length > 0

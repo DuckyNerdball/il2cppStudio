@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
+using Il2CppStudio.Core.Lifting;
 using Il2CppStudio.Core.Lifting.Arm64;
 using Il2CppStudio.Core.Lifting.Runtime;
+using Il2CppStudio.Core.Registration;
 
 namespace Il2CppStudio.Tests;
 
@@ -60,6 +62,122 @@ public sealed class Arm64CallIdentityTests
     public void KindWithoutProvenEmissionDeclines() =>
         Assert.Equal(RuntimeHelperKind.Unknown,
             Arm64BlockTranslator.NamedIdentityKind(null, RuntimeHelperKind.ArrayNew));
+
+    [Theory]
+    // Untyped integer lane under an enum/int descriptor, typed
+    // underlying lane, narrow boolean lane in a register-width slot.
+    [InlineData(ValueKind.I4, 4, ValueKind.I4, null, false, true)]
+    [InlineData(ValueKind.I4, 4, ValueKind.I4, 4, false, true)]
+    [InlineData(ValueKind.I4, 1, ValueKind.I4, 4, false, true)]
+    [InlineData(ValueKind.I8, 8, ValueKind.I8, null, false, true)]
+    [InlineData(ValueKind.R8, 8, ValueKind.R8, null, false, true)]
+    // Reference field lane of a lane-built struct.
+    [InlineData(ValueKind.Ref, 8, ValueKind.Ref, 8, true, true)]
+    // Struct lane of exactly the field size.
+    [InlineData(ValueKind.Struct, 16, ValueKind.Struct, 16, false, true)]
+    // Width and kind mismatches decline.
+    [InlineData(ValueKind.I8, 8, ValueKind.I4, 4, false, false)]
+    [InlineData(ValueKind.I4, 4, ValueKind.I8, 8, false, false)]
+    [InlineData(ValueKind.R4, 4, ValueKind.R8, 8, false, false)]
+    [InlineData(ValueKind.I4, 4, ValueKind.Ref, 8, true, false)]
+    [InlineData(ValueKind.Ref, 8, ValueKind.I8, 8, false, false)]
+    [InlineData(ValueKind.Struct, 16, ValueKind.Struct, 8, false, false)]
+    [InlineData(ValueKind.Struct, 16, ValueKind.I8, null, false, false)]
+    public void MarkerBoxLaneCompatibility(ValueKind targetKind, int targetSize,
+        ValueKind laneKind, int? laneTypeSize, bool laneIsReference, bool expected) =>
+        Assert.Equal(expected, Arm64BlockTranslator.MarkerBoxLaneCompatible(
+            targetKind, targetSize, laneKind, laneTypeSize, laneIsReference));
+
+    [Fact]
+    public void MethodPointerCallRequiresAgreeingMethodInfo()
+    {
+        var pointer = new MarkerExpr(MarkerKind.MethodPointer, 7, "ptr",
+            usage: new MetadataUsage(0, MetadataUsageKind.MethodRef, 7));
+        var agreeing = new MarkerExpr(MarkerKind.MethodInfo, 7, "info",
+            usage: new MetadataUsage(0, MetadataUsageKind.MethodRef, 7));
+        var otherSpec = new MarkerExpr(MarkerKind.MethodInfo, 8, "info",
+            usage: new MetadataUsage(0, MetadataUsageKind.MethodRef, 8));
+        var otherKind = new MarkerExpr(MarkerKind.MethodInfo, 7, "info",
+            usage: new MetadataUsage(0, MetadataUsageKind.MethodDef, 7));
+        Assert.True(Arm64BlockTranslator.MethodPointerAgrees(pointer, agreeing));
+        Assert.False(Arm64BlockTranslator.MethodPointerAgrees(pointer, otherSpec));
+        Assert.False(Arm64BlockTranslator.MethodPointerAgrees(pointer, otherKind));
+        Assert.False(Arm64BlockTranslator.MethodPointerAgrees(pointer, null));
+        Assert.False(Arm64BlockTranslator.MethodPointerAgrees(agreeing, agreeing));
+    }
+
+    [Theory]
+    // A method descriptor in a native-width parameter is a
+    // function pointer; type/field descriptors in their handle
+    // parameters are tokens. Every other pairing declines.
+    [InlineData(MarkerKind.MethodInfo, ValueKind.Native, "System.IntPtr", true, true)]
+    [InlineData(MarkerKind.MethodInfo, ValueKind.Native, "System.IntPtr", false, false)]
+    [InlineData(MarkerKind.MethodInfo, ValueKind.Ref, "System.Object", true, false)]
+    [InlineData(MarkerKind.MethodPointer, ValueKind.Native, "System.IntPtr", true, false)]
+    [InlineData(MarkerKind.TypeInfo, ValueKind.Native, "System.IntPtr", true, false)]
+    [InlineData(MarkerKind.Il2CppType, ValueKind.Struct, "System.RuntimeTypeHandle", true, true)]
+    [InlineData(MarkerKind.Il2CppType, ValueKind.Native, "System.IntPtr", true, false)]
+    [InlineData(MarkerKind.FieldInfo, ValueKind.Struct, "System.RuntimeFieldHandle", true, true)]
+    [InlineData(MarkerKind.FieldInfo, ValueKind.Struct, "System.RuntimeTypeHandle", true, false)]
+    public void MarkerParameterFormProof(MarkerKind marker, ValueKind parameterKind,
+        string parameterFullName, bool descriptorResolves, bool expected) =>
+        Assert.Equal(expected, Arm64BlockTranslator.MarkerParamFormProven(
+            marker, parameterKind, parameterFullName, descriptorResolves));
+
+    [Theory]
+    // Whole-value load returned exactly: size and register class
+    // match the return type, directly or by one move, epilogue
+    // then return.
+    [InlineData(ValueKind.I4, 4, 4, false, true, false, true, true)]
+    [InlineData(ValueKind.I4, 1, 1, false, false, true, true, true)]
+    [InlineData(ValueKind.I4, 2, 2, false, true, false, true, true)]
+    [InlineData(ValueKind.I8, 8, 8, false, true, false, true, true)]
+    [InlineData(ValueKind.R4, 4, 4, true, true, false, true, true)]
+    [InlineData(ValueKind.R8, 8, 8, true, false, true, true, true)]
+    // Partial or wider load, kind mismatch, no return reach, or
+    // a non-epilogue consumer declines.
+    [InlineData(ValueKind.I4, 4, 1, false, true, false, true, false)]
+    [InlineData(ValueKind.I4, 1, 4, false, true, false, true, false)]
+    [InlineData(ValueKind.R4, 4, 4, false, true, false, true, false)]
+    [InlineData(ValueKind.I4, 4, 4, true, true, false, true, false)]
+    [InlineData(ValueKind.Ref, 8, 8, false, true, false, true, false)]
+    [InlineData(ValueKind.I4, 4, 4, false, false, false, true, false)]
+    [InlineData(ValueKind.I4, 4, 4, false, true, false, false, false)]
+    public void UnboxReturnLoadProof(ValueKind returnKind, int returnSize,
+        int loadSize, bool floatLoad, bool dstIsReturn, bool movToReturn,
+        bool retAfterEpilogue, bool expected) =>
+        Assert.Equal(expected, Arm64BlockTranslator.UnboxReturnLoadProven(
+            returnKind, returnSize, loadSize, floatLoad, dstIsReturn,
+            movToReturn, retAfterEpilogue));
+
+    [Theory]
+    [InlineData(true, false, false, true)]
+    [InlineData(true, true, false, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, false, false, false)]
+    public void FloatReturnProof(bool v0ScalarRead, bool x0ReadFirst,
+        bool packedRead, bool expected) =>
+        Assert.Equal(expected, Arm64BlockTranslator.FloatReturnProven(
+            v0ScalarRead, x0ReadFirst, packedRead));
+
+    [Theory]
+    // Whole-value load passed as a parameter of the same size
+    // and kind proves the boxed type through the call argument.
+    [InlineData(ValueKind.I4, 4, 4, false, true)]
+    [InlineData(ValueKind.I4, 1, 1, false, true)]
+    [InlineData(ValueKind.I8, 8, 8, false, true)]
+    [InlineData(ValueKind.R4, 4, 4, true, true)]
+    [InlineData(ValueKind.R8, 8, 8, true, true)]
+    // Partial or wider load, or a kind mismatch, declines.
+    [InlineData(ValueKind.I4, 4, 1, false, false)]
+    [InlineData(ValueKind.I4, 1, 4, false, false)]
+    [InlineData(ValueKind.R4, 4, 4, false, false)]
+    [InlineData(ValueKind.I4, 4, 4, true, false)]
+    [InlineData(ValueKind.Ref, 8, 8, false, false)]
+    public void UnboxCallLoadProof(ValueKind paramKind, int paramSize,
+        int loadSize, bool floatLoad, bool expected) =>
+        Assert.Equal(expected, Arm64BlockTranslator.UnboxCallLoadProven(
+            paramKind, paramSize, loadSize, floatLoad));
 
     private static byte[] Words(params uint[] words)
     {

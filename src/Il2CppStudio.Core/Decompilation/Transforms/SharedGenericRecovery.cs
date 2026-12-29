@@ -1286,10 +1286,43 @@ public static class SharedGenericRecovery
     }
 
     /// <summary>
+    /// A parameterized type whose argument violates the definition's
+    /// class/struct constraint (CS0452/CS0453) cannot be what the native
+    /// code instantiated; erased recovery substituted a wrong type.
+    /// </summary>
+    private static bool HasConstraintViolation(IType? type)
+    {
+        switch (type)
+        {
+            case ParameterizedType pt:
+                var def = pt.GetDefinition();
+                if (def is not null)
+                {
+                    var count = Math.Min(pt.TypeArguments.Count, def.TypeParameters.Count);
+                    for (var i = 0; i < count; i++)
+                    {
+                        var param = def.TypeParameters[i];
+                        var arg = pt.TypeArguments[i];
+                        if (arg.Kind is TypeKind.Unknown or TypeKind.TypeParameter) continue;
+                        if (param.HasReferenceTypeConstraint && arg.IsReferenceType == false) return true;
+                        if (param.HasValueTypeConstraint && arg.IsReferenceType == true) return true;
+                    }
+                }
+                return pt.TypeArguments.Any(HasConstraintViolation);
+            case ArrayType array:
+                return HasConstraintViolation(array.ElementType);
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
     /// The second type argument of a receiver <c>Unsafe.As&lt;Real, Shared&gt;(...)</c> names the shared native
     /// instantiation whose generic arguments were erased to placeholders; the concrete first half carries the
-    /// real arguments. Align the shared generic arguments (up to the shorter arity) when the result is used as
-    /// a member receiver. Non-receiver reinterpretations are left untouched.
+    /// real arguments. Align only the erased (object/__Canon) shared generic arguments when the result is
+    /// used as a member receiver: a concrete shared argument that merely differs from the real half is a
+    /// genuine instantiation, and rewriting it would invent a type the native code never named.
+    /// Non-receiver reinterpretations are left untouched.
     /// </summary>
     internal static AstType? AlignUnsafeAsTypeArguments(InvocationExpression inv, ICompilation? compilation = null, string enclosingNs = "")
     {
@@ -1298,11 +1331,20 @@ public static class SharedGenericRecovery
             && target.GetSymbol() is not IMethod { DeclaringType: { Name: "Unsafe", Namespace: "System.Runtime.CompilerServices" } })
             return null;
         // B12: TFrom := type of the ref argument, when the argument expression resolves
-        // to a concrete type and the printed half is erased object. Independent of the
-        // receiver use below — a non-receiver As still needs a well-typed first half.
+        // to a concrete type and the printed half is erased object — or a value type,
+        // which cannot satisfy the reference-type constraint (CS0452): erased-generic
+        // recovery can substitute the collection's item type for the collection type
+        // itself, and the ref argument's real type is the witness that fixes it.
+        // Independent of the receiver use below — a non-receiver As still needs a
+        // well-typed first half.
+        var printedFrom = target.TypeArguments.ElementAt(0);
+        var printedFromType = printedFrom?.Annotation<TypeResolveResult>()?.Type
+            ?? (compilation is null || printedFrom is null ? null : CompileFixups.TypeFromPrinted(printedFrom, compilation, enclosingNs));
         if (inv.Arguments.Count == 1
             && inv.Arguments[0] is DirectionExpression { Expression: var refArg }
-            && IsObject(target.TypeArguments.ElementAt(0)))
+            && (IsObject(printedFrom)
+                || printedFromType is { IsReferenceType: false, Kind: not (TypeKind.Unknown or TypeKind.TypeParameter) }
+                || HasConstraintViolation(printedFromType)))
         {
             // First concrete (non-object, non-type-parameter) witness wins; an
             // erased object or open type-parameter annotation on one source must
@@ -1334,6 +1376,74 @@ public static class SharedGenericRecovery
                         IField f => f.ReturnType,
                         IProperty p => p.ReturnType,
                         _ => null,
+                    });
+                }
+            }
+            if (argType is null && compilation is not null)
+            {
+                // The ref argument's annotation was lost; its declaration in
+                // an enclosing scope still names the real type. Locals may be
+                // declared by a variable statement, an out/ref declaration
+                // expression, a foreach/using/catch variable, or a parameter
+                // of the enclosing method, constructor, operator, local
+                // function or lambda.
+                var unwrapped = refArg;
+                while (unwrapped is ParenthesizedExpression paren) unwrapped = paren.Expression;
+                if (unwrapped is IdentifierExpression refId)
+                {
+                    AstType? DeclaredType(AstNode scope)
+                    {
+                        foreach (var vds in scope.DescendantsAndSelf.OfType<VariableDeclarationStatement>())
+                            if (vds.Variables.Any(v => v.Name == refId.Identifier))
+                                return vds.Type;
+                        foreach (var d in scope.DescendantsAndSelf.OfType<DeclarationExpression>())
+                            if (d.Designation is SingleVariableDesignation svd && svd.Identifier == refId.Identifier)
+                                return d.Type;
+                        foreach (var f in scope.DescendantsAndSelf.OfType<ForeachStatement>())
+                            if (f.VariableDesignation is SingleVariableDesignation svd && svd.Identifier == refId.Identifier)
+                                return f.VariableType;
+                        foreach (var c in scope.DescendantsAndSelf.OfType<CatchClause>())
+                            if (c.VariableName == refId.Identifier)
+                                return c.Type;
+                        return null;
+                    }
+                    for (AstNode? n = refArg.Parent; n is not null && argType is null; n = n.Parent)
+                    {
+                        var parameters = n switch
+                        {
+                            MethodDeclaration md => md.Parameters,
+                            ConstructorDeclaration cd => cd.Parameters,
+                            OperatorDeclaration od => od.Parameters,
+                            IndexerDeclaration idx => idx.Parameters,
+                            LocalFunctionDeclarationStatement lf => lf.Declaration.Parameters,
+                            LambdaExpression lambda => lambda.Parameters,
+                            AnonymousMethodExpression anon => anon.Parameters,
+                            _ => null,
+                        };
+                        if (parameters?.FirstOrDefault(par => par.Name == refId.Identifier)?.Type is { } paramType)
+                            argType = Concrete(CompileFixups.TypeFromPrinted(paramType, compilation, enclosingNs));
+                        else if (n is BlockStatement block && DeclaredType(block) is { } declaredType)
+                            argType = Concrete(CompileFixups.TypeFromPrinted(declaredType, compilation, enclosingNs));
+                    }
+                }
+                else if (unwrapped is MemberReferenceExpression memberRef)
+                {
+                    // ref holder.field with the member annotation lost: the
+                    // receiver type's unique member of that name is the witness.
+                    var receiverType = memberRef.Target?.Annotation<ResolveResult>()?.Type?.GetDefinition();
+                    var members = receiverType?.GetMembers(m => m.Name == memberRef.MemberName)
+                        .Where(m => m is IField or IProperty).ToList();
+                    if (members is { Count: 1 })
+                        argType = Concrete(members[0].ReturnType);
+                }
+                else if (unwrapped is IndexerExpression indexer)
+                {
+                    var targetType = indexer.Target?.Annotation<ResolveResult>()?.Type;
+                    argType = Concrete(targetType switch
+                    {
+                        ArrayType array => array.ElementType,
+                        _ => targetType?.GetDefinition()?.Properties
+                            .FirstOrDefault(prop => prop.IsIndexer)?.ReturnType,
                     });
                 }
             }
@@ -1448,6 +1558,38 @@ public static class SharedGenericRecovery
             return CompileFixups.TypeFromPrintedText(text, compilation, enclosingNs);
         }
 
+        // The second half can carry the same erased substitution: a
+        // class-constrained parameter filled with the collection's item
+        // type (CS0452) while the first half still names the collection.
+        // When the first half is a reference type parameterized by exactly
+        // that item type, it is the proven filler for the constrained slot.
+        {
+            var printedTo = target.TypeArguments.ElementAt(1);
+            var printedToType = printedTo?.Annotation<TypeResolveResult>()?.Type
+                ?? (compilation is null || printedTo is null ? null : CompileFixups.TypeFromPrinted(printedTo, compilation, enclosingNs));
+            var fromType = target.TypeArguments.ElementAt(0)?.Annotation<TypeResolveResult>()?.Type
+                ?? (compilation is null ? null : CompileFixups.TypeFromPrinted(target.TypeArguments.ElementAt(0), compilation, enclosingNs));
+            if (printedToType is ParameterizedType toPt && fromType is { IsReferenceType: true }
+                && printedTo is not null && GenericTypeArguments(printedTo) is { } toArgs)
+            {
+                var def = toPt.GetDefinition();
+                if (def is not null)
+                {
+                    var slotCount = Math.Min(Math.Min(toPt.TypeArguments.Count, def.TypeParameters.Count), toArgs.Count);
+                    for (var i = 0; i < slotCount; i++)
+                    {
+                        var param = def.TypeParameters[i];
+                        var arg = toPt.TypeArguments[i];
+                        if (param.HasReferenceTypeConstraint
+                            && arg.IsReferenceType == false
+                            && arg.Kind is not (TypeKind.Unknown or TypeKind.TypeParameter)
+                            && fromType.TypeArguments.Any(a => a.Equals(arg)))
+                            toArgs.ElementAt(i).ReplaceWith(target.TypeArguments.ElementAt(0).Clone());
+                    }
+                }
+            }
+        }
+
         if (inv.Parent is not MemberReferenceExpression receiver || !ReferenceEquals(receiver.Target, inv)) return null;
         var real = target.TypeArguments.ElementAt(0);
         var shared = target.TypeArguments.ElementAt(1);
@@ -1461,7 +1603,7 @@ public static class SharedGenericRecovery
         {
             var realArg = realArgs.ElementAt(i);
             var sharedArg = sharedArgs.ElementAt(i);
-            if (IsObject(realArg) || realArg.ToString() == sharedArg.ToString()) continue;
+            if (IsObject(realArg) || !IsObject(sharedArg)) continue;
             sharedArg.ReplaceWith(realArg.Clone());
             changed = true;
         }

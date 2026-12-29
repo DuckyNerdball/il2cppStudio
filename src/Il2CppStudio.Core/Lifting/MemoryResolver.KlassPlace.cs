@@ -13,6 +13,7 @@ internal enum KlassPlace
     ElementClass,
     VTableEntry,
     VTableMethod,
+    StackSlotSize,
 }
 
 /// <summary>Why a descriptor load was not resolved to a place.</summary>
@@ -103,6 +104,25 @@ public sealed partial class MemoryResolver
         {
             if (size == pointerSize) return KlassPlace.ElementClass;
             decline = KlassPlaceDecline.WidthMismatch;
+            return KlassPlace.None;
+        }
+        // Stack-slot size: the 32-bit size a value of this type
+        // occupies in a stack slot, which sizes the dynamic stack
+        // buffer a generic copy moves through. On the 64-bit
+        // pre-v107 layout it follows instance_size at 0xFC; the
+        // v107/v108 layouts move it, so those offsets are not named
+        // here. The value depends on the exact type, so a runtime
+        // descriptor of a possibly derived type declines: its size
+        // is not the declared type's size.
+        if (pointerSize == 8 && versionMajor < 107 && disp == 0xFC)
+        {
+            if (size != 4)
+            {
+                decline = KlassPlaceDecline.WidthMismatch;
+                return KlassPlace.None;
+            }
+            if (exactIdentity || versionMajor < 21) return KlassPlace.StackSlotSize;
+            decline = KlassPlaceDecline.RuntimeIdentity;
             return KlassPlace.None;
         }
         if (size == pointerSize && disp >= vtableOffset)
@@ -208,6 +228,13 @@ public sealed partial class MemoryResolver
                 (int)((disp - VTableOffset) / VTableEntrySize),
                 $"vtable[{(disp - VTableOffset) / VTableEntrySize}].method",
                 m.Base),
+            // Identity travels with the size value: the descriptor
+            // marker it was loaded through (base), its type usage,
+            // and any resolved type, so a consumer sizing a copy by
+            // this value can recover which type it sizes.
+            KlassPlace.StackSlotSize => new MarkerExpr(MarkerKind.StackSlotSize, m.Index,
+                $"{m.Describe()}.stack_slot_size", m, m.Usage)
+                { ResolvedType = m.ResolvedType, Origin = m.Origin },
             _ => null,
         };
     }

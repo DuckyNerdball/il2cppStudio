@@ -116,6 +116,39 @@ public sealed class KlassPlaceTests
         Assert.Equal(KlassPlace.ElementClass, Classify(MarkerKind.Klass, false, Element64, 8, out _));
     }
 
+    [Theory]
+    [InlineData(MarkerKind.TypeInfo, true)]
+    [InlineData(MarkerKind.Klass, true)]
+    public void StackSlotSize_ResolvesUnderExactIdentity_OnPreV107Layout(
+        MarkerKind marker, bool exact)
+    {
+        Assert.Equal(KlassPlace.StackSlotSize, Classify(marker, exact, 0xFC, 4, out var decline));
+        Assert.Equal(KlassPlaceDecline.None, decline);
+        // A neighbouring size field is a different place, and a
+        // wider read straddles two of them.
+        Assert.Equal(KlassPlace.None, Classify(marker, exact, 0xF8, 4, out _));
+        Assert.Equal(KlassPlace.None, Classify(marker, exact, 0xFC, 8, out var dw));
+        Assert.Equal(KlassPlaceDecline.WidthMismatch, dw);
+    }
+
+    [Fact]
+    public void StackSlotSize_DeclinesForRuntimeDescriptorAndMovedLayouts()
+    {
+        // A derived runtime type's stack-slot size is not the
+        // declared type's size.
+        Assert.Equal(KlassPlace.None,
+            Classify(MarkerKind.Klass, false, 0xFC, 4, out var d1));
+        Assert.Equal(KlassPlaceDecline.RuntimeIdentity, d1);
+        // The v107/v108 layouts move the field; 0xFC is not named
+        // as the size there, nor on the 32-bit layout.
+        Assert.Equal(KlassPlace.None,
+            Classify(MarkerKind.TypeInfo, true, 0xFC, 4, out _, version: 107));
+        Assert.Equal(KlassPlace.None,
+            Classify(MarkerKind.TypeInfo, true, 0xFC, 4, out _, version: 108));
+        Assert.Equal(KlassPlace.None,
+            Classify(MarkerKind.TypeInfo, true, 0xFC, 4, out _, pointerSize: 4));
+    }
+
     [Fact]
     public void ExactIdentity_OnlyFromTheSameTypeSlot()
     {

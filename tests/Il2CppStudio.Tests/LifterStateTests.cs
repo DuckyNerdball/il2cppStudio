@@ -166,6 +166,90 @@ public sealed class LifterStateTests
     }
 
     [Fact]
+    public void StackSlotAccumulator_GetsDeferredPhiAtLoopHeader()
+    {
+        // Accumulator in a stack slot, initialised to a constant before the loop and
+        // updated on the back edge: the header is entered with only the entry
+        // predecessor lifted, so copying its constant would drop every update.
+        var (regs, _, _) = NewTracker();
+        var (ctx, _) = NewEmitContext(out _);
+        var entry = NewBlock();
+        var header = NewBlock();
+        var backedge = NewBlock();
+        entry.Successors.Add(header);
+        header.Predecessors.AddRange([entry, backedge]);
+        header.Successors.Add(backedge);
+        backedge.Predecessors.Add(header);
+        backedge.Successors.Add(header);
+
+        regs.SetSlot(24, new ConstExpr(0, ValueKind.I4));
+        regs.SpillLiveOut(ctx, entry);
+        regs.EnterBlock(header, isEntry: false);
+
+        var phi = Assert.IsType<LocalExpr>(regs.GetSlot(24));
+        Assert.Equal(ValueKind.I4, phi.Kind);
+
+        // The back edge stores its updated value into the phi local on arrival.
+        regs.EnterBlock(backedge, isEntry: false);
+        regs.SetSlot(24, new ConstExpr(7, ValueKind.I4));
+        var (backCtx, backIl) = NewEmitContext(out _);
+        regs.SpillLiveOut(backCtx, backedge);
+        Assert.Contains(backIl, i => i.OpCode == CilOpCodes.Stloc
+            && i.Operand is CilLocalVariable local && local == phi.Local);
+    }
+
+    [Fact]
+    public void InlinedJoinHeader_CreatesSlotPhiOnFirstEdgeAndStoresOnLaterEdges()
+    {
+        // A join/loop header inlined before any normal entry has no entry
+        // slot map: the first inlined edge must create the phi locals from
+        // the current slot state, or the downstream body reads the first
+        // edge's accumulator value on every iteration.
+        var (regs, _, _) = NewTracker();
+        var (ctx, il) = NewEmitContext(out var module);
+        var header = NewBlock();
+        header.Predecessors.AddRange([NewBlock(), NewBlock()]);
+
+        var initial = regs.NewLocal(module.CorLibTypeFactory.String);
+        regs.SetSlot(24, new LocalExpr(initial));
+        regs.SetSlot(32, new StringExpr("seed", module.CorLibTypeFactory.String));
+        regs.EmitEntrySlotPhiStores(ctx, header);
+
+        // The local slot registers itself; the literal slot mints a phi.
+        Assert.Same(initial, Assert.IsType<LocalExpr>(regs.GetSlot(24)).Local);
+        var phi = Assert.IsType<LocalExpr>(regs.GetSlot(32));
+        Assert.Contains(il, i => i.OpCode == CilOpCodes.Stloc
+            && i.Operand is CilLocalVariable local && local == phi.Local);
+
+        // A later inlined edge (the back edge) stores its updated values
+        // into both locals instead of dropping them.
+        var updated = regs.NewLocal(module.CorLibTypeFactory.String);
+        regs.SetSlot(24, new LocalExpr(updated));
+        regs.SetSlot(32, new LocalExpr(updated));
+        var (backCtx, backIl) = NewEmitContext(out _);
+        regs.EmitEntrySlotPhiStores(backCtx, header);
+        Assert.Contains(backIl, i => i.OpCode == CilOpCodes.Stloc
+            && i.Operand is CilLocalVariable local && local == initial);
+        Assert.Contains(backIl, i => i.OpCode == CilOpCodes.Stloc
+            && i.Operand is CilLocalVariable local && local == phi.Local);
+    }
+
+    [Fact]
+    public void InlinedSinglePredecessorBlock_CreatesNoSlotPhi()
+    {
+        var (regs, _, _) = NewTracker();
+        var (ctx, il) = NewEmitContext(out var module);
+        var block = NewBlock();
+        block.Predecessors.Add(NewBlock());
+
+        regs.SetSlot(24, new StringExpr("seed", module.CorLibTypeFactory.String));
+        regs.EmitEntrySlotPhiStores(ctx, block);
+
+        Assert.IsType<StringExpr>(regs.GetSlot(24));
+        Assert.Empty(il);
+    }
+
+    [Fact]
     public void MutableStackSlotReuse_RequiresTypeIdentityAcrossPaths()
     {
         var module = new ModuleDefinition("SlotIdentity", KnownCorLibs.SystemRuntime_v8_0_0_0);
@@ -1232,6 +1316,29 @@ public sealed class LifterStateTests
         // The field may have been mutated by the call; the argument value cannot.
         Assert.Null(regs.NarrowedView(reload));
         Assert.NotNull(regs.NarrowedView(arg));
+    }
+
+    [Fact]
+    public void ClobberVolatiles_ModeledCallKeepsZeroedSlots_NativeCallClearsThem()
+    {
+        // A modeled call (runtime helper, CRT math, delegate construction)
+        // emits its effects explicitly; a leftover stack address in an
+        // argument register it does not consume is not a buffer it writes,
+        // and clearing there erased zero slots a modeled zeroing helper
+        // had just recorded. An unresolved native call may write through
+        // the address invisibly, so its zeroed buffer stays forgotten.
+        var (regs, _, _) = NewTracker();
+        regs.SetSlot(0x40, new ConstExpr(0L, ValueKind.I8), 8);
+        regs.SetSlot(0x48, new ConstExpr(0L, ValueKind.I8), 8);
+        regs.Set(Register.R8, new StackAddrPlaceholder(0x40));
+        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
+        Assert.NotNull(regs.GetSlot(0x40));
+        Assert.NotNull(regs.GetSlot(0x48));
+
+        regs.Set(Register.R8, new StackAddrPlaceholder(0x40));
+        regs.ClobberVolatiles(CallEmitter.Volatile);
+        Assert.Null(regs.GetSlot(0x40));
+        Assert.Null(regs.GetSlot(0x48));
     }
 
     [Fact]

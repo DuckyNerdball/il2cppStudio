@@ -98,6 +98,8 @@ internal static class SyntheticIl
             "Ceiling" => Math.Ceiling(ToDouble(args[0])),
             "Abs" => Math.Abs(ToDouble(args[0])),
             "Sqrt" => Math.Sqrt(ToDouble(args[0])),
+            "Pow" => Math.Pow(ToDouble(args[0]), ToDouble(args[1])),
+            "Log2" => Math.Log2(ToDouble(args[0])),
             _ => throw new InvalidOperationException($"Synthetic interpreter does not handle call {member.Name}"),
         };
     }

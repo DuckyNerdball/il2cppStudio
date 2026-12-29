@@ -22,9 +22,18 @@ internal sealed partial class Arm64BlockTranslator
         if (bk == 99 && !acc.HasIndexRegister)
             return LoadStackSlot(disp - _spDelta, size, isFloat);
         var baseExpr = bk < 0 ? new ConstExpr(0, ValueKind.I8) : GetRegRaw(bk);
-        if (baseExpr is MarkerExpr { Marker: MarkerKind.TypeInfo } && !acc.HasIndexRegister
+        if (baseExpr is MarkerExpr { Marker: MarkerKind.TypeInfo } typeInfoBase && !acc.HasIndexRegister
             && ((size == 1 && disp is >= 200 and <= 360) || (size == 4 && disp is >= 200 and <= 260)))
+        {
+            // Descriptor places in this range (initialisation flag,
+            // stack-slot size) resolve through the shared place
+            // table so the marker identity travels with the value;
+            // only a load the table declines keeps the legacy
+            // anonymous flag form.
+            if (_mem.Load(typeInfoBase, null, 1, disp, size) is { } descriptorPlace)
+                return descriptorPlace;
             return new MarkerExpr(MarkerKind.InitFlag, -1, "cctor_init");
+        }
         if (baseExpr is ConstExpr cb && !acc.HasIndexRegister)
             return ReadGlobal(unchecked((ulong)(cb.Value + disp)), size, isFloat);
         if (baseExpr is StackAddrPlaceholder sp && !acc.HasIndexRegister)
@@ -115,7 +124,7 @@ internal sealed partial class Arm64BlockTranslator
                     $"arm64-place-load:ext={(signExtend ? "sign" : "zero")}:size{size}"
                     + $":float={(isFloat ? "yes" : "no")}"
                     + $":loaded={loaded.GetType().Name}/{loaded.Kind}"
-                    + $":loadedtype={_mem.TypeCategory(loaded.Type)}"
+                    + $":loadedtype={_mem.SpecialTypeCategory(loaded.Type)}"
                     + $":elem={(loaded.Type is null ? "none" : loaded.Type.ElementType.ToString())}"
                     + $":pair={(pair ? "yes" : "no")}");
             return ApplyLoadExtension(loaded, size, signExtend, isFloat);
@@ -135,10 +144,165 @@ internal sealed partial class Arm64BlockTranslator
                 : "")
             + (baseExpr is LocalExpr provLocal
                 ? $":prov={(_gotLocalValues.ContainsKey(provLocal.Local) ? "got-marker" : _gotLocals.Contains(provLocal.Local) ? "got" : _derefedRefLocals.Contains(provLocal.Local) ? "derefed-ref" : _byRefOffsetBias.ContainsKey(provLocal.Local) ? "byref-bias" : "none")}"
+                  + $":localorigin={LocalProvenance(provLocal.Local)}:stores={LocalStoreForm(provLocal.Local)}"
+                  + (_callNativeResultKind.TryGetValue(provLocal.Local, out var resultKind)
+                      ? $":callkind={resultKind}" : "")
+                  + (_joinLocalSources.TryGetValue(provLocal.Local, out var joinSources)
+                      ? $":joinsources={string.Join("+", joinSources.Order())}" : "")
                 : ""));
-        return new NativeExpr($"*({baseExpr.Describe()}+0x{disp:X})",
+        if (baseExpr is LocalExpr otherLocal && LocalProvenance(otherLocal.Local) == "other")
+            ShapeCounters.Hit(
+                $"arm64-deref-other-local:kind={otherLocal.Kind}"
+                + $":localtype={_mem.SpecialTypeCategory(otherLocal.Local.VariableType)}"
+                + $":disp{(disp == 0 ? "zero" : disp is > 0 and <= 0x40 ? "small" : disp > 0 ? "large" : "neg")}"
+                + $":size{size}:float={(isFloat ? "yes" : "no")}"
+                + $":reg={(bk >= 32 ? "vector" : bk <= 7 ? $"arg{bk}" : bk is >= 19 and <= 28 ? "callee-saved" : "other")}"
+                + $":producer={LocalStoreProducerForm(otherLocal.Local)}"
+                + $":stores={LocalStoreForm(otherLocal.Local)}");
+        // Descriptor-place residue: what the following instructions
+        // do with the value ranks whether a consumer proof (guard,
+        // type test, walk) could ever consume this half alone.
+        if (_curInsns is { } followingInsns
+            && (baseExpr is MarkerExpr || TryFlattenMarkerAdd(baseExpr, out _, out _)))
+        {
+            var flatDisp = TryFlattenMarkerAdd(baseExpr, out var flatMarker2, out var flatConst2)
+                ? disp + flatConst2 : disp;
+            if (flatDisp is >= 0 and <= 0x400)
+            {
+                var next = string.Join("+", Enumerable.Range(_curInsnIdx + 1, 3)
+                    .Where(k => k < followingInsns.Count)
+                    .Select(k => followingInsns[k].Ins.Mnemonic.ToString().ToLowerInvariant()));
+                var markerBase = baseExpr as MarkerExpr ?? flatMarker2;
+                ShapeCounters.Hit(
+                    $"arm64-marker-deref:base={(baseExpr is MarkerExpr bm ? bm.Marker.ToString() : "add-" + flatMarker2.Marker)}"
+                    + $":disp{flatDisp:X}:size{size}:next={next}");
+                ShapeCounters.Hit(
+                    $"arm64-marker-deref-detail:base={markerBase.Marker}:disp{flatDisp:X}:size{size}:next={next}"
+                    + $":origin={(markerBase.Origin is { } om ? om.Marker.ToString() : "none")}"
+                    + $":resolved={_mem.SpecialTypeCategory(markerBase.ResolvedType)}"
+                    + $":usage={(markerBase.Usage is { } usageKind ? usageKind.Kind.ToString() : "none")}");
+                // Whole-shape ranking for generic-context descriptor
+                // dereferences: the destination register and the
+                // identity class of the first following direct call
+                // decide whether a helper-shape proof could consume
+                // the loaded value. Runtime API names are generic;
+                // every other target is classed, never named.
+                var dstReg = Arm64Lifter.RegKey(dst);
+                var callClass = "none";
+                for (var k = _curInsnIdx + 1; k < Math.Min(followingInsns.Count, _curInsnIdx + 6); k++)
+                {
+                    var nextIns = followingInsns[k].Ins;
+                    if (nextIns.Mnemonic is Arm64Mnemonic.BLR) { callClass = "indirect"; break; }
+                    if (nextIns.Mnemonic is not Arm64Mnemonic.BL) continue;
+                    var targetVa = Arm64Lifter.BranchTarget(followingInsns[k].Address, nextIns, 0);
+                    var targetName = _symbolNames?.GetValueOrDefault(targetVa)
+                        ?? _helpers?.ExportNames.GetValueOrDefault(targetVa);
+                    callClass = targetName is null ? "sub"
+                        : targetName.StartsWith("il2cpp_", StringComparison.Ordinal) ? targetName
+                        : "other-export";
+                    break;
+                }
+                ShapeCounters.Hit(
+                    $"arm64-marker-deref-call:base={markerBase.Marker}:disp{flatDisp:X}:size{size}"
+                    + $":dst{(dstReg is >= 0 and <= 30 ? dstReg.ToString() : "other")}:call={callClass}"
+                    + $":origin={(markerBase.Origin is { } om2 ? om2.Marker.ToString() : "none")}");
+                // The +0x10 descriptor word: whether the loaded value
+                // is itself the indirect-call target, an arithmetic
+                // operand feeding one, or a plain argument decides
+                // if it is a method pointer, a name pointer, or a
+                // second context slot. Register roles only.
+                if (flatDisp == 0x10 && markerBase.Marker is MarkerKind.MethodInfo or MarkerKind.RgctxData)
+                {
+                    var roles = new List<string>();
+                    for (var k = _curInsnIdx + 1; k < Math.Min(followingInsns.Count, _curInsnIdx + 5); k++)
+                    {
+                        var nextIns = followingInsns[k].Ins;
+                        var defs = new List<int>(2);
+                        var reads = new List<int>(4);
+                        Arm64Lifter.ClassifyOperands(nextIns, defs, reads);
+                        var role = nextIns.Mnemonic is Arm64Mnemonic.BLR && reads.Contains(dstReg) ? "calltarget"
+                            : defs.Contains(dstReg) && reads.Contains(dstReg) ? "readwrite"
+                            : defs.Contains(dstReg) ? "redef"
+                            : reads.Contains(dstReg) ? "read"
+                            : "none";
+                        roles.Add(nextIns.Mnemonic.ToString().ToLowerInvariant() + ":" + role);
+                        if (role is "redef" or "calltarget") break;
+                    }
+                    ShapeCounters.Hit(
+                        $"arm64-marker-disp10:base={markerBase.Marker}:dst{(dstReg is >= 0 and <= 30 ? dstReg.ToString() : "other")}"
+                        + $":usage={(markerBase.Usage is { } u10 ? u10.Kind.ToString() : "none")}"
+                        + $":origin={(markerBase.Origin is { } om10 ? om10.Marker.ToString() : "none")}"
+                        + $":baseform={(markerBase.Base is MarkerExpr mb10 ? mb10.Marker.ToString() : markerBase.Base?.GetType().Name ?? "none")}"
+                        + $":roles={string.Join("+", roles)}");
+                }
+            }
+        }
+        var residue = new NativeExpr($"*({baseExpr.Describe()}+0x{disp:X})",
             isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4)
-            : dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4);
+            : dst.Value.Kind == Arm64RegisterKind.X ? ValueKind.I8 : ValueKind.I4)
+        {
+            Producer = baseExpr is MarkerExpr { Marker: MarkerKind.Klass or MarkerKind.TypeInfo }
+                && disp is 0xA8 or 0xB0 or 0xC8 or 0x12C or 0x12E or 0x130
+                ? $"klasswalk-disp{disp:X}"
+                : "deref",
+            ProducerDetail = $"base={baseExpr.GetType().Name}/{baseExpr.Kind}"
+                + $":basetype={_mem.SpecialTypeCategory(baseExpr.Type)}"
+                + $":disp{(disp == 0 ? "zero" : disp is > 0 and <= 0x40 ? "small" : disp > 0 ? "large" : "neg")}"
+                + $":size{size}:idx={(indexExpr is null ? "none" : indexExpr.GetType().Name)}"
+                + (baseExpr is MarkerExpr dispMarker
+                    ? $":marker={dispMarker.Marker}:markerdisp{(disp is >= 0 and <= 0x400 ? disp.ToString("X") : "other")}"
+                      + $":usage={(dispMarker.Usage is { } du ? du.Kind.ToString() : "none")}"
+                    : ""),
+        };
+        // A 32-bit load at a class-initialisation flag offset through
+        // an unproven base is only a candidate guard test: the offset
+        // alone does not prove the base is a class descriptor (a real
+        // field can sit there), so the value stays residue unless the
+        // branch that tests it also proves the guard shape — the
+        // zero edge calling the class-initialisation helper with
+        // this same base. Record the provenance for that proof.
+        if (!isFloat && indexExpr is null && size == 8 && disp == 0x10
+            && baseExpr is MarkerExpr { Marker: MarkerKind.MethodInfo } invokerMarker)
+            _invokerCandidates[residue] = invokerMarker;
+        if (!isFloat && indexExpr is null && IsInitFlagLoad(disp, size)
+            && baseExpr is NativeExpr or LocalExpr or BinaryExpr)
+            _initFlagCandidates[residue] = (baseExpr,
+                ReferenceEquals(baseExpr, GetRegRaw(0)) ? 0 : bk);
+        // The generic-context class-initialisation test reads the
+        // descriptor bitflags byte through an add-folded base
+        // (descriptor + 0x135, a two-byte load whose low bit is the
+        // initialised flag) because the odd offset is not encodable
+        // as a scaled load displacement. It is a guard candidate on
+        // the same terms as the flag load above: only the branch
+        // shape — zero edge calling the initialisation helper with
+        // the descriptor still in x0 — proves it, and the descriptor
+        // register is proven here by identity with the x0 value.
+        else if (!isFloat && indexExpr is null && size is 1 or 2
+            && baseExpr is BinaryExpr { Op.Code: CilCode.Add, Right: ConstExpr addConst }
+            && disp + addConst.Value == 0x135
+            && baseExpr is BinaryExpr addBase)
+            // The descriptor register is whichever register currently
+            // holds the unshifted descriptor value, not only x0: the
+            // zero edge commonly moves it from a callee-saved register
+            // into x0, and recording -1 there made that exact guard
+            // decline as x0-unproven. No register holding it (a join
+            // local reloaded under a different form) still declines.
+            _initFlagCandidates[residue] = (addBase.Left,
+                RegisterHolding(addBase.Left));
+        return residue;
+    }
+
+    /// <summary>
+    /// The register currently holding exactly this value, or -1 when
+    /// none does. Identity first, then the same-value forms a spill
+    /// reload produces; a different value in every register declines.
+    /// </summary>
+    private int RegisterHolding(Expr value)
+    {
+        for (var r = 0; r <= 30; r++)
+            if (_regs.TryGetValue(r, out var held) && SameValue(held, value))
+                return r;
+        return -1;
     }
 
     /// <summary>
@@ -289,6 +453,21 @@ internal sealed partial class Arm64BlockTranslator
         int scale = acc.HasExtend && acc.Extend.Amount > 0 ? 1 << acc.Extend.Amount : 1;
         if (indexExpr is not null && acc.HasExtend)
             indexExpr = NormalizeIndexExtend(acc, indexExpr);
+        // A stack address stored as a value: whether its slot is
+        // already bound to a typed local ranks the interception
+        // proof (bound address is that local's address; unbound
+        // declines rather than inventing a type).
+        if (value is StackAddrPlaceholder valueSp)
+        {
+            Counter($"arm64-stackaddr-store:slot={StackAddrSlotForm(valueSp.Key)}"
+                + $":size{size}:base={baseExpr.GetType().Name}/{baseExpr.Kind}"
+                + $":basetype={_mem.SpecialTypeCategory(baseExpr.Type)}"
+                + $":idx={(indexExpr is null ? "none" : indexExpr.GetType().Name)}");
+            // A bound slot's address stored as a value is the bound
+            // local's address; an unbound slot declines in place.
+            if (ResolveBoundStackAddr(ctx, value, allowContent: false) is { } boundValue)
+                value = boundValue;
+        }
         if (_mem.Store(ctx, baseExpr, indexExpr, scale, disp, size, value)) return true;
         if (TryStoreStructArrayByteOffset(ctx, baseExpr, indexExpr, scale, disp, size, value)) return true;
         ShapeCounters.Hit(
@@ -377,11 +556,51 @@ internal sealed partial class Arm64BlockTranslator
                 && (subField.Type is null || _mem.ValueSize(subField.Type) <= size))
                 return subField;
         }
-        return new NativeExpr($"stack[0x{key:X}]", isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4) : (size == 4 ? ValueKind.I4 : ValueKind.I8));
+        return new NativeExpr($"stack[0x{key:X}]", isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4) : (size == 4 ? ValueKind.I4 : ValueKind.I8))
+            { Producer = "stack-slot", ProducerDetail = $"size{size}" };
     }
 
     private void StoreStackSlot(EmitContext ctx, long key, int size, Expr value)
     {
+        if (value is StackAddrPlaceholder valueSp && valueSp.Key != key)
+        {
+            // A stack address stored into a stack slot (often a
+            // field of a bound struct local): rank by the value
+            // slot's binding and the destination slot's form, then
+            // substitute the proven bound address when there is one.
+            Counter($"arm64-stackaddr-store-slot:value={StackAddrSlotForm(valueSp.Key)}"
+                + $":dst={StackAddrSlotForm(key)}:size{size}");
+            Counter($"arm64-stackaddr-store-layout:value={StackAddrSlotLayout(valueSp.Key)}"
+                + $":dst={StackAddrSlotLayout(key)}");
+            if (TryFindStackStruct(key, out var dstStart, out var dstEntry)
+                && _mem.TypeDefOf(dstEntry.Type) is >= 0 and var dstTd)
+            {
+                var dstOff = (int)(key - dstStart);
+                var dstFields = _mem.FieldsOf(dstTd, dstEntry.Type)
+                    .Where(f => !f.IsStatic && f.Offset <= dstOff
+                        && dstOff < f.Offset + Math.Max(1, _mem.ValueSize(_mem.FieldType(f, dstEntry.Type))))
+                    .Select(f => $"+{dstOff - f.Offset}:{_mem.SpecialTypeCategory(_mem.FieldType(f, dstEntry.Type))}"
+                        + $":size{_mem.ValueSize(_mem.FieldType(f, dstEntry.Type))}")
+                    .ToList();
+                Counter($"arm64-stackaddr-store-dstfield:off{dstOff}:"
+                    + (dstFields.Count == 0 ? "none" : string.Join(",", dstFields)));
+                Counter($"arm64-stackaddr-store-x:value={StackAddrSlotLayout(valueSp.Key)}"
+                    + $":dstfield={(dstFields.Count == 0 ? "none" : string.Join(",", dstFields))}");
+                // Destination layout ranking: whether a field of the
+                // destination type starts exactly at the store offset
+                // (a type proof for the aggregate being addressed) or
+                // the offset only falls inside a larger field.
+                var dstLayout = string.Join(",", _mem.FieldsOf(dstTd, dstEntry.Type)
+                    .Where(f => !f.IsStatic)
+                    .OrderBy(f => f.Offset)
+                    .Select(f => $"{f.Offset}:{_mem.SpecialTypeCategory(_mem.FieldType(f, dstEntry.Type))}"
+                        + $":{_mem.ValueSize(_mem.FieldType(f, dstEntry.Type))}"));
+                Counter($"arm64-stackaddr-store-dstlayout:off{dstOff}:dstsize{dstEntry.Size}"
+                    + $":dsttype={_mem.SpecialTypeCategory(dstEntry.Type)}:fields={dstLayout}");
+            }
+            if (ResolveBoundStackAddr(ctx, value, allowContent: false) is { } boundValue)
+                value = boundValue;
+        }
         if (value is MarkerExpr { Marker: MarkerKind.TypeInfo })
         {
             foreach (var k in _stackStructs.Where(kv => kv.Key < key + 24 && key < kv.Key + kv.Value.Size).Select(kv => kv.Key).ToList())
@@ -570,6 +789,136 @@ internal sealed partial class Arm64BlockTranslator
         return false;
     }
 
+    // What an unbound stack address already holds, for ranking a
+    // binding proof by consumer: a bound struct entry (exact or
+    // interior), a typed slot value, other slot content, or nothing
+    // the lifter tracked. Generic forms only.
+    private string StackAddrSlotForm(long key)
+    {
+        if (TryFindStackStruct(key, out var start, out var entry))
+            return $"bound-{(start == key ? "exact" : "interior")}:size{entry.Size}"
+                + $":type={_mem.SpecialTypeCategory(entry.Type)}";
+        var held = _slots.Where(kv => kv.Key >= key && kv.Key < key + 32)
+            .OrderBy(kv => kv.Key).ToList();
+        if (held.Count == 0) return "empty";
+        var first = held[0];
+        return $"slots{Math.Min(held.Count, 8)}:first+{first.Key - key}"
+            + $":{first.Value.GetType().Name}/{first.Value.Kind}"
+            + $":type={_mem.SpecialTypeCategory(first.Value.Type)}";
+    }
+
+    // Neighbouring slot content around an unbound stack address:
+    // whether the slot is one typed value or the head of a larger
+    // aggregate the lifter tracked lane by lane. Generic forms only.
+    private string StackAddrSlotLayout(long key)
+    {
+        if (TryFindStackStruct(key, out _, out _)) return "bound";
+        var held = _slots.Where(kv => kv.Key >= key && kv.Key < key + 64)
+            .OrderBy(kv => kv.Key).Take(10)
+            .Select(kv => $"+{kv.Key - key}:{kv.Value.GetType().Name}/{kv.Value.Kind}"
+                + $"/{_mem.SpecialTypeCategory(kv.Value.Type)}");
+        var layout = string.Join(",", held);
+        return layout.Length == 0 ? "empty" : layout;
+    }
+
+    private void CountStackAddrConsumer(string consumer, Expr expr, TypeSignature? target)
+    {
+        if (expr is not StackAddrPlaceholder sp) return;
+        Counter($"arm64-stackaddr:{consumer}:slot={StackAddrSlotForm(sp.Key)}"
+            + $":target={(target is null ? "none" : Expr.KindOf(target) + "/" + target.ElementType)}");
+        Counter($"arm64-stackaddr-layout:{consumer}:{StackAddrSlotLayout(sp.Key)}");
+    }
+
+    // A stack address whose slot is already bound to a typed local
+    // is that local's address: emitting the placeholder instead
+    // throws away a binding the lifter already proved. An interior
+    // address is the local address plus the exact byte offset.
+    // The proven address value of a bound stack slot, or null when
+    // the slot is unbound and its content does not prove a binding.
+    // Consumers that emit the address as a value (a store, a
+    // conditional select) substitute this for the placeholder; the
+    // placeholder itself stays residue.
+    private BoundStackAddressExpr? ResolveBoundStackAddr(EmitContext ctx, Expr expr, bool allowContent = true)
+    {
+        if (expr is not StackAddrPlaceholder sp) return null;
+        if (TryFindStackStruct(sp.Key, out var start, out var entry))
+        {
+            Counter($"arm64-stackaddr-bound-value:{(sp.Key == start ? "exact" : "interior")}"
+                + $":type={_mem.SpecialTypeCategory(entry.Type)}");
+            return new BoundStackAddressExpr(entry.Local, sp.Key - start);
+        }
+        return allowContent ? TryBindSlotContent(ctx, sp) : null;
+    }
+
+    /// <summary>
+    /// True when tracked slot offsets around a value of
+    /// <paramref name="size"/> bytes at offset zero prove the slot
+    /// holds that one value alone: no lane inside it, no lane
+    /// immediately after it (the head of an argument buffer or a
+    /// larger aggregate the lifter tracked lane by lane), and no
+    /// lane close enough before it to overlap its head. Anything
+    /// else declines — binding the first lane of an aggregate as a
+    /// lone local would drop every following field a consumer
+    /// reading through the address would see.
+    /// </summary>
+    internal static bool IsIsolatedSlotContent(int size, IEnumerable<long> slotOffsets)
+    {
+        if (size is < 1 or > 64) return false;
+        foreach (var offset in slotOffsets)
+        {
+            if (offset == 0) continue;
+            if (offset > 0 && offset <= size) return false;
+            if (offset < 0 && offset > -8) return false;
+        }
+        return true;
+    }
+
+    // An unbound slot whose tracked content is exactly one typed
+    // value, isolated from neighbouring lanes, binds to a local of
+    // that content type: the store that filled the slot is the
+    // proof, not the consumer demanding the address. Aggregate
+    // heads (argument buffers, lane-built structs), untyped or
+    // marker content, and overlapping lanes decline in place.
+    private BoundStackAddressExpr? TryBindSlotContent(EmitContext ctx, StackAddrPlaceholder sp)
+    {
+        if (!_slots.TryGetValue(sp.Key, out var content))
+        {
+            Counter("arm64-stackaddr-content-decline:empty");
+            return null;
+        }
+        if (content is not (LocalExpr or ArgExpr or FieldExpr
+                or StaticFieldExpr or ArrayElementExpr)
+            || content.Type is not { } contentType)
+        {
+            Counter($"arm64-stackaddr-content-decline:form:{content.GetType().Name}"
+                + $":type={_mem.SpecialTypeCategory(content.Type)}");
+            return null;
+        }
+        var size = Math.Max(1, _mem.ValueSize(contentType));
+        var offsets = _slots.Keys
+            .Where(k => k >= sp.Key - 64 && k < sp.Key + 128)
+            .Select(k => k - sp.Key).ToList();
+        if (!IsIsolatedSlotContent(size, offsets))
+        {
+            Counter($"arm64-stackaddr-content-decline:neighbour"
+                + $":type={_mem.SpecialTypeCategory(contentType)}:size{size}");
+            return null;
+        }
+        var local = BindStackStruct(ctx, sp.Key, contentType);
+        Counter($"arm64-stackaddr-content-bound:{content.GetType().Name}"
+            + $":type={_mem.SpecialTypeCategory(contentType)}:size{size}");
+        return new BoundStackAddressExpr(local, 0);
+    }
+
+    private bool TryEmitBoundStackAddr(EmitContext ctx, Expr expr, bool allowContent = false)
+    {
+        if (expr is not StackAddrPlaceholder sp) return false;
+        if (ResolveBoundStackAddr(ctx, expr, allowContent) is not { } bound) return false;
+        bound.Emit(ctx);
+        Counter($"arm64-stackaddr-bound:{(bound.Offset == 0 ? "exact" : "interior")}");
+        return true;
+    }
+
     private static bool TryFlattenMarkerAdd(Expr expr, out MarkerExpr marker, out long constant)
     {
         marker = null!;
@@ -610,7 +959,8 @@ internal sealed partial class Arm64BlockTranslator
         }
         if (size == 1 && reader.IsWritableData(va))
             return new MarkerExpr(MarkerKind.InitFlag, -1, $"arm64_init_{va:X}");
-        return new NativeExpr($"global_{va - reader.ImageBase:X}", isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4) : (size == 4 ? ValueKind.I4 : ValueKind.I8));
+        return new NativeExpr($"global_{va - reader.ImageBase:X}", isFloat ? (size == 8 ? ValueKind.R8 : ValueKind.R4) : (size == 4 ? ValueKind.I4 : ValueKind.I8))
+            { Producer = "global-read", ProducerDetail = $"size{size}" };
     }
 
     private Expr? ResolveUsageAt(ulong va) => _sym.TryGetUsage(va, out var u) ? UsageValue(u) : null;

@@ -507,6 +507,7 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
                     {
                         var dupNext = graph.BlockAt(graph.Instructions[dup.End - 1].NextIP);
                         var dupFirst = ctx.IL.Count;
+                        regs.EmitEntrySlotPhiStores(ctx, dup);
                         regs.NoteInlineEdge(block, dup);
                         if (!Lift(ctx, dup, dupNext, depth + 1) && dupNext is { IsTrap: false })
                             ctx.IL.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Br, dupNext.Label);
@@ -621,6 +622,7 @@ return x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
         {
             var afterNext = graph.BlockAt(graph.Instructions[next.End - 1].NextIP);
             var nextFirst = ctx.IL.Count;
+            regs.EmitEntrySlotPhiStores(ctx, next);
             regs.NoteInlineEdge(block, next);
             if (!Lift(ctx, next, afterNext, depth + 1) && afterNext is { IsTrap: false })
                 ctx.IL.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Br, afterNext.Label);

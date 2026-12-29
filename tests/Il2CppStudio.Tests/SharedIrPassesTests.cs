@@ -214,6 +214,9 @@ public sealed class SharedIrPassesTests
     [InlineData("", "498BEA", "4C8B4008", "488BD5", -1)]
     [InlineData("574883EC20498BF8", "498BE9", "4C8B4808", "488BD5440FB6442450", 2)]
     [InlineData("574883EC20498BF8", "498BE9", "4C8B4808", "488BD5440FB6442448", -1)]
+    // The fifth incoming argument may be forwarded at full width from its stack home.
+    [InlineData("574883EC20498BF8", "498BE9", "4C8B4808", "488BD54C8B442450", 2)]
+    [InlineData("574883EC20498BF8", "498BE9", "4C8B4808", "488BD54C8B442448", -1)]
     public void Win64InterfaceTail_RequiresForwardingFromTheIncomingArgumentLocations(
         string frame, string captureArgument, string loadMethodInfo, string bindArgument, int expectedArity)
     {
@@ -237,6 +240,115 @@ public sealed class SharedIrPassesTests
         }
 
         Assert.Equal(expectedArity, RuntimeHelperMap.ProveInterfaceTailArity(instructions, 0x12E, 0x138));
+    }
+
+    [Fact]
+    public void Win64InterfaceTail_ArityZeroWithSlowTailBeforeFastBlock()
+    {
+        // push rbx; sub rsp,20h; mov rbx,r8; xor eax,eax; movzx r8d,cx;
+        // mov r11,[rbx]; movzx r9d,[r11+12Eh]; cmp ax,r9w; jae slow;
+        // mov r10,[r11+0B0h]; loop: movzx ecx,ax; add rcx,rcx;
+        // cmp [r10+rcx*8],rdx; je fast; inc ax; cmp ax,r9w; jb loop;
+        // slow: mov rcx,rbx; call lookup; mov rcx,rbx; mov r8,[rax];
+        // mov rdx,[rax+8]; add rsp,20h; pop rbx; jmp r8;
+        // fast: movzx edx,ax; mov rcx,rbx; add rdx,rdx;
+        // mov eax,[r10+rdx*8+8]; add eax,r8d; movsxd rax,eax; shl rax,4;
+        // add rax,138h; add rax,r11; mov r8,[rax]; mov rdx,[rax+8];
+        // add rsp,20h; pop rbx; jmp r8
+        var code = Convert.FromHexString(
+            "40534883EC20498BD833C0440FB7C14C8B1B450FB78B2E01000066413BC17325"
+            + "4D8B93B00000000FB7C84803C9493914CA742366FFC066413BC172EB"
+            + "488BCBE800000000488BCB4C8B00488B50084883C4205B49FFE0"
+            + "0FB7D0488BCB4803D2418B44D2084103C0489848C1E004480538010000"
+            + "4903C34C8B00488B50084883C4205B49FFE0");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var instruction);
+            instructions.Add(instruction);
+        }
+
+        Assert.Equal(0, RuntimeHelperMap.ProveInterfaceTailArity(instructions, 0x12E, 0x138));
+    }
+
+    [Theory]
+    [InlineData("83C008", "41B808000000", 8)]   // add eax, 8 / mov r8d, 8 — baked-in slot
+    [InlineData("FFC0", "41B801000000", 1)]     // inc eax / mov r8d, 1 — baked-in slot 1
+    [InlineData("", "4533C0", 0)]               // no adjustment / xor r8d, r8d — baked-in slot 0
+    [InlineData("", "41B801000000", -1)]        // fast/slow paths disagree
+    [InlineData("83C008", "4533C0", -1)]        // fast/slow paths disagree
+    [InlineData("83C008", "", -1)]              // no slow-path slot to cross-check
+    [InlineData("0FB7C1", "4533C0", -1)]        // movzx eax, cx — dynamic slot declines
+    [InlineData("03C7", "4533C0", -1)]          // add eax, edi — dynamic slot declines
+    public void FixedIfaceSlot_ExtractsBakedInSlotOnly(string slotSetup, string slowSetup, int expectedSlot)
+    {
+        var code = Convert.FromHexString(
+            "498BE9"
+            + "450FB7982E010000" // movzx r11d, word ptr [r8+12Eh]
+            + "4D8B90B0000000"   // mov r10, [r8+0B0h]
+            + "418B44C808"       // mov eax, [r8+rcx*8+8] — interface offset
+            + slotSetup
+            + "48C1E004"         // shl rax, 4
+            + "480538010000"     // add rax, 138h
+            + slowSetup
+            + "E800000000"       // call slow lookup
+            + "4C8B4008"
+            + "488BD5"
+            + "488BCF"           // mov rcx, rdi
+            + "48FF20");         // jmp [rax]
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var instruction);
+            instructions.Add(instruction);
+        }
+
+        Assert.Equal(expectedSlot, RuntimeHelperMap.ExtractFixedIfaceSlot(instructions, 0x12E));
+    }
+
+    [Theory]
+    // mov rdx, [rip+1234h]; receiver captured from r8 — fixed interface.
+    [InlineData("498BD8", "488B1534120000", "", 0x1244)]
+    // Receiver captured from r9 instead of the incoming r8 declines.
+    [InlineData("498BD9", "488B1534120000", "", 0)]
+    // Interface arriving in a register instead of the baked-in global declines.
+    [InlineData("498BD8", "488BD1", "", 0)]
+    // The loaded interface overwritten before the table comparison declines.
+    [InlineData("498BD8", "488B1534120000", "33D2", 0)]
+    public void FixedInterface_ExtractsBakedInGlobalOnly(
+        string captureReceiver, string loadInterface, string clobber, int expectedGlobal)
+    {
+        var code = Convert.FromHexString(
+            "4053"               // push rbx
+            + "4883EC20"         // sub rsp, 20h
+            + captureReceiver    // mov rbx, r8 (or r9)
+            + loadInterface      // mov rdx, [rip+1234h] (or mov rdx, rcx)
+            + clobber
+            + "450FB7932E010000" // movzx r10d, word ptr [r11+12Eh]
+            + "4D8B83B0000000"   // mov r8, [r11+0B0h]
+            + "493914C8"         // cmp [r8+rcx*8], rdx
+            + "418B44C808"       // mov eax, [r8+rcx*8+8]
+            + "48C1E004"         // shl rax, 4
+            + "480538010000"     // add rax, 138h
+            + "E800000000"       // call slow lookup
+            + "4C8B00"           // mov r8, [rax]
+            + "488B5008"         // mov rdx, [rax+8]
+            + "488BCB"           // mov rcx, rbx
+            + "4883C420"         // add rsp, 20h
+            + "5B"               // pop rbx
+            + "49FFE0");         // jmp r8
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code));
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length)
+        {
+            decoder.Decode(out var instruction);
+            instructions.Add(instruction);
+        }
+
+        Assert.Equal((ulong)expectedGlobal,
+            RuntimeHelperMap.ExtractFixedInterfaceGlobal(instructions, 0x12E));
     }
 
     [Theory]
@@ -533,6 +645,26 @@ public sealed class SharedIrPassesTests
         Assert.Equal(CilOpCodes.And, masked.Op);
         Assert.Same(result, masked.Left);
         Assert.Equal(0x8000, Assert.IsType<ConstExpr>(masked.Right).Value);
+    }
+
+    [Fact]
+    public void ByteTestSignChecksUseTheByteSignBit()
+    {
+        // `test al,al; js` after a zero-extended byte load is a bit-7 test on the
+        // tracked integer, not `value < 0` (which would never hold).
+        var value = new ConstExpr(0x80, ValueKind.I4);
+        var flags = new FlagState(FlagSource.Test, value, value, ResultSignBit: 0x80);
+
+        var condition = Assert.IsType<CompareExpr>(ConditionMapper.Map(flags, ConditionCode.s));
+        var masked = Assert.IsType<BinaryExpr>(condition.Left);
+        Assert.Equal(Condition.Ne, condition.Condition);
+        Assert.Equal(CilOpCodes.And, masked.Op);
+        Assert.Same(value, masked.Left);
+        Assert.Equal(0x80, Assert.IsType<ConstExpr>(masked.Right).Value);
+
+        var zero = Assert.IsType<CompareExpr>(ConditionMapper.Map(flags, ConditionCode.e));
+        var zeroMasked = Assert.IsType<BinaryExpr>(zero.Left);
+        Assert.Equal(0xFF, Assert.IsType<ConstExpr>(zeroMasked.Right).Value);
     }
 
     [Fact]

@@ -714,7 +714,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             // does not already prove.
             ProvenNullLocals.Apply(body, stub.Intrinsics);
             SlotWitnessPropagation.Apply(body, stub.Intrinsics, stub.Module,
-                shape.Parameters, shape.IsStatic);
+                shape.Parameters, shape.IsStatic, mem.FirstFieldOfType, mem.FirstFieldPrimitive);
             body.Instructions.OptimizeMacros();
             if (donorSpec >= 0)
             {
@@ -810,11 +810,11 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     /// own reason code so the count stays exact.
     /// </summary>
     /// <summary>
-    /// Shared-evidence shadow (batch 1: places): state facts for this body,
-    /// predict the place/call/guard decisions from facts alone, and count
-    /// disagreements against the decisions this lift already made, places by
-    /// shape. Observation only — the result above is already final, and the
-    /// shadow cannot change it.
+    /// Shared-evidence shadow (batches 1-2: places, calls + dispatch): state facts for
+    /// this body, predict the place/call/guard decisions from facts alone,
+    /// and count disagreements against the decisions this lift already
+    /// made, places and calls by shape. Observation only — the result above
+    /// is already final, and the shadow cannot change it.
     /// </summary>
     private void ObserveEvidenceShadow(Disassembly.DisassembledFunction fn, BlockGraph graph,
         CallDispatcher calls, OperandWriter writer, List<HandlerRegionInput> handlerInputs,
@@ -833,10 +833,13 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             var ins = fn.Instructions[i];
             if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
             {
+                var shape = CallShapeOf(ins);
                 current.Add(new EvidenceDecision(EvidenceDecisionKind.CallResolution, i,
-                    unresolvedIps?.Contains(ins.IP) == true ? EvidenceOutcomes.Unresolved
-                    : boilerplateIps?.Contains(ins.IP) == true ? EvidenceOutcomes.Elided
-                    : EvidenceOutcomes.Resolved));
+                    unresolvedIps?.Contains(ins.IP) == true
+                        ? EvidenceOutcomes.Call(shape, resolved: false)
+                    : boilerplateIps?.Contains(ins.IP) == true
+                        ? EvidenceOutcomes.CallElided(shape)
+                    : EvidenceOutcomes.Call(shape, resolved: true)));
             }
             else if (ins.FlowControl == FlowControl.ConditionalBranch)
             {
@@ -861,10 +864,49 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 regions.Add((RegionKind.Catch, handlerIndex, fn.Instructions.Count));
         }
 
+        var argumentRegisters = ArgumentRegistersOf(abi);
         EvidenceShadow.Observe(fn.Instructions.Count,
-            () => X64ShadowEvidence.Build(fn.Instructions, regions, ledger),
+            () => X64ShadowEvidence.Build(fn.Instructions, regions, ledger,
+                argumentRegisters),
             current,
             ledger is null ? 0 : ledger.Accounted - ledger.Unaccounted);
+    }
+
+    /// <summary>Integer argument registers of the active ABI, in position order.</summary>
+    private static Register[] ArgumentRegistersOf(NativeAbi abi)
+    {
+        var count = abi switch { NativeAbi.SysV => 6, NativeAbi.Win64 => 4, _ => 0 };
+        var registers = new Register[count];
+        for (var position = 0; position < count; position++)
+            registers[position] = ArgumentLocations.IntArg(position, abi);
+        return registers;
+    }
+
+    /// <summary>
+    /// The current path's call shape for the batch-2 differ, in the same
+    /// vocabulary the shadow resolver predicts from facts. Shape only; the
+    /// resolved/unresolved/elided half is the call-site record above. A
+    /// value-base slot is stated as the weaker vtable-slot shape, matching
+    /// the fact producer: vtable, interface and delegate dispatch are
+    /// indistinguishable from the encoding alone.
+    /// </summary>
+    private static string CallShapeOf(Instruction ins)
+    {
+        if (ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16)
+            return EvidenceOutcomes.CallDirect;
+        if (ins.Op0Kind == OpKind.Register)
+            return EvidenceOutcomes.CallRegister;
+        if (ins.Op0Kind != OpKind.Memory)
+            return EvidenceOutcomes.CallUnknown;
+        if (ins.IsIPRelativeMemoryOperand)
+            return EvidenceOutcomes.CallGlobalSlot;
+        if (ins.MemoryIndex != Register.None)
+            return EvidenceOutcomes.CallIndexedSlot;
+        if (ins.MemoryBase is Register.RSP or Register.RBP or Register.ESP or Register.EBP)
+            return EvidenceOutcomes.CallFrameSlot;
+        if (ins.MemoryBase != Register.None)
+            return EvidenceOutcomes.CallVTableSlot;
+        return EvidenceOutcomes.CallGlobalSlot;
     }
 
     /// <summary>

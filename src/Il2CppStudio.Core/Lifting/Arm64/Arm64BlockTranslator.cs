@@ -38,6 +38,18 @@ internal sealed partial class Arm64BlockTranslator
     private readonly Dictionary<int, (CilLocalVariable Lo, CilLocalVariable Hi)> _spillFloatPairs = [];
     private readonly Dictionary<int, (CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)> _spillFloat4s = [];
     private readonly Dictionary<Arm64Block, Dictionary<int, Expr>> _exit = [];
+    // Marker identity of each live-out register at block exit, by
+    // predecessor snapshot: a marker spilled through a local keeps
+    // its identity only when every predecessor agrees, and a
+    // disagreeing join poisons the local's provenance instead of
+    // inheriting whichever predecessor spilled last.
+    private readonly Dictionary<Arm64Block, Dictionary<int, MarkerExpr?>> _exitMarkers = [];
+    private readonly Dictionary<Arm64Block, (FlagKind Kind, Expr? Left, Expr? Right, Expr? Prior, int Nzcv)> _exitFlags = [];
+    // Shared snapshot locals for a flag-consuming successor, and the
+    // blocks already entered (a back-edge predecessor cannot snapshot
+    // for its header).
+    private readonly Dictionary<(Arm64Block Succ, int Side), CilLocalVariable> _flagJoinLocals = [];
+    private readonly HashSet<Arm64Block> _enteredBlocks = [];
     private readonly Dictionary<Arm64Block, long> _exitSpDelta = [];
     private readonly Dictionary<Arm64Block, Dictionary<int, CilLocalVariable>> _entryLocals = [];
     private readonly Dictionary<Arm64Block, Dictionary<int, (CilLocalVariable Lo, CilLocalVariable Hi)>> _entryFloatPairs = [];
@@ -51,6 +63,17 @@ internal sealed partial class Arm64BlockTranslator
     private readonly HashSet<CilLocalVariable> _derefedRefLocals = [];
     private readonly Dictionary<CilLocalVariable, long> _byRefOffsetBias = [];
     private readonly Dictionary<long, Expr> _copiedStructSources = [];
+    // Entry/current block for native reaching-definition proofs, and
+    // dynamic stack buffers bound to a generic local by a proven
+    // klass-size copy (keyed by the buffer address expression form).
+    private Arm64Block? _entryBlock;
+    private Arm64Block? _currentBlock;
+    private readonly Dictionary<string, (CilLocalVariable Local, TypeSignature Type)> _dynamicBuffers = [];
+    // By-reference join/spill locals carrying a dynamic buffer
+    // address, keyed by register and buffer identity so two
+    // parameters' buffers in one register never share a local.
+    private readonly Dictionary<(int Reg, string BufferKey), CilLocalVariable> _bufferAddressLocals = [];
+    private readonly Dictionary<int, List<(int Index, string Form, long Value, int Base)>> _nativeRegDefs = [];
     private readonly Dictionary<Arm64Block, (Expr Index, int MaxInc)> _fallthroughBounds = [];
     private (Expr Index, int MaxInc)? _activeBound;
     private readonly HashSet<(long Slot, int RegKey)> _calleeSaveSlots = [];
@@ -62,9 +85,14 @@ internal sealed partial class Arm64BlockTranslator
     /// <summary>What the current NZCV flags were computed from. Only the conditions each source
     /// determines exactly are modeled; the rest become visible residue instead of a fabricated
     /// unconditional/constant condition.</summary>
-    internal enum FlagKind { Unknown, Compare, FloatCompare, Test, ResultSignZero, ResultLogical }
+    internal enum FlagKind { Unknown, Compare, FloatCompare, Test, ResultSignZero, ResultLogical,
+        ConditionalCompare, ConditionalAdd, ConditionalFloatCompare }
     private FlagKind _flagKind;
     private Expr? _flagLeft, _flagRight;
+    // Conditional-compare state: the exact prior condition and the
+    // NZCV immediate installed when it does not hold.
+    private Expr? _flagPrior;
+    private int _flagNzcv;
     private ulong[]? _curBlockLiveAfter;
     private int _curBlockStart, _curInsnIdx;
     private List<Arm64Insn>? _curInsns;
@@ -75,6 +103,37 @@ internal sealed partial class Arm64BlockTranslator
     // block's entry, before GOT loads or argument moves in the block
     // reuse the compare register.
     private readonly Dictionary<Arm64Block, Expr> _interfaceMarkers = [];
+    // Candidate class-initialisation flag loads through an unproven
+    // base, keyed by the residue value itself: the base expression
+    // and the register it was loaded through. Only the guard-shape
+    // proof at the testing branch may promote one to boilerplate.
+    private readonly Dictionary<Expr, (Expr Base, int BaseReg)> _initFlagCandidates =
+        new(ReferenceEqualityComparer.Instance);
+    // Candidate invoker loads: the +0x10 word of a method descriptor
+    // is its invoker function pointer (v29+ layout), keyed by the
+    // residue value itself so the indirect call that consumes it
+    // can re-prove the whole dispatch shape. Any other consumer
+    // keeps the visible residue.
+    private readonly Dictionary<Expr, MarkerExpr> _invokerCandidates =
+        new(ReferenceEqualityComparer.Instance);
+    // Locals holding an unresolved native call's integer result:
+    // dereferencing one is a field load through a pointer whose
+    // identity the call never proved, so it stays residue; the
+    // registration only names the provenance honestly.
+    private readonly HashSet<CilLocalVariable> _callNativeResultLocals = [];
+    // Provenance for the join/address/vector queue: the generic
+    // source forms spilled into each join local, float spill locals
+    // whose scalar definition zeroed every lane above lane 0, and
+    // the call-target class behind each native-call result local.
+    // Identity is only ever read from these when every recorded
+    // source agrees; a missing or disagreeing source declines.
+    private readonly Dictionary<CilLocalVariable, HashSet<string>> _joinLocalSources = [];
+    private readonly HashSet<CilLocalVariable> _upperZeroFloatLocals = [];
+    // Join successors a packed arm already spilled pair lanes
+    // into, by register: a scalar arm of that same join may then
+    // spill as the pair (value, 0) instead of a scalar local.
+    private readonly HashSet<(Arm64Block Succ, int Reg)> _packedJoinSpills = [];
+    private readonly Dictionary<CilLocalVariable, string> _callNativeResultKind = [];
 
     internal static void Counter(string key)
     {
@@ -182,12 +241,19 @@ internal sealed partial class Arm64BlockTranslator
         _flagLeft = _flagRight = null;
         _inPrologue = false;
         _activeBound = isEntry ? null : _fallthroughBounds.GetValueOrDefault(block);
+        _currentBlock = block;
         if (isEntry)
         {
+            _entryBlock = block;
+            _dynamicBuffers.Clear();
+            _nativeRegDefs.Clear();
             InitializeEntry();
+            _enteredBlocks.Add(block);
             return;
         }
+        _enteredBlocks.Add(block);
         var preds = block.Predecessors;
+        RestoreEntryFlags(block);
         if (preds.FirstOrDefault(_exitSpDelta.ContainsKey) is { } predSp)
             _spDelta = _exitSpDelta[predSp];
         var allDone = preds.All(_exit.ContainsKey);
@@ -203,6 +269,15 @@ internal sealed partial class Arm64BlockTranslator
                 }
             }
             var values = preds.Where(_exit.ContainsKey).Select(p => _exit[p].GetValueOrDefault(r)).Where(v => v is not null).ToList();
+            var predMarkers = allDone && preds.Count > 0
+                && preds.All(p => _exitMarkers.TryGetValue(p, out var em) && em.ContainsKey(r))
+                ? preds.Select(p => _exitMarkers[p][r]).ToList()
+                : null;
+            var agreedMarker = predMarkers is null ? null : JoinMarkerDecision(predMarkers);
+            if ((r >= 32 || r == 0) && values.Count > 0)
+                Counter($"arm64-{(r >= 32 ? "vector" : "arg0")}-join:preds{preds.Count}:values{values.Count}"
+                    + $":alldone={(allDone ? "yes" : "no")}"
+                    + $":forms={string.Join("+", values.Select(v => JoinValueForm(v!)).Order())}");
             if (values.Count > 0 && values.All(v => v is PackedFloatsExpr))
             {
                 var pairs = values.Cast<PackedFloatsExpr>().ToList();
@@ -240,7 +315,17 @@ internal sealed partial class Arm64BlockTranslator
                 _regs[r] = new BinaryExpr(CilOpCodes.Add, new LocalExpr(singleArrLocal), new ConstExpr(_mem.ArrayDataOffset, ValueKind.I8), ValueKind.I8);
                 continue;
             }
-            if (values.Count > 0 && values[0] is { } first && IsRematerializable(first)
+            if (agreedMarker is not null)
+            {
+                // Every predecessor carries the same marker identity,
+                // whether as the marker itself or through a spill
+                // local: rematerialise the marker so consumers keep
+                // the identity and never read a join local that the
+                // marker predecessor could not store into.
+                _regs[r] = agreedMarker;
+                Counter($"arm64-marker-join:agree:{agreedMarker.Marker}:preds{Math.Min(preds.Count, 8)}");
+            }
+            else if (values.Count > 0 && values[0] is { } first && IsRematerializable(first)
                 && (allDone || !RegisterTracker.IsStorable(first)) && values.All(v => SameValue(v!, first)))
                 _regs[r] = first;
             else if (values.All(v => v is LocalExpr) && values.Cast<LocalExpr>().Select(l => l.Local).Distinct().ToList() is [var singleLocal])
@@ -257,6 +342,42 @@ internal sealed partial class Arm64BlockTranslator
                 _regs[r] = any;
             else if (values.Count == 0 && r is >= 19 and <= 28 && _lastRemat.TryGetValue(r, out var remat))
                 _regs[r] = remat;
+            if (agreedMarker is null && predMarkers is not null
+                && _regs.TryGetValue(r, out var chosenJoin) && chosenJoin is LocalExpr joinChosenLocal
+                && (predMarkers.Any(m => m is not null)
+                    || _gotLocalValues.ContainsKey(joinChosenLocal.Local)))
+            {
+                // Predecessors disagree on marker identity (or none
+                // carries one): the join local holds no proven
+                // marker, whatever an earlier spill recorded.
+                if (_gotLocalValues.Remove(joinChosenLocal.Local))
+                    Counter("arm64-marker-join:poison-local");
+                else if (predMarkers.Any(m => m is not null))
+                    Counter("arm64-marker-join:decline-disagree");
+            }
+            if (!_regs.ContainsKey(r) && values.Count > 0)
+                Counter($"arm64-join-decline:cls={(r >= 32 ? "vector" : r <= 7 ? $"arg{r}" : r is >= 19 and <= 28 ? "callee-saved" : "other")}"
+                    + $":preds{preds.Count}:alldone={(allDone ? "yes" : "no")}:values{values.Count}"
+                    + $":forms={string.Join("+", values.Select(v => v!.GetType().Name + "/" + v.Kind + "/" + _mem.SpecialTypeCategory(v.Type)).Distinct().Order())}");
+            // A join local created by whichever predecessor spilled
+            // first can carry a plain integer (or object) type even
+            // when every predecessor value proves a reference type:
+            // a null arm beside a typed reference arm is the common
+            // shape. Retype the local to the proven phi type and
+            // rewrite the already-emitted predecessor stores (zero
+            // to ldnull, reinterpretation of a proven reference
+            // removed or narrowed to a cast), so consumers in this
+            // and later blocks see the reference instead of native
+            // residue. Any store or prior load the rewrite cannot
+            // prove declines and the local keeps its type.
+            if (allDone && preds.Count >= 2 && values.Count == preds.Count
+                && _regs.TryGetValue(r, out var chosenReg) && chosenReg is LocalExpr chosenLocal
+                && (Expr.KindOf(chosenLocal.Local.VariableType) == ValueKind.I8
+                    || chosenLocal.Local.VariableType.FullName == "System.Object")
+                && JoinPhiHelpers.ChooseSlotPhiType(values!, _f, _mem) is { } joinPhi
+                && Expr.KindOf(joinPhi) == ValueKind.Ref
+                && !SignatureComparer.Default.Equals(joinPhi, chosenLocal.Local.VariableType))
+                TryRetypeJoinLocal(chosenLocal.Local, joinPhi);
             if (_regs.TryGetValue(r, out var bound) && bound is LocalExpr bl)
                 (_entryLocals.TryGetValue(block, out var m) ? m : _entryLocals[block] = [])[r] = bl.Local;
         }
@@ -277,6 +398,9 @@ internal sealed partial class Arm64BlockTranslator
         _edgeZeroFacts.Clear();
         _entryFloatPairs.Clear();
         _entryFloat4s.Clear();
+        _exitFlags.Clear();
+        _flagJoinLocals.Clear();
+        _enteredBlocks.Clear();
         _spillFloatPairs.Clear();
         _spillFloat4s.Clear();
         _needsArrayBiasJoin.Clear();
@@ -355,6 +479,16 @@ internal sealed partial class Arm64BlockTranslator
                 && (pc == ic.SkipLdpVa || (ic.SkipAddVa != 0 && pc == ic.SkipAddVa)))
                 continue;
 
+            // The interface-offset count load in a collapsed diamond
+            // header is walk plumbing proven by the collapse; the
+            // managed call replaces the whole walk.
+            if (b.InterfaceRedirect?.InterfaceCall is { CountLoadVa: not 0 } countIc
+                && pc == countIc.CountLoadVa)
+            {
+                Elided++;
+                continue;
+            }
+
             // Proven hierarchy type test: the header already emitted the
             // whole test, so the second-stage walk is skipped.
             if (_provenTypeTestSkip.Contains(i))
@@ -377,7 +511,9 @@ internal sealed partial class Arm64BlockTranslator
                 // spill/reload or argument marshalling reuse the register.
                 if (redir.InterfaceCall is { } redirIc && !_interfaceMarkers.ContainsKey(redir))
                     _interfaceMarkers[redir] = GetRegRaw(redirIc.IfaceReg);
-                SpillLiveOut(ctx, b);
+                SpillLiveOut(ctx, b, excludeRegs:
+                    redir.InterfaceCall is { CountReg: >= 0 } spillIc
+                        ? [spillIc.CountReg] : null);
                 if (redir != nextInEmit)
                     ctx.IL.Add(CilOpCodes.Br, redir.Label);
                 return;
@@ -389,7 +525,7 @@ internal sealed partial class Arm64BlockTranslator
                 if (target < _funcStart || target >= _funcEnd)
                 {
                     Counter($"arm64-call:tail-b:spDelta{_spDelta}:symbol{(_sym.Map.SymbolAt(target) is null ? "no" : "yes")}");
-                    EmitCallTarget(ctx, target, pc);
+                    EmitCallTargetCounted(ctx, target, pc);
                     EmitReturn(ctx);
                     return;
                 }
@@ -447,7 +583,7 @@ internal sealed partial class Arm64BlockTranslator
             if (isLast && b.Successors.Count == 0 && m == Arm64Mnemonic.BR)
             {
                 var targetExpr = GetReg((Arm64RegisterOperand)ins.GetOperand(0));
-                Counter($"arm64-call:tail-br:spDelta{_spDelta}:expr{targetExpr.GetType().Name}{(targetExpr is MarkerExpr tbm ? "/" + tbm.Marker : "")}{(targetExpr is FieldExpr tbf ? "/" + tbf.Field.Name.ToString() : "")}");
+                Counter($"arm64-call:tail-br:spDelta{_spDelta}:expr{targetExpr.GetType().Name}{(targetExpr is MarkerExpr tbm ? "/" + tbm.Marker : "")}{(targetExpr is FieldExpr tbf ? "/" + tbf.Field?.Name : "")}");
                 // A collapsed interface diamond ending in a tail branch
                 // is the same proven dispatch as the blr form; the
                 // managed call's result is this method's result.
@@ -458,7 +594,8 @@ internal sealed partial class Arm64BlockTranslator
                     return;
                 }
                 if (TryEmitVTableCall(ctx, targetExpr, b.Predecessors.Count > 1)
-                    || TryEmitDelegateCall(ctx, targetExpr))
+                    || TryEmitDelegateCall(ctx, targetExpr)
+                    || TryEmitMethodPointerCall(ctx, targetExpr))
                 {
                     EmitReturn(ctx);
                     return;
@@ -561,6 +698,49 @@ internal sealed partial class Arm64BlockTranslator
             return true;
         }
 
+        // A candidate initialisation-flag load through an unproven
+        // base (a descriptor pointer loaded from a runtime table
+        // whose owner identity is not recovered) is boilerplate only
+        // when the whole guard shape proves it: the zero edge is a
+        // block whose only substantive act is calling the
+        // class-initialisation helper with that same base in x0, and
+        // the nonzero edge is the managed path. The helper's
+        // argument role plus the flag offset together prove the base
+        // is a class descriptor; either alone would not, so a real
+        // field test at the same offset with any other zero-edge
+        // body stays visible residue. On proof the base and test
+        // registers are retyped to descriptor/flag markers so their
+        // spills carry the proven identity instead of residue.
+        if (TryClassInitGuardCandidate(ins, out var guardBase, out var guardBaseReg, out var guardTestReg, out var zeroIsTarget))
+        {
+            var decline = TryProveClassInitGuard(b, pc, targetVa, zeroIsTarget,
+                guardBaseReg, out var why) ? null : why;
+            if (decline is not null)
+            {
+                Counter($"arm64-classinit-guard:decline:{decline}");
+            }
+            else
+            {
+                Counter("arm64-classinit-guard:elided");
+                Elided++;
+                // Retyping an unproven base to a descriptor marker
+                // carries the proven identity into spills; a base
+                // that already carries identity (a descriptor load
+                // or address arithmetic over one) keeps it, since
+                // the anonymous marker would lose the owner the
+                // following static-field and type-test loads need.
+                if (guardBaseReg >= 0 && guardBase is NativeExpr or LocalExpr)
+                    _regs[guardBaseReg] = new MarkerExpr(MarkerKind.Klass, -1, "descriptor", guardBase);
+                if (guardTestReg >= 0)
+                    _regs[guardTestReg] = new MarkerExpr(MarkerKind.InitFlag, -1, "cctor_init");
+                SpillLiveOut(ctx, b);
+                var dest = zeroIsTarget ? fallthrough : target;
+                if (dest is not null && dest != nextInEmit)
+                    ctx.IL.Add(CilOpCodes.Br, dest.Label);
+                return true;
+            }
+        }
+
         // Guard branches testing s_Il2CppMethodInitialized jump forward over init helpers when already initialized.
         if (m is Arm64Mnemonic.TBNZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.CBZ)
         {
@@ -641,6 +821,267 @@ internal sealed partial class Arm64BlockTranslator
         ctx.IL.Add(CilOpCodes.Brtrue, target.Label);
         if (fallthrough is not null && fallthrough != nextInEmit)
             ctx.IL.Add(CilOpCodes.Br, fallthrough.Label);
+        return true;
+    }
+
+    /// <summary>
+    /// Whether this branch tests a candidate initialisation-flag load
+    /// against zero, and which edge is the not-initialised (zero)
+    /// edge. Both the register test form and the compare-against-zero
+    /// form occur; ordering/sign tests on the flag value are real
+    /// values and never candidates.
+    /// </summary>
+    private bool TryClassInitGuardCandidate(in Arm64Instruction ins,
+        out Expr baseExpr, out int baseReg, out int testReg, out bool zeroIsTarget)
+    {
+        baseExpr = null!;
+        baseReg = testReg = -1;
+        zeroIsTarget = false;
+        Expr? tested = null;
+        if (ins.Mnemonic is Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ)
+        {
+            if (ins.OperandCount < 1 || ins.GetOperand(0).Kind != Arm64OperandKind.Register)
+                return false;
+            testReg = Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0));
+            tested = GetRegRaw(testReg);
+            zeroIsTarget = ins.Mnemonic == Arm64Mnemonic.CBZ;
+        }
+        else if (ins.Mnemonic is Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ)
+        {
+            // Only the low bit is the initialised flag; any other
+            // bit is a real value test and never a candidate.
+            if (ins.OperandCount < 2 || ins.GetOperand(0).Kind != Arm64OperandKind.Register
+                || ImmOp(ins, 1) != 0)
+                return false;
+            testReg = Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0));
+            tested = GetRegRaw(testReg);
+            zeroIsTarget = ins.Mnemonic == Arm64Mnemonic.TBZ;
+        }
+        else if (ins.Mnemonic == Arm64Mnemonic.B && ins.OperandCount == 2
+            && _flagKind == FlagKind.Compare && _flagRight is ConstExpr { Value: 0 })
+        {
+            var cond = ((Arm64EnumOperand)ins.GetOperand(0)).AsConditional;
+            if (cond is not (Arm64ConditionalKind.EQ or Arm64ConditionalKind.NE))
+                return false;
+            tested = _flagLeft;
+            zeroIsTarget = cond == Arm64ConditionalKind.EQ;
+        }
+        else return false;
+        while (tested is ConvExpr conv) tested = conv.Operand;
+        if (tested is null || !_initFlagCandidates.TryGetValue(tested, out var candidate))
+            return false;
+        baseExpr = candidate.Base;
+        baseReg = candidate.BaseReg;
+        return true;
+    }
+
+    /// <summary>
+    /// The zero edge of a candidate guard is proven initialisation
+    /// boilerplate only when its sole substantive act is one call to
+    /// the class-initialisation helper with the flag's base register
+    /// moved into x0 (or already there), surrounded by nothing but
+    /// independent materialisation that writes neither x0 nor the
+    /// base. A store, another call, a branch, a reload of x0 from
+    /// anywhere else, or a helper of any other kind declines: the
+    /// test then stays a real, visible condition.
+    /// </summary>
+    private Arm64HelperKind ClassifyGuardHelper(ulong va)
+    {
+        var kind = ClassifyNativeHelper(va);
+        if (kind != Arm64HelperKind.Unknown) return kind;
+        // The runtime helper map and the anchored export name are the
+        // same identity evidence the call emitter elides on; a guard
+        // call it would elide as initialisation proves the guard.
+        if (_helpers?.KindOf(va) == Runtime.RuntimeHelperKind.ClassInit)
+            return Arm64HelperKind.ClassInit;
+        var impl = FollowBThunks(_sym.Registration.Reader, va);
+        var name = _symbolNames?.GetValueOrDefault(impl)
+            ?? _helpers?.ExportNames.GetValueOrDefault(impl)
+            ?? _helpers?.ExportNames.GetValueOrDefault(va)
+            ?? _symbolNames?.GetValueOrDefault(va);
+        if (name is not null
+            && (name.Contains("runtime_class_init", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("initialize_class", StringComparison.OrdinalIgnoreCase)))
+            return Arm64HelperKind.ClassInit;
+        return IsClassInitImplShape(_sym.Registration.Reader, impl)
+            || IsInitializeClassWrapperShape(_sym.Registration.Reader.Slice(impl, 64))
+            ? Arm64HelperKind.ClassInit : kind;
+    }
+
+    /// <summary>
+    /// The codegen class-initialisation wrapper: preserve the
+    /// descriptor in a callee-saved register, call the runtime
+    /// initialiser with it still in x0, then test the descriptor's
+    /// initialisation-exception handle at +0xD8 and return the
+    /// descriptor on the no-exception edge. Every element is
+    /// required — a wrapper that does anything else with the
+    /// descriptor, tests another offset, or returns another value
+    /// is not this helper and declines.
+    /// </summary>
+    internal static bool IsInitializeClassWrapperShape(ReadOnlySpan<byte> body)
+    {
+        if (body.Length < 32) return false;
+        var words = new uint[8];
+        for (var i = 0; i < words.Length; i++)
+            words[i] = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(
+                body.Slice(i * 4, 4));
+        Arm64Instruction Ins(int off) => Arm64Instruction.Decode(words[off / 4]);
+        static bool IsReg(Arm64Instruction ins, int operand, int key) =>
+            ins.OperandCount > operand
+            && ins.GetOperand(operand).Kind == Arm64OperandKind.Register
+            && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(operand)) == key;
+        // stp x30, x<callee-saved>, [sp, #-16]!
+        var save = Ins(0);
+        if (save.Mnemonic != Arm64Mnemonic.STP || !IsReg(save, 0, 30)
+            || save.OperandCount < 3 || save.GetOperand(1).Kind != Arm64OperandKind.Register)
+            return false;
+        var saved = Arm64Lifter.RegKey((Arm64RegisterOperand)save.GetOperand(1));
+        if (saved is < 19 or > 28) return false;
+        // mov x<saved>, x0 ; bl <initialiser>
+        var move = Ins(4);
+        if (move.Mnemonic != Arm64Mnemonic.MOV || !IsReg(move, 0, saved) || !IsReg(move, 1, 0))
+            return false;
+        if (Ins(8).Mnemonic != Arm64Mnemonic.BL) return false;
+        // ldr x0, [x<saved>, #0xD8] ; cbz/cbnz x0, <cold>
+        var load = Ins(12);
+        if (load.Mnemonic != Arm64Mnemonic.LDR || !IsReg(load, 0, 0)
+            || load.OperandCount < 2 || load.GetOperand(1).Kind != Arm64OperandKind.Memory)
+            return false;
+        var acc = ((Arm64MemoryOperand)load.GetOperand(1)).Accessor;
+        if (acc.HasIndexRegister || acc.Immediate != 0xD8
+            || Arm64Lifter.RawRegKey(acc.BaseRegister) != saved)
+            return false;
+        var test = Ins(16);
+        if (test.Mnemonic is not (Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ) || !IsReg(test, 0, 0))
+            return false;
+        // mov x0, x<saved> ; ldp x30, x<saved>, [sp], #16 ; ret
+        var restoreValue = Ins(20);
+        if (restoreValue.Mnemonic != Arm64Mnemonic.MOV
+            || !IsReg(restoreValue, 0, 0) || !IsReg(restoreValue, 1, saved))
+            return false;
+        var restore = Ins(24);
+        if (restore.Mnemonic != Arm64Mnemonic.LDP || !IsReg(restore, 0, 30)
+            || !IsReg(restore, 1, saved))
+            return false;
+        return Ins(28).Mnemonic == Arm64Mnemonic.RET;
+    }
+
+    /// <summary>
+    /// Resolve the zero edge to an instruction range and prove its
+    /// shape. The range is taken from the instruction stream rather
+    /// than the CFG successors: a cold initialisation fallthrough
+    /// is pruned from the successors precisely because it is
+    /// boilerplate, and a forward skip over the init call is the
+    /// commonest guard form. A range another branch can enter in
+    /// the middle, a backward zero edge whose block has other
+    /// predecessors, or a missing nonzero edge declines.
+    /// </summary>
+    private bool TryProveClassInitGuard(Arm64Block b, ulong pc, ulong targetVa,
+        bool zeroIsTarget, int baseReg, out string decline)
+    {
+        decline = "shape";
+        if (_curInsns is not { } insns) { decline = "no-insns"; return false; }
+        var targetBlock = b.Successors.FirstOrDefault(s => s.Va == targetVa);
+        var fallBlock = b.Successors.FirstOrDefault(s => s.Va == pc + 4);
+        int start, end;
+        if (!zeroIsTarget && targetVa > pc + 4)
+        {
+            // Forward skip: zero edge is the fallthrough range up to
+            // the join, whether or not the CFG kept it as a successor.
+            if (targetBlock is null) { decline = "no-join"; return false; }
+            start = _curInsnIdx + 1;
+            end = targetBlock.Start;
+            if (start >= end || end - start > 10) { decline = "range"; return false; }
+            for (var i = 0; i < insns.Count; i++)
+            {
+                var other = insns[i].Ins;
+                var operand = other.Mnemonic switch
+                {
+                    Arm64Mnemonic.B when other.OperandCount == 2 => 1,
+                    Arm64Mnemonic.B => 0,
+                    Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ => 1,
+                    Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ => 2,
+                    _ => -1,
+                };
+                if (operand < 0) continue;
+                var dest = Arm64Lifter.BranchTarget(insns[i].Address, other, operand);
+                if (dest > pc + 4 && dest < targetVa)
+                { decline = "mid-entry"; return false; }
+            }
+        }
+        else
+        {
+            var zeroBlock = zeroIsTarget ? targetBlock : fallBlock;
+            var nonzeroBlock = zeroIsTarget ? fallBlock : targetBlock;
+            if (zeroBlock is null || nonzeroBlock is null || zeroBlock == nonzeroBlock)
+            { decline = "no-edge"; return false; }
+            if (zeroBlock.Predecessors.Count != 1)
+            { decline = "multi-pred"; return false; }
+            if (zeroBlock.IsTrap || zeroBlock.Successors.Count > 1
+                || zeroBlock.Successors.Any(s => s.IsTrap))
+            { decline = "successor"; return false; }
+            start = zeroBlock.Start;
+            end = zeroBlock.End;
+        }
+        return IsClassInitGuardShape(insns, start, end, baseReg,
+            ClassifyGuardHelper, out decline);
+    }
+
+    /// <summary>
+    /// The 64-bit descriptor layout's class-initialisation flag
+    /// offsets (finished flag, with layout variants inserting a
+    /// field before it), read as one 32-bit value. Any other width
+    /// or offset is a different place and never a guard candidate.
+    /// </summary>
+    internal static bool IsInitFlagLoad(long disp, int size) =>
+        size == 4 && disp is 0xE0 or 0xE4 or 0xE8 or 0xEC;
+
+    internal static bool IsClassInitGuardShape(IReadOnlyList<Arm64Insn> insns,
+        int start, int end, int baseReg, Func<ulong, Arm64HelperKind> classify,
+        out string decline)
+    {
+        decline = "shape";
+        var x0IsBase = baseReg == 0;
+        var calls = 0;
+        for (var i = start; i < end && i < insns.Count; i++)
+        {
+            var ins = insns[i].Ins;
+            if (ins.Mnemonic == Arm64Mnemonic.BL)
+            {
+                calls++;
+                if (!x0IsBase) { decline = "x0-unproven"; return false; }
+                var helperKind = classify(Arm64Lifter.BranchTarget(insns[i].Address, ins, 0));
+                if (helperKind != Arm64HelperKind.ClassInit)
+                { decline = $"helper-kind:{helperKind}"; return false; }
+                continue;
+            }
+            if (ins.Mnemonic == Arm64Mnemonic.B && ins.OperandCount == 1
+                && i == end - 1 && calls == 1)
+                continue;
+            var isBaseMove = ins.OperandCount >= 2
+                && ins.GetOperand(0).Kind == Arm64OperandKind.Register
+                && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(0)) == 0
+                && ins.GetOperand(1).Kind == Arm64OperandKind.Register
+                && Arm64Lifter.RegKey((Arm64RegisterOperand)ins.GetOperand(1)) == baseReg
+                && (ins.Mnemonic == Arm64Mnemonic.MOV
+                    // add x0, base, #0 is the same move; any nonzero
+                    // displacement passes a different pointer and
+                    // declines below as a clobbered x0.
+                    || (ins.Mnemonic == Arm64Mnemonic.ADD && ins.OperandCount >= 3
+                        && ins.GetOperand(2).Kind == Arm64OperandKind.Immediate
+                        && ImmOp(ins, 2) == 0));
+            if (isBaseMove && calls == 0) { x0IsBase = true; continue; }
+            if (ins.Mnemonic is not (Arm64Mnemonic.MOV or Arm64Mnemonic.MOVZ or Arm64Mnemonic.MOVK
+                or Arm64Mnemonic.ADRP or Arm64Mnemonic.ADR or Arm64Mnemonic.LDR
+                or Arm64Mnemonic.LDP or Arm64Mnemonic.LDUR or Arm64Mnemonic.ADD))
+            { decline = $"insn-{ins.Mnemonic}"; return false; }
+            var defs = new List<int>(2);
+            var reads = new List<int>(4);
+            Arm64Lifter.ClassifyOperands(ins, defs, reads);
+            if (defs.Contains(baseReg)) { decline = "base-clobbered"; return false; }
+            if (defs.Contains(0)) x0IsBase = false;
+        }
+        if (calls != 1) { decline = $"calls{calls}"; return false; }
         return true;
     }
 

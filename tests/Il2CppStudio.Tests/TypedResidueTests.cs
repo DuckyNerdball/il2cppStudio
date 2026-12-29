@@ -473,8 +473,11 @@ public sealed class TypedResidueTests
     }
 
     [Fact]
-    public void MulHi_EmitsBigMulWithOutLow()
+    public void MulHi_EmitsExactLimbArithmeticWithoutBigMul()
     {
+        // The three-argument Math.BigMul overload is absent from the Unity /
+        // .NET Framework reference profiles, so the high half must be spelled
+        // with limb arithmetic that binds everywhere.
         var (ctx, il, module) = NewEmitContext();
         var corlib = module.CorLibTypeFactory;
         ctx.NewLocal = t => new CilLocalVariable(t);
@@ -483,9 +486,10 @@ public sealed class TypedResidueTests
 
         new MulHiExpr(a, b, signed: true, corlib.Int64).Emit(ctx);
 
-        Assert.Contains(il, i => i.OpCode.Code == CilCode.Call
-            && i.Operand is MemberReference { Name.Value: "BigMul" });
-        Assert.Contains(il, i => i.OpCode.Code == CilCode.Ldloca);
+        Assert.DoesNotContain(il, i => i.OpCode.Code == CilCode.Call);
+        Assert.Equal(4, il.Count(i => i.OpCode.Code == CilCode.Mul));
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Shr_Un);
+        Assert.Contains(il, i => i.OpCode.Code == CilCode.Shr);
     }
 
     [Fact]

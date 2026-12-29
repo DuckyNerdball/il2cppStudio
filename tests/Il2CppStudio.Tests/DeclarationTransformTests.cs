@@ -92,6 +92,97 @@ public sealed class DeclarationTransformTests
     }
 
     [Fact]
+    public void WidensStateMachineLocalWithCastWrappedFactoryStore()
+    {
+        // One factory store bare, one wrapped in the lifter's narrowing cast to
+        // the machine type, declaration default-initialized as the machine:
+        // the slot held the interface, so widening drops both machine spellings.
+        var tree = Tree(
+            Declare("_OpenUI_d__12", "routine", new DefaultValueExpression(new SimpleType("_OpenUI_d__12"))),
+            Assign("routine", Call("OpenUI")),
+            Assign("routine", new CastExpression(new SimpleType("_OpenUI_d__12"), Call("OpenUI"))),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("StartRoutine"), new IdentifierExpression("routine"))));
+
+        LocalTypeNarrowing.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("IEnumerator routine = default(IEnumerator);", output);
+        Assert.DoesNotContain("_OpenUI_d__12", output);
+        Assert.Contains("StartRoutine(routine);", output);
+    }
+
+    [Fact]
+    public void LateCleanupsWidenStateMachineLocalMintedAfterFirstPass()
+    {
+        // Hoisting/cast repair can leave the machine-typed declaration and a
+        // bare factory store only after the first widening ran; the late
+        // cleanup re-run is the final word before printing.
+        var tree = Tree(
+            Declare("_OpenUI_d__12", "routine", new DefaultValueExpression(new SimpleType("_OpenUI_d__12"))),
+            Assign("routine", Call("OpenUI")));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("IEnumerator routine", output);
+        Assert.DoesNotContain("_OpenUI_d__12", output);
+    }
+
+    private static InvocationExpression UninitializedAlloc(string machine) => new(
+        new MemberReferenceExpression(new IdentifierExpression("RuntimeHelpers"), "GetUninitializedObject"),
+        new TypeOfExpression(new SimpleType(machine)));
+
+    [Fact]
+    public void NarrowsUninitializedEnumeratorLocalToMachine()
+    {
+        // `IEnumerator obj = RuntimeHelpers.GetUninitializedObject(typeof(_Run_d__1));`
+        // then `result = obj;` into a machine slot: both conversions are CS0266.
+        // The typeof proves the allocated type, so the cast and the declaration
+        // take it.
+        var tree = Tree(
+            Declare("_Run_d__1", "result", null),
+            Declare("IEnumerator", "obj", UninitializedAlloc("_Run_d__1")),
+            Assign("result", new IdentifierExpression("obj")));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("_Run_d__1 obj = (_Run_d__1)RuntimeHelpers.GetUninitializedObject(typeof(_Run_d__1));", output);
+        Assert.DoesNotContain("IEnumerator obj", output);
+        Assert.Contains("result = obj;", output);
+    }
+
+    [Fact]
+    public void KeepsEnumeratorLocalUsedAsReceiverButCastsAllocation()
+    {
+        // `obj.MoveNext()` may bind only against the interface spelling
+        // (explicit implementation), so the declaration stays; the allocation
+        // cast still fixes the object-to-interface initializer.
+        var tree = Tree(
+            Declare("IEnumerator", "obj", UninitializedAlloc("_Run_d__1")),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("obj"), "MoveNext"))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("IEnumerator obj = (_Run_d__1)RuntimeHelpers.GetUninitializedObject(typeof(_Run_d__1));", output);
+    }
+
+    [Fact]
+    public void CastsUninitializedAllocationStoredIntoMachineLocal()
+    {
+        var tree = Tree(
+            Declare("_Run_d__1", "result", null),
+            Assign("result", UninitializedAlloc("_Run_d__1")));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        Assert.Contains("result = (_Run_d__1)RuntimeHelpers.GetUninitializedObject(typeof(_Run_d__1));", Render(tree));
+    }
+
+    [Fact]
     public void QualifiesNestedTypeThroughItsDeclaringType()
     {
         // Mono names `Event2D_Controller/CgEffectParam/Type`; `Type.SX` alone binds to System.Type (CS0117).
@@ -234,6 +325,89 @@ public sealed class DeclarationTransformTests
             "Other.Vector3", "Vector3", ["UnityEngine.Vector3", "System.Numerics.Vector3"], "Game.Test"));
         Assert.Null(AmbiguousTypeQualification.QualificationSegments(
             "Vector3", "Vector3", ["Vector3", "UnityEngine.Vector3"], "Game.Test"));
+    }
+
+    [Fact]
+    public void QualifiesVectorNamesWhenNumericsAndEngineUsingsClash()
+    {
+        // An erased placeholder spelled from System.Numerics imports that namespace
+        // beside UnityEngine; every bare Vector3 is then ambiguous (CS0104). The
+        // engine type is the intended binding. Without the numerics using the
+        // bare name already binds and stays bare.
+        static SyntaxTree Build(bool withNumerics)
+        {
+            var tree = new SyntaxTree();
+            tree.Members.Add(new UsingDeclaration("System"));
+            if (withNumerics) tree.Members.Add(new UsingDeclaration("System.Numerics"));
+            tree.Members.Add(new UsingDeclaration("UnityEngine"));
+            var body = new BlockStatement();
+            body.Add(new VariableDeclarationStatement(new SimpleType("Vector3"), "pos",
+                new ObjectCreateExpression(new SimpleType("Vector3"),
+                    new PrimitiveExpression(1f), new PrimitiveExpression(2f), new PrimitiveExpression(0f))));
+            body.Add(new VariableDeclarationStatement(new SimpleType("Vector2"), "uv",
+                new DefaultValueExpression(new SimpleType("Vector2"))));
+            var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+            type.Members.Add(new MethodDeclaration
+            {
+                Name = "Run", ReturnType = new PrimitiveType("void"), Body = body,
+            });
+            tree.Members.Add(type);
+            return tree;
+        }
+
+        var clash = Build(withNumerics: true);
+        CompileHygiene.Apply(clash);
+        var clashOutput = Render(clash);
+        Assert.Contains("UnityEngine.Vector3 pos = new UnityEngine.Vector3(1f, 2f, 0f)", clashOutput);
+        Assert.Contains("UnityEngine.Vector2 uv = default(UnityEngine.Vector2)", clashOutput);
+
+        var clean = Build(withNumerics: false);
+        CompileHygiene.Apply(clean);
+        Assert.Contains("Vector3 pos = new Vector3(1f, 2f, 0f)", Render(clean));
+    }
+
+    [Fact]
+    public void QualifiesTopLevelTypeShadowedByNestedType()
+    {
+        // A private nested struct Color shadows UnityEngine.Color inside the type:
+        // `new Color(0f, 0f, 0f, 0.5f)` binds to the nested struct, which has no
+        // four-argument constructor (CS1729). The qualified field spelling in the
+        // same tree proves the intended type. A parameterless create still binds
+        // to the nested struct and stays bare.
+        var tree = new SyntaxTree();
+        tree.Members.Add(new UsingDeclaration("System"));
+        tree.Members.Add(new UsingDeclaration("UnityEngine"));
+        var nested = new TypeDeclaration { Name = "Color", ClassType = ClassType.Struct };
+        var nestedField = new FieldDeclaration { ReturnType = new PrimitiveType("byte") };
+        nestedField.Variables.Add(new VariableInitializer("r"));
+        nested.Members.Add(nestedField);
+        var body = new BlockStatement();
+        body.Add(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("back"),
+            new ObjectCreateExpression(new SimpleType("Color"),
+                new PrimitiveExpression(0f), new PrimitiveExpression(0f),
+                new PrimitiveExpression(0f), new PrimitiveExpression(0.5f)))));
+        body.Add(new VariableDeclarationStatement(new SimpleType("Color"), "local",
+            new ObjectCreateExpression(new SimpleType("Color"))));
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(nested);
+        var field = new FieldDeclaration
+        {
+            ReturnType = new MemberType(new SimpleType("UnityEngine"), "Color"),
+        };
+        field.Variables.Add(new VariableInitializer("back"));
+        type.Members.Add(field);
+        type.Members.Add(new MethodDeclaration
+        {
+            Name = "Run", ReturnType = new PrimitiveType("void"), Body = body,
+        });
+        tree.Members.Add(type);
+
+        CompileHygiene.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("back = new UnityEngine.Color(0f, 0f, 0f, 0.5f)", output);
+        Assert.Contains("Color local = new Color()", output);
     }
 
     [Fact]
@@ -548,6 +722,96 @@ public sealed class DeclarationTransformTests
         LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, null);
 
         Assert.Contains("Func<int, bool> callback", Render(tree));
+    }
+
+    // A real iterator host: its nested machines carry `__4__this`, so the
+    // compilation below proves the candidate the way a lifted tree would.
+    private sealed class MachineHost
+    {
+        private int _seed = 1;
+        public System.Collections.IEnumerator Build() { yield return _seed; }
+        public System.Collections.IEnumerator BuildOther() { yield return _seed + 1; }
+    }
+
+    private static (SyntaxTree Tree, ICompilation Compilation) MachineTree(bool reassign, bool shadow)
+    {
+        var pe = new PEFile(typeof(DeclarationTransformTests).Assembly.Location);
+        var compilation = new DecompilerTypeSystem(pe,
+            new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0"));
+        var host = compilation.FindType(
+            new FullTypeName("Il2CppStudio.Tests.DeclarationTransformTests+MachineHost"));
+        var enumerator = new MemberType(new MemberType(new SimpleType("System"), "Collections"), "IEnumerator");
+        var body = new BlockStatement();
+        if (shadow)
+            body.Statements.Add(new VariableDeclarationStatement(
+                new SimpleType("object"), "Build", new NullReferenceExpression()));
+        body.Statements.Add(new VariableDeclarationStatement(
+            enumerator, "routine", new InvocationExpression(new IdentifierExpression("Build"))));
+        body.Statements.Add(new ExpressionStatement(
+            new MemberReferenceExpression(new IdentifierExpression("routine"), "__4__this")));
+        if (reassign)
+            body.Statements.Add(Assign("routine", new NullReferenceExpression()));
+        var target = new TypeDeclaration
+        {
+            Name = "MachineHost",
+            ClassType = ClassType.Class,
+            Members =
+            {
+                Method("Build"),
+                Method("BuildOther"),
+                new MethodDeclaration
+                {
+                    Name = "Run",
+                    ReturnType = new PrimitiveType("void"),
+                    Body = body,
+                },
+            },
+        };
+        target.AddAnnotation(new TypeResolveResult(host));
+        var tree = new SyntaxTree();
+        tree.Members.Add(new NamespaceDeclaration("Il2CppStudio.Tests") { Members = { target } });
+        return (tree, compilation);
+    }
+
+    [Fact]
+    public void RetargetStateMachineInterfaceLocals_NarrowsBareImplicitThisCall()
+    {
+        // `IEnumerator routine = Build(); routine.__4__this` — the bare call
+        // is implicit-this, so the local holds Build's machine, not the
+        // interface (CS1061 on the back-pointer otherwise). BuildOther's
+        // machine must not be claimed for it.
+        var (tree, compilation) = MachineTree(reassign: false, shadow: false);
+
+        LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("_Build_d__", output);
+        Assert.DoesNotContain("_BuildOther_d__", output);
+        Assert.Contains("routine = (", output);
+    }
+
+    [Fact]
+    public void RetargetStateMachineInterfaceLocals_KeepsBareCallLocalWhenReassigned()
+    {
+        // A later store can put a different enumerator in the slot; narrowing
+        // the declaration would make that store unbindable instead.
+        var (tree, compilation) = MachineTree(reassign: true, shadow: false);
+
+        LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, compilation);
+
+        Assert.Contains("System.Collections.IEnumerator routine", Render(tree));
+    }
+
+    [Fact]
+    public void RetargetStateMachineInterfaceLocals_KeepsBareCallLocalWhenNameShadowed()
+    {
+        // A local of the same name makes the bare call a delegate invocation,
+        // not an implicit-this method call.
+        var (tree, compilation) = MachineTree(reassign: false, shadow: true);
+
+        LocalTypeNarrowing.RetargetStateMachineInterfaceLocals(tree, compilation);
+
+        Assert.Contains("System.Collections.IEnumerator routine", Render(tree));
     }
 
     [Fact]

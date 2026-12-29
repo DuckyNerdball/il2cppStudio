@@ -70,8 +70,44 @@ public sealed partial class RegisterTracker
             or ThisStructExpr or StructChunkExpr or PackedFloatsExpr or PackedFloat4Expr or PackedIntsExpr or PackedLanesExpr
             or IndirectExpr or IndirectStructExpr or AddressExpr or CondSelectExpr;
 
-    public void ClobberVolatiles(IEnumerable<Register> regs)
+    public void ClobberVolatiles(IEnumerable<Register> regs, bool clearOutBuffers = true)
     {
+        // A stack address handed to the callee in an argument register
+        // (byref/out buffer) may be written through: a pre-call zeroed
+        // buffer is stale after the call. Only the contiguous run of
+        // zero-valued unbound slots starting at the buffer is forgotten.
+        // Clearing a fixed range, or triggering on a leftover stack
+        // address in a non-argument volatile register, also dropped
+        // unrelated live slots and forwarded-address reads, turning
+        // restored methods into stack-slot residue (census regression).
+        // Managed calls model byref/out writes through bound locals, so
+        // their forwarded stack addresses must not clear slot state;
+        // only unresolved/native calls write through invisibly. The same
+        // holds for every modeled call (runtime helpers, CRT math,
+        // delegate construction): their effects are emitted explicitly,
+        // and a leftover stack address in an argument register they do
+        // not consume is not a buffer they write. Clearing there also
+        // erased the faithful zero slots a modeled zeroing helper had
+        // just recorded, turning restored reads into slot residue.
+        // Callers pass clearOutBuffers: false for modeled calls; the
+        // default stays for native residue, where the write is real
+        // and unmodeled.
+        foreach (var r in clearOutBuffers ? regs : Enumerable.Empty<Register>())
+        {
+            if (BlockGraph.Normalize(r) is not (Register.RCX or Register.RDX
+                    or Register.RSI or Register.RDI or Register.R8 or Register.R9)
+                || !TryGet(r, out var arg) || arg is not StackAddrPlaceholder buffer)
+                continue;
+            foreach (var k in _slots.Keys
+                         .Where(k => k >= buffer.Key && k < buffer.Key + 64)
+                         .OrderBy(k => k).ToList())
+            {
+                if (_slotLocals.ContainsKey(k)
+                    || _slots[k] is not (ConstExpr { Value: 0 } or FloatExpr { Value: 0 }))
+                    break;
+                ClearSlot(k, "out-buffer-call");
+            }
+        }
         foreach (var r in regs) _regs.Remove(r);
         // A call boundary: stack slots written before it may hold a previous
         // call's outgoing arguments, so freshness proofs must not cross it.

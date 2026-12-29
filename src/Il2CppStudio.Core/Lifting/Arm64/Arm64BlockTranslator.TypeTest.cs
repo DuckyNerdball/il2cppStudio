@@ -53,6 +53,16 @@ internal sealed partial class Arm64BlockTranslator
         if (!_mem.TryResolveHierarchyTypeTestTarget(targetExpr, ProvenanceMarkerOf, out var target))
         {
             ShapeCounters.Hit("arm64-type-test-decline:target");
+            ShapeCounters.Hit(
+                $"arm64-type-test-decline:target-form:{targetExpr.GetType().Name}/{targetExpr.Kind}"
+                + $":type={_mem.SpecialTypeCategory(targetExpr.Type)}"
+                + (targetExpr is MarkerExpr tm
+                    ? $":marker={tm.Marker}:resolved={(tm.ResolvedType is null ? "no" : _mem.SpecialTypeCategory(tm.ResolvedType))}"
+                      + $":usage={(tm.Usage is null ? "none" : tm.Usage.Value.Kind.ToString())}"
+                    : targetExpr is LocalExpr tl
+                        && _gotLocalValues.TryGetValue(tl.Local, out var gotMarker)
+                        ? $":gotmarker={gotMarker.Marker}"
+                        : ""));
             return false;
         }
         if (test.SuccessBlock is { } successBlock && !emitted.Contains(successBlock))
@@ -74,7 +84,7 @@ internal sealed partial class Arm64BlockTranslator
         Elided += 5; // second-stage hierarchy walk, replaced by the test
         if (test.FailBlock is { } fail && emitted.Contains(fail))
         {
-            if (isLast) SpillLiveOut(ctx, block);
+            if (isLast) SpillLiveOut(ctx, block, excludeRegs: new[] { test.DepthTargetReg, test.DepthObjReg }.Where(r => r != test.HierReg).ToArray());
             ShapeCounters.Hit("arm64-type-test:emitted-isinst");
             new IsInstExpr(obj, target).Emit(ctx);
             ctx.IL.Add(CilOpCodes.Brfalse, fail.Label);
@@ -89,7 +99,7 @@ internal sealed partial class Arm64BlockTranslator
         }
         else
         {
-            if (isLast) SpillLiveOut(ctx, block);
+            if (isLast) SpillLiveOut(ctx, block, excludeRegs: new[] { test.DepthTargetReg, test.DepthObjReg }.Where(r => r != test.HierReg).ToArray());
             ShapeCounters.Hit("arm64-type-test:emitted-castclass");
             Expr.EmitAs(ctx, obj, _f.Object);
             ctx.IL.Add(CilOpCodes.Castclass, Expr.TypeToken(target));

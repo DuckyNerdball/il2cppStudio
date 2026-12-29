@@ -788,6 +788,645 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void SanitizerCastsNativeInterchangeReinterpretInsteadOfDroppingConversion()
+    {
+        // Reinterpret<long>(handle) over an IntPtr local: same bits, but a
+        // consumer taking long cannot accept the bare IntPtr (CS1503), so the
+        // wrapper becomes the explicit cast. Mirror form likewise.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("IntPtr"), "handle"),
+            new VariableDeclarationStatement(new PrimitiveType("long"), "slot", new PrimitiveExpression(0L)),
+            new VariableDeclarationStatement(new PrimitiveType("long"), "value", new PrimitiveExpression(0L)),
+            new VariableDeclarationStatement(new SimpleType("IntPtr"), "result"),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("value"), AssignmentOperatorType.Assign,
+                Invoke("Reinterpret", new IdentifierExpression("handle"), typeArgument: new PrimitiveType("long")))),
+            new ExpressionStatement(new AssignmentExpression(new IdentifierExpression("result"), AssignmentOperatorType.Assign,
+                Invoke("Reinterpret", new IdentifierExpression("slot"), typeArgument: new PrimitiveType("nint")))));
+
+        NativeEscapeSanitizer.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("value = (long)handle", output);
+        Assert.Contains("result = (nint)slot", output);
+        Assert.DoesNotContain("Reinterpret", output);
+    }
+
+    [Fact]
+    public void BoolLiteralNullableMemberRestoresRawBitsReinterpret()
+    {
+        // false.HasValue / true.value are raw nullable storage bits folded to a
+        // bool literal; the reinterpretation, not a bool conversion, is exact.
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("bool"), "a",
+                new MemberReferenceExpression(new PrimitiveExpression(false), "HasValue")),
+            new VariableDeclarationStatement(new PrimitiveType("bool"), "b",
+                new MemberReferenceExpression(new PrimitiveExpression(true), "value")));
+
+        CompileFixups.RepairBoolLiteralNullableMembers(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Reinterpret<bool?>(false).HasValue", output);
+        Assert.Contains("Reinterpret<bool?>(true).value", output);
+    }
+
+    [Fact]
+    public void OutVarReadBeforeDeclarationSwapsCommutativeOperands()
+    {
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(
+                new IdentifierExpression("value"),
+                BinaryOperatorType.BitwiseAnd,
+                new InvocationExpression(new IdentifierExpression("TryGet"),
+                    new IdentifierExpression("key"),
+                    new DirectionExpression(FieldDirection.Out,
+                        new DeclarationExpression
+                        {
+                            Type = new PrimitiveType("bool"),
+                            Designation = new SingleVariableDesignation { Identifier = "value" },
+                        }))),
+            new BlockStatement()));
+
+        CompileFixups.RepairOutVarUseBeforeDeclaration(tree);
+
+        var output = Render(tree);
+        Assert.True(output.IndexOf("out bool value", StringComparison.Ordinal)
+            < output.LastIndexOf("& value", StringComparison.Ordinal), output);
+    }
+
+    [Fact]
+    public void OutVarReadBeforeDeclarationSwapsConditionalAndUnaryOperands()
+    {
+        // !value && TryGet(key, out var value): the call ran before the read,
+        // so it was not short-circuited by it; swapping declares value first.
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(
+                new UnaryOperatorExpression(UnaryOperatorType.Not, new IdentifierExpression("value")),
+                BinaryOperatorType.ConditionalAnd,
+                new InvocationExpression(new IdentifierExpression("TryGet"),
+                    new IdentifierExpression("key"),
+                    new DirectionExpression(FieldDirection.Out,
+                        new DeclarationExpression
+                        {
+                            Type = new PrimitiveType("bool"),
+                            Designation = new SingleVariableDesignation { Identifier = "value" },
+                        }))),
+            new BlockStatement()));
+
+        CompileFixups.RepairOutVarUseBeforeDeclaration(tree);
+
+        var output = Render(tree);
+        Assert.True(output.IndexOf("out bool value", StringComparison.Ordinal)
+            < output.IndexOf("!value", StringComparison.Ordinal), output);
+    }
+
+    [Fact]
+    public void OutVarReadBeforeDeclarationSwapsCastWrappedCall()
+    {
+        // value & ((bool)TryGet(key, out var value)): cast-wrapped call on
+        // the right; the printed shape is use-before-declaration and must
+        // swap regardless of node locations.
+        var declaration = new DeclarationExpression
+        {
+            Type = new SimpleType("var"),
+            Designation = new SingleVariableDesignation { Identifier = "value" },
+        };
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(
+                new IdentifierExpression("value"),
+                BinaryOperatorType.BitwiseAnd,
+                new CastExpression(new PrimitiveType("bool"),
+                    new InvocationExpression(new IdentifierExpression("TryGet"),
+                        new IdentifierExpression("key"),
+                        new DirectionExpression(FieldDirection.Out, declaration)))),
+            new BlockStatement()));
+
+        CompileFixups.RepairOutVarUseBeforeDeclaration(tree);
+
+        var output = Render(tree);
+        Assert.True(output.IndexOf("out var value", StringComparison.Ordinal)
+            < output.LastIndexOf("& value", StringComparison.Ordinal), output);
+    }
+
+    [Fact]
+    public void OutVarReadBeforeDeclarationSwapsDecompilerOutVarNode()
+    {
+        // The decompiler spells `out var value` as OutVarDeclarationExpression,
+        // not DeclarationExpression; the swap must recognize that node or the
+        // printed shape stays use-before-declaration.
+        var tree = Tree(new IfElseStatement(
+            new BinaryOperatorExpression(
+                new IdentifierExpression("value"),
+                BinaryOperatorType.BitwiseAnd,
+                new CastExpression(new PrimitiveType("bool"),
+                    new InvocationExpression(new IdentifierExpression("TryGet"),
+                        new IdentifierExpression("key"),
+                        new OutVarDeclarationExpression(new SimpleType("var"), "value")))),
+            new BlockStatement()));
+
+        CompileFixups.RepairOutVarUseBeforeDeclaration(tree);
+
+        var output = Render(tree);
+        Assert.True(output.IndexOf("out var value", StringComparison.Ordinal)
+            < output.LastIndexOf("& value", StringComparison.Ordinal), output);
+    }
+
+    [Fact]
+    public void UndeclaredSiblingLocalDeclaredWithVisiblePlaceholder()
+    {
+        // value5 read as a member receiver beside a declared value2: the
+        // declaration was lost. It is declared with the sibling's type and a
+        // visible native placeholder, never renamed to the sibling.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "valueAngles2"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"),
+                new MemberReferenceExpression(new IdentifierExpression("value5"), "x"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Vec value5 = ", output);
+        Assert.Contains("Reinterpret<Vec>(", output);
+        Assert.Contains("Asm(\"value5\")", output);
+        Assert.Contains("Use(value5.x);", output);
+    }
+
+    [Fact]
+    public void UndeclaredSiblingLocalDeclinesWhenSiblingsDisagree()
+    {
+        // Numbered siblings of different types do not prove the lost type.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value2"),
+            new VariableDeclarationStatement(new PrimitiveType("int"), "value3"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("value5"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        Assert.DoesNotContain("value5 =", Render(tree));
+    }
+
+    [Fact]
+    public void UndeclaredSiblingLocalOutOfScopeReadGetsFreshPlaceholderName()
+    {
+        // value5 is declared only inside a branch; the read after the branch
+        // names no visible variable, and redeclaring value5 at body top
+        // would be shadow-illegal against the branch declaration. Only the
+        // out-of-scope read moves to a fresh placeholder.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value2"),
+            new IfElseStatement(new PrimitiveExpression(true), new BlockStatement
+            {
+                new VariableDeclarationStatement(new SimpleType("Vec"), "value5"),
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("Use"), new IdentifierExpression("value5"))),
+            }),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("value5"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Vec value5_lost = ", output);
+        Assert.Contains("Asm(\"value5\")", output);
+        Assert.Contains("Use(value5_lost);", output);
+        Assert.Contains("Use(value5);", output);
+    }
+
+    [Fact]
+    public void NumberedForeachVariableReadsRetargetToIterationVariable()
+    {
+        // The second loop's declaration was uniquified to item3 because the
+        // first loop declared item, but its body reads keep the slot's
+        // original name, which is out of scope there (CS0103). The read can
+        // only mean the iteration variable. A write declines: the iteration
+        // variable is read-only.
+        static ForeachStatement Loop(string name, params Statement[] body)
+        {
+            var block = new BlockStatement();
+            foreach (var statement in body) block.Statements.Add(statement);
+            return new ForeachStatement
+            {
+                VariableType = new SimpleType("Widget"),
+                VariableDesignation = new SingleVariableDesignation { Identifier = name },
+                InExpression = new IdentifierExpression("widgets"),
+                EmbeddedStatement = block,
+            };
+        }
+        static ExpressionStatement Use(string name) => new(new InvocationExpression(
+            new IdentifierExpression("Use"), new IdentifierExpression(name)));
+
+        var tree = Tree(
+            Loop("item", Use("item")),
+            Loop("item3",
+                Use("item"),
+                new ExpressionStatement(new AssignmentExpression(
+                    new IdentifierExpression("item"), new IdentifierExpression("other")))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("foreach (Widget item in widgets)", output);
+        Assert.Contains("foreach (Widget item3 in widgets)", output);
+        Assert.Contains("Use(item3);", output);
+        Assert.Contains("item = other;", output);
+        Assert.DoesNotContain("Asm(", output);
+    }
+
+    [Fact]
+    public void SiblingLocalLambdaParameterIsNotRedeclared()
+    {
+        // value2 is a lambda parameter: its reads are declared, and a
+        // placeholder at body top would collide with the parameter.
+        var lambda = new LambdaExpression
+        {
+            Body = new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("value2"))),
+        };
+        lambda.Parameters.Add(new ParameterDeclaration { Type = new SimpleType("Vec"), Name = "value2" });
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value3"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Register"), lambda)));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("Asm(\"value2\")", output);
+        Assert.Contains("Use(value2);", output);
+    }
+
+    [Fact]
+    public void SiblingLocalPatternAndDeconstructionDesignationsAreNotRedeclared()
+    {
+        // value2/value3 are declared by tuple deconstruction; their reads
+        // must not mint placeholders that shadow-collide with them.
+        var deconstruction = new DeclarationExpression
+        {
+            Type = new SimpleType("var"),
+            Designation = new ParenthesizedVariableDesignation
+            {
+                VariableDesignations =
+                {
+                    new SingleVariableDesignation { Identifier = "value2" },
+                    new SingleVariableDesignation { Identifier = "value3" },
+                },
+            },
+        };
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value4"),
+            new ExpressionStatement(new AssignmentExpression(deconstruction,
+                new IdentifierExpression("pair"))),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"),
+                new IdentifierExpression("value2"),
+                new IdentifierExpression("value3"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("Asm(", output);
+    }
+
+    [Fact]
+    public void SiblingLocalForInitializerScopesToLoopOnly()
+    {
+        // value2 declared in the for initializer declares reads inside the
+        // loop; the read after the loop is lost and moves to a fresh name
+        // instead of colliding with the initializer declaration.
+        var loop = new ForStatement
+        {
+            Condition = new PrimitiveExpression(true),
+            EmbeddedStatement = new BlockStatement
+            {
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("Use"), new IdentifierExpression("value2"))),
+            },
+        };
+        loop.Initializers.Add(new VariableDeclarationStatement(new SimpleType("Vec"), "value2"));
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value3"),
+            loop,
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("value2"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Vec value2_lost = ", output);
+        Assert.Contains("Use(value2_lost);", output);
+        Assert.Contains("Use(value2);", output);
+    }
+
+    [Fact]
+    public void SiblingLocalOutVariableReadOutsideScopeGetsFreshName()
+    {
+        // value2 is declared by an out variable inside a branch; the read
+        // after the branch is lost, but a same-named placeholder at body
+        // top would make the out declaration shadow-illegal.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value3"),
+            new IfElseStatement(new PrimitiveExpression(true), new BlockStatement
+            {
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("TryGet"),
+                    new DirectionExpression(FieldDirection.Out, new DeclarationExpression
+                    {
+                        Type = new SimpleType("Vec"),
+                        Designation = new SingleVariableDesignation { Identifier = "value2" },
+                    }))),
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("Use"), new IdentifierExpression("value2"))),
+            }),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("value2"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("out Vec value2", output);
+        Assert.Contains("Vec value2_lost = ", output);
+        Assert.Contains("Use(value2_lost);", output);
+    }
+
+    [Fact]
+    public void SiblingLocalDecompilerOutVariableIsNotRedeclared()
+    {
+        // The decompiler spells `out Vec value2` as
+        // OutVarDeclarationExpression, not a designation. Its reads are
+        // declared; minting a same-named placeholder at body top collides
+        // with the out declaration itself.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value3"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("TryGet"),
+                new OutVarDeclarationExpression(new SimpleType("Vec"), "value2"))),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"),
+                new MemberReferenceExpression(new IdentifierExpression("value2"), "x"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("out Vec value2", output);
+        Assert.DoesNotContain("value2 =", output);
+        Assert.DoesNotContain("_lost", output);
+    }
+
+    [Fact]
+    public void SiblingLocalDecompilerOutVariableReadOutsideScopeGetsFreshName()
+    {
+        // Same node form inside a branch: the read after the branch is
+        // lost, but a same-named placeholder at body top would make the
+        // out declaration shadow-illegal, so only that read moves.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value3"),
+            new IfElseStatement(new PrimitiveExpression(true), new BlockStatement
+            {
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("TryGet"),
+                    new OutVarDeclarationExpression(new SimpleType("Vec"), "value2"))),
+                new ExpressionStatement(new InvocationExpression(
+                    new IdentifierExpression("Use"), new IdentifierExpression("value2"))),
+            }),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("value2"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("out Vec value2", output);
+        Assert.Contains("Vec value2_lost = ", output);
+        Assert.Contains("Use(value2_lost);", output);
+    }
+
+    [Fact]
+    public void SiblingLocalDeclinesWhenObjectSiblingServesMemberRead()
+    {
+        // Siblings agree on object, but the lost read accesses a member
+        // object does not declare: the placeholder would only trade one
+        // error for a cascade, so the read stays visible.
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("object"), "value2"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"),
+                new MemberReferenceExpression(new IdentifierExpression("value5"), "width"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        Assert.DoesNotContain("value5 =", Render(tree));
+    }
+
+    [Fact]
+    public void SiblingLocalExactOutContextOverridesSiblingType()
+    {
+        // The lost local is the out argument of a lookup on a printed
+        // string-keyed object-valued map: the exact parameter type is
+        // object, so a string placeholder from the numbered sibling would
+        // not bind at the argument. The placeholder takes the exact type.
+        using var pe = new PEFile(typeof(CompilePatternTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var mapType = new SimpleType("Dictionary")
+        {
+            TypeArguments = { new PrimitiveType("string"), new PrimitiveType("object") },
+        };
+        var tree = Tree(
+            new VariableDeclarationStatement(mapType, "map"),
+            new VariableDeclarationStatement(new PrimitiveType("string"), "value"),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("map"), "TryGetValue"),
+                new PrimitiveExpression("key"),
+                new DirectionExpression(FieldDirection.Out, new IdentifierExpression("value2")))),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("value2"), "ToString"))));
+        tree.Members.InsertBefore(tree.Members.First(), new UsingDeclaration("System.Collections.Generic"));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("object value2 = ", output);
+        Assert.Contains("Reinterpret<object>(", output);
+        Assert.DoesNotContain("string value2", output);
+    }
+
+    [Fact]
+    public void SiblingLocalUnboundGenericSiblingTypeIsNotSpelled()
+    {
+        // The numbered sibling is a var whose inferred type mentions a type
+        // parameter this body does not bind (an erased generic
+        // instantiation). Spelling it on the placeholder would not bind;
+        // the exact out context proves the placeholder type instead.
+        using var pe = new PEFile(typeof(string).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var sequenceDef = compilation.FindType(
+            new FullTypeName("System.Collections.Generic.IEnumerable`1")).GetDefinition()!;
+        var erased = new ParameterizedType(sequenceDef, [sequenceDef.TypeParameters[0]]);
+        var siblingInitializer = new IdentifierExpression("source");
+        siblingInitializer.AddAnnotation(new ResolveResult(erased));
+        var mapType = new SimpleType("Dictionary")
+        {
+            TypeArguments = { new PrimitiveType("string"), new PrimitiveType("object") },
+        };
+        var tree = Tree(
+            new VariableDeclarationStatement(mapType, "map"),
+            new VariableDeclarationStatement(new SimpleType("var"), "value", siblingInitializer),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("map"), "TryGetValue"),
+                new PrimitiveExpression("key"),
+                new DirectionExpression(FieldDirection.Out, new IdentifierExpression("value2")))),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("value2"), "ToString"))));
+        tree.Members.InsertBefore(tree.Members.First(), new UsingDeclaration("System.Collections.Generic"));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("object value2 = ", output);
+        Assert.DoesNotContain("IEnumerable<T>", output);
+    }
+
+    [Fact]
+    public void SiblingLocalUnboundGenericSiblingWithoutContextDeclines()
+    {
+        // Same erased sibling type, but no bound context proves the lost
+        // local's type: no placeholder is minted rather than spelling a
+        // type parameter that is not in scope.
+        using var pe = new PEFile(typeof(string).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var sequenceDef = compilation.FindType(
+            new FullTypeName("System.Collections.Generic.IEnumerable`1")).GetDefinition()!;
+        var erased = new ParameterizedType(sequenceDef, [sequenceDef.TypeParameters[0]]);
+        var siblingInitializer = new IdentifierExpression("source");
+        siblingInitializer.AddAnnotation(new ResolveResult(erased));
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("var"), "value", siblingInitializer),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"),
+                new MemberReferenceExpression(new IdentifierExpression("value5"), "Count"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree, compilation);
+
+        Assert.DoesNotContain("value5 =", Render(tree));
+    }
+
+    [Fact]
+    public void MintedPlaceholderLocalRetypesToExactOutContext()
+    {
+        // The placeholder was already minted with the sibling type before
+        // the exact out context was provable; it retypes to the printed
+        // receiver's parameter type when its other uses allow it.
+        using var pe = new PEFile(typeof(CompilePatternTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var mapType = new SimpleType("Dictionary")
+        {
+            TypeArguments = { new PrimitiveType("string"), new PrimitiveType("object") },
+        };
+        var tree = Tree(
+            new VariableDeclarationStatement(mapType, "map"),
+            new VariableDeclarationStatement(new PrimitiveType("string"), "value2",
+                NativeIntrinsicsAst.Reinterpret(new PrimitiveType("string"),
+                    new InvocationExpression(NativeIntrinsicsAst.Member("Asm"),
+                        new PrimitiveExpression("value2")))),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("map"), "TryGetValue"),
+                new PrimitiveExpression("key"),
+                new DirectionExpression(FieldDirection.Out, new IdentifierExpression("value2")))),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("value2"), "ToString"))));
+        tree.Members.InsertBefore(tree.Members.First(), new UsingDeclaration("System.Collections.Generic"));
+
+        CompileFixups.RetypePlaceholderLocalsForExactContexts(tree, compilation);
+
+        var output = Render(tree);
+        Assert.Contains("object value2 = ", output);
+        Assert.Contains("Reinterpret<object>(", output);
+        Assert.DoesNotContain("string value2", output);
+    }
+
+    [Fact]
+    public void ByRefTypeOfRewritesToMakeByRefType()
+    {
+        var tree = Tree(new ExpressionStatement(new InvocationExpression(
+            new IdentifierExpression("Load"),
+            new TypeOfExpression(new ComposedType
+            {
+                BaseType = new SimpleType("Widget"),
+                HasRefSpecifier = true,
+            }))));
+
+        CompileFixups.RewriteByRefTypeOf(tree);
+
+        var output = Render(tree);
+        Assert.Contains("typeof(Widget).MakeByRefType()", output);
+        Assert.DoesNotContain("typeof(ref", output);
+    }
+
+    [Fact]
+    public void CrossTypeCoroutineAllocationCollapsesToFactoryCall()
+    {
+        // Direct allocation of another type's hidden state machine, primed
+        // at the initial state with its this store, is the inlined factory.
+        var machine = new MemberType(new SimpleType("Outer"), "_Run_d__1");
+        var tree = Tree(
+            new VariableDeclarationStatement(machine.Clone(), "obj",
+                new CastExpression(machine.Clone(), new InvocationExpression(
+                    new MemberReferenceExpression(
+                        new TypeReferenceExpression(new SimpleType("RuntimeHelpers")),
+                        "GetUninitializedObject"),
+                    new TypeOfExpression(machine.Clone())))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("obj"), "__1__state"),
+                new PrimitiveExpression(0))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("obj"), "__4__this"),
+                new IdentifierExpression("owner"))),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("owner"), "Start"),
+                new IdentifierExpression("obj"))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        var output = Render(tree);
+        Assert.Contains("owner.Start(owner.Run());", output);
+        Assert.DoesNotContain("_Run_d__1", output);
+    }
+
+    [Fact]
+    public void CrossTypeCoroutineAllocationWithCapturedParameterStaysVisible()
+    {
+        // A captured-parameter store proves the factory takes arguments
+        // whose order this tree cannot see; collapsing would invent them.
+        var machine = new MemberType(new SimpleType("Outer"), "_Run_d__1");
+        var tree = Tree(
+            new VariableDeclarationStatement(machine.Clone(), "obj",
+                new CastExpression(machine.Clone(), new InvocationExpression(
+                    new MemberReferenceExpression(
+                        new TypeReferenceExpression(new SimpleType("RuntimeHelpers")),
+                        "GetUninitializedObject"),
+                    new TypeOfExpression(machine.Clone())))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("obj"), "__1__state"),
+                new PrimitiveExpression(0))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("obj"), "__4__this"),
+                new IdentifierExpression("owner"))),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("obj"), "count"),
+                new PrimitiveExpression(3))),
+            new ExpressionStatement(new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("owner"), "Start"),
+                new IdentifierExpression("obj"))));
+
+        CompileFixups.ApplyLateCleanups(tree);
+
+        Assert.Contains("_Run_d__1", Render(tree));
+    }
+
+    [Fact]
     public void SanitizerKeepsGlobalAsmOperandsVisibleInPredicates()
     {
         // An unresolved global read stays visible in its predicate; only the bit-test
@@ -1315,6 +1954,32 @@ public sealed class CompilePatternTests
         var call = new InvocationExpression(target);
         call.Arguments.Add(argument);
         return call;
+    }
+
+    [Fact]
+    public void FieldOffsetMembersRestoreExplicitStructLayout()
+    {
+        // [FieldOffset] is only legal on an explicit-layout type; when the
+        // layout attribute was lost the union offsets prove it, so it is
+        // restored instead of emitting CS0636.
+        var field = new FieldDeclaration { ReturnType = new PrimitiveType("int") };
+        field.Variables.Add(new VariableInitializer("key"));
+        var offset = new ICSharpCode.Decompiler.CSharp.Syntax.Attribute
+        {
+            Type = new SimpleType("FieldOffset"),
+        };
+        offset.Arguments.Add(new PrimitiveExpression(0));
+        field.Attributes.Add(new AttributeSection(offset));
+        var type = new TypeDeclaration { Name = "Union", ClassType = ClassType.Struct };
+        type.Members.Add(field);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompileFixups.RemoveUnbindableStructLayoutAttributes(tree, null);
+
+        var output = Render(tree);
+        Assert.Contains("StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit)", output);
+        Assert.Contains("[FieldOffset(0)]", output);
     }
 
     private static SyntaxTree Tree(params Statement[] statements)

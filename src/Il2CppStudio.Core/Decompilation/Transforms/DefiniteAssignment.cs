@@ -1,5 +1,7 @@
+using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.Semantics;
+using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Il2CppStudio.Core.Decompilation.Transforms;
 
@@ -68,13 +70,22 @@ public static class DefiniteAssignment
         foreach (var block in blocks)
         {
             if (!AstWalk.HasAny<LabelStatement>(block)) continue;
+            HoistBypassedDeconstructionsInBlock(block);
             var toHoist = new List<VariableDeclarationStatement>();
             var earlierVarsByStmt = new HashSet<string>(StringComparer.Ordinal);
             var shadowedStmts = new HashSet<VariableDeclarationStatement>();
 
             foreach (var stmt in block.Statements)
             {
-                if (stmt is VariableDeclarationStatement d && !d.Modifiers.HasFlag(Modifiers.Const) && d.Type is not SimpleType { Identifier: "var" } && d.Variables.Count > 0)
+                if (stmt is VariableDeclarationStatement d && !d.Modifiers.HasFlag(Modifiers.Const) && d.Type is not SimpleType { Identifier: "var" } && d.Variables.Count > 0
+                    // A visible native placeholder initializer is already
+                    // the hoisted form; splitting it would add a dead
+                    // default store in front of the residue.
+                    && !(d.Variables.Count == 1
+                        && d.Variables.Single().Initializer is InvocationExpression
+                            { Target: MemberReferenceExpression { MemberName: "Reinterpret" } reinterpret }
+                        && NativeIntrinsicsAst.IsTarget(reinterpret.Target)
+                        && !IsBypassedByGoto(block, d)))
                 {
                     var hasShadow = false;
                     foreach (var dv in d.Variables)
@@ -140,6 +151,180 @@ public static class DefiniteAssignment
                 if (method.Body.Statements.FirstOrDefault() is { } first) method.Body.Statements.InsertBefore(first, init);
                 else method.Body.Statements.Add(init);
             }
+        }
+    }
+
+    /// <summary>
+    /// A tuple deconstruction that a <c>goto</c> jumps over, landing on a
+    /// label whose following code reads a deconstructed local: the local is
+    /// in scope there but not definitely assigned (CS0165). This is the
+    /// async state-machine shape where two resume paths converge and only
+    /// one path's deconstruction survived lifting; the other path's value
+    /// is lost, not default. Hoist each named element to the top of the
+    /// block with a visible native placeholder initializer and spell the
+    /// deconstruction as element assignments, so the surviving path keeps
+    /// its real values and the bypassed path reads visible residue instead
+    /// of a fabricated default. Declines unless the right side is a plain
+    /// local of proven tuple type (element assignments then re-read the
+    /// same storage the deconstruction read) and every element is a plain
+    /// name or discard.
+    /// </summary>
+    /// <summary>
+    /// Late entry point: coroutine reconstruction runs after
+    /// <see cref="Apply"/> and can mint the bypass shape on the printed
+    /// tree, so late cleanups re-run the same repair there.
+    /// </summary>
+    internal static void HoistBypassedDeconstructions(SyntaxTree tree)
+    {
+        foreach (var block in AstWalk.Collect<BlockStatement>(tree))
+            if (AstWalk.HasAny<LabelStatement>(block))
+            {
+                HoistBypassedDeconstructionsInBlock(block);
+                HoistBypassedPlaceholderDeclarationsInBlock(block);
+            }
+    }
+
+    /// <summary>
+    /// Proof that a declaration is bypassed: a <c>goto</c> before it targets a
+    /// label after it, and the declared local is read after that label. The
+    /// local is then in scope but not definitely assigned (CS0165); IL locals
+    /// are default-initialized, so hoisting a default declaration is exact.
+    /// </summary>
+    private static bool IsBypassedByGoto(BlockStatement block, VariableDeclarationStatement decl)
+    {
+        var statements = block.Statements.ToList();
+        var index = statements.IndexOf(decl);
+        if (index < 0 || decl.Variables.Count != 1) return false;
+        var name = decl.Variables.Single().Name;
+        for (var j = index + 1; j < statements.Count; j++)
+        {
+            if (statements[j] is not LabelStatement label) continue;
+            var targeted = statements.Take(index)
+                .Any(s => s is GotoStatement direct && direct.Label == label.Label
+                    || AstWalk.HasAny(s, n => n is GotoStatement g && g.Label == label.Label));
+            if (!targeted) continue;
+            var readAfter = statements.Skip(j + 1)
+                .Any(s => AstWalk.HasAny(s, n =>
+                    n is IdentifierExpression id && id.Identifier == name));
+            if (readAfter) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Late form of the bypass repair for a plain declaration whose initializer
+    /// is a visible native placeholder: coroutine reconstruction can mint the
+    /// bypass after <see cref="Apply"/> ran. Hoist a default declaration (the
+    /// IL local's initial value) and keep the placeholder as an assignment at
+    /// the original site, so the surviving path keeps its real value.
+    /// </summary>
+    private static void HoistBypassedPlaceholderDeclarationsInBlock(BlockStatement block)
+    {
+        foreach (var decl in block.Statements.OfType<VariableDeclarationStatement>().ToList())
+        {
+            if (decl.Parent is null || decl.Variables.Count != 1
+                || decl.Modifiers.HasFlag(Modifiers.Const)
+                || decl.Type is SimpleType { Identifier: "var" }
+                || decl.Type is ComposedType { HasRefSpecifier: true })
+                continue;
+            var variable = decl.Variables.Single();
+            if (variable.Initializer is not InvocationExpression
+                    { Target: MemberReferenceExpression { MemberName: "Reinterpret" } reinterpret }
+                || !NativeIntrinsicsAst.IsTarget(reinterpret.Target))
+                continue;
+            if (!IsBypassedByGoto(block, decl)) continue;
+            var init = variable.Initializer.Detach();
+            var hoisted = new VariableDeclarationStatement(
+                decl.Type.Clone(), variable.Name, new DefaultValueExpression(decl.Type.Clone()));
+            decl.ReplaceWith(new ExpressionStatement(
+                new AssignmentExpression(new IdentifierExpression(variable.Name), init)));
+            block.Statements.InsertBefore(block.Statements.First(), hoisted);
+        }
+    }
+
+    private static void HoistBypassedDeconstructionsInBlock(BlockStatement block)
+    {
+        var statements = block.Statements.ToList();
+        for (var i = 0; i < statements.Count; i++)
+        {
+            if (statements[i] is not ExpressionStatement
+                {
+                    Expression: AssignmentExpression
+                    {
+                        Operator: AssignmentOperatorType.Assign,
+                        Left: DeclarationExpression
+                        {
+                            Designation: ParenthesizedVariableDesignation tuple,
+                        },
+                        Right: IdentifierExpression rhs,
+                    },
+                } statement) continue;
+            var elements = tuple.VariableDesignations.ToList();
+            if (elements.Count is 0 or > 7) continue;
+            if (elements.Any(e => e is not SingleVariableDesignation)) continue;
+            var named = elements
+                .Select((e, index) => (Name: ((SingleVariableDesignation)e).Identifier, Index: index))
+                .Where(e => e.Name != "_")
+                .ToList();
+            if (named.Count == 0) continue;
+
+            // Proof of bypass: a goto before the deconstruction targets a
+            // label after it, and a named element is read after that label.
+            var labelIndex = -1;
+            for (var j = i + 1; j < statements.Count && labelIndex < 0; j++)
+            {
+                if (statements[j] is not LabelStatement label) continue;
+                var targeted = statements.Take(i)
+                    .Any(s => s is GotoStatement direct && direct.Label == label.Label
+                        || AstWalk.HasAny(s, n => n is GotoStatement g && g.Label == label.Label));
+                if (!targeted) continue;
+                var readAfter = statements.Skip(j + 1)
+                    .Any(s => AstWalk.HasAny(s, n =>
+                        n is IdentifierExpression id && named.Any(e => e.Name == id.Identifier)));
+                if (readAfter) labelIndex = j;
+            }
+            if (labelIndex < 0) continue;
+
+            var rhsType = rhs.Annotation<ResolveResult>()?.Type
+                ?? rhs.Annotation<LocalResolveResult>()?.Type;
+            // A tuple-typed local annotates as TupleType (element types
+            // directly), a ValueTuple-typed one as the parameterized type.
+            IReadOnlyList<IType>? elementTypes = rhsType switch
+            {
+                TupleType tupleType => tupleType.ElementTypes,
+                _ when rhsType?.GetDefinition() is { Namespace: "System", Name: "ValueTuple" or "Tuple" }
+                    => rhsType.TypeArguments,
+                _ => null,
+            };
+            if (elementTypes is null || elementTypes.Count != elements.Count) continue;
+            if (named.Any(e => elementTypes[e.Index].Kind == TypeKind.Unknown)) continue;
+            // A same-named declaration elsewhere in the block would collide
+            // with the hoisted one.
+            if (named.Any(e => AstWalk.Collect<VariableInitializer>(block, v => v.Name == e.Name).Count > 0))
+                continue;
+
+            var hoisted = named.Select(e =>
+            {
+                var elementType = new TypeSystemAstBuilder { AlwaysUseGlobal = true }
+                    .ConvertType(elementTypes[e.Index]);
+                return new VariableDeclarationStatement(elementType, e.Name,
+                    NativeIntrinsicsAst.Reinterpret(elementType.Clone(),
+                        new InvocationExpression(NativeIntrinsicsAst.Member("Asm"),
+                            new PrimitiveExpression(e.Name))));
+            }).ToList();
+            var assignments = named.Select(e => (Statement)new ExpressionStatement(
+                new AssignmentExpression(
+                    new IdentifierExpression(e.Name),
+                    new MemberReferenceExpression(
+                        new IdentifierExpression(rhs.Identifier), "Item" + (e.Index + 1))))).ToList();
+
+            statement.ReplaceWith(assignments[0]);
+            for (var a = assignments.Count - 1; a >= 1; a--)
+                block.Statements.InsertAfter(assignments[0], assignments[a]);
+            for (var h = hoisted.Count - 1; h >= 0; h--)
+                block.Statements.InsertBefore(block.Statements.First(), hoisted[h]);
+            statements = block.Statements.ToList();
+            i = statements.IndexOf(assignments[^1]);
         }
     }
 

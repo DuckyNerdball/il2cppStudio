@@ -95,15 +95,22 @@ public static class ReferencePublicizer
             }
             type.Attributes = (type.Attributes & ~TypeAttributes.VisibilityMask) |
                               (type.DeclaringType is null ? TypeAttributes.Public : TypeAttributes.NestedPublic);
-            // Compiler-generated nested types carry metadata-only names (state
-            // machines, burst wrappers); generated C# references them by their
-            // escaped spelling, so the compiler reference must use the same
-            // spelling or the nested name does not resolve (CS0426).
-            if (isIl2CppStub && type.DeclaringType is { } owner
+            // Compiler-generated types carry metadata-only names (state
+            // machines, burst wrappers, <PrivateImplementationDetails>);
+            // generated C# references them by their escaped spelling, so the
+            // compiler reference must use the same spelling or the name does
+            // not resolve (CS0426/CS0103). Top-level types included: a call to
+            // _PrivateImplementationDetails_.ComputeStringHash in an assembly
+            // whose own declaration was not emitted binds only if the
+            // reference copy carries the escaped name.
+            if (isIl2CppStub
                 && type.Name?.Value is { } name && !IsCanonicalGenericMetadataName(name))
             {
                 var escaped = IdentifierEscaper.Escape(name);
-                if (escaped != name && !owner.NestedTypes.Any(sibling => sibling != type && sibling.Name?.Value == escaped))
+                var siblings = type.DeclaringType is { } owner
+                    ? owner.NestedTypes.AsEnumerable()
+                    : module.TopLevelTypes.Where(t => t.Namespace == type.Namespace);
+                if (escaped != name && !siblings.Any(sibling => sibling != type && sibling.Name?.Value == escaped))
                     type.Name = escaped;
             }
             foreach (var f in type.Fields)

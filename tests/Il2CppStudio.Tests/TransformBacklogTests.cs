@@ -402,6 +402,65 @@ public sealed class TransformBacklogTests
         Assert.Contains("movement.MoveDirection = moveDirection;", output);
     }
 
+    [Fact]
+    public void StructStoreThroughPairedGetterHoistsAndWritesBackOnce()
+    {
+        using var pe = new PEFile(typeof(BacklogHolder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var holderDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BacklogHolder));
+        var getter = holderDef.Methods.Single(m => m.Name == nameof(BacklogHolder.GetItem));
+
+        Statement Store(string field, AssignmentOperatorType op, int value)
+        {
+            var call = new InvocationExpression(
+                new MemberReferenceExpression(new IdentifierExpression("holder"), nameof(BacklogHolder.GetItem)),
+                new PrimitiveExpression(0));
+            call.AddAnnotation(new InvocationResolveResult(null, getter));
+            return new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(call, field), op, new PrimitiveExpression(value)));
+        }
+        var tree = Tree(
+            Store("x", AssignmentOperatorType.Assign, 1),
+            Store("y", AssignmentOperatorType.Add, 2));
+
+        StructPropertyStoreHoister.Apply(tree);
+
+        var output = Render(tree);
+        Assert.Contains("BacklogVector backlogVector = holder.GetItem(0);", output);
+        Assert.Contains("backlogVector.x = 1;", output);
+        Assert.Contains("backlogVector.y += 2;", output);
+        Assert.Contains("holder.SetItem(0, backlogVector);", output);
+        Assert.DoesNotContain("GetItem(0).x", output);
+    }
+
+    [Fact]
+    public void StructStoreThroughGetterWithoutNamePairedSetterDeclines()
+    {
+        // A void method with the setter's shape but an unrelated name does
+        // not prove a write-back; inventing that call would fabricate a store.
+        using var pe = new PEFile(typeof(BacklogHolder).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var holderDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(BacklogHolder));
+        var getter = holderDef.Methods.Single(m => m.Name == nameof(BacklogHolder.GetOrphan));
+        var call = new InvocationExpression(
+            new MemberReferenceExpression(new IdentifierExpression("holder"), nameof(BacklogHolder.GetOrphan)),
+            new PrimitiveExpression(0));
+        call.AddAnnotation(new InvocationResolveResult(null, getter));
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new MemberReferenceExpression(call, "x"),
+            AssignmentOperatorType.Assign, new PrimitiveExpression(1))));
+
+        StructPropertyStoreHoister.Apply(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("GetOrphan(0).x", output);
+        Assert.DoesNotContain("StoreOrphan(", output);
+        Assert.Contains("backlogVector.x = 1;", output);
+        Assert.Contains("Stmt(\"store holder.GetOrphan (0) = backlogVector\")", output);
+    }
+
     private static SyntaxTree BuildStaticCallTree(ITypeDefinition enclosing, ITypeDefinition baseDef, IMethod compute)
     {
         var baseRef = new TypeReferenceExpression(new SimpleType(nameof(BacklogStaticBase)));
@@ -542,4 +601,8 @@ internal struct BacklogVector
 internal class BacklogHolder
 {
     public BacklogVector MoveDirection { get; set; }
+    public BacklogVector GetItem(int index) => new(index, index);
+    public void SetItem(int index, BacklogVector value) { }
+    public BacklogVector GetOrphan(int index) => new(index, index);
+    public void StoreOrphan(int index, BacklogVector value) { }
 }

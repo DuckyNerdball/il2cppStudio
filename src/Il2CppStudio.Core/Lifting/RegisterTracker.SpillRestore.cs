@@ -182,6 +182,65 @@ public sealed partial class RegisterTracker
         SaveSlots(ctx, block);
     }
 
+    /// <summary>
+    /// Stores current slot values into a successor's entry phi locals. Inline
+    /// duplication of a join/loop-header block bypasses the predecessor's
+    /// <see cref="SaveSlots"/> (the inlined copy is lifted in place instead of
+    /// branching), so without this the phi local keeps its entry value and every
+    /// back-edge update to a stack-slot accumulator is lost. A join inlined
+    /// before it was ever entered normally has no entry map yet: the first
+    /// inlined edge creates it from the current slot state (a local slot
+    /// registers itself, a scalar/reference slot mints a phi local and stores
+    /// into it here), exactly as <see cref="RestoreSlots"/> would at a normal
+    /// entry, so later inlined edges store their own values into the same
+    /// locals instead of the downstream body reading the first edge's value
+    /// on every path. Shapes a phi local cannot faithfully carry (markers,
+    /// packed lanes, struct chunks, native residue) stay unregistered.
+    /// </summary>
+    internal void EmitEntrySlotPhiStores(EmitContext ctx, NativeBlock target)
+    {
+        if (!_entrySlotLocals.TryGetValue(target, out var entryMap))
+        {
+            if (target.Predecessors.Count <= 1) return;
+            entryMap = _entrySlotLocals[target] = [];
+            foreach (var (k, val) in _slots.Where(kv => kv.Key >= -RspDelta).ToList())
+            {
+                if (val is LocalExpr local)
+                {
+                    entryMap[k] = local.Local;
+                    continue;
+                }
+                if (!IsStorable(val) || val is NativeExpr or MarkerExpr
+                    or PackedFloatsExpr or PackedFloat4Expr or PackedIntsExpr or PackedLanesExpr
+                    or StructChunkExpr or NewObjExpr or AddressExpr or StackAddrPlaceholder)
+                    continue;
+                var scalar = val.Kind is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8;
+                var reference = val.Kind == ValueKind.Ref || val is StringExpr;
+                if (!scalar && !reference) continue;
+                if (ChooseSlotPhiType([val]) is not { } phiType) continue;
+                var phiLocal = NewLocal(phiType);
+                EmitSlotPhiValue(ctx, val, phiType);
+                ctx.IL.Add(CilOpCodes.Stloc, phiLocal); NotePhiStore(phiLocal);
+                RecordLocalProvenance(phiLocal, val);
+                entryMap[k] = phiLocal;
+                _slots[k] = new LocalExpr(phiLocal);
+                _slotLocals[k] = phiLocal;
+                _slotArgs.Remove(k);
+                _slotProvenance[k] = GetLocalProvenance(phiLocal);
+            }
+            return;
+        }
+        foreach (var (k, phiLocal) in entryMap)
+        {
+            if (!_slots.TryGetValue(k, out var val) || !IsStorable(val) || val is NativeExpr) continue;
+            if (val is LocalExpr le && le.Local == phiLocal) continue;
+            if (ChooseSlotPhiType([new LocalExpr(phiLocal), val]) is null) continue;
+            EmitSlotPhiValue(ctx, val, phiLocal.VariableType);
+            ctx.IL.Add(CilOpCodes.Stloc, phiLocal); NotePhiStore(phiLocal);
+            RecordLocalProvenance(phiLocal, val);
+        }
+    }
+
     private void SaveSlots(EmitContext ctx, NativeBlock block)
     {
         if (AllowDeferredJoins && _inlinedBlocks.Contains(block))
@@ -257,6 +316,48 @@ public sealed partial class RegisterTracker
         _pendingNewObjExits.Remove((pred, r));
     }
 
+    /// <summary>
+    /// Deferred slot phi for a join reached before every predecessor is lifted (a loop
+    /// header whose back edge is still pending). Copying the sole lifted predecessor's
+    /// slot value into the header asserts that value on every iteration: an accumulator
+    /// kept in a stack slot (`mov ecx,[slot]; add ecx,…; mov [slot],ecx`) then reads as
+    /// its initial constant in the body and at the loop exit, silently dropping every
+    /// update. Minting a phi local instead, splicing the lifted predecessors' stores
+    /// into it, and registering it in the entry map lets each later predecessor store
+    /// its own value on arrival (see <see cref="SaveSlots"/>), exactly like a register
+    /// deferred join. Declines for shapes a phi local cannot faithfully carry
+    /// (markers, packed lanes, struct chunks, native residue, mixed kinds).
+    /// </summary>
+    private bool TryDeferredSlotPhi(NativeBlock block, long k, List<Expr> vals, List<SlotExitRecord> records)
+    {
+        if (vals.Count == 0 || vals.Any(v => !IsStorable(v) || v is NativeExpr or MarkerExpr
+                or PackedFloatsExpr or PackedFloat4Expr or PackedIntsExpr or PackedLanesExpr
+                or StructChunkExpr or NewObjExpr or AddressExpr or StackAddrPlaceholder))
+            return false;
+        if (vals.All(v => v is LocalExpr le && le.Local == ((LocalExpr)vals[0]).Local))
+            return false; // already one local; the entry map carries later stores into it
+        var scalar = vals.All(v => v.Kind is ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8)
+            && vals.Select(v => v.Kind).Distinct().Count() == 1;
+        var reference = vals.All(v => v.Kind == ValueKind.Ref || v is ConstExpr { Value: 0 } or StringExpr)
+            && vals.Any(v => v.Kind == ValueKind.Ref || v is StringExpr);
+        if (!scalar && !reference) return false;
+        if (ChooseSlotPhiType(vals) is not { } phiType) return false;
+        var phiLocal = NewLocal(phiType);
+        (_entrySlotLocals.TryGetValue(block, out var em) ? em : _entrySlotLocals[block] = [])[k] = phiLocal;
+        foreach (var rec in records)
+        {
+            var val = rec.Slots[k];
+            if (val is LocalExpr le && le.Local == phiLocal) continue;
+            SpliceSlotPhiStore(rec, val, phiLocal);
+        }
+        _slots[k] = new LocalExpr(phiLocal);
+        _slotLocals[k] = phiLocal;
+        _slotArgs.Remove(k);
+        RecordPhiProvenance(phiLocal, vals);
+        _slotProvenance[k] = GetLocalProvenance(phiLocal);
+        return true;
+    }
+
     private void RestoreSlots(NativeBlock block, List<NativeBlock> preds, bool allDone)
     {
         // Slots at or above the entry RSP are this function's home area: the shadow space of the incoming arguments
@@ -320,6 +421,12 @@ public sealed partial class RegisterTracker
                     if (rec.Slots[k] is LocalExpr le)
                         entryMap[k] = le.Local;
                 }
+                // Unlifted predecessors (a pending back edge) may carry a different
+                // value in this slot; a non-local lifted value needs a deferred phi
+                // local or the header and loop exit read the initial value forever.
+                if (preds.Count > records.Count)
+                    foreach (var k in rec.Slots.Keys.Where(k => k >= -RspDelta).ToList())
+                        TryDeferredSlotPhi(block, k, [rec.Slots[k]], records);
             }
             KeepHomeSlots();
             return;
@@ -347,6 +454,8 @@ public sealed partial class RegisterTracker
         {
             var vals = records.Select(r => r.Slots[k]).ToList();
             var first = vals[0];
+            if (preds.Count > records.Count && TryDeferredSlotPhi(block, k, vals, records))
+                continue;
             if (vals.All(v => SameValue(v, first)))
             {
                 if (!allDone && first is MarkerExpr && !TryDeferEntrySlot(block, k, first, records.Count)) continue;

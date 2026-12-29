@@ -18,9 +18,23 @@ public sealed partial class CallDispatcher
     /// first, the interface TypeInfo second and the receiver third).
     /// </summary>
     internal static bool TryFindLabeledMarker(RegisterTracker regs, Runtime.RuntimeHelperMap? helperMap, ulong target,
-        out Registration.MetadataUsage usage, out int markerPos, out MarkerExpr? interfaceMarker, out bool interfaceTailLayout) =>
-        TryFindLabeledMarker(regs, helperMap?.KindOf(target) ?? Runtime.RuntimeHelperKind.Unknown,
-            out usage, out markerPos, out interfaceMarker, out interfaceTailLayout);
+        out Registration.MetadataUsage usage, out int markerPos, out MarkerExpr? interfaceMarker, out bool interfaceTailLayout)
+    {
+        if (!TryFindLabeledMarker(regs, helperMap?.KindOf(target) ?? Runtime.RuntimeHelperKind.Unknown,
+                out usage, out markerPos, out interfaceMarker, out interfaceTailLayout))
+            return false;
+        // A fixed-interface helper bakes its interface into the body and arg1
+        // is stale: a marker there that disagrees with the body-proven
+        // identity is leftover state, not this call's interface.
+        if (helperMap?.FixedInterface(target) is { } fixedInterface
+            && interfaceMarker is not null && interfaceMarker.Index != fixedInterface.TypeDefIndex)
+        {
+            interfaceMarker = null;
+            interfaceTailLayout = false;
+            return false;
+        }
+        return true;
+    }
 
     internal static bool TryFindLabeledMarker(RegisterTracker regs, Runtime.RuntimeHelperKind targetKind,
         out Registration.MetadataUsage usage, out int markerPos, out MarkerExpr? interfaceMarker, out bool interfaceTailLayout)
