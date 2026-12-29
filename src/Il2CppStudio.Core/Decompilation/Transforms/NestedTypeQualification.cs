@@ -588,25 +588,27 @@ public static class AmbiguousTypeQualification
         for (AstNode? node = member.Parent; node is not null; node = node.Parent)
             if (node is TypeDeclaration scope) scopes.Add(scope);
         if (NestedTypeQualification.IsValueName(member, scopes, name, scopeNames ?? new NestedTypeQualification.ScopeNames())) return true;
+        // A receiver already bound to a field/property value is not a type
+        // name, even when an inherited member shares the type's name.
+        if (member.Target is IdentifierExpression receiver
+            && receiver.Identifier == name
+            && receiver.GetSymbol() is IField or IProperty)
+            return true;
         // A method-sliced tree (single-method decompilation) has no enclosing type
         // declaration to read members from; the metadata model still names them,
         // including members inherited from base types.
         if (model is null || declaringTypeFullName is null) return false;
         var index = Names.GetValue(model, static m => new NameIndex(m));
         if (!index.ByFullName.TryGetValue(declaringTypeFullName, out var type)) return false;
-        var seen = new HashSet<int>();
-        for (TypeModel? t = type; t is not null && seen.Add(t.Index);)
-        {
-            var names = index.MemberNames.GetOrAdd(t.Index, static (_, type) =>
-                type.Fields.Select(f => f.Name).Concat(type.Properties.Select(p => p.Name))
-                    .Concat(type.Events.Select(e => e.Name)).Concat(type.Methods.Select(m => m.Name))
-                    .ToHashSet(StringComparer.Ordinal), t);
-            if (names.Contains(name))
-                return true;
-            var parent = t.Raw.ParentIndex;
-            t = parent >= 0 && (uint)parent < (uint)model.Types.Count ? model.Types[parent] : null;
-        }
-        return false;
+        // Raw.ParentIndex is an Il2CppType index, not a definition index;
+        // without the registration it cannot be walked here, and indexing
+        // model.Types with it reads an unrelated type. Inherited members
+        // are covered by the receiver-binding check above.
+        var names = index.MemberNames.GetOrAdd(type.Index, static (_, type) =>
+            type.Fields.Select(f => f.Name).Concat(type.Properties.Select(p => p.Name))
+                .Concat(type.Events.Select(e => e.Name)).Concat(type.Methods.Select(m => m.Name))
+                .ToHashSet(StringComparer.Ordinal), type);
+        return names.Contains(name);
     }
 
     private static AstType QualifiedChain(string[] segments,

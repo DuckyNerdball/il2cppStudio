@@ -72,6 +72,15 @@ public sealed partial class RegisterTracker
 
     public void ClobberVolatiles(IEnumerable<Register> regs)
     {
+        // A stack address handed to the callee (byref/out buffer) may be
+        // written through: pre-call slot values under it (zeroed buffers)
+        // are stale after the call. Bound slot locals keep their identity;
+        // unbound slots in the buffer range are forgotten.
+        foreach (var r in regs)
+            if (TryGet(r, out var arg) && arg is StackAddrPlaceholder buffer)
+                for (var k = buffer.Key; k < buffer.Key + 64; k++)
+                    if (!_slotLocals.ContainsKey(k) && _slots.ContainsKey(k))
+                        ClearSlot(k, "out-buffer-call");
         foreach (var r in regs) _regs.Remove(r);
         // A call boundary: stack slots written before it may hold a previous
         // call's outgoing arguments, so freshness proofs must not cross it.

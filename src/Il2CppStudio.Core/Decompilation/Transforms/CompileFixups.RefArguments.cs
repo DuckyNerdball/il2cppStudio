@@ -94,6 +94,12 @@ public static partial class CompileFixups
             // and a copy-back assignment into it would not bind either, so a writable by-ref
             // argument rooted there is left visible rather than copied into a temp whose
             // writes would be lost.
+            // A readonly-rooted byref forwarded as ref/out (CS8329) keeps
+            // its aliasing through Unsafe.AsRef(in slot), which returns a
+            // mutable reference to the same storage; no temp copy.
+            if (dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out
+                && TryWrapReadonlyRef(dir, compilation))
+                continue;
             var readonlyRef = dir.FieldDirection is FieldDirection.Ref or FieldDirection.Out
                 && IsReadonlyRooted(dir.Expression, compilation);
             if (!readonlyRef && IsAssignableVariable(dir.Expression)) continue;
@@ -369,4 +375,31 @@ public static partial class CompileFixups
         return prefix == methodName;
     }
 
+    private static bool TryWrapReadonlyRef(DirectionExpression dir, ICompilation? compilation)
+    {
+        if (UnwrapParens(dir.Expression) is InvocationExpression
+            { Target: MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } asTarget,
+              Arguments.Count: 1 } asCall
+            && asCall.Arguments.Single() is DirectionExpression { FieldDirection: FieldDirection.Ref } inner
+            && IsReadonlyRooted(inner.Expression, compilation))
+        {
+            var asRef = new MemberReferenceExpression(asTarget.Target.Clone(), "AsRef");
+            asRef.TypeArguments.Add(asTarget.TypeArguments[0].Clone());
+            var wrapped = new InvocationExpression(asRef,
+                new DirectionExpression { FieldDirection = FieldDirection.In, Expression = inner.Expression.Detach() });
+            inner.ReplaceWith(new DirectionExpression { FieldDirection = FieldDirection.Ref, Expression = wrapped });
+            return true;
+        }
+        if (IsReadonlyRooted(dir.Expression, compilation)
+            && dir.Expression is IdentifierExpression or MemberReferenceExpression)
+        {
+            var unsafeType = new MemberType(
+                new MemberType(new MemberType(new SimpleType("System"), "Runtime"), "CompilerServices"), "Unsafe");
+            var asRef = new MemberReferenceExpression(new TypeReferenceExpression(unsafeType), "AsRef");
+            dir.Expression = new InvocationExpression(asRef,
+                new DirectionExpression { FieldDirection = FieldDirection.In, Expression = dir.Expression.Detach() });
+            return true;
+        }
+        return false;
+    }
 }

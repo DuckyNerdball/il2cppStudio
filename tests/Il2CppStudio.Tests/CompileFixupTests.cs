@@ -2099,7 +2099,8 @@ public sealed class CompileFixupTests
         pair1.AddAnnotation(new ResolveResult(tupleType));
         var cast1 = new CastExpression(new PrimitiveType("int"), new ParenthesizedExpression(pair1));
 
-        // Different-width scalar cast: `(long)(pair)` -> `(long)pair.Item1`.
+        // Widening cast declines: `(long)(pair)` would sign-extend Item1
+        // instead of preserving the packed register bits.
         var pair2 = new IdentifierExpression("pair");
         pair2.AddAnnotation(new ResolveResult(tupleType));
         var cast2 = new CastExpression(new PrimitiveType("long"), new ParenthesizedExpression(pair2));
@@ -2112,7 +2113,7 @@ public sealed class CompileFixupTests
 
         var output = Render(tree);
         Assert.Contains("a = pair.Item1;", output);
-        Assert.Contains("b = (long)pair.Item1;", output);
+        Assert.Contains("b = (long)(pair);", output);
         Assert.DoesNotContain("(int)", output);
     }
 
@@ -4336,10 +4337,10 @@ public sealed class CompileFixupTests
         CompileFixups.MaterializeRefArguments(tree);
 
         var output = Render(tree);
-        // Neither chain can take a copy-back assignment (readonly roots), so copying
-        // them into temps would lose the callee's writes; both stay visible as written.
-        Assert.Contains("Helper.Mutate(ref value.Inner.Field)", output);
-        Assert.Contains("Helper.Mutate(ref item.Field)", output);
+        // Readonly roots keep aliasing through Unsafe.AsRef(in ...); a temp
+        // copy would lose the callee's writes.
+        Assert.Contains("AsRef(in value.Inner.Field)", output);
+        Assert.Contains("AsRef(in item.Field)", output);
         Assert.DoesNotContain("__ref", output);
     }
 
@@ -4388,9 +4389,8 @@ public sealed class CompileFixupTests
         Assert.Contains("Helper.Mutate(ref box.Field)", output);
         Assert.Contains("Helper.Mutate(ref array[0])", output);
         Assert.Contains("Helper.Mutate(ref item.Field)", output);
-        // The value-type `in` root cannot take a copy-back, so its chain is refused
-        // rather than copied into a temp whose writes would be lost.
-        Assert.Contains("Helper.Mutate(ref shape.Field)", output);
+        // The value-type `in` root keeps aliasing through Unsafe.AsRef(in ...).
+        Assert.Contains("AsRef(in shape.Field)", output);
         Assert.DoesNotContain("__ref", output);
     }
 

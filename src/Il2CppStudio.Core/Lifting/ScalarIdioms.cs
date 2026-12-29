@@ -630,6 +630,7 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
         2 or 3 => e switch
         {
             PackedFloatsExpr { UpperZero: true } => new FloatExpr(0, single: true),
+            FloatExpr { FullXmmZero: true } => new FloatExpr(0, single: true),
             VectorConstExpr vc when lane < vc.Lanes.Count => vc.Lane(lane),
             StructChunkExpr ch when lane * 4 + 4 <= ch.Size => ResolveFieldAt(ch.Source, ch.Offset + lane * 4, 4),
             { Kind: ValueKind.Struct, Type: not null } when lane * 4 + 4 <= mem.ValueSize(e.Type) => ResolveFieldAt(e, lane * 4, 4),
