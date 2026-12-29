@@ -384,13 +384,25 @@ public sealed class X86InstructionAndHelperTests
         var swapped = Assert.IsType<BinaryExpr>(h.Regs.Get(Register.EAX));
         Assert.Equal(CilOpCodes.Or, swapped.Op);
         // The swap is built by folding bytes from the bottom up, so the outermost Or's right
-        // operand is the last-folded term: ((x >> 0) & 0xFF) << 24 — the low byte moved to the top.
-        var topAnd = Assert.IsType<BinaryExpr>(Assert.IsType<BinaryExpr>(swapped.Right).Left);
-        Assert.Equal(CilOpCodes.And, topAnd.Op);
-        var topShift = Assert.IsType<BinaryExpr>(topAnd.Left);
+        // operand is the low byte shifted to the top: DemandedBits strips the redundant `& 0xFF`
+        // since `<< 24` discards bits 8..31, while preserving `& 0xFF` on the inner middle byte.
+        var topShl = Assert.IsType<BinaryExpr>(swapped.Right);
+        Assert.Equal(CilOpCodes.Shl, topShl.Op);
+        Assert.Equal(24L, Assert.IsType<ConstExpr>(topShl.Right).Value);
+        var topShift = Assert.IsType<BinaryExpr>(topShl.Left);
         Assert.Equal(CilOpCodes.Shr_Un, topShift.Op);
         Assert.Equal(0L, Assert.IsType<ConstExpr>(topShift.Right).Value);
-        Assert.Equal(0xFFL, Assert.IsType<ConstExpr>(topAnd.Right).Value);
+
+        var midOr = Assert.IsType<BinaryExpr>(swapped.Left);
+        var midShl = Assert.IsType<BinaryExpr>(midOr.Right);
+        Assert.Equal(CilOpCodes.Shl, midShl.Op);
+        Assert.Equal(16L, Assert.IsType<ConstExpr>(midShl.Right).Value);
+        var midAnd = Assert.IsType<BinaryExpr>(midShl.Left);
+        Assert.Equal(CilOpCodes.And, midAnd.Op);
+        Assert.Equal(0xFFL, Assert.IsType<ConstExpr>(midAnd.Right).Value);
+        var midShift = Assert.IsType<BinaryExpr>(midAnd.Left);
+        Assert.Equal(CilOpCodes.Shr_Un, midShift.Op);
+        Assert.Equal(8L, Assert.IsType<ConstExpr>(midShift.Right).Value);
     }
 
     [Fact]
