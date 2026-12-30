@@ -42,7 +42,21 @@ public sealed partial class MemoryResolver
                 token = _md.TypeDefinitions[m.Index].Token;
             }
             if (img < 0 || token == 0) return null;
-            entries = _reg.GetRgctx(_stubs.ImageName(img), token);
+            entries = _md.GetV108Rgctx(img, token);
+            if (entries.Count == 0 && m.Usage is { Kind: MetadataUsageKind.MethodDef } muFallback
+                && (uint)muFallback.Index < (uint)_md.Methods.Length)
+            {
+                // A non-generic method on a generic class shares klass->rgctx_data.
+                var declFallback = _md.Methods[muFallback.Index].DeclaringType;
+                if ((uint)declFallback < (uint)_md.TypeDefinitions.Length)
+                {
+                    var classToken = _md.TypeDefinitions[declFallback].Token;
+                    if (classToken != 0)
+                        entries = _md.GetV108Rgctx(_stubs.ImageOfType(declFallback), classToken);
+                }
+            }
+            if (entries.Count == 0)
+                entries = _reg.GetRgctx(_stubs.ImageName(img), token);
         }
         if ((uint)slot >= (uint)entries.Count) return null;
         var e = entries[slot];

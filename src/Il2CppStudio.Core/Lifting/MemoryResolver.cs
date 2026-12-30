@@ -106,6 +106,7 @@ public readonly record struct ResolvedField(int FieldIndex, int DeclaringTypeDef
 public sealed partial class MemoryResolver
 {
     public const int StaticFieldsOffset64 = 0xB8;
+    public const int StaticFieldsOffset64V107 = 0xA0;
     public const int StaticFieldsOffset64V108 = 0x98;
     public const int VTableOffset64 = 0x138;
     public const int VTableOffset64V108 = 0x130;
@@ -124,8 +125,8 @@ public sealed partial class MemoryResolver
     // Il2CppClass/Il2CppObject/Il2CppArray/Il2CppString layouts differ with pointer width (and v108 reordered Il2CppClass).
     public int StaticFieldsOffset => StaticFieldsOffsetFor(_ptr, _md.Version.Major);
     internal static int StaticFieldsOffsetFor(int pointerSize, int majorVersion) => pointerSize == 8
-        ? (majorVersion >= 108 ? StaticFieldsOffset64V108 : StaticFieldsOffset64)
-        : (majorVersion >= 108 ? 0x4C : majorVersion < 21 ? 0x50 : 0x5C);
+        ? (majorVersion >= 108 ? StaticFieldsOffset64V108 : majorVersion == 107 ? StaticFieldsOffset64V107 : StaticFieldsOffset64)
+        : (majorVersion >= 108 ? 0x4C : majorVersion == 107 ? 0x50 : majorVersion < 21 ? 0x50 : 0x5C);
     public int RgctxDataOffset => StaticFieldsOffset + _ptr;
     public int MethodInfoKlassOffset => _ptr == 8
         ? (_md.Version.Major >= 29 ? 0x20 : 0x18)
@@ -171,6 +172,13 @@ public sealed partial class MemoryResolver
     public Action<EmitContext, Expr, Expr>? BeforeFieldStored { get; set; }
     public Action<Expr, Expr>? OnFieldStored { get; set; }
     internal int CurrentMethodIndex { get; init; } = -1;
+
+    /// <summary>
+    /// Parameter indices of <c>ref object</c> parameters proven by whole-method analysis to only ever receive
+    /// allocations from <see cref="Runtime.RuntimeHelperKind.ArrayNew"/> and only ever be dereferenced at
+    /// <see cref="ArrayLengthOffset"/> (e.g., <c>EnsureArrayBacking&lt;T&gt;(ref object slot, int n)</c>).
+    /// </summary>
+    internal HashSet<int>? ProvenArrayBackingRefArgs { get; set; }
 
     /// <summary>Unique spill origin of a local, when the lifter recorded one (affine index expansion).</summary>
     internal Func<AsmResolver.DotNet.Code.Cil.CilLocalVariable, Expr?>? SpillOriginResolver { get; set; }
@@ -234,6 +242,8 @@ public sealed class SystemArrayLengthExpr(Expr array, TypeSignature arrayType) :
     {
         array.Emit(ctx);
         var f = ctx.Module.CorLibTypeFactory;
+        if (array.Type?.FullName != "System.Array")
+            ctx.IL.Add(CilOpCodes.Castclass, arrayType.ToTypeDefOrRef());
         ctx.IL.Add(CilOpCodes.Callvirt, new MemberReference(arrayType.ToTypeDefOrRef(), "get_Length", MethodSignature.CreateInstance(f.Int32)));
     }
 }

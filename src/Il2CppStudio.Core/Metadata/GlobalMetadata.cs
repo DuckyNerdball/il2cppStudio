@@ -86,6 +86,13 @@ public sealed class GlobalMetadata : IDisposable
     public Il2CppFieldRef[] FieldRefs { get; }
     public int[] ReferencedAssemblies { get; }
     public Registration.Il2CppRgctxEntry[] RgctxEntries { get; } = [];
+    private readonly Dictionary<(int ImageIndex, uint Token), Registration.Il2CppRgctxEntry[]>? _v108RgctxByImageToken;
+
+    /// <summary>Returns the runtime-slot-indexed RGCTX entries for <paramref name="imageIndex"/>/<paramref name="token"/> on v108+/v112 builds.</summary>
+    public IReadOnlyList<Registration.Il2CppRgctxEntry> GetV108Rgctx(int imageIndex, uint token) =>
+        _v108RgctxByImageToken is not null && _v108RgctxByImageToken.TryGetValue((imageIndex, token), out var arr)
+            ? arr
+            : [];
     public Il2CppCustomAttributeTypeRange[] AttributeTypeRanges { get; } = [];   // v27
     public int[] AttributeTypes { get; } = [];                                   // v27
     public Il2CppCustomAttributeDataRange[] AttributeDataRanges { get; } = [];   // v29+
@@ -224,6 +231,7 @@ public sealed class GlobalMetadata : IDisposable
                 ReportCounted("invokerIndices");
                 ReportCounted("rgctxRanges");
                 ReportCounted("rgctxValues");
+                _v108RgctxByImageToken = ReadV108Rgctx();
                 ReportCounted("staticConstructorTypeIndices");
             }
             if (version.HasV112CompactMetadata && methodSigOffsets is not null)
@@ -798,6 +806,72 @@ public sealed class GlobalMetadata : IDisposable
             InvokerTableIndex = invIdx,
             AdjustorThunkIndex = adjIdx,
         };
+    }
+
+    internal static Registration.Il2CppRgctxEntry[]? DecodeV108RgctxValues(ReadOnlySpan<byte> bytes, int valCount, int valStride)
+    {
+        if (valCount <= 0 || valStride is not (5 or 8) || bytes.Length < valCount * valStride)
+            return null;
+        var values = new Registration.Il2CppRgctxEntry[valCount];
+        var vr = new SpanReader(bytes.Slice(0, valCount * valStride));
+        for (var i = 0; i < valCount; i++)
+        {
+            var kind = valStride == 5 ? (Registration.Il2CppRgctxDataType)vr.ReadByte() : (Registration.Il2CppRgctxDataType)vr.ReadInt32();
+            values[i] = new Registration.Il2CppRgctxEntry(kind, vr.ReadInt32());
+        }
+        return values;
+    }
+
+    internal static Registration.Il2CppRgctxEntry[] FilterV108RgctxSlots(ReadOnlySpan<Registration.Il2CppRgctxEntry> range)
+    {
+        var slots = new List<Registration.Il2CppRgctxEntry>(range.Length);
+        for (var k = 0; k < range.Length; k++)
+        {
+            var e = range[k];
+            // Two-def RGCTX pairs (CONSTRAINED_CALL_TYPE+METHOD = 5+6, FIELD_OFFSET_TYPE+FIELD = 7+8)
+            // occupy a single runtime Il2CppRGCTXData slot; skip the second half so slot indices align.
+            if ((int)e.Kind is 6 or 8) continue;
+            slots.Add(e);
+        }
+        return [.. slots];
+    }
+
+    private Dictionary<(int ImageIndex, uint Token), Registration.Il2CppRgctxEntry[]>? ReadV108Rgctx()
+    {
+        if (!Header.TryGet("rgctxRanges", out var rangesSec) || !Header.TryGet("rgctxValues", out var valuesSec))
+            return null;
+        if (rangesSec.Offset < 0 || rangesSec.Size < 0 || rangesSec.End > _file.Length) return null;
+        if (valuesSec.Offset < 0 || valuesSec.Size < 0 || valuesSec.End > _file.Length) return null;
+        var valCount = valuesSec.Count > 0 ? valuesSec.Count : valuesSec.Size / 8;
+        var valStride = valCount > 0 ? valuesSec.Size / valCount : 0;
+        var rangeCount = rangesSec.Count > 0 ? rangesSec.Count : rangesSec.Size / 12;
+        if (valCount <= 0 || rangeCount <= 0 || valStride is not (5 or 8)) return null;
+
+        var values = DecodeV108RgctxValues(_file.Span.Slice(valuesSec.Offset, valCount * valStride), valCount, valStride);
+        if (values is null) return null;
+
+        var dict = new Dictionary<(int ImageIndex, uint Token), Registration.Il2CppRgctxEntry[]>(rangeCount);
+        var rangeSpan = _file.Span.Slice(rangesSec.Offset, rangeCount * 12);
+        for (var imgIdx = 0; imgIdx < Images.Length; imgIdx++)
+        {
+            var img = Images[imgIdx];
+            var startRange = img.RgctxRangesStart;
+            var countRange = img.RgctxRangesCount;
+            if (countRange == 0 || startRange > (uint)rangeCount || countRange > (uint)rangeCount - startRange) continue;
+            for (uint ri = 0; ri < countRange; ri++)
+            {
+                var off = (int)(startRange + ri) * 12;
+                var rr = new SpanReader(rangeSpan.Slice(off, 12));
+                var token = rr.ReadUInt32();
+                var start = rr.ReadInt32();
+                var len = rr.ReadInt32();
+                if (start < 0 || len <= 0 || start > valCount - len) continue;
+                var slots = FilterV108RgctxSlots(values.AsSpan(start, len));
+                if (slots.Length > 0)
+                    dict[(imgIdx, token)] = slots;
+            }
+        }
+        return dict.Count > 0 ? dict : null;
     }
 
     private Il2CppStringLiteral[] ReadV39StringLiterals()

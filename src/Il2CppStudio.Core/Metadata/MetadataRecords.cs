@@ -329,7 +329,8 @@ public readonly record struct Il2CppGenericParameter(int OwnerIndex, int NameInd
 public readonly record struct Il2CppImageDefinition(
     int NameIndex, int AssemblyIndex, int TypeStart, uint TypeCount, int ExportedTypeStart, uint ExportedTypeCount,
     int EntryPointIndex, uint Token, int CustomAttributeStart, uint CustomAttributeCount,
-    int FieldStart = 0, int PropertyStart = 0, int EventStart = 0, int MethodStart = 0)
+    int FieldStart = 0, int PropertyStart = 0, int EventStart = 0, int MethodStart = 0,
+    uint RgctxRangesStart = 0, uint RgctxRangesCount = 0)
     : IMetadataRecord<Il2CppImageDefinition>
 {
     public static int SizeOf(MetadataVersion v) => 20
@@ -358,11 +359,12 @@ public readonly record struct Il2CppImageDefinition(
         var tok = r.ReadUInt32();
         var caStart = r.ReadInt32();
         var caCount = r.ReadUInt32();
+        uint rgctxRangesStart = 0, rgctxRangesCount = 0;
         if (v.HasV108EmbeddedGenerics)
         {
             r.ReadUInt32(); // invokerIndicesStart
-            r.ReadUInt32(); // rgctxRangesStart
-            r.ReadUInt32(); // rgctxRangesCount
+            rgctxRangesStart = r.ReadUInt32(); // rgctxRangesStart
+            rgctxRangesCount = r.ReadUInt32(); // rgctxRangesCount
             SerializedIndexSizes.ReadIndex(ref r, s.TypeDefinitionIndex); // staticConstructorStart
             r.ReadUInt32(); // staticConstructorCount
         }
@@ -375,7 +377,7 @@ public readonly record struct Il2CppImageDefinition(
             methodStart = SerializedIndexSizes.ReadIndex(ref r, s.MethodIndex);
         }
         return new(name, asm, typeStart, typeCount, expStart, expCount, entry, tok, caStart, caCount,
-            fieldStart, propStart, eventStart, methodStart);
+            fieldStart, propStart, eventStart, methodStart, rgctxRangesStart, rgctxRangesCount);
     }
 }
 

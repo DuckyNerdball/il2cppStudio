@@ -297,6 +297,94 @@ public sealed partial class RuntimeHelperMap
         return unchecked(va + (ulong)callEnd + (ulong)BinaryPrimitives.ReadInt32LittleEndian(code[before.Length..]));
     }
 
+    /// <summary>
+    /// Unity 7000 cached <c>il2cpp_codegen_type_get_object(Il2CppClass*)</c> wrapper:
+    /// loads <c>[klass + cacheOff]</c>, on null computes <c>il2cpp_type_get_object(&amp;klass-&gt;byval_arg)</c>
+    /// via the anchored <see cref="RuntimeHelperKind.TypeObject"/> helper (at <c>klass + 0x20</c>),
+    /// caches it back into <c>[saved + cacheOff]</c>, and returns it.
+    /// </summary>
+    internal static bool IsWin64CachedTypeObjectInstructions(IReadOnlyList<Instruction> fn, Func<ulong, bool> isTypeObjectTarget)
+    {
+        var retIdx = -1;
+        for (var i = 0; i < fn.Count && i < 24; i++)
+        {
+            if (fn[i].Mnemonic is Mnemonic.Ret or Mnemonic.Retf) { retIdx = i; break; }
+            if (fn[i].Mnemonic == Mnemonic.Int3) return false;
+        }
+        if (retIdx is < 8 or >= 24) return false;
+
+        var cacheOff = ulong.MaxValue;
+        var savedReg = Register.None;
+        var sawTestRax = false;
+        var sawJne = false;
+        var sawByvalArg = false;
+        var callCount = 0;
+        var calledTypeObject = false;
+        var sawCacheStore = false;
+
+        for (var i = 0; i < retIdx; i++)
+        {
+            var ins = fn[i];
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
+                && ins.Op0Register == Register.RAX && ins.MemoryBase == Register.RCX && ins.MemoryIndex == Register.None
+                && ins.MemorySize == MemorySize.UInt64
+                && ins.MemoryDisplacement64 is >= 0xB0 and <= 0xF0)
+            {
+                cacheOff = ins.MemoryDisplacement64;
+                continue;
+            }
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op1Register == Register.RCX
+                && ins.Op0Register is Register.RBX or Register.RDI or Register.RSI or >= Register.R12 and <= Register.R15)
+            {
+                savedReg = ins.Op0Register;
+                continue;
+            }
+            if (ins.Mnemonic == Mnemonic.Test && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register == Register.RAX && ins.Op1Register == Register.RAX)
+            {
+                sawTestRax = true;
+                continue;
+            }
+            if (ins.Mnemonic == Mnemonic.Jne && sawTestRax)
+            {
+                sawJne = true;
+                continue;
+            }
+            if ((ins.Mnemonic == Mnemonic.Add && ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.RCX
+                    && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to64 or OpKind.Immediate32to64
+                    && ins.GetImmediate(1) == 0x20)
+                || (ins.Mnemonic == Mnemonic.Lea && ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.RCX
+                    && ins.Op1Kind == OpKind.Memory && ins.MemoryIndex == Register.None
+                    && (ins.MemoryBase == Register.RCX || ins.MemoryBase == savedReg)
+                    && ins.MemoryDisplacement64 == 0x20))
+            {
+                sawByvalArg = true;
+                continue;
+            }
+            if (ins.FlowControl == FlowControl.Call)
+            {
+                callCount++;
+                if (ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 && isTypeObjectTarget(ins.NearBranchTarget))
+                    calledTypeObject = true;
+                continue;
+            }
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Memory && ins.Op1Kind == OpKind.Register)
+            {
+                if (ins.MemoryBase == Register.RSP || ins.MemoryBase == Register.RBP) continue;
+                if (ins.MemoryBase == savedReg && ins.MemoryIndex == Register.None
+                    && ins.MemoryDisplacement64 == cacheOff && ins.Op1Register == Register.RAX && cacheOff != ulong.MaxValue)
+                {
+                    sawCacheStore = true;
+                    continue;
+                }
+                return false; // unexpected non-frame memory store
+            }
+        }
+        return cacheOff != ulong.MaxValue && savedReg != Register.None && sawTestRax && sawJne
+            && sawByvalArg && callCount == 1 && calledTypeObject && sawCacheStore;
+    }
+
     /// <summary>Whether the discriminating feature agrees at enough sites to classify: at least 80 %
     /// for small samples, and never below a strict majority however many sites are observed. The
     /// per-kind <paramref name="loose"/> value can only raise that floor, not lower it: a feature

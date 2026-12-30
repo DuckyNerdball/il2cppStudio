@@ -295,7 +295,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                     arrExpr.Emit(ctx);
                     Expr.EmitAs(ctx, idxExpr, module.CorLibTypeFactory.Int32);
                     Expr.EmitAs(ctx, valExpr, elemType);
-                    ctx.IL.Add(CilOpCodes.Stelem, elemType.ToTypeDefOrRef());
+                    ctx.IL.Add(CilOpCodes.Stelem, Expr.TypeToken(elemType));
                     if (ArgumentLocations.Abi == NativeAbi.Win32) regs.RspDelta -= 8;
                     regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                     return HelperOutcome.Handled;
@@ -382,7 +382,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                             arrExpr.Emit(ctx);
                             Expr.EmitAs(ctx, idxExpr, module.CorLibTypeFactory.Int32);
                             Expr.EmitAs(ctx, valExpr, elemType);
-                            ctx.IL.Add(CilOpCodes.Stelem, elemType.ToTypeDefOrRef());
+                            ctx.IL.Add(CilOpCodes.Stelem, Expr.TypeToken(elemType));
                             for (var k = 0; k < popBytes; k += 4)
                                 regs.ClearSlot(regs.SlotKey(k));
                             regs.RspDelta -= popBytes;
@@ -522,6 +522,13 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, new MarkerExpr(MarkerKind.VTableEntry, iface.Index, $"iface_vtable[{slot}]", rcx, new(0, MetadataUsageKind.MethodDef, slot)));
                 return HelperOutcome.Handled;
+            case RuntimeHelperKind.InterfaceLookup
+                when rcx is ConstExpr { Value: >= 0 and <= 0xFFFF } slotConst
+                     && rdx is not (null or MarkerExpr)
+                     && ArgumentLocations.ReadHelperArg(regs, 2) is MarkerExpr { Marker: MarkerKind.TypeInfo } iface2:
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
+                regs.Set(Register.RAX, new MarkerExpr(MarkerKind.VTableEntry, iface2.Index, $"iface_vtable[{slotConst.Value}]", rdx, new(0, MetadataUsageKind.MethodDef, (int)slotConst.Value)));
+                return HelperOutcome.Handled;
             case RuntimeHelperKind.ExceptionFactory:
                 regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 regs.Set(Register.RAX, new NativeExpr("runtime_exception") { Producer = "runtime-exception" });
@@ -632,7 +639,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
 
     private bool TryEmitTypeObjectByvalArg(EmitContext ctx, Expr rcx)
     {
-        var inner = ByvalArgKlass(rcx, ArgumentLocations.PointerSize);
+        var inner = ByvalArgKlass(rcx, ArgumentLocations.PointerSize) ?? rcx;
         // A klass pointer spilled through a long-typed local keeps its provenance in
         // the spill origin; unwrap it (bounded) before deciding.
         for (var depth = 0; depth < 3 && inner is LocalExpr local; depth++)
@@ -641,7 +648,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         var typeRef = corlib.CreateTypeReference("System", "Type");
         switch (inner)
         {
-            // obj->klass->byval_arg: the runtime type of a proven reference, i.e. obj.GetType().
+            // obj->klass->byval_arg (or cached TypeGetObject(obj->klass)): the runtime type of a proven reference, i.e. obj.GetType().
             // Emitting typeof(static type) here would fabricate: a derived instance's
             // runtime type is not its static type.
             case MarkerExpr { Marker: MarkerKind.Klass, Base: { Kind: ValueKind.Ref } receiver }
@@ -652,10 +659,16 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                     MethodSignature.CreateInstance(typeRef.ToTypeSignature(false))));
                 Result(ctx, typeRef.ToTypeSignature(false));
                 return true;
-            // TypeInfo->byval_arg (or a klass marker carrying its TypeInfo usage): typeof(T)
-            // for the exact type the usage names.
-            case MarkerExpr { Usage: { Kind: MetadataUsageKind.TypeInfo } usage }
-                when stubs.ToSig(module, usage.Index) is { } reflectedType:
+            // TypeInfo->byval_arg (or a klass/RgctxClass marker carrying its TypeInfo usage or ResolvedType): typeof(T).
+            case MarkerExpr { Marker: MarkerKind.TypeInfo, ResolvedType: { } directResolved }:
+                ctx.IL.Add(CilOpCodes.Ldtoken, Expr.TypeToken(directResolved));
+                ctx.IL.Add(CilOpCodes.Call, new MemberReference(typeRef, "GetTypeFromHandle",
+                    MethodSignature.CreateStatic(typeRef.ToTypeSignature(false),
+                        [corlib.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)])));
+                Result(ctx, typeRef.ToTypeSignature(false));
+                return true;
+            case MarkerExpr { Usage: { Kind: MetadataUsageKind.TypeInfo } usage } marker
+                when (marker.ResolvedType ?? stubs.ToSig(module, usage.Index)) is { } reflectedType:
                 ctx.IL.Add(CilOpCodes.Ldtoken, Expr.TypeToken(reflectedType));
                 ctx.IL.Add(CilOpCodes.Call, new MemberReference(typeRef, "GetTypeFromHandle",
                     MethodSignature.CreateStatic(typeRef.ToTypeSignature(false),
@@ -762,7 +775,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         array.Emit(ctx);
         Expr.EmitAs(ctx, index, ctx.Module.CorLibTypeFactory.Int32);
         Expr.EmitAs(ctx, value, element);
-        ctx.IL.Add(CilOpCodes.Stelem, element.ToTypeDefOrRef());
+        ctx.IL.Add(CilOpCodes.Stelem, Expr.TypeToken(element));
         return true;
     }
 

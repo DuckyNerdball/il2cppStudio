@@ -102,6 +102,118 @@ public sealed partial class RuntimeHelperMap
     }
 
     /// <summary>
+    /// Exact Win64 auto-generated <c>finally</c> <c>IDisposable</c> cleanup guard (e.g. from <c>foreach</c>):
+    /// saves <c>rcx</c>, double-derefs the enumerator slot, calls <see cref="RuntimeHelperKind.IsInst"/> against
+    /// <c>System.IDisposable</c>, stores the result into <c>[saved+8]</c>, null-tests it, and if non-null calls
+    /// <see cref="RuntimeHelperKind.InterfaceLookup"/> (or <see cref="RuntimeHelperKind.IfaceSlotTailCall"/>) for
+    /// slot 0 of the same <c>System.IDisposable</c> global and invokes <c>jmp/call [rax]</c>.
+    /// </summary>
+    internal static bool IsAutoFinallyDisposeGuardInstructions(
+        IReadOnlyList<Instruction> fn,
+        Func<ulong, RuntimeHelperKind> kindOf,
+        Func<ulong, bool> isDisposableTypeInfo)
+    {
+        var retIdx = -1;
+        for (var i = 0; i < fn.Count && i < 36; i++)
+        {
+            if (fn[i].Mnemonic is Mnemonic.Ret or Mnemonic.Retf) { retIdx = i; break; }
+            if (fn[i].Mnemonic == Mnemonic.Int3) return false;
+        }
+        if (retIdx is < 14 or >= 36) return false;
+
+        var savedReg = Register.None;
+        var slotPtrReg = Register.None;
+        ulong disposableGlobal = 0;
+        var sawDoubleDeref = false;
+        var sawIsInst = false;
+        var sawStoreSlot8 = false;
+        var sawNullTestSlot8 = false;
+        var sawSlotZero = false;
+        var sawSameDisposable = false;
+        var sawLookup = false;
+        var sawDispatch = false;
+
+        for (var i = 0; i < retIdx; i++)
+        {
+            var ins = fn[i];
+            if (savedReg == Register.None && ins.Mnemonic == Mnemonic.Mov
+                && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op1Register == Register.RCX
+                && ins.Op0Register is Register.RBX or Register.RDI or Register.RSI or >= Register.R12 and <= Register.R15)
+            {
+                savedReg = ins.Op0Register;
+                continue;
+            }
+            if (!sawIsInst && ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register
+                && ins.Op1Kind == OpKind.Memory && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0
+                && ins.MemoryBase == Register.RCX)
+            {
+                sawDoubleDeref = true;
+                continue;
+            }
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
+                && ins.IsIPRelativeMemoryOperand && isDisposableTypeInfo(ins.IPRelativeMemoryAddress))
+            {
+                if (!sawIsInst) disposableGlobal = ins.IPRelativeMemoryAddress;
+                else if (ins.IPRelativeMemoryAddress == disposableGlobal) sawSameDisposable = true;
+                continue;
+            }
+            if (ins.FlowControl == FlowControl.Call && ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
+            {
+                var k = kindOf(ins.NearBranchTarget);
+                if (!sawIsInst && k == RuntimeHelperKind.IsInst && sawDoubleDeref && disposableGlobal != 0)
+                    sawIsInst = true;
+                else if (sawNullTestSlot8 && sawSameDisposable && sawSlotZero
+                    && k is RuntimeHelperKind.InterfaceLookup or RuntimeHelperKind.IfaceSlotTailCall)
+                    sawLookup = true;
+                else
+                    return false;
+                continue;
+            }
+            if (sawIsInst && !sawStoreSlot8 && ins.Mnemonic == Mnemonic.Mov
+                && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryBase == savedReg && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 8)
+            {
+                slotPtrReg = ins.Op0Register.GetFullRegister();
+                continue;
+            }
+            if (sawIsInst && !sawStoreSlot8 && ins.Mnemonic == Mnemonic.Mov
+                && ins.Op0Kind == OpKind.Memory && ins.MemoryIndex == Register.None
+                && ((ins.MemoryBase == savedReg && ins.MemoryDisplacement64 == 8)
+                    || (slotPtrReg != Register.None && ins.MemoryBase.GetFullRegister() == slotPtrReg && ins.MemoryDisplacement64 == 0))
+                && ins.Op1Kind == OpKind.Register && ins.Op1Register == Register.RAX)
+            {
+                sawStoreSlot8 = true;
+                continue;
+            }
+            if (sawStoreSlot8 && !sawNullTestSlot8 && ins.Mnemonic == Mnemonic.Cmp
+                && ins.Op0Kind == OpKind.Memory && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0
+                && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32
+                && ins.GetImmediate(1) == 0)
+            {
+                sawNullTestSlot8 = true;
+                continue;
+            }
+            if (sawNullTestSlot8 && ins.Mnemonic == Mnemonic.Xor
+                && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register == ins.Op1Register && ins.Op0Register is Register.ECX or Register.RCX)
+            {
+                sawSlotZero = true;
+                continue;
+            }
+            if (sawLookup && ins.FlowControl is FlowControl.IndirectBranch or FlowControl.IndirectCall
+                && ins.Op0Kind == OpKind.Memory && ins.MemoryBase == Register.RAX
+                && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0)
+            {
+                sawDispatch = true;
+                continue;
+            }
+        }
+        return savedReg != Register.None && sawIsInst && sawStoreSlot8 && sawNullTestSlot8
+            && sawSlotZero && sawSameDisposable && sawLookup && sawDispatch;
+    }
+
+    /// <summary>
     /// The out-of-line array-store covariance check: null-test the value, read <c>arr->klass->element_class</c>, call the
     /// cast helper and trap through an exception factory when it returns null. It writes nothing, so eliding it leaves the
     /// <c>stelem.ref</c> - which performs the same check - as the only observable behavior.

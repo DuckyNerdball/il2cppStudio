@@ -312,6 +312,13 @@ public sealed partial class MemoryResolver
 
         if (type.FullName == "System.Array" && index is null && disp == ArrayLengthOffset && size == 4)
             return new SystemArrayLengthExpr(baseExpr, type);
+        if (baseExpr is IndirectExpr { Pointer: ArgExpr backingArg }
+            && ProvenArrayBackingRefArgs?.Contains(backingArg.Parameter.Index) == true
+            && index is null && disp == ArrayLengthOffset && size == 4)
+        {
+            var sysArrayType = _module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Array").ToTypeSignature(false);
+            return new SystemArrayLengthExpr(baseExpr, sysArrayType);
+        }
         if (type is ArrayTypeSignature { Rank: 2 } arr2)
         {
             // [array + boundsOffset] is the bounds pointer; dimension lengths

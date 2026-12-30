@@ -1108,4 +1108,315 @@ internal static class InlinedTypeTestRecovery
 
     private static bool OnlyPredecessorsIn(Dictionary<int, List<int>> incoming, int idx, int allowedSource) =>
         !incoming.TryGetValue(idx, out var list) || list.All(p => p == allowedSource);
+
+    /// <summary>
+    /// Recovers and elides Win64 inlined <c>stelem.ref</c> covariance checks (including Unity 7000
+    /// <c>v112</c> where <c>typeHierarchyDepth</c> is at <c>0x130</c> and <c>typeHierarchy</c> at
+    /// <c>0xA8</c>). Elides only when the full fast-path equality/hierarchy test, the <c>IsInst</c>
+    /// slow path trapping on null, and a subsequent store into the same array are all proven so CIL
+    /// <c>stelem.ref</c> rechecks covariance identically.
+    /// </summary>
+    internal static int RecoverInlinedStelemCovarianceChecks(
+        BlockGraph graph,
+        int elementClassOffset,
+        ulong typeHierarchyOffset,
+        ulong typeHierarchyDepthOffset,
+        Func<ulong, Runtime.RuntimeHelperKind> callKind,
+        Func<ulong, bool> isTrapVa)
+    {
+        if (ArgumentLocations.Abi != NativeAbi.Win64) return 0;
+        var instructions = graph.Instructions;
+        if (instructions.Count < 16) return 0;
+
+        var indexOfVa = new Dictionary<ulong, int>(instructions.Count);
+        for (var i = 0; i < instructions.Count; i++) indexOfVa[instructions[i].IP] = i;
+
+        var incoming = BuildIncomingBranches(instructions, graph.Elided, indexOfVa);
+        var factory = new InstructionInfoFactory();
+        var recovered = 0;
+
+        for (var i0 = 2; i0 + 12 < instructions.Count; i0++)
+        {
+            if (graph.Elided.Contains(i0)) continue;
+
+            // Core fast path:
+            //   cmp byte [elemKlass + depthOff], 0
+            //   je slowPath
+            //   movzx depthReg, byte [elemKlass + depthOff]
+            //   cmp [valKlass + depthOff], depth8
+            //   jb slowPath
+            //   (movzx idxReg, depth8  AND  mov hierReg, [valKlass + hierOff])
+            //   cmp [hierReg + idxReg*8 - 8], elemKlass
+            //   je storeTarget
+            var c0 = instructions[i0];
+            if (c0 is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, MemorySize: MemorySize.UInt8,
+                    MemoryIndex: Register.None }
+                || c0.MemoryDisplacement64 != typeHierarchyDepthOffset
+                || c0.Op1Kind is not (OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32)
+                || c0.GetImmediate(1) != 0
+                || !IsNonFrameGpr64(c0.MemoryBase))
+                continue;
+            var elemKlassReg = c0.MemoryBase;
+
+            var jeSlow = instructions[i0 + 1];
+            if (jeSlow.Mnemonic != Mnemonic.Je || !indexOfVa.TryGetValue(jeSlow.NearBranchTarget, out var slowIdx))
+                continue;
+            var slowVa = jeSlow.NearBranchTarget;
+
+            var dLoad = instructions[i0 + 2];
+            if (dLoad is not { Mnemonic: Mnemonic.Movzx, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
+                    MemorySize: MemorySize.UInt8, MemoryIndex: Register.None }
+                || dLoad.MemoryBase != elemKlassReg
+                || dLoad.MemoryDisplacement64 != typeHierarchyDepthOffset)
+                continue;
+            var depthReg = dLoad.Op0Register.GetFullRegister();
+
+            var dCmp = instructions[i0 + 3];
+            if (dCmp is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, Op1Kind: OpKind.Register,
+                    MemorySize: MemorySize.UInt8, MemoryIndex: Register.None }
+                || dCmp.MemoryDisplacement64 != typeHierarchyDepthOffset
+                || !dCmp.Op1Register.IsGPR8()
+                || dCmp.Op1Register.GetFullRegister() != depthReg
+                || !IsNonFrameGpr64(dCmp.MemoryBase)
+                || dCmp.MemoryBase == elemKlassReg)
+                continue;
+            var valKlassReg = dCmp.MemoryBase;
+            var depth8 = dCmp.Op1Register;
+
+            var jbSlow = instructions[i0 + 4];
+            if (jbSlow.Mnemonic != Mnemonic.Jb || jbSlow.NearBranchTarget != slowVa)
+                continue;
+
+            var first = instructions[i0 + 5];
+            var second = instructions[i0 + 6];
+            var swapped = first.Mnemonic == Mnemonic.Mov && second.Mnemonic == Mnemonic.Movzx;
+            var idxExt = swapped ? second : first;
+            var hLoad = swapped ? first : second;
+
+            if (idxExt is not { Mnemonic: Mnemonic.Movzx, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                || idxExt.Op1Register != depth8
+                || !(idxExt.Op0Register.IsGPR32() || idxExt.Op0Register.IsGPR64()))
+                continue;
+            var idxReg = idxExt.Op0Register.GetFullRegister();
+
+            if (hLoad is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
+                    MemorySize: MemorySize.UInt64, MemoryIndex: Register.None }
+                || !hLoad.Op0Register.IsGPR64()
+                || hLoad.MemoryBase != valKlassReg
+                || hLoad.MemoryDisplacement64 != typeHierarchyOffset)
+                continue;
+            var hierReg = hLoad.Op0Register.GetFullRegister();
+            if (hierReg == elemKlassReg || hierReg == idxReg) continue;
+
+            var hCmp = instructions[i0 + 7];
+            if (hCmp is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, Op1Kind: OpKind.Register,
+                    MemorySize: MemorySize.UInt64, MemoryIndexScale: 8 }
+                || hCmp.MemoryBase != hierReg
+                || hCmp.MemoryIndex != idxReg
+                || unchecked((long)hCmp.MemoryDisplacement64) != -8
+                || hCmp.Op1Register != elemKlassReg)
+                continue;
+
+            var jeStore = instructions[i0 + 8];
+            if (jeStore.Mnemonic != Mnemonic.Je || !indexOfVa.TryGetValue(jeStore.NearBranchTarget, out var storeIdx))
+                continue;
+            var storeVa = jeStore.NearBranchTarget;
+
+            // Backward proof: cmp valKlass, elemKlass; je storeTarget; preceded by
+            // mov arrKlass, [arr]; mov valKlass, [val]; mov elemKlass, [arrKlass + elementClassOffset].
+            if (i0 < 2) continue;
+            var eqJe = instructions[i0 - 1];
+            var eqCmp = instructions[i0 - 2];
+            if (eqJe.Mnemonic != Mnemonic.Je || eqJe.NearBranchTarget != storeVa) continue;
+            if (eqCmp is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }) continue;
+            var eq0 = eqCmp.Op0Register.GetFullRegister();
+            var eq1 = eqCmp.Op1Register.GetFullRegister();
+            if (!((eq0 == valKlassReg && eq1 == elemKlassReg) || (eq0 == elemKlassReg && eq1 == valKlassReg)))
+                continue;
+
+            var elemLoadIdx = -1;
+            var valKlassLoadIdx = -1;
+            var arrKlassLoadIdx = -1;
+            var arrKlassReg = Register.None;
+            var arrReg = Register.None;
+            var valReg = Register.None;
+            var backLimit = Math.Max(0, i0 - 10);
+            for (var k = i0 - 3; k >= backLimit; k--)
+            {
+                if (graph.Elided.Contains(k)) continue;
+                var ins = instructions[k];
+                if (elemLoadIdx < 0 && ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
+                        MemorySize: MemorySize.UInt64, MemoryIndex: Register.None }
+                    && ins.Op0Register.GetFullRegister() == elemKlassReg
+                    && ins.MemoryDisplacement64 == (ulong)elementClassOffset
+                    && IsNonFrameGpr64(ins.MemoryBase))
+                {
+                    elemLoadIdx = k;
+                    arrKlassReg = ins.MemoryBase;
+                    continue;
+                }
+                if (valKlassLoadIdx < 0 && ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
+                        MemorySize: MemorySize.UInt64, MemoryIndex: Register.None, MemoryDisplacement64: 0 }
+                    && ins.Op0Register.GetFullRegister() == valKlassReg
+                    && IsNonFrameGpr64(ins.MemoryBase))
+                {
+                    valKlassLoadIdx = k;
+                    valReg = ins.MemoryBase;
+                    continue;
+                }
+                if (arrKlassReg != Register.None && arrKlassLoadIdx < 0
+                    && ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
+                        MemorySize: MemorySize.UInt64, MemoryIndex: Register.None, MemoryDisplacement64: 0 }
+                    && ins.Op0Register.GetFullRegister() == arrKlassReg
+                    && IsNonFrameGpr64(ins.MemoryBase))
+                {
+                    arrKlassLoadIdx = k;
+                    arrReg = ins.MemoryBase;
+                    continue;
+                }
+                if (elemLoadIdx >= 0 && valKlassLoadIdx >= 0 && arrKlassLoadIdx >= 0)
+                    break;
+            }
+            if (elemLoadIdx < 0 || valKlassLoadIdx < 0 || arrKlassLoadIdx < 0)
+                continue;
+            var setupStart = Math.Min(elemLoadIdx, Math.Min(valKlassLoadIdx, arrKlassLoadIdx));
+            if (arrReg == valReg) continue;
+
+            // Optional preceding null skip: test valReg, valReg; je storeTarget.
+            var nullSkipStart = setupStart;
+            if (setupStart >= 2
+                && instructions[setupStart - 1] is { Mnemonic: Mnemonic.Je } nullJe
+                && nullJe.NearBranchTarget == storeVa
+                && instructions[setupStart - 2] is { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } nullTest
+                && nullTest.Op0Register.GetFullRegister() == valReg
+                && nullTest.Op1Register.GetFullRegister() == valReg)
+            {
+                nullSkipStart = setupStart - 2;
+            }
+
+            // Reject external incoming branches into the middle of the sequence.
+            var internalBad = false;
+            for (var k = i0; k <= i0 + 8; k++)
+            {
+                if (k > i0 && HasIncomingBranch(incoming, k)) { internalBad = true; break; }
+            }
+            if (internalBad) continue;
+
+            // Forward slow-path proof: [mov rcx, valReg (or proven copy)]; call IsInst; test rax, rax; je throwTarget
+            var p = slowIdx;
+            if (p != i0 + 9) continue;
+            var valRegs = new HashSet<Register> { valReg };
+            for (var c = Math.Max(0, nullSkipStart - 8); c < i0; c++)
+            {
+                if (instructions[c] is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } mv)
+                {
+                    var dst = mv.Op0Register.GetFullRegister();
+                    var src = mv.Op1Register.GetFullRegister();
+                    if (valRegs.Contains(src)) valRegs.Add(dst);
+                    else if (c < valKlassLoadIdx && dst == valReg)
+                    {
+                        valRegs.Clear();
+                        valRegs.Add(valReg);
+                    }
+                    else if (c > valKlassLoadIdx && valRegs.Contains(dst)) valRegs.Remove(dst);
+                }
+            }
+            if (p < storeIdx && instructions[p] is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } copyVal
+                && copyVal.Op0Register.GetFullRegister() == Register.RCX
+                && valRegs.Contains(copyVal.Op1Register.GetFullRegister()))
+                p++;
+            if (p + 2 >= instructions.Count || p + 2 >= storeIdx) continue;
+            var callIns = instructions[p];
+            if (callIns.FlowControl != FlowControl.Call
+                || callIns.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32)
+                || callKind(callIns.NearBranchTarget) != Runtime.RuntimeHelperKind.IsInst)
+                continue;
+            var testRax = instructions[p + 1];
+            var jeThrow = instructions[p + 2];
+            if (testRax is not { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                || testRax.Op0Register.GetFullRegister() != Register.RAX
+                || testRax.Op1Register.GetFullRegister() != Register.RAX
+                || jeThrow.Mnemonic != Mnemonic.Je
+                || !isTrapVa(jeThrow.NearBranchTarget))
+                continue;
+            var slowEnd = p + 2;
+
+            // Any instructions between je throwTarget and storeTarget must be pure reloads (Mov only); keep them!
+            var pureGap = true;
+            for (var g = slowEnd + 1; g < storeIdx; g++)
+            {
+                if (instructions[g].Mnemonic != Mnemonic.Mov || instructions[g].Op0Kind != OpKind.Register)
+                {
+                    pureGap = false;
+                    break;
+                }
+            }
+            if (!pureGap) continue;
+
+            // Prove storeTarget performs a store into arrReg (within 24 instructions, allowing bounds checks).
+            var arrRegs = new HashSet<Register> { arrReg };
+            var sawStore = false;
+            var storeScanEnd = Math.Min(instructions.Count, storeIdx + 24);
+            for (var s = storeIdx; s < storeScanEnd; s++)
+            {
+                if (graph.Elided.Contains(s)) continue;
+                var x = instructions[s];
+                if (x.FlowControl == FlowControl.Call)
+                {
+                    if (x.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+                        && callKind(x.NearBranchTarget) == Runtime.RuntimeHelperKind.ArrayElementStore
+                        && arrRegs.Contains(Register.RCX))
+                    {
+                        sawStore = true;
+                        break;
+                    }
+                    break;
+                }
+                if (x.Mnemonic == Mnemonic.Mov && x.Op0Kind == OpKind.Memory && x.Op1Kind == OpKind.Register
+                    && x.SegmentPrefix == Register.None
+                    && (arrRegs.Contains(x.MemoryBase.GetFullRegister())
+                        || (x.MemoryIndex != Register.None && arrRegs.Contains(x.MemoryIndex.GetFullRegister()))))
+                {
+                    sawStore = true;
+                    break;
+                }
+                if (x.Mnemonic == Mnemonic.Lea && x.Op0Kind == OpKind.Register && x.Op1Kind == OpKind.Memory
+                    && arrRegs.Contains(x.MemoryBase.GetFullRegister()))
+                {
+                    arrRegs.Add(x.Op0Register.GetFullRegister());
+                    continue;
+                }
+                if (x.FlowControl == FlowControl.ConditionalBranch)
+                {
+                    if (isTrapVa(x.NearBranchTarget)) continue;
+                    break;
+                }
+                if (x.FlowControl != FlowControl.Next) break;
+            }
+            if (!sawStore) continue;
+
+            // Safety: scratch regs written by the elided covariance check must be dead at storeTarget.
+            var scratch = new HashSet<Register> { arrKlassReg, valKlassReg, elemKlassReg, depthReg, idxReg, hierReg };
+            scratch.Remove(arrReg);
+            scratch.Remove(valReg);
+            // Also exclude any reg restored by pure gap reloads before storeTarget (or valReg itself).
+            for (var g = slowEnd + 1; g < storeIdx; g++)
+                scratch.Remove(instructions[g].Op0Register.GetFullRegister());
+            if (!scratch.All(r => IsDeadAfter(instructions, graph.Elided, indexOfVa, factory, storeIdx, r,
+                    callKillsVolatile: true, maxSteps: 256)))
+                continue;
+
+            // Elide only the covariance-check instructions (do NOT elide interleaved unrelated instructions
+            // in the setup gap, and do NOT elide pure reloads in slowEnd+1..storeIdx-1).
+            for (var k = nullSkipStart; k < setupStart; k++) graph.Elided.Add(k);
+            graph.Elided.Add(arrKlassLoadIdx);
+            graph.Elided.Add(valKlassLoadIdx);
+            graph.Elided.Add(elemLoadIdx);
+            for (var k = i0 - 2; k <= slowEnd; k++) graph.Elided.Add(k);
+            ShapeCounters.Hit("stelem-covariance-elided-v112");
+            recovered++;
+            i0 = storeIdx;
+        }
+        return recovered;
+    }
 }

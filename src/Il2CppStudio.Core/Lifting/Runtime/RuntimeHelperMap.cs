@@ -349,6 +349,7 @@ public sealed partial class RuntimeHelperMap
         var arrayLenOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayLengthOffset64 : 0x0C;
         var arrayDataOff = sym.Registration.Ptr == 8 ? MemoryResolver.ArrayDataOffset64 : 0x10;
         var staticFieldsOff = MemoryResolver.StaticFieldsOffsetFor(sym.Registration.Ptr, sym.Metadata.Version.Major);
+        var ifaceTableOff = sym.Registration.Ptr == 8 ? staticFieldsOff - 8 : 0;
         var ifaceCountOff = sym.Registration.Ptr == 8 ? 0x12E : 0xB6;
         // Il2CppClass::element_class - the same offset MemoryResolver resolves to MarkerKind.ElementClass at lift time.
         var elementClassOff = sym.Registration.Ptr == 8 ? MemoryResolver.ElementClassOffset64 : (sym.Metadata.Version.Major < 21 ? 0x18 : 0x20);
@@ -378,6 +379,12 @@ public sealed partial class RuntimeHelperMap
 
             if (anchors.TryGetValue(impl, out var a) || anchors.TryGetValue(va, out a))
                 map.Add(va, a.Kind, $"thunk chain reaches {a.Api} (impl 0x{impl - reader.ImageBase:X})", s.Sites);
+            else if (abi == NativeAbi.Win64 && s.Sites >= 1
+                     && IsWin64CachedTypeObjectInstructions(disasm.Disassemble(impl, 0x40).Instructions,
+                         target => anchors.TryGetValue(RuntimeHelperAnchors.ResolveImplementation(reader, target), out var ta)
+                             && ta.Kind == RuntimeHelperKind.TypeObject))
+                map.Add(va, RuntimeHelperKind.TypeObject,
+                    "cached il2cpp_codegen_type_get_object(Il2CppClass*) calling anchored il2cpp_type_get_object(&klass->byval_arg)", s.Sites);
             else if (abi == NativeAbi.Win64 && IsWin64InternalCallResolver(reader.SliceMemory(impl, 0x7B).Span))
                 map.Add(va, RuntimeHelperKind.ResolveInternalCall, "matches the exported internal-call resolver body", s.Sites);
             else if (abi == NativeAbi.Win64 && IsWin64MemZeroThunk(reader, va, impl))
@@ -529,7 +536,7 @@ public sealed partial class RuntimeHelperMap
                 map._bufferFirstInvokers.Add(va);
             }
             else if ((abi is Lifting.NativeAbi.Win64 or Lifting.NativeAbi.Win32)
-                     && s.Sites >= 2 && IsIfaceTailDispatch(disasm, va, ifaceCountOff))
+                     && s.Sites >= 2 && IsIfaceTailDispatch(disasm, va, ifaceCountOff, ifaceTableOff))
                 map.Add(va, RuntimeHelperKind.IfaceSlotTailCall,
                     $"{s.RdxFromTypeInfo}/{s.Sites} sites pass a TypeInfo, body scans [klass+0x{ifaceCountOff:X}] and tail-jumps through the invoke data", s.Sites);
             else if (Agrees(s.RdxFromTypeInfo, s, abi == Lifting.NativeAbi.Win32 ? 0.3 : 0.4) && Ratio(s.RaxUsedAfter, s) >= 0.8 && s.FollowedByInt3 == 0)
@@ -601,18 +608,18 @@ public sealed partial class RuntimeHelperMap
                     continue;
                 var instructions = disasm.Disassemble(va, 0x180).Instructions;
                 var facts = new List<string>();
-                if (ProveInterfaceTailArity(instructions, ifaceCountOff, vtableOff) is >= 0 and var arity)
+                if (ProveInterfaceTailArity(instructions, ifaceCountOff, vtableOff, ifaceTableOff) is >= 0 and var arity)
                 {
                     map._interfaceTailArities.Add(va, arity);
                     facts.Add($"arity {arity}");
                 }
-                if (ExtractFixedIfaceSlot(instructions, ifaceCountOff) is >= 0 and var fixedSlot)
+                if (ExtractFixedIfaceSlot(instructions, ifaceCountOff, ifaceTableOff) is >= 0 and var fixedSlot)
                 {
                     map._fixedIfaceSlots[va] = fixedSlot;
                     facts.Add($"fixed slot {fixedSlot}");
                 }
                 if (kind == RuntimeHelperKind.IfaceSlotTailCall
-                    && ExtractFixedInterfaceGlobal(instructions, ifaceCountOff) is > 0 and var globalVa
+                    && ExtractFixedInterfaceGlobal(instructions, ifaceCountOff, ifaceTableOff) is > 0 and var globalVa
                     && sym.TryGetUsage(globalVa, out var usage)
                     && usage.Kind == MetadataUsageKind.TypeInfo
                     && sym.Registration.TryGetType(usage.Index, out var usageType)
@@ -626,6 +633,24 @@ public sealed partial class RuntimeHelperMap
                 }
                 if (facts.Count > 0 && map._byVa.TryGetValue(va, out var info))
                     map._byVa[va] = info with { Evidence = $"{info.Evidence} [{string.Join(", ", facts)}]" };
+            }
+        }
+
+        // Single-site auto-generated finally IDisposable guards (after IsInst and InterfaceLookup are classified).
+        if (abi == NativeAbi.Win64)
+        {
+            bool IsDisposableTypeInfo(ulong globalVa) =>
+                sym.TryGetUsage(globalVa, out var u) && u.Kind == MetadataUsageKind.TypeInfo
+                && sym.Registration.TryGetType(u.Index, out var ut)
+                && sym.Names.ResolveTypeDefIndex(ut) is >= 0 and var td
+                && sym.Names.TypeDefName(td, true) == "System.IDisposable";
+            foreach (var (va, s) in orderedStats)
+            {
+                if (map._byVa.ContainsKey(va) || s.Sites < 1 || s.RaxUsedAfter != 0 || s.FollowedByInt3 != 0)
+                    continue;
+                if (IsAutoFinallyDisposeGuardInstructions(disasm.Disassemble(va, 0x80).Instructions, map.KindOf, IsDisposableTypeInfo))
+                    map.Add(va, RuntimeHelperKind.ScopeCleanup,
+                        "auto-generated finally IDisposable guard (*rcx -> IsInst(IDisposable) -> Dispose)", s.Sites);
             }
         }
 

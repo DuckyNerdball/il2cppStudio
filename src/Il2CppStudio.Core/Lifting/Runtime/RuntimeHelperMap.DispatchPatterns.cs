@@ -539,20 +539,21 @@ public sealed partial class RuntimeHelperMap
     /// Interface invoker that dispatches to the method itself: it walks the interface table (<c>[klass+interfaces_count]</c>),
     /// moves <c>this</c>/<c>MethodInfo*</c> into place and tail-jumps, so the body has an indirect branch and no return.
     /// </summary>
-    private static bool IsIfaceTailDispatch(X64Disassembler disasm, ulong va, int ifaceCountOffset) =>
-        IsIfaceTailDispatchInstructions(disasm.Disassemble(va, 0x180).Instructions, ifaceCountOffset);
+    private static bool IsIfaceTailDispatch(X64Disassembler disasm, ulong va, int ifaceCountOffset, int ifaceTableOffset = 0xB0) =>
+        IsIfaceTailDispatchInstructions(disasm.Disassemble(va, 0x180).Instructions, ifaceCountOffset, ifaceTableOffset);
 
     /// <summary>The 64-bit klass layout places <c>interfaces_count</c> at 0x12E in current
     /// builds and four bytes earlier in older ones (a 4-byte field before it is absent);
-    /// the interface-offset table pointer and vtable offsets are the same in both. The
-    /// alternate offset is accepted only alongside the table load that proves the walk.</summary>
+    /// the interface-offset table pointer is <c>staticFieldsOffset - 8</c> (0xB0 pre-v107,
+    /// 0x98 on v107, 0x90 on v108+). The alternate count offset is accepted only alongside
+    /// the table load that proves the walk.</summary>
     internal static bool IsIfaceCountLoad(in Instruction ins, int ifaceCountOffset) =>
         ins.Mnemonic == Mnemonic.Movzx && ins.Op1Kind == OpKind.Memory
         && ins.MemoryIndex == Register.None
         && ((long)ins.MemoryDisplacement64 == ifaceCountOffset
             || ifaceCountOffset == 0x12E && (long)ins.MemoryDisplacement64 == 0x12A);
 
-    internal static bool IsIfaceTailDispatchInstructions(IReadOnlyList<Instruction> fn, int ifaceCountOffset)
+    internal static bool IsIfaceTailDispatchInstructions(IReadOnlyList<Instruction> fn, int ifaceCountOffset, int ifaceTableOffset = 0xB0)
     {
         if (fn.Count is < 10 or > 60) return false;
         var hasIfaceCount = false;
@@ -567,7 +568,7 @@ public sealed partial class RuntimeHelperMap
                 hasIfaceCount = true;
             if (ins.Mnemonic == Iced.Intel.Mnemonic.Mov && ins.Op1Kind == Iced.Intel.OpKind.Memory
                 && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Iced.Intel.Register.None
-                && ins.MemoryDisplacement64 == 0xB0)
+                && (long)ins.MemoryDisplacement64 == ifaceTableOffset)
                 hasIfaceTable = true;
             if (ins.FlowControl == Iced.Intel.FlowControl.IndirectBranch) hasTailBranch = true;
             if (ins.Mnemonic == Iced.Intel.Mnemonic.Call) hasCall = true;
@@ -589,9 +590,9 @@ public sealed partial class RuntimeHelperMap
     /// from <c>cx</c> (or adds a register to the offset); that form declines
     /// here so the call-site constant stays authoritative.
     /// </summary>
-    internal static int ExtractFixedIfaceSlot(IReadOnlyList<Instruction> fn, int ifaceCountOffset)
+    internal static int ExtractFixedIfaceSlot(IReadOnlyList<Instruction> fn, int ifaceCountOffset, int ifaceTableOffset = 0xB0)
     {
-        if (!IsIfaceTailDispatchInstructions(fn, ifaceCountOffset)) return -1;
+        if (!IsIfaceTailDispatchInstructions(fn, ifaceCountOffset, ifaceTableOffset)) return -1;
         var body = fn.TakeWhile(ins => ins.Mnemonic != Mnemonic.Int3).ToArray();
         var shl = -1;
         for (var i = 0; i < body.Length; i++)
@@ -675,9 +676,9 @@ public sealed partial class RuntimeHelperMap
     /// resolves it to a metadata usage and declines unless it is exactly an
     /// interface TypeInfo), or 0 when the body does not prove this shape.
     /// </summary>
-    internal static ulong ExtractFixedInterfaceGlobal(IReadOnlyList<Instruction> fn, int ifaceCountOffset)
+    internal static ulong ExtractFixedInterfaceGlobal(IReadOnlyList<Instruction> fn, int ifaceCountOffset, int ifaceTableOffset = 0xB0)
     {
-        if (!IsIfaceTailDispatchInstructions(fn, ifaceCountOffset)) return 0;
+        if (!IsIfaceTailDispatchInstructions(fn, ifaceCountOffset, ifaceTableOffset)) return 0;
         var body = fn.TakeWhile(ins => ins.Mnemonic != Mnemonic.Int3).ToArray();
         var factory = new InstructionInfoFactory();
         bool Writes(Instruction ins, Register register)
@@ -749,13 +750,13 @@ public sealed partial class RuntimeHelperMap
         return globalVa;
     }
 
-    internal static int ProveInterfaceTailArity(IReadOnlyList<Instruction> instructions, int countOffset, int vtableOffset)
+    internal static int ProveInterfaceTailArity(IReadOnlyList<Instruction> instructions, int countOffset, int vtableOffset, int ifaceTableOffset = 0xB0)
     {
         var body = instructions.TakeWhile(ins => ins.Mnemonic != Mnemonic.Int3).ToArray();
         if (body.Length is < 10 or > 60 || body.Any(ins => ins.FlowControl == FlowControl.Return)
             || !body.Any(ins => IsIfaceCountLoad(ins, countOffset))
             || !body.Any(ins => ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory
-                && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0xB0)
+                && !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None && (long)ins.MemoryDisplacement64 == ifaceTableOffset)
             || !body.Any(ins => ins.Mnemonic == Mnemonic.Add && ins.Op1Kind is OpKind.Immediate32 or OpKind.Immediate32to64
                 && (long)ins.GetImmediate(1) == vtableOffset)
             || !body.Any(ins => ins.Mnemonic == Mnemonic.Shl && ins.Op1Kind == OpKind.Immediate8 && ins.Immediate8 == 4)

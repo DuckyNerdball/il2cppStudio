@@ -549,7 +549,10 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 typeHierarchyOffset: mem.TypeHierarchyOffset,
                 typeHierarchyDepthOffset: mem.TypeHierarchyDepthOffset,
                 extraLeaderVas: leaderVas,
-                isInterfaceLookup: helpers is null ? null : helpers.IsInterfaceInvokeDataLookup);
+                isInterfaceLookup: helpers is null ? null : helpers.IsInterfaceInvokeDataLookup,
+                elementClassOffset: mem.ElementClassOffset);
+            if (helpers is not null)
+                mem.ProvenArrayBackingRefArgs = FindProvenArrayBackingRefArgs(method, fn.Instructions, helpers.KindOf, mem.ArrayLengthOffset);
             BlockGraph graph;
             if (handlerInputs.Count > 1
                 && !EnvSwitches.IsOn(EnvSwitches.NoMultiClauseViability))
@@ -1472,5 +1475,170 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             return false;
         }
         return true;
+    }
+
+    /// <summary>
+    /// Identifies <c>ref object</c> parameters proven by the whole native body to only ever receive
+    /// allocations from <see cref="Runtime.RuntimeHelperKind.ArrayNew"/> and only ever be dereferenced
+    /// at <paramref name="arrayLenOffset"/> (e.g. <c>EnsureArrayBacking&lt;T&gt;(ref object slot, int n)</c>).
+    /// Never guesses on an arbitrary <c>ref object</c>.
+    /// </summary>
+    internal static HashSet<int>? FindProvenArrayBackingRefArgs(
+        MethodDefinition method,
+        IReadOnlyList<Instruction> instructions,
+        Func<ulong, Runtime.RuntimeHelperKind> helperKind,
+        int arrayLenOffset)
+    {
+        if (ArgumentLocations.Abi != NativeAbi.Win64 || instructions.Count == 0 || instructions.Count > 128)
+            return null;
+        if (!instructions.Any(ins => ins.FlowControl == FlowControl.Call
+                && ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+                && helperKind(ins.NearBranchTarget) == Runtime.RuntimeHelperKind.ArrayNew))
+            return null;
+
+        HashSet<int>? proven = null;
+        var firstPos = method.IsStatic ? 0 : 1;
+        for (var p = 0; p < method.Parameters.Count; p++)
+        {
+            var pos = firstPos + p;
+            if (pos >= 4) break;
+            if (method.Parameters[p].ParameterType is not ByReferenceTypeSignature br
+                || br.BaseType.FullName != "System.Object")
+                continue;
+            var entryReg = ArgumentLocations.IntRegister(pos);
+            if (entryReg == Register.None) continue;
+            if (!IsProvenArrayBackingSlot(instructions, entryReg, helperKind, arrayLenOffset)) continue;
+            (proven ??= []).Add(method.Parameters[p].Index);
+        }
+        return proven;
+    }
+
+    internal static bool IsProvenArrayBackingSlot(
+        IReadOnlyList<Instruction> instructions,
+        Register entryReg,
+        Func<ulong, Runtime.RuntimeHelperKind> helperKind,
+        int arrayLenOffset)
+    {
+        var slotRegs = new HashSet<Register> { entryReg.GetFullRegister() };
+        var loadedRegs = new HashSet<Register>();
+        var freshArrRegs = new HashSet<Register>();
+        var sawArrayNew = false;
+        var sawArrayStore = false;
+        var sawLenRead = false;
+        var sawAnyCall = false;
+
+        foreach (var ins in instructions)
+        {
+            if (ins.Mnemonic == Mnemonic.Int3) continue;
+
+            // Check memory writes through slotRegs or loadedRegs.
+            if (ins.OpCount > 0 && ins.Op0Kind == OpKind.Memory && ins.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test))
+            {
+                var mb = ins.MemoryBase.GetFullRegister();
+                if (slotRegs.Contains(mb))
+                {
+                    if (ins.MemoryIndex != Register.None || ins.MemoryDisplacement64 != 0
+                        || ins.Mnemonic != Mnemonic.Mov || ins.Op1Kind != OpKind.Register
+                        || !freshArrRegs.Contains(ins.Op1Register.GetFullRegister()))
+                        return false;
+                    sawArrayStore = true;
+                }
+                else if (loadedRegs.Contains(mb))
+                {
+                    return false;
+                }
+            }
+
+            // Check memory reads/compares through loadedRegs.
+            if (ins.OpCount > 0 && ins.Op0Kind == OpKind.Memory && ins.Mnemonic is Mnemonic.Cmp or Mnemonic.Test)
+            {
+                var mb = ins.MemoryBase.GetFullRegister();
+                if (loadedRegs.Contains(mb))
+                {
+                    if (ins.MemoryIndex != Register.None || ins.MemoryDisplacement64 != (ulong)arrayLenOffset
+                        || ins.MemorySize != MemorySize.UInt32 || ins.Mnemonic != Mnemonic.Cmp)
+                        return false;
+                    sawLenRead = true;
+                }
+            }
+            if (ins.OpCount > 1 && ins.Op1Kind == OpKind.Memory && ins.Mnemonic != Mnemonic.Lea)
+            {
+                var mb = ins.MemoryBase.GetFullRegister();
+                if (loadedRegs.Contains(mb))
+                {
+                    if (ins.MemoryIndex != Register.None || ins.MemoryDisplacement64 != (ulong)arrayLenOffset
+                        || ins.MemorySize != MemorySize.UInt32 || ins.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Mov))
+                        return false;
+                    sawLenRead = true;
+                }
+            }
+
+            if (ins.FlowControl == FlowControl.Call)
+            {
+                sawAnyCall = true;
+                var kind = ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32
+                    ? helperKind(ins.NearBranchTarget)
+                    : Runtime.RuntimeHelperKind.Unknown;
+                slotRegs.RemoveWhere(IsVolatileWin64);
+                loadedRegs.RemoveWhere(IsVolatileWin64);
+                freshArrRegs.RemoveWhere(IsVolatileWin64);
+                if (kind == Runtime.RuntimeHelperKind.ArrayNew)
+                {
+                    sawArrayNew = true;
+                    freshArrRegs.Add(Register.RAX);
+                }
+                else if (kind is Runtime.RuntimeHelperKind.WriteBarrier
+                         or Runtime.RuntimeHelperKind.MetadataInit
+                         or Runtime.RuntimeHelperKind.RgctxClassInit
+                         or Runtime.RuntimeHelperKind.ClassInit)
+                {
+                }
+                else if (slotRegs.Count > 0 && !slotRegs.Any(IsVolatileWin64) && loadedRegs.Count == 0)
+                {
+                    // Safe: the ref-object slot lives exclusively in callee-saved registers and was not passed
+                    // or loaded yet (e.g. il2cpp_codegen_initialize_runtime_method_rgctx(RuntimeMethod*)).
+                }
+                else
+                {
+                    return false;
+                }
+                continue;
+            }
+            if (ins.FlowControl == FlowControl.IndirectCall) return false;
+
+            if (ins.OpCount > 0 && ins.Op0Kind == OpKind.Register
+                && ins.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test))
+            {
+                var dst = ins.Op0Register.GetFullRegister();
+                if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Register)
+                {
+                    var src = ins.Op1Register.GetFullRegister();
+                    if (!sawAnyCall && slotRegs.Contains(src)) slotRegs.Add(dst);
+                    else slotRegs.Remove(dst);
+                    if (loadedRegs.Contains(src)) loadedRegs.Add(dst);
+                    else loadedRegs.Remove(dst);
+                    if (freshArrRegs.Contains(src)) freshArrRegs.Add(dst);
+                    else freshArrRegs.Remove(dst);
+                }
+                else if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory
+                         && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0
+                         && slotRegs.Contains(ins.MemoryBase.GetFullRegister()))
+                {
+                    slotRegs.Remove(dst);
+                    loadedRegs.Add(dst);
+                    freshArrRegs.Remove(dst);
+                }
+                else
+                {
+                    slotRegs.Remove(dst);
+                    loadedRegs.Remove(dst);
+                    freshArrRegs.Remove(dst);
+                }
+            }
+        }
+        return sawArrayNew && sawArrayStore && sawLenRead;
+
+        static bool IsVolatileWin64(Register r) =>
+            r is Register.RAX or Register.RCX or Register.RDX or >= Register.R8 and <= Register.R11;
     }
 }

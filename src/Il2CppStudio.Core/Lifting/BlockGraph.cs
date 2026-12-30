@@ -79,7 +79,8 @@ public sealed class BlockGraph
         ulong typeHierarchyOffset = InlinedTypeTestRecovery.DefaultTypeHierarchyOffset,
         ulong typeHierarchyDepthOffset = InlinedTypeTestRecovery.DefaultTypeHierarchyDepthOffset,
         IReadOnlyCollection<ulong>? extraLeaderVas = null,
-        Func<ulong, bool>? isInterfaceLookup = null)
+        Func<ulong, bool>? isInterfaceLookup = null,
+        int elementClassOffset = MemoryResolver.ElementClassOffset64)
     {
         Instructions = instructions;
         _helperKind = helperKind ?? (_ => Runtime.RuntimeHelperKind.Unknown);
@@ -103,6 +104,8 @@ public sealed class BlockGraph
         FindJumpTables(reg);
         if (tryGetUsage is not null && InlinedTypeTestRecovery.Recover(this, tryGetUsage, typeHierarchyOffset, typeHierarchyDepthOffset, IsTrapTargetVa) is > 0 and var typeTests)
             ElidedGuards += typeTests;
+        if (InlinedTypeTestRecovery.RecoverInlinedStelemCovarianceChecks(this, elementClassOffset, typeHierarchyOffset, typeHierarchyDepthOffset, _helperKind, IsTrapTargetVa) is > 0 and var stelemChecks)
+            ElidedGuards += stelemChecks;
         BuildFlowAndLiveness();
         if (ArgumentLocations.Abi == NativeAbi.Win64)
         {
