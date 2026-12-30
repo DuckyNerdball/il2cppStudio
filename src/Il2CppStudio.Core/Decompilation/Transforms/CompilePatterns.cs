@@ -472,8 +472,8 @@ internal static class CompilePatterns
                     if (enumDef is null) return null;
                     var value = Convert.ToInt64(primitive.Value);
                     foreach (var field in enumDef.GetFields())
-                        if (field.IsConst && field.GetConstantValue() is { } constant
-                            && Convert.ToInt64(constant) == value
+                        if (field.IsConst && field.GetConstantValue() is int or long or uint or ulong or short or ushort or byte or sbyte
+                            && Convert.ToInt64(field.GetConstantValue()) == value
                             && field.Name is "None" or "OverwriteExisting" or "ThrowOnExisting")
                             return field.Name;
                     return null;
