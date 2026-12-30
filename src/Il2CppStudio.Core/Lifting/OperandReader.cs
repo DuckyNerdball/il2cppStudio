@@ -390,12 +390,9 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 return packedFloat;
             if (size == 8 && regs.GetSlot(key + 4) is { } hi && direct.Kind == ValueKind.I4 && hi.Kind == ValueKind.I4)
                 return new PackedIntsExpr(direct, hi);
-            if (size == 4 && direct.Kind == ValueKind.I4 && regs.GetSlotWidth(key) == 2
-                && regs.GetSlot(key + 2) is { Kind: ValueKind.I4 } hiWord && regs.GetSlotWidth(key + 2) == 2)
-                return new BinaryExpr(CilOpCodes.Or,
-                    new BinaryExpr(CilOpCodes.And, direct, new ConstExpr(0xFFFF, ValueKind.I4), ValueKind.I4),
-                    new BinaryExpr(CilOpCodes.Shl, hiWord, new ConstExpr(16, ValueKind.I4), ValueKind.I4),
-                    ValueKind.I4);
+            if (size == 4 && direct.Kind == ValueKind.I4 && regs.GetSlotWidth(key) is > 0 and < 4
+                && TryReadSubFourByteInt32(key) is { } packed32)
+                return packed32;
             if (size == 2 && direct.Kind == ValueKind.I4 && regs.GetSlot(key + 1) is { Kind: ValueKind.I4 } hiByte)
                 return new PackedBytesExpr(direct, hiByte);
             return direct;
@@ -595,6 +592,43 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
         source.Type is not null && mem.TypeDefOf(source.Type) is var td and >= 0
             ? (mem.Load(source, null, 1, offset, desiredSize) ?? mem.StructField(source, td, offset, desiredSize: desiredSize))
             : null;
+
+    private Expr? TryReadSubFourByteInt32(long key)
+    {
+        Expr? result = null;
+        var off = 0;
+        while (off < 4)
+        {
+            var val = regs.GetSlot(key + off);
+            var w = regs.GetSlotWidth(key + off);
+            if (val is null || val.Kind != ValueKind.I4 || w is not (1 or 2) || off + w > 4)
+                return null;
+            if (w == 2 && regs.GetSlot(key + off + 1) is not null)
+                return null;
+            var mask = w == 1 ? 0xFFUL : 0xFFFFUL;
+            Expr part;
+            if (val is ConstExpr c)
+            {
+                part = new ConstExpr(unchecked((int)(((ulong)c.Value & mask) << (off * 8))), ValueKind.I4);
+            }
+            else
+            {
+                part = (DemandedBits.KnownZeroBits(val) & ~mask) != ~mask
+                    ? new BinaryExpr(CilOpCodes.And, val, new ConstExpr((long)mask, ValueKind.I4), ValueKind.I4)
+                    : val;
+                if (off > 0)
+                    part = new BinaryExpr(CilOpCodes.Shl, part, new ConstExpr(off * 8, ValueKind.I4), ValueKind.I4);
+            }
+            if (result is null)
+                result = part;
+            else if (result is ConstExpr rc && part is ConstExpr pc)
+                result = new ConstExpr(unchecked((int)((uint)rc.Value | (uint)pc.Value)), ValueKind.I4);
+            else
+                result = new BinaryExpr(CilOpCodes.Or, result, part, ValueKind.I4);
+            off += w;
+        }
+        return off == 4 ? result : null;
+    }
 
     private bool HasSubFourByteSlot(long baseKey, int size)
     {

@@ -155,16 +155,9 @@ public sealed class SharedIrPassesTests
         Assert.True(wideStore >= 2);
         Assert.Equal(CilOpCodes.Conv_I8, instructions[wideStore - 1].OpCode);
         Assert.Equal(CilOpCodes.Ldloc, instructions[wideStore - 2].OpCode);
-        if (aliasesDestination && overwriteFirst)
-        {
-            var snapshot = Assert.IsType<CilLocalVariable>(instructions[sourceRead + 1].Operand);
-            Assert.NotSame(source, snapshot);
-            Assert.Same(snapshot, instructions[wideStore - 2].Operand);
-        }
-        else
-        {
-            Assert.Same(source, instructions[wideStore - 2].Operand);
-        }
+        // Acyclic topological spill ordering emits the reader (wideStore) before the writer (overwrite)
+        // with no redundant snapshot local.
+        Assert.Same(source, instructions[wideStore - 2].Operand);
     }
 
     [Fact]

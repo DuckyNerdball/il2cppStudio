@@ -268,6 +268,7 @@ public sealed class BlockGraph
             or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movss or Mnemonic.Movsd
             or Mnemonic.Movdqa or Mnemonic.Movdqu or Mnemonic.Movq or Mnemonic.Movd
             or Mnemonic.Unpcklps or Mnemonic.Unpckhps or Mnemonic.Shufps or Mnemonic.Pxor
+            or Mnemonic.Xorps or Mnemonic.Xorpd
             or Mnemonic.Cvtdq2ps or Mnemonic.Cvtps2pd or Mnemonic.Cvtpd2ps
             or Mnemonic.Cvtss2sd or Mnemonic.Cvtsd2ss
             or Mnemonic.Addss or Mnemonic.Addsd or Mnemonic.Subss or Mnemonic.Subsd
@@ -276,7 +277,7 @@ public sealed class BlockGraph
 
     private int FindBranchAfterCmp(int cmpIndex, ulong flag)
     {
-        var limit = Math.Min(Instructions.Count, cmpIndex + 17);
+        var limit = Math.Min(Instructions.Count, cmpIndex + 32);
         for (var b = cmpIndex + 1; b < limit; b++)
         {
             var ins = Instructions[b];
@@ -290,8 +291,10 @@ public sealed class BlockGraph
 
     private void FindMetadataInitGuards(Il2CppRegistration reg)
     {
+        for (var pass = 0; pass < 2; pass++)
         for (var i = 0; i + 1 < Instructions.Count; i++)
         {
+            if (Elided.Contains(i)) continue;
             var c = Instructions[i];
             // Load-test spelling of the same guard: movzx reg, byte [flag] /
             // test reg, reg / jne skip / lea usage / call init / mov byte
@@ -1032,6 +1035,7 @@ public sealed class BlockGraph
         if (defIndex < branchIndex) return true;
         for (var j = end; j < Instructions.Count; j++)
         {
+            if (Elided.Contains(j)) continue;
             var x = Instructions[j];
             if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
             {

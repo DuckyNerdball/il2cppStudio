@@ -24,8 +24,14 @@ public sealed partial class RegisterTracker
         var exit = _exit[block] = [];
         if (!_exitSpills.TryGetValue(block, out var blockSpills))
             _exitSpills[block] = blockSpills = [];
-        Dictionary<CilLocalVariable, CilInstruction>? scalarStores = null;
-        foreach (var r in block.LiveOut)
+        // Snapshot any local that will be overwritten during this SpillLiveOut batch before any
+        // store runs, when it is read by a packed spill or by a different register's spill expression
+        // involved in a dependency cycle. Independent acyclic scalar spills are emitted in
+        // topological order (readers before writers) so no extra locals are allocated in the common case.
+        var snapshots = PrepareLiveOutSpillOrderAndSnapshots(
+            ctx, block, out var orderedLiveOut, out var scalarTargets);
+        Expr Snap(Expr expr) => snapshots is null ? expr : SubstituteLocal(expr, snapshots);
+        foreach (var r in orderedLiveOut)
         {
             if (!_regs.TryGetValue(r, out var e)) continue;
             exit[r] = e;
@@ -37,12 +43,12 @@ public sealed partial class RegisterTracker
                     .FirstOrDefault(p => p is not null) ?? SpillFloatPairFor(r, single);
                 if (pf.Lane0 is not LocalExpr l0 || l0.Local != pair.Lo)
                 {
-                    Expr.EmitAs(ctx, pf.Lane0, pair.Lo.VariableType);
+                    Expr.EmitAs(ctx, Snap(pf.Lane0), pair.Lo.VariableType);
                     ctx.IL.Add(CilOpCodes.Stloc, pair.Lo);
                 }
                 if (pf.Lane1 is not LocalExpr l1 || l1.Local != pair.Hi)
                 {
-                    Expr.EmitAs(ctx, pf.Lane1, pair.Hi.VariableType);
+                    Expr.EmitAs(ctx, Snap(pf.Lane1), pair.Hi.VariableType);
                     ctx.IL.Add(CilOpCodes.Stloc, pair.Hi);
                 }
                 exit[r] = _regs[r] = new PackedFloatsExpr(new LocalExpr(pair.Lo), new LocalExpr(pair.Hi), single);
@@ -54,7 +60,8 @@ public sealed partial class RegisterTracker
                 if (block.Successors.Select(s => _entryLocals.GetValueOrDefault(s)?.GetValueOrDefault(r)).FirstOrDefault(l => l is not null) is { } targetStruct
                     && Expr.KindOf(targetStruct.VariableType) == ValueKind.Struct
                     && Mem is not null && Mem.ValueSize(targetStruct.VariableType) == 16
-                    && PackedFloatHelpers.TryStorePackedFloat4ToStructLocal(ctx, Mem, targetStruct, pf4))
+                    && PackedFloatHelpers.TryStorePackedFloat4ToStructLocal(ctx, Mem, targetStruct,
+                        snapshots is null ? pf4 : new PackedFloat4Expr(Snap(pf4.Lane0), Snap(pf4.Lane1), Snap(pf4.Lane2), Snap(pf4.Lane3), single)))
                 {
                     exit[r] = _regs[r] = new LocalExpr(targetStruct);
                     continue;
@@ -70,7 +77,7 @@ public sealed partial class RegisterTracker
                 {
                     if (srcLanes[li] is not LocalExpr ll || ll.Local != dstLocals[li])
                     {
-                        Expr.EmitAs(ctx, srcLanes[li], dstLocals[li].VariableType);
+                        Expr.EmitAs(ctx, Snap(srcLanes[li]), dstLocals[li].VariableType);
                         ctx.IL.Add(CilOpCodes.Stloc, dstLocals[li]);
                     }
                 }
@@ -86,7 +93,7 @@ public sealed partial class RegisterTracker
                     ? eq
                     : default((CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)?))
                     .FirstOrDefault(q => q is not null) is { } entryQuad
-                && PackedFloatHelpers.TryStoreStructToFloat4Locals(ctx, Mem, e, entryQuad))
+                && PackedFloatHelpers.TryStoreStructToFloat4Locals(ctx, Mem, Snap(e), entryQuad))
             {
                 exit[r] = _regs[r] = new PackedFloat4Expr(
                     new LocalExpr(entryQuad.L0), new LocalExpr(entryQuad.L1),
@@ -100,12 +107,12 @@ public sealed partial class RegisterTracker
                     .FirstOrDefault(p => p is not null) ?? SpillIntPairFor(r);
                 if (pi.Lo is not LocalExpr l0 || l0.Local != pair.Lo)
                 {
-                    Expr.EmitAs(ctx, pi.Lo, pair.Lo.VariableType);
+                    Expr.EmitAs(ctx, Snap(pi.Lo), pair.Lo.VariableType);
                     ctx.IL.Add(CilOpCodes.Stloc, pair.Lo);
                 }
                 if (pi.Hi is not LocalExpr l1 || l1.Local != pair.Hi)
                 {
-                    Expr.EmitAs(ctx, pi.Hi, pair.Hi.VariableType);
+                    Expr.EmitAs(ctx, Snap(pi.Hi), pair.Hi.VariableType);
                     ctx.IL.Add(CilOpCodes.Stloc, pair.Hi);
                 }
                 exit[r] = _regs[r] = new PackedIntsExpr(new LocalExpr(pair.Lo), new LocalExpr(pair.Hi));
@@ -125,7 +132,7 @@ public sealed partial class RegisterTracker
                     var laneLocal = SpillLaneLocalFor(r, pl.TotalSize, part, SpillType(part.Value));
                     if (part.Value is not LocalExpr plLocal || plLocal.Local != laneLocal)
                     {
-                        Expr.EmitAs(ctx, part.Value, laneLocal.VariableType);
+                        Expr.EmitAs(ctx, Snap(part.Value), laneLocal.VariableType);
                         ctx.IL.Add(CilOpCodes.Stloc, laneLocal);
                     }
                     spilledParts[i] = new PackedLane(part.Offset, part.Width, new LocalExpr(laneLocal));
@@ -165,35 +172,25 @@ public sealed partial class RegisterTracker
                 exit[r] = pendingAlloc;
                 continue;
             }
-            var type = SpillType(e);
             // A successor lifted earlier (loop header via back edge) already reads a specific local for r: store into
             // that one, even if this value has another width (mov ebx, 1 … add rbx, 2), or the loop never sees updates.
-            var local = block.Successors.Select(s => _entryLocals.GetValueOrDefault(s)?.GetValueOrDefault(r)).FirstOrDefault(l => l is not null)
-                        ?? SpillLocalFor(r, type);
+            var local = scalarTargets.TryGetValue(r, out var precomputed)
+                ? precomputed
+                : block.Successors.Select(s => _entryLocals.GetValueOrDefault(s)?.GetValueOrDefault(r)).FirstOrDefault(l => l is not null)
+                    ?? SpillLocalFor(r, SpillType(e));
             var anchor = ctx.IL.Count > 0 ? ctx.IL[^1] : null;
             CilInstruction? stlocInstr = null;
             if (!(e is LocalExpr le && le.Local == local))
             {
-                if (e is ConvExpr { Type.ElementType: ElementType.I8,
-                        Operand: LocalExpr { Type.ElementType: ElementType.I4 } source } conversion
-                    && scalarStores?.TryGetValue(source.Local, out var overwrite) == true)
-                {
-                    var snapshot = NewLocal(source.Type);
-                    var insertAt = IndexOfRef(ctx.IL, overwrite);
-                    ctx.IL.Insert(insertAt, new CilInstruction(CilOpCodes.Ldloc, source.Local));
-                    ctx.IL.Insert(insertAt + 1, new CilInstruction(CilOpCodes.Stloc, snapshot));
-                    e = new ConvExpr(new LocalExpr(snapshot), conversion.Type);
-                }
-                var emitExpr = e;
-                if (e.Kind == ValueKind.Struct && Expr.KindOf(local.VariableType) is ValueKind.I4 or ValueKind.R4 && Mem is not null
-                    && TryExtractFirstField(Mem, e, local.VariableType) is { } firstField)
+                var snapped = Snap(e);
+                var emitExpr = snapped;
+                if (snapped.Kind == ValueKind.Struct && Expr.KindOf(local.VariableType) is ValueKind.I4 or ValueKind.R4 && Mem is not null
+                    && TryExtractFirstField(Mem, snapped, local.VariableType) is { } firstField)
                 {
                     emitExpr = firstField;
                 }
                 Expr.EmitAs(ctx, emitExpr, local.VariableType);
                 stlocInstr = ctx.IL.Add(CilOpCodes.Stloc, local);
-                if (local.VariableType.ElementType == ElementType.I4)
-                    (scalarStores ??= []).TryAdd(local, stlocInstr);
             }
             if (!blockSpills.TryGetValue(r, out var recList))
                 blockSpills[r] = recList = [];
@@ -204,7 +201,353 @@ public sealed partial class RegisterTracker
             }
             if (!IsRematerializable(e)) exit[r] = _regs[r] = new LocalExpr(local);
         }
-        SaveSlots(ctx, block);
+        SaveSlots(ctx, block, snapshots);
+    }
+
+    private Dictionary<CilLocalVariable, CilLocalVariable>? PrepareLiveOutSpillOrderAndSnapshots(
+        EmitContext ctx,
+        NativeBlock block,
+        out List<Register> ordered,
+        out Dictionary<Register, CilLocalVariable> scalarTargets)
+    {
+        ordered = [.. block.LiveOut];
+        scalarTargets = [];
+        if (ordered.Count == 0) return null;
+
+        var scalarIndices = new List<int>();
+        var scalarRegs = new List<Register>();
+        var scalarExprs = new List<Expr>();
+        var scalarLocals = new List<CilLocalVariable>();
+        var scalarReads = new List<HashSet<CilLocalVariable>>();
+        var overwritten = new HashSet<CilLocalVariable>();
+        var nonScalarReads = new HashSet<CilLocalVariable>();
+        var writeCountByLocal = new Dictionary<CilLocalVariable, int>();
+
+        for (var idx = 0; idx < ordered.Count; idx++)
+        {
+            var r = ordered[idx];
+            if (!_regs.TryGetValue(r, out var e)) continue;
+            if (e is PackedFloatsExpr pf)
+            {
+                CollectReadLocals(pf.Lane0, nonScalarReads);
+                CollectReadLocals(pf.Lane1, nonScalarReads);
+                continue;
+            }
+            if (e is PackedFloat4Expr pf4)
+            {
+                CollectReadLocals(pf4.Lane0, nonScalarReads);
+                CollectReadLocals(pf4.Lane1, nonScalarReads);
+                CollectReadLocals(pf4.Lane2, nonScalarReads);
+                CollectReadLocals(pf4.Lane3, nonScalarReads);
+                continue;
+            }
+            if (e is PackedIntsExpr pi)
+            {
+                CollectReadLocals(pi.Lo, nonScalarReads);
+                CollectReadLocals(pi.Hi, nonScalarReads);
+                continue;
+            }
+            if (e is PackedLanesExpr pl || TryProjectPackedZero(block, r, e, out pl))
+            {
+                foreach (var part in pl.Parts)
+                    if (IsStorable(part.Value))
+                        CollectReadLocals(part.Value, nonScalarReads);
+                continue;
+            }
+            if (e.Kind == ValueKind.Struct && Mem is not null && e.Type is not null && Mem.ValueSize(e.Type) == 16
+                && block.Successors.Select(s => _entryFloat4s.GetValueOrDefault(s) is { } m && m.TryGetValue(r, out var eq)
+                    ? eq : default((CilLocalVariable L0, CilLocalVariable L1, CilLocalVariable L2, CilLocalVariable L3)?))
+                    .FirstOrDefault(q => q is not null) is not null)
+            {
+                CollectReadLocals(e, nonScalarReads);
+                continue;
+            }
+            if (FieldHandleToken(e) is not null || !IsStorable(e)) continue;
+            if (e is NewObjExpr { IsMaterialized: false }
+                && !block.Successors.Any(s => _entryLocals.GetValueOrDefault(s)?.ContainsKey(r) == true))
+                continue;
+
+            var local = block.Successors.Select(s => _entryLocals.GetValueOrDefault(s)?.GetValueOrDefault(r)).FirstOrDefault(l => l is not null)
+                ?? SpillLocalFor(r, SpillType(e));
+            scalarTargets[r] = local;
+            if (e is LocalExpr self && self.Local == local) continue;
+
+            var reads = new HashSet<CilLocalVariable>();
+            CollectReadLocals(e, reads);
+            scalarIndices.Add(idx);
+            scalarRegs.Add(r);
+            scalarExprs.Add(e);
+            scalarLocals.Add(local);
+            scalarReads.Add(reads);
+            overwritten.Add(local);
+            writeCountByLocal[local] = writeCountByLocal.GetValueOrDefault(local) + 1;
+        }
+
+        if (overwritten.Count == 0) return null;
+
+        // Also include any SaveSlots entry-phi store expressions reading an overwritten local.
+        foreach (var s in block.Successors)
+        {
+            if (!_entrySlotLocals.TryGetValue(s, out var entryMap)) continue;
+            foreach (var (k, phiLocal) in entryMap)
+            {
+                if (!_slots.TryGetValue(k, out var val)
+                    || HasNativeOrUnstorable(val) && FieldHandleToken(val) is null) continue;
+                if (val is LocalExpr le && le.Local == phiLocal) continue;
+                if (FieldHandleToken(val) is null
+                    && ChooseSlotPhiType([new LocalExpr(phiLocal), val]) is null) continue;
+                CollectReadLocals(val, nonScalarReads);
+            }
+        }
+
+        var needsSnapshot = new HashSet<CilLocalVariable>();
+        foreach (var local in overwritten)
+        {
+            if (nonScalarReads.Contains(local) || writeCountByLocal.GetValueOrDefault(local) > 1)
+                needsSnapshot.Add(local);
+        }
+
+        // Check whether scalar spills have any read-after-write hazard; if none, keep exact order.
+        var n = scalarRegs.Count;
+        var hasHazard = false;
+        if (n > 1)
+        {
+            var writtenSoFar = new HashSet<CilLocalVariable>();
+            for (var i = 0; i < n; i++)
+            {
+                if (scalarReads[i].Any(writtenSoFar.Contains))
+                {
+                    hasHazard = true;
+                    break;
+                }
+                writtenSoFar.Add(scalarLocals[i]);
+            }
+        }
+
+        if (hasHazard)
+        {
+            // Order readers before writers: edge j -> i means item j writes a local that item i reads,
+            // so item i must be emitted before item j. Any remaining cycle members are snapshotted.
+            var emitted = new bool[n];
+            var sorted = new List<int>(n);
+            for (var pass = 0; pass < n; pass++)
+            {
+                var picked = -1;
+                for (var i = 0; i < n; i++)
+                {
+                    if (emitted[i]) continue;
+                    var blocked = false;
+                    for (var j = 0; j < n; j++)
+                    {
+                        if (j == i || emitted[j]) continue;
+                        if (scalarReads[j].Contains(scalarLocals[i]))
+                        {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if (!blocked) { picked = i; break; }
+                }
+                if (picked < 0)
+                {
+                    // Cycle: snapshot all locals written by unemitted nodes and preserve layout order.
+                    for (var i = 0; i < n; i++)
+                    {
+                        if (emitted[i]) continue;
+                        needsSnapshot.Add(scalarLocals[i]);
+                        sorted.Add(i);
+                        emitted[i] = true;
+                    }
+                    break;
+                }
+                sorted.Add(picked);
+                emitted[picked] = true;
+            }
+            // Write the reordered scalar registers back into their slots in `ordered`, leaving
+            // non-scalar / unchanged registers in their original relative positions.
+            var reordered = new List<Register>(ordered);
+            for (var k = 0; k < n; k++)
+                reordered[scalarIndices[k]] = scalarRegs[sorted[k]];
+            ordered = reordered;
+        }
+
+        if (needsSnapshot.Count == 0) return null;
+
+        var snapshots = new Dictionary<CilLocalVariable, CilLocalVariable>();
+        foreach (var local in needsSnapshot)
+        {
+            var snap = NewLocal(local.VariableType);
+            ctx.IL.Add(CilOpCodes.Ldloc, local);
+            ctx.IL.Add(CilOpCodes.Stloc, snap);
+            snapshots[local] = snap;
+        }
+        return snapshots;
+    }
+
+    private static void CollectReadLocals(Expr root, HashSet<CilLocalVariable> result)
+    {
+        var seen = new HashSet<Expr>(ReferenceEqualityComparer.Instance);
+        var stack = new Stack<Expr>();
+        stack.Push(root);
+        while (stack.Count > 0)
+        {
+            var cur = stack.Pop();
+            if (!seen.Add(cur)) continue;
+            if (cur is LocalExpr le)
+            {
+                result.Add(le.Local);
+                continue;
+            }
+            foreach (var child in cur.Children)
+                stack.Push(child);
+        }
+    }
+
+    private static Expr SubstituteLocal(Expr expr, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> map)
+    {
+        if (map.Count == 0) return expr;
+        return expr switch
+        {
+            LocalExpr le => map.TryGetValue(le.Local, out var snap) ? new LocalExpr(snap) : le,
+            BinaryExpr b => SubstituteBinary(b, map),
+            UnaryExpr u => SubstituteUnary(u, map),
+            ConvExpr c => SubstituteConv(c, map),
+            BitCastExpr bc => SubstituteBitCast(bc, map),
+            CompareExpr cmp => SubstituteCompare(cmp, map),
+            FieldExpr fe => SubstituteField(fe, map),
+            ArrayElementExpr ae => SubstituteArrayElem(ae, map),
+            Array2DElementExpr ae2 => SubstituteArray2DElem(ae2, map),
+            ArrayLengthExpr al => SubstituteArrayLen(al, map),
+            StringCharExpr sc => SubstituteStringChar(sc, map),
+            StringLengthExpr sl => SubstituteStringLen(sl, map),
+            UnboxExpr ub => SubstituteUnbox(ub, map),
+            IndirectExpr ind => SubstituteIndirect(ind, map),
+            IndirectStructExpr inds => SubstituteIndirectStruct(inds, map),
+            IsInstExpr ii => SubstituteIsInst(ii, map),
+            CondSelectExpr cs => SubstituteCondSelect(cs, map),
+            MathCallExpr mc => SubstituteMathCall(mc, map),
+            BitOperationExpr bo => SubstituteBitOp(bo, map),
+            MulHiExpr mh => SubstituteMulHi(mh, map),
+            AddressExpr addr => SubstituteAddress(addr, map),
+            _ => expr,
+        };
+
+        static Expr SubstituteBinary(BinaryExpr b, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var l = SubstituteLocal(b.Left, m);
+            var r = SubstituteLocal(b.Right, m);
+            return ReferenceEquals(l, b.Left) && ReferenceEquals(r, b.Right) ? b : new BinaryExpr(b.Op, l, r, b.Kind);
+        }
+        static Expr SubstituteUnary(UnaryExpr u, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var o = SubstituteLocal(u.Operand, m);
+            return ReferenceEquals(o, u.Operand) ? u : new UnaryExpr(u.Op, o);
+        }
+        static Expr SubstituteConv(ConvExpr c, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var o = SubstituteLocal(c.Operand, m);
+            return ReferenceEquals(o, c.Operand) ? c : new ConvExpr(o, c.Type);
+        }
+        static Expr SubstituteBitCast(BitCastExpr bc, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var o = SubstituteLocal(bc.Operand, m);
+            return ReferenceEquals(o, bc.Operand) ? bc : new BitCastExpr(o, bc.Type);
+        }
+        static Expr SubstituteCompare(CompareExpr cmp, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var l = SubstituteLocal(cmp.Left, m);
+            var r = SubstituteLocal(cmp.Right, m);
+            return ReferenceEquals(l, cmp.Left) && ReferenceEquals(r, cmp.Right) ? cmp : new CompareExpr(cmp.Condition, l, r);
+        }
+        static Expr SubstituteField(FieldExpr fe, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var inst = SubstituteLocal(fe.Instance, m);
+            return ReferenceEquals(inst, fe.Instance) ? fe : new FieldExpr(inst, fe.Field, fe.Type!);
+        }
+        static Expr SubstituteArrayElem(ArrayElementExpr ae, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var arr = SubstituteLocal(ae.Array, m);
+            var idx = SubstituteLocal(ae.Index, m);
+            return ReferenceEquals(arr, ae.Array) && ReferenceEquals(idx, ae.Index) ? ae : new ArrayElementExpr(arr, idx, ae.Type!);
+        }
+        static Expr SubstituteArray2DElem(Array2DElementExpr ae, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var arr = SubstituteLocal(ae.Array, m);
+            var i0 = SubstituteLocal(ae.Index0, m);
+            var i1 = SubstituteLocal(ae.Index1, m);
+            return ReferenceEquals(arr, ae.Array) && ReferenceEquals(i0, ae.Index0) && ReferenceEquals(i1, ae.Index1) ? ae : new Array2DElementExpr(arr, i0, i1, ae.Type!);
+        }
+        static Expr SubstituteArrayLen(ArrayLengthExpr al, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var arr = SubstituteLocal(al.Array, m);
+            return ReferenceEquals(arr, al.Array) ? al : new ArrayLengthExpr(arr);
+        }
+        static Expr SubstituteStringChar(StringCharExpr sc, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var str = SubstituteLocal(sc.String, m);
+            var idx = SubstituteLocal(sc.Index, m);
+            return ReferenceEquals(str, sc.String) && ReferenceEquals(idx, sc.Index) ? sc : new StringCharExpr(str, idx);
+        }
+        static Expr SubstituteStringLen(StringLengthExpr sl, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var str = SubstituteLocal(sl.String, m);
+            return ReferenceEquals(str, sl.String) ? sl : new StringLengthExpr(str);
+        }
+        static Expr SubstituteUnbox(UnboxExpr ub, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var v = SubstituteLocal(ub.Value, m);
+            return ReferenceEquals(v, ub.Value) ? ub : new UnboxExpr(v, ub.Type!);
+        }
+        static Expr SubstituteIndirect(IndirectExpr ind, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var p = SubstituteLocal(ind.Pointer, m);
+            return ReferenceEquals(p, ind.Pointer) ? ind : new IndirectExpr(p, ind.Type!);
+        }
+        static Expr SubstituteIndirectStruct(IndirectStructExpr inds, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var a = SubstituteLocal(inds.Address, m);
+            return ReferenceEquals(a, inds.Address) ? inds : new IndirectStructExpr(inds.Type!, a);
+        }
+        static Expr SubstituteIsInst(IsInstExpr ii, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var o = SubstituteLocal(ii.Operand, m);
+            return ReferenceEquals(o, ii.Operand) ? ii : new IsInstExpr(o, ii.Type!);
+        }
+        static Expr SubstituteCondSelect(CondSelectExpr cs, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var c = SubstituteLocal(cs.Cond, m);
+            var t = SubstituteLocal(cs.TrueVal, m);
+            var fl = SubstituteLocal(cs.FalseVal, m);
+            return ReferenceEquals(c, cs.Cond) && ReferenceEquals(t, cs.TrueVal) && ReferenceEquals(fl, cs.FalseVal)
+                ? cs : new CondSelectExpr(c, t, fl, cs.Type!);
+        }
+        static Expr SubstituteMathCall(MathCallExpr mc, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var changed = false;
+            var newArgs = new Expr[mc.Args.Count];
+            for (var i = 0; i < mc.Args.Count; i++)
+            {
+                newArgs[i] = SubstituteLocal(mc.Args[i], m);
+                if (!ReferenceEquals(newArgs[i], mc.Args[i])) changed = true;
+            }
+            return changed ? new MathCallExpr(mc.Name, mc.Type!, newArgs) { RoundAwayFromZero = mc.RoundAwayFromZero } : mc;
+        }
+        static Expr SubstituteBitOp(BitOperationExpr bo, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var o = SubstituteLocal(bo.Operand, m);
+            return ReferenceEquals(o, bo.Operand) ? bo : new BitOperationExpr(bo.Name, bo.OperandType, bo.Type!, o);
+        }
+        static Expr SubstituteMulHi(MulHiExpr mh, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var l = SubstituteLocal(mh.Left, m);
+            var r = SubstituteLocal(mh.Right, m);
+            return ReferenceEquals(l, mh.Left) && ReferenceEquals(r, mh.Right) ? mh : new MulHiExpr(l, r, mh.Signed, mh.Type!);
+        }
+        static Expr SubstituteAddress(AddressExpr addr, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable> m)
+        {
+            var t = SubstituteLocal(addr.Target, m);
+            return ReferenceEquals(t, addr.Target) ? addr : new AddressExpr(t);
+        }
     }
 
     /// <summary>
@@ -316,7 +659,7 @@ public sealed partial class RegisterTracker
         }
     }
 
-    private void SaveSlots(EmitContext ctx, NativeBlock block)
+    private void SaveSlots(EmitContext ctx, NativeBlock block, IReadOnlyDictionary<CilLocalVariable, CilLocalVariable>? snapshots = null)
     {
         if (AllowDeferredJoins && _inlinedBlocks.Contains(block))
             MergeInlinedEntrySlotExit(block);
@@ -332,7 +675,7 @@ public sealed partial class RegisterTracker
                 if (val is LocalExpr le && le.Local == phiLocal) continue;
                 if (FieldHandleToken(val) is null
                     && ChooseSlotPhiType([new LocalExpr(phiLocal), val]) is null) continue;
-                EmitSlotPhiValue(ctx, val, phiLocal.VariableType);
+                EmitSlotPhiValue(ctx, snapshots is null ? val : SubstituteLocal(val, snapshots), phiLocal.VariableType);
                 ctx.IL.Add(CilOpCodes.Stloc, phiLocal); NotePhiStore(phiLocal);
                 RecordLocalProvenance(phiLocal, val);
                 _slots[k] = new LocalExpr(phiLocal);

@@ -46,11 +46,38 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             case Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd:
             {
                 var extSrc = ops.Read(ins, 1);
-                if (extSrc is BinaryExpr or ConvExpr && extSrc.Kind is ValueKind.I4 or ValueKind.I8)
+                var srcWidth = ins.Op1Kind == OpKind.Register ? ins.Op1Register.GetSize() : ins.MemorySize.GetSize();
+                if (extSrc is BinaryExpr or ConvExpr && extSrc.Kind is ValueKind.I4 or ValueKind.I8 && srcWidth is 1 or 2 or 4)
+                    extSrc = DemandedBits.Simplify(extSrc, DemandedBits.MaskForWidth(srcWidth));
+                if (m == Mnemonic.Movzx && srcWidth is 1 or 2
+                    && extSrc.Kind is ValueKind.I4 or ValueKind.I8
+                    && extSrc is not PackedBytesExpr)
                 {
-                    var srcWidth = ins.Op1Kind == OpKind.Register ? ins.Op1Register.GetSize() : ins.MemorySize.GetSize();
-                    if (srcWidth is 1 or 2 or 4)
-                        extSrc = DemandedBits.Simplify(extSrc, DemandedBits.MaskForWidth(srcWidth));
+                    var mask = DemandedBits.MaskForWidth(srcWidth);
+                    if ((DemandedBits.KnownZeroBits(extSrc) & ~mask) != ~mask)
+                    {
+                        extSrc = extSrc is ConstExpr c
+                            ? new ConstExpr((long)((ulong)c.Value & mask), extSrc.Kind)
+                            : new BinaryExpr(CilOpCodes.And, extSrc, new ConstExpr((long)mask, extSrc.Kind), extSrc.Kind);
+                    }
+                }
+                else if (m == Mnemonic.Movsx && srcWidth is 1 or 2
+                    && extSrc.Kind is ValueKind.I4 or ValueKind.I8)
+                {
+                    var signedEl = srcWidth == 1 ? ElementType.I1 : ElementType.I2;
+                    if (extSrc.Type?.ElementType != signedEl)
+                    {
+                        if (extSrc is ConstExpr c)
+                        {
+                            extSrc = new ConstExpr(srcWidth == 1 ? unchecked((sbyte)c.Value) : unchecked((short)c.Value), ValueKind.I4);
+                        }
+                        else
+                        {
+                            if (extSrc.Kind == ValueKind.I8)
+                                extSrc = new ConvExpr(extSrc, f.Int32);
+                            extSrc = new UnaryExpr(srcWidth == 1 ? CilOpCodes.Conv_I1 : CilOpCodes.Conv_I2, extSrc);
+                        }
+                    }
                 }
                 Write(ctx, ins, m == Mnemonic.Movzx && (extSrc is PackedBytesExpr || extSrc.Kind == ValueKind.Struct) && !ins.Op0Register.IsGPR64()
                     ? extSrc

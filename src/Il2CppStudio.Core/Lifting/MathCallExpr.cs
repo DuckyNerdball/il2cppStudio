@@ -52,6 +52,7 @@ public sealed class BitOperationExpr(string name, TypeSignature operandType, Typ
 {
     internal override IReadOnlyList<Expr> Children => [operand];
     public string Name => name;
+    public TypeSignature OperandType => operandType;
     public Expr Operand => operand;
     public override TypeSignature Type => resultType;
     public override ValueKind Kind => ValueKind.I4;
