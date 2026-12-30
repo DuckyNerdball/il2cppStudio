@@ -7,6 +7,7 @@ using Il2CppStudio.Core.Decompilation.Transforms.ErasedArguments;
 using Il2CppStudio.Core.Decompilation.Transforms.ExplicitInterfaces;
 using Il2CppStudio.Core.Decompilation.Transforms.Iterators;
 using Il2CppStudio.Core.Decompilation.Transforms.Reinterprets;
+using Il2CppStudio.Core.Config;
 using Il2CppStudio.Core.Workspace;
 using CallInstruction = ICSharpCode.Decompiler.IL.CallInstruction;
 using static Il2CppStudio.Core.Decompilation.Transforms.ErasedArguments.ErasedArgumentWitnesses;
@@ -369,6 +370,7 @@ public static partial class CompileFixups
     {
         foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
         {
+            if (EnvSwitches.IsOn(EnvSwitches.NoErasedPlaceholderDrop)) break;
             var typeArgCount = inv.Target switch
             {
                 MemberReferenceExpression mr => mr.TypeArguments.Count,
@@ -383,8 +385,10 @@ public static partial class CompileFixups
                 ?? (inv.Target as MemberReferenceExpression)?.Annotation<MemberResolveResult>()?.Member as IMethod;
             if (typeArgCount >= 1
                 && resolved is not null
-                && (resolved.Parameters.Count == 0
-                    || resolved.Parameters[0].Type.FullName != "System.Type")
+                && resolved.Parameters.Count >= 1
+                && inv.Arguments.ElementAtOrDefault(1) is NamedArgumentExpression namedSecond
+                && resolved.Parameters[0].Name == namedSecond.Name
+                && resolved.Parameters[0].Type.FullName != "System.Type"
                 && inv.Arguments.Count >= 2
                 && inv.Arguments.ElementAt(1) is NamedArgumentExpression
                 && UnwrapParens(inv.Arguments.First()) is CastExpression cast
@@ -441,12 +445,18 @@ public static partial class CompileFixups
             else if (argIndex < resolved.Parameters.Count)
                 parameter = resolved.Parameters[argIndex];
             else
-                return true;
+                // Extra argument is placeholder proof only when no
+                // params array could genuinely absorb it.
+                return resolved.Parameters.All(p => !p.IsParams);
             if (parameter is null) return false;
             var castText = erasedCast.Type.ToString();
-            var castDef = castText[..castText.IndexOf('<')].Split('.').Last();
+            var castDefText = castText[..castText.IndexOf('<')];
+            var castDef = castDefText.Split('.').Last();
             if (parameter.Type is not ParameterizedType parameterized
-                || parameterized.GetDefinition()?.Name != castDef)
+                || parameterized.GetDefinition() is not { } paramDef
+                || paramDef.Name != castDef
+                || (castDefText.Contains('.')
+                    && paramDef.FullName != castDefText))
                 return false;
             // Positional proof: every object type argument in the cast
             // is instantiated concretely in the parameter, and every
@@ -469,7 +479,9 @@ public static partial class CompileFixups
                     if (paramArg.IsKnownType(KnownTypeCode.Object))
                         return false;
                 }
-                else if (paramArg.Name != castArg.Split('.').Last())
+                else if (castArg.Contains('.')
+                    ? paramArg.FullName != castArg
+                    : paramArg.Name != castArg)
                     return false;
             }
             return true;
@@ -483,10 +495,25 @@ public static partial class CompileFixups
         foreach (var o in AstWalk.Collect<OperatorDeclaration>(tree))
             if (o.Body is { } b) bodies.Add((b, o.Parameters));
 
+        // Name-keyed matching must not cross a nested lambda, anonymous
+        // method or local-function boundary: a shadowed name there is a
+        // different storage. Captured uses keep the outer name, which is
+        // the conservative spelling.
+        static bool InOwnScope(AstNode node, BlockStatement body)
+        {
+            for (var ancestor = node.Parent; ancestor is not null && ancestor != body;
+                 ancestor = ancestor.Parent)
+                if (ancestor is LambdaExpression or AnonymousMethodExpression
+                    or LocalFunctionDeclarationStatement)
+                    return false;
+            return true;
+        }
+
         foreach (var (body, parameters) in bodies)
         {
             var refReadonly = new Dictionary<string, string?>(StringComparer.Ordinal);
-            foreach (var decl in body.Descendants.OfType<VariableDeclarationStatement>())
+            foreach (var decl in body.Descendants.OfType<VariableDeclarationStatement>()
+                         .Where(d => InOwnScope(d, body)))
             {
                 if (decl.Type is not ComposedType { HasRefSpecifier: true } composed
                     && !decl.Modifiers.HasFlag(Modifiers.Ref)) continue;
@@ -507,10 +534,34 @@ public static partial class CompileFixups
                         refReadonly[variable.Name] = target;
                     else if (target is not null && refReadonly.ContainsKey(target)
                              && decl.Variables.Count == 1
+                             // A snapshot copy diverges from ref-view
+                             // semantics if the alias is written through
+                             // (assignment, increment, member assignment,
+                             // ref/out passing) or the target storage is
+                             // reassigned after the binding.
                              && !body.Descendants.OfType<IdentifierExpression>()
-                                 .Any(id => id.Identifier == variable.Name
-                                     && ((id.Parent is AssignmentExpression assign && assign.Left == id)
-                                         || id.Parent is DirectionExpression)))
+                                 .Where(id => InOwnScope(id, body))
+                                 .Any(id => (id.Identifier == variable.Name
+                                         && ((id.Parent is AssignmentExpression assign && assign.Left == id)
+                                             || id.Parent is DirectionExpression
+                                             || (id.Parent is UnaryOperatorExpression unary
+                                                 && unary.Operator is UnaryOperatorType.Increment
+                                                     or UnaryOperatorType.Decrement
+                                                     or UnaryOperatorType.PostIncrement
+                                                     or UnaryOperatorType.PostDecrement)
+                                             || (id.Parent is MemberReferenceExpression memberRef
+                                                 && memberRef.Target == id
+                                                 && memberRef.Parent is AssignmentExpression memberAssign
+                                                 && memberAssign.Left == memberRef)))
+                                     || (id.Identifier == target
+                                         && id.Parent is AssignmentExpression targetAssign
+                                         && targetAssign.Left == id
+                                         // The identity reload of the
+                                         // ref-readonly local itself is
+                                         // not a target reassignment.
+                                         && !(refReadonly.TryGetValue(target, out var reloadTarget)
+                                             && targetAssign.Right is IdentifierExpression reloadRight
+                                             && reloadRight.Identifier == reloadTarget))))
                     {
                         // A plain ref local cannot bind a ref-readonly
                         // local (CS1510), and the printer spells the
@@ -525,7 +576,8 @@ public static partial class CompileFixups
                 }
             }
             if (refReadonly.Count > 0)
-                foreach (var statement in body.Descendants.OfType<ExpressionStatement>().ToList())
+                foreach (var statement in body.Descendants.OfType<ExpressionStatement>()
+                             .Where(st => InOwnScope(st, body)).ToList())
                 {
                     if (statement.Expression is AssignmentExpression
                         {
@@ -541,6 +593,7 @@ public static partial class CompileFixups
                          .Where(p => p.ParameterModifier == ReferenceKind.In).ToList())
             {
                 var assigned = body.Descendants.OfType<IdentifierExpression>()
+                    .Where(id => InOwnScope(id, body))
                     .Any(id => id.Identifier == parameter.Name
                         && ((id.Parent is AssignmentExpression assign && assign.Left == id)
                             || (id.Parent is UnaryOperatorExpression unary
@@ -560,7 +613,8 @@ public static partial class CompileFixups
                 var copy = new VariableDeclarationStatement(
                     parameter.Type!.Clone(), fresh, new IdentifierExpression(parameter.Name!));
                 foreach (var id in body.Descendants.OfType<IdentifierExpression>()
-                             .Where(id => id.Identifier == parameter.Name).ToList())
+                             .Where(id => InOwnScope(id, body)
+                                 && id.Identifier == parameter.Name).ToList())
                     id.Identifier = fresh;
                 if (body.Statements.FirstOrDefault() is { } first)
                     body.Statements.InsertBefore(first, copy);
@@ -569,13 +623,15 @@ public static partial class CompileFixups
             }
 
             var plainLocals = body.Descendants.OfType<VariableDeclarationStatement>()
-                .Where(d => !d.Modifiers.HasFlag(Modifiers.Ref)
+                .Where(d => InOwnScope(d, body)
+                    && !d.Modifiers.HasFlag(Modifiers.Ref)
                     && d.Type is not ComposedType { HasRefSpecifier: true })
                 .SelectMany(d => d.Variables.Select(v => v.Name))
                 .Concat(parameters.Where(p => p.ParameterModifier == ReferenceKind.None)
                     .Select(p => p.Name!))
                 .ToHashSet(StringComparer.Ordinal);
-            foreach (var assign in body.Descendants.OfType<AssignmentExpression>().ToList())
+            foreach (var assign in body.Descendants.OfType<AssignmentExpression>()
+                         .Where(a => InOwnScope(a, body)).ToList())
             {
                 if (assign.Left is IdentifierExpression lhs
                     && plainLocals.Contains(lhs.Identifier)

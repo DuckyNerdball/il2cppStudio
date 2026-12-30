@@ -417,6 +417,24 @@ public sealed class CompilePatternTests
         var (computedInv, computedMr) = Make(new IdentifierExpression("behaviour"));
         _ = new ExpressionStatement(computedInv);
         Assert.False(CompilePatterns.TryRemapInaccessibleBinding(computedInv, computedMr, tryInsert, dictionaryTd));
+
+        // Indexer setter yields the value, not bool: consumed declines.
+        var (overwriteInv, overwriteMr) = Make(Behaviour("OverwriteExisting"));
+        _ = new AssignmentExpression(new IdentifierExpression("ok"), overwriteInv);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(overwriteInv, overwriteMr, tryInsert, dictionaryTd));
+
+        // Cast-wrapped numeric behaviour still derives from metadata.
+        var (castInv, castMr) = Make(new CastExpression(
+            new SimpleType("InsertionBehavior"), new PrimitiveExpression(2)));
+        var castStmt = new ExpressionStatement(castInv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(castInv, castMr, tryInsert, dictionaryTd));
+        Assert.Contains("map.Add", castStmt.ToString());
+
+        // A same-named member on another type is not the behaviour enum.
+        var (wrongInv, wrongMr) = Make(new MemberReferenceExpression(
+            new IdentifierExpression("OtherBehavior"), "ThrowOnExisting"));
+        _ = new ExpressionStatement(wrongInv);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(wrongInv, wrongMr, tryInsert, dictionaryTd));
     }
 
     [Fact]
@@ -2162,6 +2180,61 @@ public sealed class CompilePatternTests
         var output = Render(tree);
         Assert.DoesNotContain("reference = source;", output);
         Assert.Contains("Widget alias = reference;", output);
+    }
+
+    [Fact]
+    public void RefReadonlyAliasCopyDeclinesWhenAliasWrittenThrough()
+    {
+        static VariableDeclarationStatement RefLocal(string name, bool readOnly, string target) =>
+            new(new ComposedType
+            {
+                BaseType = new SimpleType("Widget"),
+                HasRefSpecifier = true,
+                HasReadOnlySpecifier = readOnly,
+            }, name,
+                new DirectionExpression(FieldDirection.Ref, new IdentifierExpression(target)));
+        var tree = Tree(
+            RefLocal("reference", true, "source"),
+            RefLocal("alias", false, "reference"),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("alias"), "Field"),
+                new IdentifierExpression("other"))));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("ref Widget alias", output);
+    }
+
+    [Fact]
+    public void InParameterCopyDoesNotRenameLambdaShadow()
+    {
+        var lambda = new LambdaExpression();
+        lambda.Parameters.Add(new ParameterDeclaration
+        {
+            Type = new PrimitiveType("int"),
+            Name = "count",
+        });
+        lambda.Body = new AssignmentExpression(
+            new IdentifierExpression("count"), new IdentifierExpression("other"));
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("count"), new IdentifierExpression("other"))),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), lambda)));
+        var method = (MethodDeclaration)((TypeDeclaration)tree.Members.First()).Members.First();
+        method.Parameters.Add(new ParameterDeclaration
+        {
+            Type = new PrimitiveType("int"),
+            Name = "count",
+            ParameterModifier = ReferenceKind.In,
+        });
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("count_copy = other;", output);
+        Assert.Contains("count = other", output);
     }
 
     [Fact]

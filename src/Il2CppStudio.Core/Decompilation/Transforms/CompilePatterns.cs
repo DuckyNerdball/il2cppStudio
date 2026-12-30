@@ -434,14 +434,22 @@ internal static class CompilePatterns
             var insertArgs = parentInv.Arguments.ToList();
             switch (behaviourName)
             {
-                case "ThrowOnExisting" when discarded:
+                case "ThrowOnExisting" when discarded
+                    && declTd.GetMethods(m => m.Name == "Add" && m.Parameters.Count == 2).Any():
                     mr.MemberName = "Add";
+                    mr.RemoveAnnotations<MemberResolveResult>();
+                    parentInv.RemoveAnnotations<InvocationResolveResult>();
                     parentInv.Arguments.Clear();
                     parentInv.Arguments.Add(insertArgs[0].Detach());
                     parentInv.Arguments.Add(insertArgs[1].Detach());
                     return true;
-                case "None":
+                // TryAdd does not exist on older profiles; respell only
+                // when the bound dictionary definition declares it.
+                case "None" when declTd.GetMethods(
+                    m => m.Name == "TryAdd" && m.Parameters.Count == 2).Any():
                     mr.MemberName = "TryAdd";
+                    mr.RemoveAnnotations<MemberResolveResult>();
+                    parentInv.RemoveAnnotations<InvocationResolveResult>();
                     parentInv.Arguments.Clear();
                     parentInv.Arguments.Add(insertArgs[0].Detach());
                     parentInv.Arguments.Add(insertArgs[1].Detach());
@@ -462,8 +470,22 @@ internal static class CompilePatterns
             {
                 case MemberReferenceExpression memberRef
                     when memberRef.MemberName is "None" or "OverwriteExisting" or "ThrowOnExisting":
-                    return memberRef.MemberName;
-                case CastExpression cast:
+                    // Verify the member's declaring type is the behaviour
+                    // enum when annotated; unannotated, the target
+                    // spelling must name it.
+                    var annotated = memberRef.Annotation<MemberResolveResult>()?.Member
+                        ?.DeclaringTypeDefinition;
+                    if (annotated is not null)
+                        return annotated.Equals(tryInsert.Parameters[2].Type.GetDefinition())
+                            ? memberRef.MemberName
+                            : null;
+                    return memberRef.Target.ToString().EndsWith(
+                        "InsertionBehavior", StringComparison.Ordinal)
+                        ? memberRef.MemberName
+                        : null;
+                case CastExpression cast
+                    when cast.Type.ToString().EndsWith("InsertionBehavior", StringComparison.Ordinal)
+                        || cast.Type.ToString() is "int" or "long" or "System.Int32" or "System.Int64":
                     return BehaviourName(UnwrapParens(cast.Expression), tryInsert);
                 case PrimitiveExpression { Value: int or long } primitive:
                     // Derive the numeric mapping from the behaviour enum's
