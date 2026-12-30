@@ -180,7 +180,7 @@ public sealed class CompilePatternTests
         ReinterpretFixups.Apply(tree);
 
         var output = Render(tree);
-        Assert.Contains("FieldInfo.GetFieldFromHandle(Il2CppStudio.Native.NativeIntrinsics.Reinterpret<RuntimeFieldHandle>(\"unresolved member token\"))", output);
+        Assert.Contains("FieldInfo.GetFieldFromHandle(Il2CppStudio.Native.NativeIntrinsics.Reinterpret<RuntimeFieldHandle>(\"ldtoken Row.Field\"))", output);
         Assert.DoesNotContain("__ldtoken", output);
     }
 
@@ -339,6 +339,105 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void TryRemapInaccessibleDisposeTrueAndDictionaryTryInsert()
+    {
+        using var pe = new PEFile(typeof(DisposableFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new DecompilerTypeSystem(pe, resolver);
+        var td = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(DisposableFixture));
+        var disposeBool = td.GetMethods(m => m.Name == "Dispose" && m.Parameters.Count == 1).Single();
+
+        var mr = new MemberReferenceExpression(new IdentifierExpression("resource"), "Dispose");
+        var inv = new InvocationExpression(mr, new PrimitiveExpression(true));
+        var stmt = new ExpressionStatement(inv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(inv, mr, disposeBool, td));
+        Assert.Contains("resource.Dispose", stmt.ToString());
+        Assert.DoesNotContain("true", stmt.ToString());
+
+        // The finalizer path must not become the public Dispose().
+        var mr2 = new MemberReferenceExpression(new IdentifierExpression("resource"), "Dispose");
+        var inv2 = new InvocationExpression(mr2, new PrimitiveExpression(false));
+        _ = new ExpressionStatement(inv2);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(inv2, mr2, disposeBool, td));
+
+        var dictionary = ts.FindType(typeof(Dictionary<string, object>));
+        var dictionaryTd = dictionary.GetDefinition()!;
+        var tryInsert = dictionary.GetMethods(m => m.Name == "TryInsert").Single();
+        var mr3 = new MemberReferenceExpression(new IdentifierExpression("map"), "TryInsert");
+        var behaviour = new MemberReferenceExpression(
+            new IdentifierExpression("InsertionBehavior"), "OverwriteExisting");
+        var inv3 = new InvocationExpression(mr3,
+            new IdentifierExpression("key"), new IdentifierExpression("value"), behaviour);
+        var stmt3 = new ExpressionStatement(inv3);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(inv3, mr3, tryInsert, dictionaryTd));
+        Assert.Contains("map", stmt3.ToString());
+        Assert.Contains("[key] = value", stmt3.ToString());
+    }
+
+    [Fact]
+    public void TryInsertWrapperRecoverySelectsPublicWrapperByBehaviour()
+    {
+        using var pe = new PEFile(typeof(DisposableFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new DecompilerTypeSystem(pe, resolver);
+        var dictionary = ts.FindType(typeof(Dictionary<string, object>));
+        var dictionaryTd = dictionary.GetDefinition()!;
+        var tryInsert = dictionary.GetMethods(m => m.Name == "TryInsert").Single();
+
+        (InvocationExpression Inv, MemberReferenceExpression Mr) Make(Expression behaviour)
+        {
+            var mr = new MemberReferenceExpression(new IdentifierExpression("map"), "TryInsert");
+            return (new InvocationExpression(mr,
+                new IdentifierExpression("key"), new IdentifierExpression("value"), behaviour), mr);
+        }
+        static MemberReferenceExpression Behaviour(string name) =>
+            new(new IdentifierExpression("InsertionBehavior"), name);
+
+        var (addInv, addMr) = Make(Behaviour("ThrowOnExisting"));
+        var addStmt = new ExpressionStatement(addInv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(addInv, addMr, tryInsert, dictionaryTd));
+        Assert.Contains("map.Add", addStmt.ToString());
+
+        // Add returns void: a consumed bool result declines.
+        var (usedInv, usedMr) = Make(Behaviour("ThrowOnExisting"));
+        _ = new AssignmentExpression(new IdentifierExpression("ok"), usedInv);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(usedInv, usedMr, tryInsert, dictionaryTd));
+
+        var (tryAddInv, tryAddMr) = Make(Behaviour("None"));
+        _ = new AssignmentExpression(new IdentifierExpression("ok"), tryAddInv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(tryAddInv, tryAddMr, tryInsert, dictionaryTd));
+        Assert.Contains("map.TryAdd", tryAddInv.ToString());
+
+        // Numeric behaviour derives from the enum metadata.
+        var (numericInv, numericMr) = Make(new PrimitiveExpression(2));
+        var numericStmt = new ExpressionStatement(numericInv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(numericInv, numericMr, tryInsert, dictionaryTd));
+        Assert.Contains("map.Add", numericStmt.ToString());
+
+        var (computedInv, computedMr) = Make(new IdentifierExpression("behaviour"));
+        _ = new ExpressionStatement(computedInv);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(computedInv, computedMr, tryInsert, dictionaryTd));
+
+        // Indexer setter yields the value, not bool: consumed declines.
+        var (overwriteInv, overwriteMr) = Make(Behaviour("OverwriteExisting"));
+        _ = new AssignmentExpression(new IdentifierExpression("ok"), overwriteInv);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(overwriteInv, overwriteMr, tryInsert, dictionaryTd));
+
+        // Cast-wrapped numeric behaviour still derives from metadata.
+        var (castInv, castMr) = Make(new CastExpression(
+            new SimpleType("InsertionBehavior"), new PrimitiveExpression(2)));
+        var castStmt = new ExpressionStatement(castInv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(castInv, castMr, tryInsert, dictionaryTd));
+        Assert.Contains("map.Add", castStmt.ToString());
+
+        // A same-named member on another type is not the behaviour enum.
+        var (wrongInv, wrongMr) = Make(new MemberReferenceExpression(
+            new IdentifierExpression("OtherBehavior"), "ThrowOnExisting"));
+        _ = new ExpressionStatement(wrongInv);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(wrongInv, wrongMr, tryInsert, dictionaryTd));
+    }
+
+    [Fact]
     public void TryRemapInaccessibleBindingDoesNotInferObjectFromPointerSetterNamespace()
     {
         using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(UnityEngine.UnmarshalBindingFixture).Assembly.Location);
@@ -421,6 +520,32 @@ public sealed class CompilePatternTests
     private sealed class TargetFixture
     {
         public IntPtr m_CachedPtr = IntPtr.Zero;
+    }
+
+    private class DisposableFixture : IDisposable
+    {
+        public void Dispose() => Dispose(true);
+        protected virtual void Dispose(bool disposing) { }
+    }
+
+    private sealed class Widget { }
+
+    private sealed class ErasedPlaceholderFixture
+    {
+        public Widget Find<T>(bool includeInactive) => new();
+        public Widget FindByType<T>(Type type, bool includeInactive) => new();
+        public void FindAll(bool includeInactive, List<Widget> results) { }
+        public void Genuine(Dictionary<string, object> map) { }
+    }
+
+    private static IMethod ResolvedFixtureMethod(string name)
+    {
+        // Not disposed: the returned method's metadata must outlive the helper.
+        var pe = new PEFile(typeof(ErasedPlaceholderFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new DecompilerTypeSystem(pe, resolver);
+        var td = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(ErasedPlaceholderFixture));
+        return td.GetMethods(m => m.Name == name).Single();
     }
 
     /// <summary>A class with no metadata behind it, for the receiver type the pattern pass has to look members up on.</summary>
@@ -991,6 +1116,26 @@ public sealed class CompilePatternTests
         Assert.Contains("Asm(\"value5\")", output);
         Assert.Contains("Use(value5_lost);", output);
         Assert.Contains("Use(value5);", output);
+    }
+
+    [Fact]
+    public void UndeclaredNamedLocalDeclaredWithVisiblePlaceholder()
+    {
+        // A named capture whose declaration block was inlined away carries
+        // no numeric suffix and is declared nowhere in the body: it still
+        // earns a placeholder typed by its numbered sibling.
+        var tree = Tree(
+            new VariableDeclarationStatement(new SimpleType("Vec"), "value2"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"),
+                new MemberReferenceExpression(new IdentifierExpression("value"), "x"))));
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Vec value = ", output);
+        Assert.Contains("Asm(\"value\")", output);
+        Assert.Contains("Use(value.x);", output);
     }
 
     [Fact]
@@ -1980,6 +2125,296 @@ public sealed class CompilePatternTests
         var output = Render(tree);
         Assert.Contains("StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit)", output);
         Assert.Contains("[FieldOffset(0)]", output);
+    }
+
+    [Fact]
+    public void SetterValueParameterIsNotRedeclaredAsLostLocal()
+    {
+        var setterBody = new BlockStatement
+        {
+            new ExpressionStatement(new AssignmentExpression(
+                new IndexerExpression(new IdentifierExpression("items"), new IdentifierExpression("index")),
+                new IdentifierExpression("value"))),
+        };
+        var indexer = new IndexerDeclaration
+        {
+            ReturnType = new SimpleType("Widget"),
+            Getter = new Accessor { Body = new BlockStatement() },
+            Setter = new Accessor { Body = setterBody },
+        };
+        indexer.Parameters.Add(new ParameterDeclaration { Type = new PrimitiveType("int"), Name = "index" });
+        var type = new TypeDeclaration { Name = "Target", ClassType = ClassType.Class };
+        type.Members.Add(indexer);
+        var tree = new SyntaxTree();
+        tree.Members.Add(type);
+
+        CompileFixups.RepairUndeclaredSiblingLocals(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("value_lost", output);
+        Assert.DoesNotContain("Widget value =", output);
+        Assert.Contains("items[index] = value;", output);
+    }
+
+    [Fact]
+    public void RefReadonlyReloadDropsAndRefBindingBecomesReadonly()
+    {
+        static VariableDeclarationStatement RefLocal(string name, bool readOnly, string target) =>
+            new(new ComposedType
+            {
+                BaseType = new SimpleType("Widget"),
+                HasRefSpecifier = true,
+                HasReadOnlySpecifier = readOnly,
+            }, name,
+                new DirectionExpression(FieldDirection.Ref, new IdentifierExpression(target)));
+        var tree = Tree(
+            RefLocal("reference", true, "source"),
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("reference"), new IdentifierExpression("source"))),
+            RefLocal("alias", false, "reference"),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("alias"))));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("reference = source;", output);
+        Assert.Contains("Widget alias = reference;", output);
+    }
+
+    [Fact]
+    public void RefReadonlyAliasCopyDeclinesWhenAliasWrittenThrough()
+    {
+        static VariableDeclarationStatement RefLocal(string name, bool readOnly, string target) =>
+            new(new ComposedType
+            {
+                BaseType = new SimpleType("Widget"),
+                HasRefSpecifier = true,
+                HasReadOnlySpecifier = readOnly,
+            }, name,
+                new DirectionExpression(FieldDirection.Ref, new IdentifierExpression(target)));
+        var tree = Tree(
+            RefLocal("reference", true, "source"),
+            RefLocal("alias", false, "reference"),
+            new ExpressionStatement(new AssignmentExpression(
+                new MemberReferenceExpression(new IdentifierExpression("alias"), "Field"),
+                new IdentifierExpression("other"))));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("ref Widget alias", output);
+    }
+
+    [Fact]
+    public void InParameterCopyDoesNotRenameLambdaShadow()
+    {
+        var lambda = new LambdaExpression();
+        lambda.Parameters.Add(new ParameterDeclaration
+        {
+            Type = new PrimitiveType("int"),
+            Name = "count",
+        });
+        lambda.Body = new AssignmentExpression(
+            new IdentifierExpression("count"), new IdentifierExpression("other"));
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("count"), new IdentifierExpression("other"))),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), lambda)));
+        var method = (MethodDeclaration)((TypeDeclaration)tree.Members.First()).Members.First();
+        method.Parameters.Add(new ParameterDeclaration
+        {
+            Type = new PrimitiveType("int"),
+            Name = "count",
+            ParameterModifier = ReferenceKind.In,
+        });
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("count_copy = other;", output);
+        Assert.Contains("count = other", output);
+    }
+
+    [Fact]
+    public void AssignedInParameterGetsLocalCopy()
+    {
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("count"), new IdentifierExpression("other"))),
+            new ExpressionStatement(new InvocationExpression(
+                new IdentifierExpression("Use"), new IdentifierExpression("count"))));
+        var method = (MethodDeclaration)((TypeDeclaration)tree.Members.First()).Members.First();
+        method.Parameters.Add(new ParameterDeclaration
+        {
+            Type = new PrimitiveType("int"),
+            Name = "count",
+            ParameterModifier = ReferenceKind.In,
+        });
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("in int count)", output);
+        Assert.Contains("int count_copy = count;", output);
+        Assert.Contains("count_copy = other;", output);
+    }
+
+    [Fact]
+    public void LdtokenAssignedToHandleLocalBecomesPlaceholder()
+    {
+        var tree = Tree(new VariableDeclarationStatement(
+            new SimpleType("RuntimeFieldHandle"), "handle",
+            new InvocationExpression(new IdentifierExpression("__ldtoken"),
+                new MemberReferenceExpression(new IdentifierExpression("Row"), "Field"))));
+
+        ReinterpretFixups.Apply(tree);
+
+        var output = Render(tree);
+        Assert.DoesNotContain("__ldtoken", output);
+        Assert.Contains("Reinterpret<RuntimeFieldHandle>(\"ldtoken Row.Field\")", output);
+    }
+
+    [Fact]
+    public void GenericCallDropsErasedNullTypeBeforeNamedArgument()
+    {
+        var member = new MemberReferenceExpression(
+            new IdentifierExpression("Finder"), "Find", new SimpleType("Widget"));
+        var inv = new InvocationExpression(member,
+            new CastExpression(new MemberType(new SimpleType("System"), "Type"),
+                new NullReferenceExpression()),
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(true)));
+        inv.AddAnnotation(new InvocationResolveResult(null, ResolvedFixtureMethod("Find")));
+        var tree = Tree(new ExpressionStatement(inv));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Find<Widget>(includeInactive: true)", output);
+        Assert.DoesNotContain("System.Type", output);
+    }
+
+    [Fact]
+    public void ErasedGenericNullCastArgumentBecomesPlainNull()
+    {
+        var member = new MemberReferenceExpression(
+            new IdentifierExpression("Finder"), "FindAll", new SimpleType("Widget"));
+        var listObject = new MemberType(
+            new MemberType(new MemberType(new SimpleType("System"), "Collections"), "Generic"),
+            "List", new PrimitiveType("object"));
+        var inv = new InvocationExpression(member,
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(false)),
+            new CastExpression(listObject, new NullReferenceExpression()));
+        inv.AddAnnotation(new InvocationResolveResult(null, ResolvedFixtureMethod("FindAll")));
+        var tree = Tree(new ExpressionStatement(inv));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("FindAll<Widget>(includeInactive: false, null)", output);
+        Assert.DoesNotContain("List<object>", output);
+    }
+
+    [Fact]
+    public void ErasedGenericNullCastDropsWhenCallValueConsumed()
+    {
+        var member = new MemberReferenceExpression(
+            new IdentifierExpression("Finder"), "FindAll", new SimpleType("Widget"));
+        var listObject = new MemberType(
+            new MemberType(new MemberType(new SimpleType("System"), "Collections"), "Generic"),
+            "List", new PrimitiveType("object"));
+        var inv = new InvocationExpression(member,
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(false)),
+            new CastExpression(listObject, new NullReferenceExpression()));
+        inv.AddAnnotation(new InvocationResolveResult(null, ResolvedFixtureMethod("FindAll")));
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("found"), inv)));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("found = Finder.FindAll<Widget>(includeInactive: false);", output);
+        Assert.DoesNotContain("null", output);
+    }
+
+    [Fact]
+    public void GenericIdentifierCallDropsErasedNullTypeBeforeNamedArgument()
+    {
+        var identifier = new IdentifierExpression("Find");
+        identifier.TypeArguments.Add(new SimpleType("Widget"));
+        var inv = new InvocationExpression(identifier,
+            new CastExpression(new MemberType(new SimpleType("System"), "Type"),
+                new NullReferenceExpression()),
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(true)));
+        inv.AddAnnotation(new InvocationResolveResult(null, ResolvedFixtureMethod("Find")));
+        var tree = Tree(new ExpressionStatement(inv));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Find<Widget>(includeInactive: true)", output);
+        Assert.DoesNotContain("System.Type", output);
+    }
+
+    [Fact]
+    public void GenuineGenericObjectNullArgumentDeclinesErasedPlaceholderDrop()
+    {
+        var member = new MemberReferenceExpression(
+            new IdentifierExpression("Finder"), "Genuine");
+        var dictionaryObject = new MemberType(
+            new MemberType(new MemberType(new SimpleType("System"), "Collections"), "Generic"),
+            "Dictionary", new PrimitiveType("string"), new PrimitiveType("object"));
+        var inv = new InvocationExpression(member,
+            new CastExpression(dictionaryObject, new NullReferenceExpression()));
+        inv.AddAnnotation(new InvocationResolveResult(null, ResolvedFixtureMethod("Genuine")));
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("found"), inv)));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Dictionary", output);
+        Assert.Contains(")null", output);
+    }
+
+    [Fact]
+    public void GenuineTypeFirstArgumentDeclinesPlaceholderDrop()
+    {
+        var member = new MemberReferenceExpression(
+            new IdentifierExpression("Finder"), "FindByType", new SimpleType("Widget"));
+        var inv = new InvocationExpression(member,
+            new CastExpression(new MemberType(new SimpleType("System"), "Type"),
+                new NullReferenceExpression()),
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(true)));
+        inv.AddAnnotation(new InvocationResolveResult(null, ResolvedFixtureMethod("FindByType")));
+        var tree = Tree(new ExpressionStatement(inv));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("System.Type", output);
+    }
+
+    [Fact]
+    public void UnresolvedErasedPlaceholderShapeDeclines()
+    {
+        var member = new MemberReferenceExpression(
+            new IdentifierExpression("Finder"), "FindAll", new SimpleType("Widget"));
+        var listObject = new MemberType(
+            new MemberType(new MemberType(new SimpleType("System"), "Collections"), "Generic"),
+            "List", new PrimitiveType("object"));
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("found"),
+            new InvocationExpression(member,
+                new NamedArgumentExpression("includeInactive", new PrimitiveExpression(false)),
+                new CastExpression(listObject, new NullReferenceExpression())))));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("List<object>", output);
+        Assert.Contains(")null", output);
     }
 
     private static SyntaxTree Tree(params Statement[] statements)

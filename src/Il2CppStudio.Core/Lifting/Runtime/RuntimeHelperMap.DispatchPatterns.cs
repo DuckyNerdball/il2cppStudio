@@ -322,6 +322,173 @@ public sealed partial class RuntimeHelperMap
         return checksExc && returnsKlass && hasRet;
     }
 
+    /// <summary>
+    /// Win64 struct-return virtual invoker <c>(buffer, slot, obj, …)</c>: the hidden
+    /// return buffer shifts every invoker argument by one register, so the slot is
+    /// read from <c>dx</c> and the receiver captured from <c>r8</c>. The body calls
+    /// the implementation with its own stack buffer, copies the result into the
+    /// caller buffer captured from <c>rcx</c>, and returns that buffer. Every role
+    /// (buffer, slot, receiver, klass, vtable entry, local buffer, result copy)
+    /// must be proven from the body; a near-miss declines.
+    /// </summary>
+    internal static bool IsBufferFirstVirtInvokerInstructions(IReadOnlyList<Instruction> fn, int vtableOffset)
+    {
+        var body = fn.TakeWhile(ins => ins.Mnemonic != Mnemonic.Int3).ToArray();
+        if (body.Length is < 10 or > 40) return false;
+        if (!body.Any(ins => ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf)) return false;
+        var indirect = Array.FindIndex(body, ins => ins.FlowControl == FlowControl.IndirectCall);
+        if (indirect < 0 || body.Any(ins => ins.FlowControl == FlowControl.Call)) return false;
+        if (!TryCaptureBufferInvokerRoles(body, receiverArg: Register.R8, ifaceArg: Register.None,
+                out var buffer, out var slot, out var receiver, out _)) return false;
+        // Klass load from the captured receiver.
+        var klass = Register.None;
+        foreach (var ins in body)
+            if (ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
+                    MemoryIndex: Register.None, MemoryDisplacement64: 0 }
+                && ins.MemoryBase.GetFullRegister() == receiver)
+                klass = ins.Op0Register.GetFullRegister();
+        if (klass == Register.None) return false;
+        // Slot doubled before the vtable loads scale it by the entry half-size.
+        var doubled = body.Any(ins => ins.Mnemonic == Mnemonic.Add && ins.Op0Kind == OpKind.Register
+            && ins.Op0Register.GetFullRegister() == slot && ins.Op1Kind == OpKind.Register
+            && ins.Op1Register.GetFullRegister() == slot);
+        if (!doubled) return false;
+        bool VtableLoad(long disp) => body.Any(ins => ins.Op1Kind == OpKind.Memory
+            && ins.MemoryBase.GetFullRegister() == klass && ins.MemoryIndex.GetFullRegister() == slot
+            && ins.MemoryIndexScale == 8 && (long)ins.MemoryDisplacement64 == disp);
+        if (!VtableLoad(vtableOffset) || !VtableLoad(vtableOffset + 8)) return false;
+        return HasLocalBufferAndResultCopy(body, indirect, buffer, receiver);
+    }
+
+    /// <summary>
+    /// Win64 struct-return interface invoker <c>(buffer, slot, iface, obj, …)</c>:
+    /// the hidden return buffer shifts the slot to <c>dx</c>, the interface to
+    /// <c>r8</c> and the receiver to <c>r9</c>. The body walks the receiver
+    /// klass's interface table comparing entries against the captured interface,
+    /// calls the implementation with its own stack buffer, copies the result
+    /// into the caller buffer captured from <c>rcx</c>, and returns that buffer.
+    /// </summary>
+    internal static bool IsBufferFirstIfaceInvokerInstructions(IReadOnlyList<Instruction> fn, int ifaceCountOffset, int vtableOffset)
+    {
+        var body = fn.TakeWhile(ins => ins.Mnemonic != Mnemonic.Int3).ToArray();
+        if (body.Length is < 20 or > 70) return false;
+        if (!body.Any(ins => ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf)) return false;
+        var indirect = Array.FindIndex(body, ins => ins.FlowControl == FlowControl.IndirectCall);
+        if (indirect < 0 || !body.Any(ins => ins.FlowControl == FlowControl.Call)) return false;
+        if (!TryCaptureBufferInvokerRoles(body, receiverArg: Register.R9, ifaceArg: Register.R8,
+                out var buffer, out var slot, out var receiver, out var iface)) return false;
+        var klass = Register.None;
+        foreach (var ins in body)
+            if (ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
+                    MemoryIndex: Register.None, MemoryDisplacement64: 0 }
+                && ins.MemoryBase.GetFullRegister() == receiver)
+                klass = ins.Op0Register.GetFullRegister();
+        if (klass == Register.None) return false;
+        if (!body.Any(ins => IsIfaceCountLoad(ins, ifaceCountOffset)
+                && ins.MemoryBase.GetFullRegister() == klass)) return false;
+        var table = Register.None;
+        foreach (var ins in body)
+            if (ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
+                    MemoryIndex: Register.None, MemoryDisplacement64: 0xB0 }
+                && ins.MemoryBase.GetFullRegister() == klass)
+                table = ins.Op0Register.GetFullRegister();
+        if (table == Register.None) return false;
+        // Interface-table entries are compared against the captured interface.
+        if (!body.Any(ins => ins.Mnemonic == Mnemonic.Cmp && ins.Op0Kind == OpKind.Memory
+                && ins.MemoryBase.GetFullRegister() == table && ins.MemoryIndexScale == 8
+                && ins.MemoryDisplacement64 == 0 && ins.Op1Kind == OpKind.Register
+                && ins.Op1Register.GetFullRegister() == iface)) return false;
+        // The proven slot is added to the interface offset before the vtable scale.
+        if (!body.Any(ins => ins.Mnemonic == Mnemonic.Add && ins.Op1Kind == OpKind.Register
+                && ins.Op1Register.GetFullRegister() == slot)) return false;
+        if (!body.Any(ins => ins.Mnemonic == Mnemonic.Shl && ins.Op1Kind == OpKind.Immediate8
+                && ins.Immediate8 == 4)) return false;
+        if (!body.Any(ins => ins.Mnemonic == Mnemonic.Add && ins.Op1Kind is OpKind.Immediate32 or OpKind.Immediate32to64
+                && (long)ins.GetImmediate(1) == vtableOffset)) return false;
+        return HasLocalBufferAndResultCopy(body, indirect, buffer, receiver);
+    }
+
+    /// <summary>
+    /// Captures the incoming roles of a buffer-first invoker before any of them is
+    /// overwritten: buffer from <c>rcx</c> into a callee-saved register, slot
+    /// zero-extended from <c>dx</c>, receiver (and interface, when present) copied
+    /// out of their shifted argument registers.
+    /// </summary>
+    private static bool TryCaptureBufferInvokerRoles(IReadOnlyList<Instruction> body,
+        Register receiverArg, Register ifaceArg,
+        out Register buffer, out Register slot, out Register receiver, out Register iface)
+    {
+        buffer = slot = receiver = iface = Register.None;
+        var factory = new InstructionInfoFactory();
+        bool Writes(Instruction ins, Register register)
+        {
+            foreach (var use in factory.GetInfo(ins).GetUsedRegisters())
+                if (use.Register.GetFullRegister() == register
+                    && use.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                    return true;
+            return false;
+        }
+        bool IsCalleeSaved(Register r) => r is Register.RBX or Register.RBP or Register.RDI or Register.RSI
+            or >= Register.R12 and <= Register.R15;
+        foreach (var ins in body)
+        {
+            if (buffer == Register.None && ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register,
+                    Op1Kind: OpKind.Register, Op1Register: Register.RCX }
+                && IsCalleeSaved(ins.Op0Register.GetFullRegister()))
+                buffer = ins.Op0Register.GetFullRegister();
+            else if (slot == Register.None && ins.Mnemonic == Mnemonic.Movzx
+                     && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                     && ins.Op1Register == Register.DX)
+                slot = ins.Op0Register.GetFullRegister();
+            else if (receiver == Register.None && ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register,
+                         Op1Kind: OpKind.Register } && ins.Op1Register == receiverArg
+                     && ins.Op0Register.GetFullRegister() != receiverArg)
+                receiver = ins.Op0Register.GetFullRegister();
+            else if (ifaceArg != Register.None && iface == Register.None
+                     && ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register }
+                     && ins.Op1Register == ifaceArg && ins.Op0Register.GetFullRegister() != ifaceArg)
+                iface = ins.Op0Register.GetFullRegister();
+            else
+            {
+                // An incoming role overwritten before its capture breaks the layout proof.
+                if (buffer == Register.None && Writes(ins, Register.RCX)) return false;
+                if (slot == Register.None && Writes(ins, Register.RDX)) return false;
+                if (receiver == Register.None && Writes(ins, receiverArg)) return false;
+                if (ifaceArg != Register.None && iface == Register.None && Writes(ins, ifaceArg)) return false;
+            }
+            if (buffer != Register.None && slot != Register.None && receiver != Register.None
+                && (ifaceArg == Register.None || iface != Register.None))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The implementation is called with a stack-local return buffer in <c>rcx</c>
+    /// and the captured receiver in <c>rdx</c>; afterwards the result is stored
+    /// through the captured caller buffer, which is returned in <c>rax</c>.
+    /// </summary>
+    private static bool HasLocalBufferAndResultCopy(IReadOnlyList<Instruction> body, int indirect,
+        Register buffer, Register receiver)
+    {
+        var localBuffer = body.Take(indirect).Any(ins => ins is { Mnemonic: Mnemonic.Lea,
+            Op0Register: Register.RCX, Op1Kind: OpKind.Memory, MemoryBase: Register.RSP,
+            MemoryIndex: Register.None });
+        if (!localBuffer) return false;
+        var receiverBind = body.Take(indirect).Any(ins => ins is { Mnemonic: Mnemonic.Mov,
+            Op0Kind: OpKind.Register, Op0Register: Register.RDX, Op1Kind: OpKind.Register }
+            && ins.Op1Register.GetFullRegister() == receiver);
+        if (!receiverBind) return false;
+        var copy = body.Skip(indirect + 1).Any(ins => ins.Op0Kind == OpKind.Memory
+            && ins.MemoryBase.GetFullRegister() == buffer && ins.MemoryIndex == Register.None
+            && ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movups or Mnemonic.Movaps or Mnemonic.Movdqu
+                or Mnemonic.Movsd or Mnemonic.Movq);
+        if (!copy) return false;
+        return body.Skip(indirect + 1).Any(ins => ins is { Mnemonic: Mnemonic.Mov,
+            Op0Kind: OpKind.Register, Op0Register: Register.RAX, Op1Kind: OpKind.Register }
+            && ins.Op1Register.GetFullRegister() == buffer);
+    }
+
     private static bool IsVirtSlotCall(X64Disassembler disasm, ulong va, int vtableOffset)
     {
         var fn = disasm.Disassemble(va, 0x100).Instructions;

@@ -2075,7 +2075,7 @@ public sealed class BlockGraph
             && !_indexOfVa.ContainsKey(ins.NearBranchTarget))
         || (ins.FlowControl == FlowControl.IndirectBranch
             && !JumpTables.ContainsKey(i)
-            && (ins.Op0Kind == OpKind.Memory && ins.MemoryIndex == Register.None || IsRegisterTailCandidate(i)));
+            && (ins.Op0Kind == OpKind.Memory || IsRegisterTailCandidate(i)));
 
     // A register jump in an epilogue may forward the incoming arguments without first reading them
     // explicitly. Preserve those values for the dispatcher, which still has to prove the call target.

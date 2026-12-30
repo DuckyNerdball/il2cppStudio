@@ -7,6 +7,7 @@ using Il2CppStudio.Core.Decompilation.Transforms.ErasedArguments;
 using Il2CppStudio.Core.Decompilation.Transforms.ExplicitInterfaces;
 using Il2CppStudio.Core.Decompilation.Transforms.Iterators;
 using Il2CppStudio.Core.Decompilation.Transforms.Reinterprets;
+using Il2CppStudio.Core.Config;
 using Il2CppStudio.Core.Workspace;
 using CallInstruction = ICSharpCode.Decompiler.IL.CallInstruction;
 using static Il2CppStudio.Core.Decompilation.Transforms.ErasedArguments.ErasedArgumentWitnesses;
@@ -40,6 +41,7 @@ public static partial class CompileFixups
         RewriteMissingCorlibApis(tree, compilation);
         RepairBoolLiteralNullableMembers(tree);
         RepairOutVarUseBeforeDeclaration(tree);
+        RetypeErasedOutVars(tree);
         DefiniteAssignment.HoistBypassedDeconstructions(tree);
         RepairCallNativeArguments(tree);
         RepairUndeclaredSiblingLocals(tree, compilation);
@@ -64,6 +66,13 @@ public static partial class CompileFixups
         // Erased generic collection casts are also minted late; the
         // object-mediated respell gets the final word on the printed tree.
         ErasedCollectionRepairs.CastIncompatibleCollectionMismatches(tree, compilation);
+        // Named labels and merged-slot receivers can also be minted by the
+        // late passes above, after the main pass list ran; the dropped-zero
+        // and default-receiver restorations get the final word here too.
+        RestoreDroppedZeroArguments(tree, compilation);
+        RestoreDefaultReceiverLocals(tree, compilation);
+        // Byref shapes can be minted by any late pass above; final word.
+        RepairRefReadonlyAndInAssignments(tree);
     }
 
     /// <summary>
@@ -342,6 +351,299 @@ public static partial class CompileFixups
     /// placeholder whose type breaks every use.
     /// </summary>
     /// <summary>
+    /// Three byref shapes the printer spells in ways C# rejects:
+    /// a write-barrier reload assigns a <c>ref readonly</c> local its own
+    /// ref target again (<c>reference = help;</c>, CS0131) — an identity
+    /// reload, so the statement drops; a plain <c>ref</c> local bound to a
+    /// <c>ref readonly</c> local (CS1510) that is only read becomes a
+    /// plain copy;
+    /// and an <c>in</c> parameter the body assigns (CS8331) proves the
+    /// original worked on a copy, so a local copy is declared first and
+    /// body uses move to it, preserving the parameter name for named
+    /// arguments and the calling convention. A ref assignment to a
+    /// plain local (CS8373) unwraps to a value copy. A generic call carrying both an erased null
+    /// <c>System.Type</c> placeholder and a named argument for the next
+    /// parameter (CS1744) drops the placeholder: the type argument
+    /// already supplies the type.
+    /// </summary>
+    internal static void RepairRefReadonlyAndInAssignments(SyntaxTree tree)
+    {
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (EnvSwitches.IsOn(EnvSwitches.NoErasedPlaceholderDrop)) break;
+            var typeArgCount = inv.Target switch
+            {
+                MemberReferenceExpression mr => mr.TypeArguments.Count,
+                IdentifierExpression id => id.TypeArguments.Count,
+                _ => 0,
+            };
+            // The placeholder drops only with resolved-target proof: the
+            // callee's first parameter is not System.Type, so a genuine
+            // first argument of that type is never removed. Without a
+            // resolved target the shape is unproven and stays.
+            var resolved = inv.Annotation<InvocationResolveResult>()?.Member as IMethod
+                ?? (inv.Target as MemberReferenceExpression)?.Annotation<MemberResolveResult>()?.Member as IMethod;
+            if (typeArgCount >= 1
+                && resolved is not null
+                && resolved.Parameters.Count >= 1
+                && inv.Arguments.ElementAtOrDefault(1) is NamedArgumentExpression namedSecond
+                && resolved.Parameters[0].Name == namedSecond.Name
+                && resolved.Parameters[0].Type.FullName != "System.Type"
+                && inv.Arguments.Count >= 2
+                && inv.Arguments.ElementAt(1) is NamedArgumentExpression
+                && UnwrapParens(inv.Arguments.First()) is CastExpression cast
+                && cast.Type.ToString().EndsWith("System.Type", StringComparison.Ordinal)
+                && UnwrapParens(cast.Expression) is NullReferenceExpression
+                    or PrimitiveExpression { Value: null })
+                inv.Arguments.First().Remove();
+            // An erased generic placeholder cast around null spells the
+            // shared-body instantiation (List<object>) where the call
+            // needs the concrete one (List<Widget>, CS1503). When the
+            // call value is consumed, the placeholder is an extra
+            // argument the returning overload does not take (the void
+            // list-filling overload would bind instead, CS0029), so it
+            // drops entirely; in statement position null itself converts
+            // to the parameter type, so only the cast drops.
+            var argList = inv.Arguments.ToList();
+            for (var argIndex = 0; argIndex < argList.Count; argIndex++)
+            {
+                var arg = argList[argIndex];
+                var value = arg is NamedArgumentExpression named ? named.Expression : arg;
+                if (UnwrapParens(value) is CastExpression erasedCast
+                    && UnwrapParens(erasedCast.Expression) is NullReferenceExpression
+                        or PrimitiveExpression { Value: null }
+                    && erasedCast.Type.DescendantsAndSelf.OfType<AstType>()
+                        .Any(t => t.ToString() is "object" or "System.Object")
+                    && erasedCast.Type.ToString().Contains('<')
+                    && IsProvenErasedPlaceholder(resolved, arg, argIndex, erasedCast))
+                {
+                    if (inv.Parent is not ExpressionStatement
+                        && arg is not NamedArgumentExpression)
+                        arg.Remove();
+                    else if (arg is NamedArgumentExpression namedArg)
+                        namedArg.Expression = new NullReferenceExpression();
+                    else
+                        arg.ReplaceWith(new NullReferenceExpression());
+                }
+            }
+        }
+
+        // Parameter-shape proof that a generic-object null cast is an
+        // erased placeholder rather than a genuine argument: the
+        // argument is extra (beyond the resolved parameter list), or
+        // the resolved parameter is the same generic definition
+        // instantiated with a non-object type argument. A parameter
+        // genuinely typed with object type arguments, or an unresolved
+        // target, declines.
+        static bool IsProvenErasedPlaceholder(
+            IMethod? resolved, Expression arg, int argIndex, CastExpression erasedCast)
+        {
+            if (resolved is null) return false;
+            IParameter? parameter;
+            if (arg is NamedArgumentExpression { Name: { } argName })
+                parameter = resolved.Parameters.FirstOrDefault(p => p.Name == argName);
+            else if (argIndex < resolved.Parameters.Count)
+                parameter = resolved.Parameters[argIndex];
+            else
+                // Extra argument is placeholder proof only when no
+                // params array could genuinely absorb it.
+                return resolved.Parameters.All(p => !p.IsParams);
+            if (parameter is null) return false;
+            var castText = erasedCast.Type.ToString();
+            var castDefText = castText[..castText.IndexOf('<')];
+            var castDef = castDefText.Split('.').Last();
+            if (parameter.Type is not ParameterizedType parameterized
+                || parameterized.GetDefinition() is not { } paramDef
+                || paramDef.Name != castDef
+                || (castDefText.Contains('.')
+                    && paramDef.FullName != castDefText))
+                return false;
+            // Positional proof: every object type argument in the cast
+            // is instantiated concretely in the parameter, and every
+            // concrete cast argument matches. A parameter genuinely
+            // typed Dictionary<string, object> therefore declines.
+            var castArgs = erasedCast.Type switch
+            {
+                MemberType memberType => memberType.TypeArguments.ToList(),
+                SimpleType simpleType => simpleType.TypeArguments.ToList(),
+                _ => [],
+            };
+            if (castArgs.Count != parameterized.TypeArguments.Count)
+                return false;
+            for (var i = 0; i < castArgs.Count; i++)
+            {
+                var castArg = castArgs[i].ToString();
+                var paramArg = parameterized.TypeArguments[i];
+                if (castArg is "object" or "System.Object")
+                {
+                    if (paramArg.IsKnownType(KnownTypeCode.Object))
+                        return false;
+                }
+                else if (castArg.Contains('.')
+                    ? paramArg.FullName != castArg
+                    : paramArg.Name != castArg)
+                    return false;
+            }
+            return true;
+        }
+
+        var bodies = new List<(BlockStatement Body, IEnumerable<ParameterDeclaration> Parameters)>();
+        foreach (var m in AstWalk.Collect<MethodDeclaration>(tree))
+            if (m.Body is { } b) bodies.Add((b, m.Parameters));
+        foreach (var c in AstWalk.Collect<ConstructorDeclaration>(tree))
+            if (c.Body is { } b) bodies.Add((b, c.Parameters));
+        foreach (var o in AstWalk.Collect<OperatorDeclaration>(tree))
+            if (o.Body is { } b) bodies.Add((b, o.Parameters));
+
+        // Name-keyed matching must not cross a nested lambda, anonymous
+        // method or local-function boundary: a shadowed name there is a
+        // different storage. Captured uses keep the outer name, which is
+        // the conservative spelling.
+        static bool InOwnScope(AstNode node, BlockStatement body)
+        {
+            for (var ancestor = node.Parent; ancestor is not null && ancestor != body;
+                 ancestor = ancestor.Parent)
+                if (ancestor is LambdaExpression or AnonymousMethodExpression
+                    or LocalFunctionDeclarationStatement)
+                    return false;
+            return true;
+        }
+
+        foreach (var (body, parameters) in bodies)
+        {
+            var refReadonly = new Dictionary<string, string?>(StringComparer.Ordinal);
+            foreach (var decl in body.Descendants.OfType<VariableDeclarationStatement>()
+                         .Where(d => InOwnScope(d, body)))
+            {
+                if (decl.Type is not ComposedType { HasRefSpecifier: true } composed
+                    && !decl.Modifiers.HasFlag(Modifiers.Ref)) continue;
+                foreach (var variable in decl.Variables)
+                {
+                    var target = variable.Initializer is DirectionExpression { FieldDirection: FieldDirection.Ref } dir
+                        && UnwrapParens(dir.Expression) is IdentifierExpression targetId
+                        ? targetId.Identifier
+                        : null;
+                    // A ref local bound to an in parameter is ref-readonly
+                    // in effect whether or not the readonly modifier
+                    // survived printing.
+                    if (decl.Modifiers.HasFlag(Modifiers.Readonly)
+                        || decl.Type is ComposedType { HasReadOnlySpecifier: true }
+                        || (target is not null && parameters.Any(par =>
+                            par.Name == target
+                            && par.ParameterModifier == ReferenceKind.In)))
+                        refReadonly[variable.Name] = target;
+                    else if (target is not null && refReadonly.ContainsKey(target)
+                             && decl.Variables.Count == 1
+                             // A snapshot copy diverges from ref-view
+                             // semantics if the alias is written through
+                             // (assignment, increment, member assignment,
+                             // ref/out passing) or the target storage is
+                             // reassigned after the binding.
+                             && !body.Descendants.OfType<IdentifierExpression>()
+                                 .Where(id => InOwnScope(id, body))
+                                 .Any(id => (id.Identifier == variable.Name
+                                         && ((id.Parent is AssignmentExpression assign && assign.Left == id)
+                                             || id.Parent is DirectionExpression
+                                             || (id.Parent is UnaryOperatorExpression unary
+                                                 && unary.Operator is UnaryOperatorType.Increment
+                                                     or UnaryOperatorType.Decrement
+                                                     or UnaryOperatorType.PostIncrement
+                                                     or UnaryOperatorType.PostDecrement)
+                                             || (id.Parent is MemberReferenceExpression memberRef
+                                                 && memberRef.Target == id
+                                                 && memberRef.Parent is AssignmentExpression memberAssign
+                                                 && memberAssign.Left == memberRef)))
+                                     || (id.Identifier == target
+                                         && id.Parent is AssignmentExpression targetAssign
+                                         && targetAssign.Left == id
+                                         // The identity reload of the
+                                         // ref-readonly local itself is
+                                         // not a target reassignment.
+                                         && !(refReadonly.TryGetValue(target, out var reloadTarget)
+                                             && targetAssign.Right is IdentifierExpression reloadRight
+                                             && reloadRight.Identifier == reloadTarget))))
+                    {
+                        // A plain ref local cannot bind a ref-readonly
+                        // local (CS1510), and the printer spells the
+                        // readonly modifier in an order C# rejects here.
+                        // The alias is only read, so a plain copy of the
+                        // value preserves every use.
+                        decl.Modifiers &= ~Modifiers.Ref;
+                        if (decl.Type is ComposedType refType)
+                            decl.Type = refType.BaseType.Clone();
+                        variable.Initializer = new IdentifierExpression(target);
+                    }
+                }
+            }
+            if (refReadonly.Count > 0)
+                foreach (var statement in body.Descendants.OfType<ExpressionStatement>()
+                             .Where(st => InOwnScope(st, body)).ToList())
+                {
+                    if (statement.Expression is AssignmentExpression
+                        {
+                            Left: IdentifierExpression left,
+                            Right: IdentifierExpression right,
+                        }
+                        && refReadonly.TryGetValue(left.Identifier, out var target)
+                        && target == right.Identifier)
+                        statement.Remove();
+                }
+
+            foreach (var parameter in parameters
+                         .Where(p => p.ParameterModifier == ReferenceKind.In).ToList())
+            {
+                var assigned = body.Descendants.OfType<IdentifierExpression>()
+                    .Where(id => InOwnScope(id, body))
+                    .Any(id => id.Identifier == parameter.Name
+                        && ((id.Parent is AssignmentExpression assign && assign.Left == id)
+                            || (id.Parent is UnaryOperatorExpression unary
+                                && unary.Operator is UnaryOperatorType.Increment
+                                    or UnaryOperatorType.Decrement
+                                    or UnaryOperatorType.PostIncrement
+                                    or UnaryOperatorType.PostDecrement)
+                            || (id.Parent is DirectionExpression direction
+                                && direction.FieldDirection is FieldDirection.Ref or FieldDirection.Out
+                                && direction.Parent is InvocationExpression)));
+                if (!assigned) continue;
+                var taken = body.Descendants.OfType<IdentifierExpression>()
+                    .Select(id => id.Identifier).ToHashSet(StringComparer.Ordinal);
+                var fresh = parameter.Name + "_copy";
+                var suffix = 1;
+                while (taken.Contains(fresh)) fresh = parameter.Name + "_copy" + suffix++;
+                var copy = new VariableDeclarationStatement(
+                    parameter.Type!.Clone(), fresh, new IdentifierExpression(parameter.Name!));
+                foreach (var id in body.Descendants.OfType<IdentifierExpression>()
+                             .Where(id => InOwnScope(id, body)
+                                 && id.Identifier == parameter.Name).ToList())
+                    id.Identifier = fresh;
+                if (body.Statements.FirstOrDefault() is { } first)
+                    body.Statements.InsertBefore(first, copy);
+                else
+                    body.Statements.Add(copy);
+            }
+
+            var plainLocals = body.Descendants.OfType<VariableDeclarationStatement>()
+                .Where(d => InOwnScope(d, body)
+                    && !d.Modifiers.HasFlag(Modifiers.Ref)
+                    && d.Type is not ComposedType { HasRefSpecifier: true })
+                .SelectMany(d => d.Variables.Select(v => v.Name))
+                .Concat(parameters.Where(p => p.ParameterModifier == ReferenceKind.None)
+                    .Select(p => p.Name!))
+                .ToHashSet(StringComparer.Ordinal);
+            foreach (var assign in body.Descendants.OfType<AssignmentExpression>()
+                         .Where(a => InOwnScope(a, body)).ToList())
+            {
+                if (assign.Left is IdentifierExpression lhs
+                    && plainLocals.Contains(lhs.Identifier)
+                    && UnwrapParens(assign.Right) is DirectionExpression
+                        { FieldDirection: FieldDirection.Ref } direction)
+                    assign.Right = direction.Expression.Detach();
+            }
+
+        }
+    }
+
+    /// <summary>
     /// A second loop over the same collection reuses the iteration slot: the
     /// decompiler uniquifies its declaration (<c>foreach (Material material3
     /// in materials)</c>, because an earlier loop already declared
@@ -445,7 +747,29 @@ public static partial class CompileFixups
         foreach (var o in AstWalk.Collect<OperatorDeclaration>(tree))
             if (o.Body is { } b) bodies.Add((b, o.Parameters, o));
         foreach (var a in AstWalk.Collect<Accessor>(tree))
-            if (a.Body is { } b) bodies.Add((b, [], a));
+            if (a.Body is { } b)
+            {
+                // Setter/adder/remover bodies bind the implicit `value`
+                // parameter (and indexer parameters); without registering
+                // them a lost-local placeholder named `value` collides
+                // with the parameter (CS0136).
+                var parameters = new List<ParameterDeclaration>();
+                switch (a.Parent)
+                {
+                    case PropertyDeclaration property when property.Setter == a:
+                        parameters.Add(new ParameterDeclaration { Type = property.ReturnType.Clone(), Name = "value" });
+                        break;
+                    case IndexerDeclaration indexer:
+                        parameters.AddRange(indexer.Parameters);
+                        if (indexer.Setter == a)
+                            parameters.Add(new ParameterDeclaration { Type = indexer.ReturnType.Clone(), Name = "value" });
+                        break;
+                    case CustomEventDeclaration eventDecl when eventDecl.AddAccessor == a || eventDecl.RemoveAccessor == a:
+                        parameters.Add(new ParameterDeclaration { Type = eventDecl.ReturnType.Clone(), Name = "value" });
+                        break;
+                }
+                bodies.Add((b, parameters, a));
+            }
         foreach (var d in AstWalk.Collect<DestructorDeclaration>(tree))
             if (d.Body is { } b) bodies.Add((b, [], d));
         foreach (var lf in AstWalk.Collect<LocalFunctionDeclarationStatement>(tree))
@@ -609,8 +933,17 @@ public static partial class CompileFixups
                 // call, not a lost delegate local.
                 if (id.Parent is InvocationExpression inv && inv.Target == id
                     && inv.Annotation<InvocationResolveResult>()?.Member is not null) continue;
-                var stem = name.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
-                if (stem.Length == name.Length || stem.Length == 0) continue;
+                // A lost local need not carry a numeric suffix (a named
+                // capture whose declaration block was inlined away); the
+                // context proof below still gates the placeholder type.
+                // But an unsuffixed name declared elsewhere in the body is
+                // a sibling-scope read, not a lost declaration: only the
+                // numbered form earns a placeholder there, and a write to
+                // a read-only iteration variable must stay declined
+                // rather than move to an invented local.
+                if (declaredNames.Contains(name)
+                    && name.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9') == name)
+                    continue;
                 if (!usesByName.TryGetValue(name, out var uses))
                     usesByName[name] = uses = [];
                 uses.Add(id);
@@ -1091,6 +1424,87 @@ public static partial class CompileFixups
     /// operators swap the same way: the call demonstrably ran before the read,
     /// so it was not short-circuited by the read.
     /// </summary>
+    // `Dictionary<string, T> d; d.TryGetValue(k, out object v)` does not
+    // bind: the slot local was erased to object while the receiver kept
+    // its type parameter. Retype the out-var to the receiver's value type
+    // argument, renaming it when a later out use of the same name needs
+    // its own object local.
+    internal static void RetypeErasedOutVars(SyntaxTree tree)
+    {
+        foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
+        {
+            if (inv.Parent is null) continue;
+            if (inv.Target is not MemberReferenceExpression { MemberName: "TryGetValue" } member) continue;
+            if (UnwrapParens(member.Target) is not IdentifierExpression receiver) continue;
+            var methodDecl = inv.GetParent<MethodDeclaration>();
+            if (methodDecl?.Body is null) continue;
+            var receiverDecl = methodDecl.Body.Descendants.OfType<VariableDeclarationStatement>()
+                .FirstOrDefault(v => v.Variables.Any(x => x.Name == receiver.Identifier));
+            var receiverType = receiverDecl?.Type;
+            var typeArgs = receiverType switch
+            {
+                SimpleType simple => simple.TypeArguments,
+                MemberType memberType => memberType.TypeArguments,
+                _ => null,
+            };
+            if (typeArgs is null || typeArgs.Count < 2) continue;
+            var valueArg = typeArgs.Last();
+            if (valueArg is not SimpleType { TypeArguments.Count: 0 } parameter
+                || parameter.Identifier is not { Length: >= 1 and <= 2 } parameterName
+                || !char.IsUpper(parameterName[0])) continue;
+            if (inv.GetParent<TypeDeclaration>()?.TypeParameters
+                    .All(p => p.Name != parameterName) != false) continue;
+            foreach (var argument in inv.Arguments)
+            {
+                var node = argument is NamedArgumentExpression named ? named.Expression : argument;
+                if (node is DirectionExpression { FieldDirection: FieldDirection.Out } dir)
+                    node = dir.Expression;
+                AstType? printedType;
+                string name;
+                Action<AstType> setType;
+                Action<string> setName;
+                switch (node)
+                {
+                    case OutVarDeclarationExpression outVar:
+                        printedType = outVar.Type;
+                        name = outVar.Variable.Name;
+                        setType = t => outVar.Type = t;
+                        setName = n => outVar.Variable.Name = n;
+                        break;
+                    case DeclarationExpression declaration
+                        when declaration.Designation is SingleVariableDesignation designation:
+                        printedType = declaration.Type;
+                        name = designation.Identifier;
+                        setType = t => declaration.Type = t;
+                        setName = n => designation.Identifier = n;
+                        break;
+                    default:
+                        continue;
+                }
+                if (printedType?.ToString() is not ("object" or "System.Object")) continue;
+                var enclosing = inv.Ancestors.OfType<Statement>()
+                    .FirstOrDefault(s => s.Parent is BlockStatement);
+                var outside = methodDecl.Body.Descendants.OfType<IdentifierExpression>()
+                    .Any(id => id.Identifier == name
+                        && (enclosing is null || !id.Ancestors.Contains(enclosing)));
+                if (outside)
+                {
+                    if (enclosing is null) continue;
+                    var fresh = name + "_typed";
+                    var suffix = 1;
+                    var taken = methodDecl.Body.Descendants.OfType<IdentifierExpression>()
+                        .Select(id => id.Identifier).ToHashSet(StringComparer.Ordinal);
+                    while (taken.Contains(fresh)) fresh = name + "_typed" + suffix++;
+                    foreach (var id in enclosing.Descendants.OfType<IdentifierExpression>()
+                                 .Where(id => id.Identifier == name))
+                        id.Identifier = fresh;
+                    setName(fresh);
+                }
+                setType((AstType)valueArg.Clone());
+            }
+        }
+    }
+
     internal static void RepairOutVarUseBeforeDeclaration(SyntaxTree tree)
     {
         foreach (var bin in AstWalk.Collect<BinaryOperatorExpression>(tree))
@@ -1160,8 +1574,10 @@ public static partial class CompileFixups
             return;
         var hasSingleToInt32 = HasStaticCorlibMethod(compilation, "System.BitConverter", "SingleToInt32Bits", 1);
         var hasInt32ToSingle = HasStaticCorlibMethod(compilation, "System.BitConverter", "Int32BitsToSingle", 1);
+        var hasDoubleToInt64 = HasStaticCorlibMethod(compilation, "System.BitConverter", "DoubleToInt64Bits", 1);
+        var hasInt64ToDouble = HasStaticCorlibMethod(compilation, "System.BitConverter", "Int64BitsToDouble", 1);
         var hasGetUninitialized = HasStaticCorlibMethod(compilation, "System.Runtime.CompilerServices.RuntimeHelpers", "GetUninitializedObject", 1);
-        if (hasSingleToInt32 && hasInt32ToSingle && hasGetUninitialized)
+        if (hasSingleToInt32 && hasInt32ToSingle && hasDoubleToInt64 && hasInt64ToDouble && hasGetUninitialized)
             return;
         foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
         {
@@ -1170,6 +1586,10 @@ public static partial class CompileFixups
             var replace = (!hasSingleToInt32 && mr.MemberName == "SingleToInt32Bits"
                     && IsCorlibTypeTarget(mr.Target, "System.BitConverter", "BitConverter"))
                 || (!hasInt32ToSingle && mr.MemberName == "Int32BitsToSingle"
+                    && IsCorlibTypeTarget(mr.Target, "System.BitConverter", "BitConverter"))
+                || (!hasDoubleToInt64 && mr.MemberName == "DoubleToInt64Bits"
+                    && IsCorlibTypeTarget(mr.Target, "System.BitConverter", "BitConverter"))
+                || (!hasInt64ToDouble && mr.MemberName == "Int64BitsToDouble"
                     && IsCorlibTypeTarget(mr.Target, "System.BitConverter", "BitConverter"))
                 || (!hasGetUninitialized && mr.MemberName == "GetUninitializedObject"
                     && IsCorlibTypeTarget(mr.Target, "System.Runtime.CompilerServices.RuntimeHelpers", "RuntimeHelpers"));

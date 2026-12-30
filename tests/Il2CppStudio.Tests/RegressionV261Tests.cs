@@ -34,6 +34,10 @@ public sealed class RegressionV261Tests
                 MethodSignature.CreateStatic(cor.Int32, [cor.Single])));
             bitConv.Methods.Add(new MethodDefinition("Int32BitsToSingle", MethodAttributes.Public | MethodAttributes.Static,
                 MethodSignature.CreateStatic(cor.Single, [cor.Int32])));
+            bitConv.Methods.Add(new MethodDefinition("DoubleToInt64Bits", MethodAttributes.Public | MethodAttributes.Static,
+                MethodSignature.CreateStatic(cor.Int64, [cor.Double])));
+            bitConv.Methods.Add(new MethodDefinition("Int64BitsToDouble", MethodAttributes.Public | MethodAttributes.Static,
+                MethodSignature.CreateStatic(cor.Double, [cor.Int64])));
             rtHelpers.Methods.Add(new MethodDefinition("GetUninitializedObject", MethodAttributes.Public | MethodAttributes.Static,
                 MethodSignature.CreateStatic(cor.Object, [sysType.ToTypeSignature(false)])));
         }
@@ -92,6 +96,8 @@ public sealed class RegressionV261Tests
             Assert.Contains("internal static class CorlibPolyfills", legacyShim, StringComparison.Ordinal);
             Assert.Contains("SingleToInt32Bits(float value)", legacyShim, StringComparison.Ordinal);
             Assert.Contains("Int32BitsToSingle(int value)", legacyShim, StringComparison.Ordinal);
+            Assert.Contains("DoubleToInt64Bits(double value)", legacyShim, StringComparison.Ordinal);
+            Assert.Contains("Int64BitsToDouble(long value)", legacyShim, StringComparison.Ordinal);
             Assert.Contains("System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type)", legacyShim, StringComparison.Ordinal);
 
             var noFmtDir = Path.Combine(root, "nofmt");
@@ -137,6 +143,10 @@ public sealed class RegressionV261Tests
                             new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("BitConverter"), "Int32BitsToSingle"), new IdentifierExpression("i"))),
                         new VariableDeclarationStatement(new PrimitiveType("object"), "c",
                             new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("RuntimeHelpers"), "GetUninitializedObject"), new TypeOfExpression(new SimpleType("C")))),
+                        new VariableDeclarationStatement(new PrimitiveType("long"), "e",
+                            new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("BitConverter"), "DoubleToInt64Bits"), new IdentifierExpression("d"))),
+                        new VariableDeclarationStatement(new PrimitiveType("double"), "g",
+                            new InvocationExpression(new MemberReferenceExpression(new IdentifierExpression("BitConverter"), "Int64BitsToDouble"), new IdentifierExpression("l"))),
                         new VariableDeclarationStatement(new PrimitiveType("int"), "d",
                             new InvocationExpression(new MemberReferenceExpression(DottedType("System", "BitConverter"), "SingleToInt32Bits"), new IdentifierExpression("f"))),
                     },
@@ -145,6 +155,8 @@ public sealed class RegressionV261Tests
                 var legacyText = Render(legacyTree);
                 Assert.Contains("global::Il2CppStudio.Native.CorlibPolyfills.SingleToInt32Bits(f)", legacyText, StringComparison.Ordinal);
                 Assert.Contains("global::Il2CppStudio.Native.CorlibPolyfills.Int32BitsToSingle(i)", legacyText, StringComparison.Ordinal);
+                Assert.Contains("global::Il2CppStudio.Native.CorlibPolyfills.DoubleToInt64Bits(d)", legacyText, StringComparison.Ordinal);
+                Assert.Contains("global::Il2CppStudio.Native.CorlibPolyfills.Int64BitsToDouble(l)", legacyText, StringComparison.Ordinal);
                 Assert.Contains("global::Il2CppStudio.Native.CorlibPolyfills.GetUninitializedObject(typeof(C))", legacyText, StringComparison.Ordinal);
                 Assert.DoesNotContain("BitConverter.SingleToInt32Bits", legacyText, StringComparison.Ordinal);
                 Assert.DoesNotContain("BitConverter.Int32BitsToSingle", legacyText, StringComparison.Ordinal);

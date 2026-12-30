@@ -633,6 +633,66 @@ public sealed class SharedIrPassesTests
         Assert.Equal(expectedSlot, ok ? slot : -1);
     }
 
+    [Theory]
+    // push rbx; sub rsp,30h; mov r10,r8; mov rbx,rcx; movzx r8d,dx; lea rcx,[rsp+20h];
+    // add r8,r8; mov rdx,r10; mov rax,[r10]; mov r9,[rax+r8*8+138h];
+    // mov r8,[rax+r8*8+140h]; call r9; movups xmm0,[rax]; mov rax,rbx;
+    // movups [rbx],xmm0; add rsp,30h; pop rbx; ret
+    [InlineData("53" + "4883EC30" + "4D8BD0" + "488BD9" + "440FB7C2" + "488D4C2420"
+        + "4D03C0" + "498BD2" + "498B02" + "4E8B8CC038010000" + "4E8B84C040010000"
+        + "41FFD1" + "0F1000" + "488BC3" + "0F1103" + "4883C430" + "5B" + "C3", 0x138, true)]
+    // slot read from cx (unshifted layout) declines
+    [InlineData("53" + "4883EC30" + "4D8BD0" + "488BD9" + "440FB7C1" + "488D4C2420"
+        + "4D03C0" + "498BD2" + "498B02" + "4E8B8CC038010000" + "4E8B84C040010000"
+        + "41FFD1" + "0F1000" + "488BC3" + "0F1103" + "4883C430" + "5B" + "C3", 0x138, false)]
+    // wrong vtable offset declines
+    [InlineData("53" + "4883EC30" + "4D8BD0" + "488BD9" + "440FB7C2" + "488D4C2420"
+        + "4D03C0" + "498BD2" + "498B02" + "4E8B8CC038010000" + "4E8B84C040010000"
+        + "41FFD1" + "0F1000" + "488BC3" + "0F1103" + "4883C430" + "5B" + "C3", 0x130, false)]
+    public void BufferFirstVirtInvoker_RequiresShiftedSlotAndResultCopy(string hex, int vtableOffset, bool expected)
+    {
+        var code = Convert.FromHexString(hex);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), 0x1000);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length + 0x1000) { decoder.Decode(out var i); instructions.Add(i); }
+        Assert.Equal(expected, RuntimeHelperMap.IsBufferFirstVirtInvokerInstructions(instructions, vtableOffset));
+    }
+
+    [Theory]
+    // mov rdi,r9; xor eax,eax; mov r10,r8; movzx r9d,dx; mov rsi,rcx; mov rbx,[rdi];
+    // movzx r11d,word ptr [rbx+12Eh]; cmp ax,r11w; jae slow; mov r8,[rbx+0B0h];
+    // loop: movzx ecx,ax; add rcx,rcx; cmp [r8+rcx*8],r10; je fast; inc ax;
+    // cmp ax,r11w; jb loop; slow: movzx r8d,r9w; mov rdx,r10; mov rcx,rdi; call lookup;
+    // mov r9,[rax]; lea rcx,[rsp+20h]; mov r8,[rax+8]; mov rdx,rdi; call r9;
+    // movups xmm0,[rax]; mov rax,rsi; movups [rsi],xmm0; add rsp,30h; pop rdi; ret;
+    // fast: movzx edx,ax; add rdx,rdx; mov eax,[r8+rdx*8+8]; add eax,r9d; cdqe;
+    // shl rax,4; add rax,138h; add rax,rbx; jmp slow-tail
+    [InlineData("498BF9" + "33C0" + "4D8BD0" + "440FB7CA" + "488BF1" + "488B1F"
+        + "440FB79B2E010000" + "66413BC3" + "7323" + "4C8B83B0000000"
+        + "0FB7C8" + "4803C9" + "4D3914C8" + "7430" + "66FFC0" + "66413BC3" + "72EB"
+        + "450FB7C1" + "498BD2" + "488BCF" + "E800000000" + "4C8B08" + "488D4C2420"
+        + "4C8B4008" + "488BD7" + "41FFD1" + "0F1000" + "488BC6" + "0F1106"
+        + "4883C430" + "5F" + "C3"
+        + "0FB7D0" + "4803D2" + "418B44D008" + "4103C1" + "4898" + "48C1E004"
+        + "480538010000" + "4803C3" + "EBB0", true)]
+    // slot read from cx (unshifted layout) declines
+    [InlineData("498BF9" + "33C0" + "4D8BD0" + "440FB7C9" + "488BF1" + "488B1F"
+        + "440FB79B2E010000" + "66413BC3" + "7323" + "4C8B83B0000000"
+        + "0FB7C8" + "4803C9" + "4D3914C8" + "7430" + "66FFC0" + "66413BC3" + "72EB"
+        + "450FB7C1" + "498BD2" + "488BCF" + "E800000000" + "4C8B08" + "488D4C2420"
+        + "4C8B4008" + "488BD7" + "41FFD1" + "0F1000" + "488BC6" + "0F1106"
+        + "4883C430" + "5F" + "C3"
+        + "0FB7D0" + "4803D2" + "418B44D008" + "4103C1" + "4898" + "48C1E004"
+        + "480538010000" + "4803C3" + "EBB0", false)]
+    public void BufferFirstIfaceInvoker_RequiresShiftedSlotAndResultCopy(string hex, bool expected)
+    {
+        var code = Convert.FromHexString(hex);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(code), 0x1000);
+        var instructions = new List<Instruction>();
+        while (decoder.IP < (ulong)code.Length + 0x1000) { decoder.Decode(out var i); instructions.Add(i); }
+        Assert.Equal(expected, RuntimeHelperMap.IsBufferFirstIfaceInvokerInstructions(instructions, 0x12E, 0x138));
+    }
+
     [Fact]
     public void WordArithmeticSignChecksUseTheWordSignBit()
     {

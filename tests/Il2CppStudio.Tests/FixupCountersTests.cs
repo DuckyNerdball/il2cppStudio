@@ -4,6 +4,12 @@ using Xunit;
 
 namespace Il2CppStudio.Tests;
 
+// ExportProfiler.Enabled and the counter registry are process-global: while
+// profiling is on, any compile-fixup pass running beside this test records
+// its own family into the snapshot, and this test's Reset would clear a
+// neighbour's counts. Run in the shared non-parallel collection so no other
+// test executes beside it.
+[Collection(EnvironmentSwitchCollection.Name)]
 public sealed class FixupCountersTests
 {
     [Fact]

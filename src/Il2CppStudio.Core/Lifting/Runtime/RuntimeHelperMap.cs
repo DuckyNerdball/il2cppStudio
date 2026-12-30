@@ -30,6 +30,7 @@ public sealed partial class RuntimeHelperMap
     private readonly HashSet<ulong> _classInitReturnsKlass = [];
     private readonly Dictionary<ulong, (string Op, int Width)> _interlockedInteger = [];
     private readonly HashSet<ulong> _interfaceInvokeDataLookups = [];
+    private readonly HashSet<ulong> _bufferFirstInvokers = [];
     private readonly HashSet<ulong> _provenObjectAllocators = [];
     private readonly Dictionary<ulong, Register[]?> _provenIncomingArgs = [];
     private readonly object _provenIncomingArgsLock = new();
@@ -129,6 +130,11 @@ public sealed partial class RuntimeHelperMap
         _interlockedInteger.TryGetValue(va, out var op) ? op : null;
 
     internal bool IsInterfaceInvokeDataLookup(ulong va) => _interfaceInvokeDataLookups.Contains(va);
+
+    /// <summary>Whether this invoker's body proves the struct-return layout
+    /// <c>(buffer, slot, …)</c>: the hidden return buffer occupies the first
+    /// argument register and every invoker argument shifts by one.</summary>
+    internal bool IsBufferFirstInvoker(ulong va) => _bufferFirstInvokers.Contains(va);
 
     internal bool IsProvenObjectAllocator(ulong va) => _provenObjectAllocators.Contains(va);
 
@@ -388,6 +394,13 @@ public sealed partial class RuntimeHelperMap
                     abi == Lifting.NativeAbi.Win32
                         ? $"bounds-checked [ecx+0x{arrayLenOff:X}] array element store (ret 8)"
                         : $"bounds-checked [rcx+0x{arrayLenOff:X}] array element store with write barrier tail jump", s.Sites);
+            else if (abi == NativeAbi.Win64 && s.Sites >= 2 && s.FollowedByInt3 == 0
+                     && IsBufferFirstVirtInvokerInstructions(disasm.Disassemble(va, 0x100).Instructions, vtableOff))
+            {
+                map.Add(va, RuntimeHelperKind.VirtSlotCall,
+                    "Win64 struct-return virtual invoker (buffer, slot, obj): slot read from dx, result copied into the caller buffer", s.Sites);
+                map._bufferFirstInvokers.Add(va);
+            }
             else if (abi is NativeAbi.Win64 or NativeAbi.SysV && s.Sites >= 2 && s.FollowedByInt3 == 0
                      && IsVirtOrFixedSlotTailCall(disasm, va, vtableOff, abi, out var fixedSlot))
             {
@@ -456,6 +469,13 @@ public sealed partial class RuntimeHelperMap
             // Win32/64 interface tail dispatch. The ABI-specific Win32 slot/cast helpers above
             // run first so a returning invoker is classified by its own shape; a true tail helper
             // (no return, indirect branch through the invoke data) lands here.
+            else if (abi == Lifting.NativeAbi.Win64 && s.Sites >= 2 && s.FollowedByInt3 == 0
+                     && IsBufferFirstIfaceInvokerInstructions(disasm.Disassemble(va, 0x180).Instructions, ifaceCountOff, vtableOff))
+            {
+                map.Add(va, RuntimeHelperKind.IfaceSlotCall,
+                    "Win64 struct-return interface invoker (buffer, slot, iface, obj): slot read from dx, result copied into the caller buffer", s.Sites);
+                map._bufferFirstInvokers.Add(va);
+            }
             else if ((abi is Lifting.NativeAbi.Win64 or Lifting.NativeAbi.Win32)
                      && s.Sites >= 2 && IsIfaceTailDispatch(disasm, va, ifaceCountOff))
                 map.Add(va, RuntimeHelperKind.IfaceSlotTailCall,
@@ -465,6 +485,11 @@ public sealed partial class RuntimeHelperMap
             else if (abi is Lifting.NativeAbi.SysV or Lifting.NativeAbi.Win32 && Agrees(s.RcxFromTypeInfo, s, 0.4) && Ratio(s.RaxUsedAfter, s) >= 0.8 && Ratio(s.RdxFromTypeInfo, s) < 0.1)
                 // Clang/ELF and Win32: the codegen allocator is not reached through the exported il2cpp_object_new thunk chain.
                 map.Add(va, RuntimeHelperKind.ObjectNew, $"{s.RcxFromTypeInfo}/{s.Sites} sites pass a TypeInfo as the only argument, result used {s.RaxUsedAfter}/{s.Sites}", s.Sites);
+            else if (abi == Lifting.NativeAbi.Win64 && Ratio(s.RaxUsedAfter, s) < 0.1
+                     && IsMsvcCxxThrowInstructions(disasm.Disassemble(va, 0x200).Instructions)
+                     && NeverReturns(disasm, va))
+                map.Add(va, RuntimeHelperKind.ThrowHelper,
+                    "MSVC C++ throw body: EH magic and SEH exception code immediates, no return path", s.Sites);
             else if ((s.Sites >= 10 || (abi == Lifting.NativeAbi.Win32 && s.Sites >= 2 && EndsInInt3Trap(disasm, va)))
                 && Ratio(s.RaxUsedAfter, s) < 0.1 && NeverReturns(disasm, va))
                 map.Add(va, Ratio(s.RcxSetJustBefore, s) >= 0.5 ? RuntimeHelperKind.Raise : RuntimeHelperKind.ThrowHelper,

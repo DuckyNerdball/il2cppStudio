@@ -1,6 +1,7 @@
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
+using AsmResolver.PE.DotNet.Metadata.Tables;
 using Iced.Intel;
 using Il2CppStudio.Core.Diagnostics;
 
@@ -140,6 +141,10 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
                 return DoubleShift(ctx, ins, left: m == Mnemonic.Shld);
             case Mnemonic.Cmpxchg when ins.HasLockPrefix && ins.Op0Kind == OpKind.Memory && ins.Op1Kind == OpKind.Register:
                 return CompareExchange(ctx, ins);
+            case Mnemonic.Xadd when ins.HasLockPrefix && ins.Op0Kind == OpKind.Memory && ins.Op1Kind == OpKind.Register:
+                return AtomicAdd(ctx, ins);
+            case Mnemonic.Xchg when ins.Op0Kind == OpKind.Memory && ins.Op1Kind == OpKind.Register:
+                return AtomicExchange(ctx, ins);
             case Mnemonic.Bt when ins.OpCount == 2:
             {
                 // CF = selected bit; recorded as a result value for jb/jae/setb.
@@ -160,6 +165,8 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             case Mnemonic.Btr or Mnemonic.Bts or Mnemonic.Btc when ins.OpCount == 2:
                 return BitTestModify(ctx, ins, setBit: m == Mnemonic.Bts, toggleBit: m == Mnemonic.Btc);
             case Mnemonic.Inc or Mnemonic.Dec:
+                if (ins.HasLockPrefix && ins.Op0Kind == OpKind.Memory && AtomicIncrement(ctx, ins, m == Mnemonic.Inc))
+                    return true;
                 Write(ctx, ins, LastResult = new BinaryExpr(m == Mnemonic.Inc ? CilOpCodes.Add : CilOpCodes.Sub, ops.Read(ins, 0), new ConstExpr(1, IntKind(ins)), IntKind(ins)));
                 return true;
             case Mnemonic.Neg or Mnemonic.Not:
@@ -720,6 +727,142 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
         ArrayElementExpr ae => ContainsNative(ae.Array) || ContainsNative(ae.Index),
         _ => false,
     };
+
+    /// <summary>
+    /// The typed-lvalue proof shared by the inline atomic forms below: the address
+    /// resolves to a field/static/array element/local whose type is an
+    /// <c>Interlocked</c> operand type (int/uint/long/ulong, or a reference for
+    /// exchange) of exactly the operand width. Anything else declines to the
+    /// caller's existing behaviour (visible residue, or the plain inc/dec store).
+    /// </summary>
+    private bool TryAtomicLocation(in Instruction ins, bool allowReference,
+        out AddressExpr address, out TypeSignature type, out ValueKind kind)
+    {
+        address = null!;
+        type = null!;
+        kind = default;
+        var size = ins.MemorySize.GetSize();
+        if (size is not (4 or 8)) return false;
+        var addressExpr = ops.AddressOf(ins);
+        if (addressExpr is MarkerExpr { Marker: MarkerKind.StaticFields } staticBase)
+            addressExpr = ops.TryFieldAddress(staticBase, unchecked((long)ins.MemoryDisplacement64));
+        if (addressExpr is not AddressExpr { Target: LocalExpr or ArgExpr or FieldExpr or StaticFieldExpr or ArrayElementExpr } proven)
+            return false;
+        var targetType = proven.Target.Type;
+        if (targetType is ByReferenceTypeSignature byRef) targetType = byRef.BaseType;
+        if (targetType is null or GenericParameterSignature) return false;
+        var targetKind = Expr.KindOf(targetType);
+        var widthOk = targetKind switch
+        {
+            ValueKind.Ref => allowReference && size == 8,
+            ValueKind.I4 => size == 4 && targetType.ElementType is ElementType.I4 or ElementType.U4,
+            ValueKind.I8 => size == 8 && targetType.ElementType is ElementType.I8 or ElementType.U8,
+            _ => false,
+        };
+        if (!widthOk) return false;
+        address = proven;
+        type = targetType;
+        kind = targetKind;
+        return true;
+    }
+
+    private static bool AtomicPassable(Expr e, ValueKind kind) => kind == ValueKind.Ref
+        ? e is ConstExpr { Value: 0 } || e is not (MarkerExpr or NativeExpr) && e.Kind == ValueKind.Ref
+        : e is not (MarkerExpr or NativeExpr) && e.Kind == kind;
+
+    private IMethodDescriptor InterlockedMethod(EmitContext ctx, string name, TypeSignature type, ValueKind kind, int parameters)
+    {
+        var interlocked = new TypeReference(ctx.Module, ctx.Module.CorLibTypeFactory.CorLibScope,
+            "System.Threading", "Interlocked");
+        if (kind == ValueKind.Ref)
+        {
+            var parameter = new GenericParameterSignature(GenericParameterType.Method, 0);
+            var signature = MethodSignature.CreateStatic(parameter, 1,
+                parameters == 2
+                    ? [new ByReferenceTypeSignature(parameter), parameter]
+                    : [new ByReferenceTypeSignature(parameter)]);
+            return new MethodSpecification(new MemberReference(interlocked, name, signature),
+                new GenericInstanceMethodSignature([type]));
+        }
+        var parameterTypes = parameters == 2
+            ? new TypeSignature[] { new ByReferenceTypeSignature(type), type }
+            : [new ByReferenceTypeSignature(type)];
+        return new MemberReference(interlocked, name, MethodSignature.CreateStatic(type, parameterTypes));
+    }
+
+    /// <summary>
+    /// Inline <c>xchg [addr], reg</c> (implicitly locked): the inlined
+    /// <c>Interlocked.Exchange(ref location, value)</c>; the original value lands
+    /// in the register. No flags are touched.
+    /// </summary>
+    private bool AtomicExchange(EmitContext ctx, in Instruction ins)
+    {
+        if (!TryAtomicLocation(ins, allowReference: true, out var address, out var type, out var kind))
+            return false;
+        var value = ops.Read(ins, 1);
+        if (kind == ValueKind.Ref) value = regs.ProvenanceRefView(value) ?? value;
+        if (!AtomicPassable(value, kind)) return false;
+        ShapeCounters.Hit($"atomic-exchange:{kind}");
+        address.Emit(ctx);
+        Expr.EmitAs(ctx, value, type);
+        ctx.IL.Add(CilOpCodes.Call, InterlockedMethod(ctx, "Exchange", type, kind, 2));
+        var resultLocal = regs.NewLocal(type);
+        ctx.IL.Add(CilOpCodes.Stloc, resultLocal);
+        regs.Set(ins.Op1Register, new LocalExpr(resultLocal));
+        return true;
+    }
+
+    /// <summary>
+    /// Inline <c>lock xadd [addr], reg</c>: the inlined
+    /// <c>Interlocked.Add(ref location, delta)</c>, which returns the new value
+    /// where the instruction leaves the original in the register and sets flags
+    /// from the sum. The register therefore receives <c>new - delta</c> (delta
+    /// spilled first when re-evaluating it could repeat a side effect) and
+    /// <see cref="LastResult"/> is the new value.
+    /// </summary>
+    private bool AtomicAdd(EmitContext ctx, in Instruction ins)
+    {
+        if (!TryAtomicLocation(ins, allowReference: false, out var address, out var type, out var kind))
+            return false;
+        var delta = ops.Read(ins, 1);
+        if (!AtomicPassable(delta, kind)) return false;
+        ShapeCounters.Hit($"atomic-add:{kind}");
+        if (delta is not (ConstExpr or LocalExpr or ArgExpr))
+        {
+            var deltaLocal = regs.NewLocal(type);
+            Expr.EmitAs(ctx, delta, type);
+            ctx.IL.Add(CilOpCodes.Stloc, deltaLocal);
+            delta = new LocalExpr(deltaLocal);
+        }
+        address.Emit(ctx);
+        Expr.EmitAs(ctx, delta, type);
+        ctx.IL.Add(CilOpCodes.Call, InterlockedMethod(ctx, "Add", type, kind, 2));
+        var resultLocal = regs.NewLocal(type);
+        ctx.IL.Add(CilOpCodes.Stloc, resultLocal);
+        var result = new LocalExpr(resultLocal);
+        LastResult = result;
+        regs.Set(ins.Op1Register, new BinaryExpr(CilOpCodes.Sub, result, delta, kind));
+        return true;
+    }
+
+    /// <summary>
+    /// Inline <c>lock inc/dec [addr]</c>: the inlined
+    /// <c>Interlocked.Increment/Decrement(ref location)</c>; flags come from the
+    /// new value, as with the plain form.
+    /// </summary>
+    private bool AtomicIncrement(EmitContext ctx, in Instruction ins, bool increment)
+    {
+        if (!TryAtomicLocation(ins, allowReference: false, out var address, out var type, out var kind))
+            return false;
+        ShapeCounters.Hit($"atomic-{(increment ? "increment" : "decrement")}:{kind}");
+        address.Emit(ctx);
+        ctx.IL.Add(CilOpCodes.Call,
+            InterlockedMethod(ctx, increment ? "Increment" : "Decrement", type, kind, 1));
+        var resultLocal = regs.NewLocal(type);
+        ctx.IL.Add(CilOpCodes.Stloc, resultLocal);
+        LastResult = new LocalExpr(resultLocal);
+        return true;
+    }
 
     private bool EmitCompareExchange(EmitContext ctx, Action emitAddress, TypeSignature type,
         ValueKind kind, Expr value, Expr comparand)

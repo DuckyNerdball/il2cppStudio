@@ -133,9 +133,25 @@ public static class BridgeCastRecovery
         if (HeadName(required) == HeadName(cast.Type))
         {
             // Same definition: a concrete instantiation wants the bare
-            // value; the erased instantiation itself wants the cast.
-            return !IsObjectInstantiation(required)
-                && Normalized(required) != Normalized(cast.Type);
+            // value; the erased instantiation itself wants the cast. But
+            // only when the bare value can bind there: a value known only
+            // as object (or as the erased instantiation itself, or as an
+            // unrelated known type) needs the explicit cast as its
+            // conversion, and unwrapping strands it in the concrete slot
+            // (CS1503/CS0266). An unannotated value keeps the prior
+            // behaviour: its declaration carries the concrete type.
+            if (IsObjectInstantiation(required)
+                || Normalized(required) == Normalized(cast.Type))
+                return false;
+            var known = InnerType(value);
+            if (known is null) return true;
+            if (known.IsKnownType(KnownTypeCode.Object)) return false;
+            if (known is ParameterizedType erased
+                && erased.Name == HeadName(cast.Type)
+                && erased.TypeArguments.All(arg => arg.IsKnownType(KnownTypeCode.Object)))
+                return false;
+            return known.Name == HeadName(required)
+                || known.GetAllBaseTypes().Any(baseType => baseType.Name == HeadName(required));
         }
         // A different slot type binds the bare value only when the value's
         // own type is that type or derives from it.
@@ -256,7 +272,8 @@ public static class BridgeCastRecovery
             || IsErasedObjectInstantiation(receiverType))
             return ParameterTypeOrNull(method, index, namedParameter);
         var matches = receiverType
-            .GetMethods(m => m.Name == method.Name && m.Parameters.Count == invocation.Arguments.Count)
+            .GetMethods(m => !m.IsStatic && m.Name == method.Name
+                && m.Parameters.Count == invocation.Arguments.Count)
             .ToList();
         if (matches.Count > 0)
         {
@@ -268,14 +285,15 @@ public static class BridgeCastRecovery
                     : index is { } i && i < match.Parameters.Count ? match.Parameters[i] : null;
                 if (p is null) { agreed = null; break; }
                 if (agreed is null) agreed = p.Type;
-                else if (agreed.FullName != p.Type.FullName) { agreed = null; break; }
+                else if (!agreed.Equals(p.Type)) { agreed = null; break; }
             }
             if (agreed is not null)
                 return new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(agreed);
         }
         // Receiver is concrete and does not derive from the erased declaring type
-        // (e.g. CharacterSelectionEvent : UnityEvent<char, int> vs. UnityEvent<object>):
-        // do not force the erased declaring type's parameter onto the call site.
+        // (a derived event type over a concrete instantiation, say, against the
+        // erased one): do not force the erased declaring type's parameter onto
+        // the call site.
         if (!receiverType.Equals(method.DeclaringType)
             && !receiverType.GetAllBaseTypes().Any(b => b.Equals(method.DeclaringType)))
             return null;

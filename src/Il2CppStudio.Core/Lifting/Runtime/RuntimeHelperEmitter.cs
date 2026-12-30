@@ -99,7 +99,24 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 && TryInterlockedInteger(ctx, atomic.Op, atomic.Width, rcx, rdx,
                     ArgumentLocations.ReadHelperArg(regs, 2)) is { } atomicType:
                 return Result(ctx, atomicType);
-            case RuntimeHelperKind.WriteBarrier or RuntimeHelperKind.MetadataInit or RuntimeHelperKind.ClassInit
+            case RuntimeHelperKind.WriteBarrier:
+            {
+                // The set-field form performs the reference store itself
+                // (*target = value) before marking the card; the internal
+                // form only marks, after a store the caller already made.
+                // Eliding both alike loses the store wherever the helper
+                // was the store — static fields in particular. Re-emitting
+                // the store is idempotent when the caller already stored
+                // the same simple value through the same simple address,
+                // so emit it whenever both sides are side-effect-free to
+                // re-evaluate; anything richer keeps the prior elision.
+                if (rcx is AddressExpr { Target: var place } && rdx is not null
+                    && IsSimplePlace(place) && IsSimpleValue(rdx))
+                    EmitPlaceStore(ctx, place, rdx);
+                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
+                return HelperOutcome.Handled;
+            }
+            case RuntimeHelperKind.MetadataInit or RuntimeHelperKind.ClassInit
                  or RuntimeHelperKind.ScopeCleanup or RuntimeHelperKind.ArrayStoreCheck:
                 // ScopeCleanup runs a guard's Dispose through its stack
                 // address invisibly, so its zeroed slots stay stale-prone;
@@ -422,10 +439,19 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.Set(Register.RAX, new NewObjExpr(t, definition, regs));
                 return HelperOutcome.Handled;
             }
-            case RuntimeHelperKind.ArrayNew when TypeOf(rcx) is SzArrayTypeSignature arr:
+            case RuntimeHelperKind.ArrayNew when rdx is not null && TypeOf(rcx) is { } arrayArg
+                && (arrayArg is SzArrayTypeSignature
+                    || arrayArg is not (ArrayTypeSignature or PointerTypeSignature or ByReferenceTypeSignature)):
+            {
+                // Two anchored forms share this kind: the specific form
+                // takes the array class, the plain form takes the element
+                // class. The argument's own shape distinguishes them.
+                var arr = arrayArg as SzArrayTypeSignature
+                    ?? new SzArrayTypeSignature(arrayArg);
                 Expr.EmitAs(ctx, rdx, module.CorLibTypeFactory.Int32);
                 ctx.IL.Add(CilOpCodes.Newarr, Expr.TypeToken(arr.BaseType));
                 return Result(ctx, arr);
+            }
             case RuntimeHelperKind.Box when (TypeOf(rcx) ?? InferBoxType(rdx)) is { } t:
                 Expr.EmitAs(ctx, BoxedValue(ctx, rdx, t), t);
                 ctx.IL.Add(CilOpCodes.Box, Expr.TypeToken(t));
@@ -567,6 +593,22 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                     MethodSignature.CreateStatic(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.Object])));
                 regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
                 return HelperOutcome.Handled;
+            }
+            case RuntimeHelperKind.MonitorTryEnter
+                when rcx is { Kind: ValueKind.Ref } and not MarkerExpr
+                     && rdx is { Kind: ValueKind.I4 or ValueKind.I8 } and not (MarkerExpr or NativeExpr):
+            {
+                // il2cpp_monitor_try_enter(object, timeoutMs) → bool: the inner
+                // function whole-program optimization calls directly, bypassing
+                // the managed Monitor.TryEnter wrapper.
+                Expr.EmitAs(ctx, rcx, module.CorLibTypeFactory.Object);
+                Expr.EmitAs(ctx, rdx, module.CorLibTypeFactory.Int32);
+                var monitor = new TypeReference(module, module.CorLibTypeFactory.CorLibScope,
+                    "System.Threading", "Monitor");
+                ctx.IL.Add(CilOpCodes.Call, new MemberReference(monitor, "TryEnter",
+                    MethodSignature.CreateStatic(module.CorLibTypeFactory.Boolean,
+                        [module.CorLibTypeFactory.Object, module.CorLibTypeFactory.Int32])));
+                return Result(ctx, module.CorLibTypeFactory.Boolean);
             }
             default:
                 Handled--;
@@ -929,6 +971,39 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
     private static bool CanPassReference(Expr expr) =>
         expr is ConstExpr { Value: 0 }
         || expr is not (MarkerExpr or NativeExpr) && expr.Type is not ByReferenceTypeSignature && expr.Kind == ValueKind.Ref;
+
+    private static bool IsSimpleValue(Expr e) =>
+        e is LocalExpr or ArgExpr or ConstExpr { Value: 0 } or StringExpr;
+
+    private static bool IsSimplePlace(Expr place) => place switch
+    {
+        StaticFieldExpr => true,
+        FieldExpr f => IsSimpleValue(f.Instance),
+        ArrayElementExpr a => IsSimpleValue(a.Array) && a.Index is LocalExpr or ArgExpr or ConstExpr,
+        _ => false,
+    };
+
+    private void EmitPlaceStore(EmitContext ctx, Expr place, Expr value)
+    {
+        switch (place)
+        {
+            case StaticFieldExpr sf:
+                Expr.EmitAs(ctx, value, sf.Type);
+                ctx.IL.Add(CilOpCodes.Stsfld, sf.Field);
+                break;
+            case FieldExpr fe:
+                fe.Instance.Emit(ctx);
+                Expr.EmitAs(ctx, value, fe.Type);
+                ctx.IL.Add(CilOpCodes.Stfld, fe.Field);
+                break;
+            case ArrayElementExpr ae:
+                ae.Array.Emit(ctx);
+                Expr.EmitAs(ctx, ae.Index, module.CorLibTypeFactory.Int32);
+                Expr.EmitAs(ctx, value, ae.Type);
+                ctx.IL.Add(CilOpCodes.Stelem, ae.Type.ToTypeDefOrRef());
+                break;
+        }
+    }
 
     /// <summary>Exact type of a TypeInfo marker, from its runtime-metadata usage (Il2CppType index).</summary>
     private TypeSignature? TypeOf(Expr e)

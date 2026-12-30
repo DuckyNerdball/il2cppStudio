@@ -500,6 +500,105 @@ public sealed class LifterStateTests
     }
 
     [Fact]
+    public void ZeroToAGenericParameterEmitsTheDefaultNotNull()
+    {
+        // An all-zero argument for an unconstrained type parameter is
+        // default(T): a bare ldnull does not verify against !T, and
+        // ldnull/unbox.any throws when T is a value type. The initobj
+        // temp is the exact default for every instantiation.
+        var (ctx, il) = NewEmitContext(out _);
+        var body = il.Owner;
+        ctx.NewLocal = type =>
+        {
+            var local = new CilLocalVariable(type);
+            body.LocalVariables.Add(local);
+            return local;
+        };
+
+        Expr.EmitAs(ctx, new ConstExpr(0, ValueKind.I8),
+            new GenericParameterSignature(GenericParameterType.Type, 0));
+
+        Assert.Equal(
+            [CilCode.Ldloca, CilCode.Initobj, CilCode.Ldloc],
+            il.Select(i => i.OpCode.Code).ToArray());
+    }
+
+    [Fact]
+    public void DifferingFieldTokensInOneSlotJoinOnAHandleLocal()
+    {
+        // Constant-data handles selected on either arm and stored to
+        // the same stack slot: each arm materializes its token as
+        // ldtoken into one RuntimeFieldHandle phi local instead of
+        // the slot going unbound at the merge.
+        var (ctx, il) = NewEmitContext(out var module);
+        var regs = new RegisterTracker(il.Owner, module.CorLibTypeFactory);
+        var predA = new NativeBlock { Va = 0x1000 };
+        var predB = new NativeBlock { Va = 0x1010 };
+        var join = new NativeBlock { Va = 0x1020 };
+        predA.Successors.Add(join);
+        predB.Successors.Add(join);
+        join.Predecessors.Add(predA);
+        join.Predecessors.Add(predB);
+
+        MarkerExpr Token(string name, int index) => new(MarkerKind.FieldInfo, index, name,
+            usage: new Il2CppStudio.Core.Registration.MetadataUsage(
+                0, Il2CppStudio.Core.Registration.MetadataUsageKind.FieldRva, index))
+        {
+            FieldToken = new FieldDefinition(name,
+                FieldAttributes.Public | FieldAttributes.Static, module.CorLibTypeFactory.Int32),
+        };
+
+        regs.EnterBlock(predA, isEntry: true);
+        regs.RspDelta = 0x40;
+        regs.SetSlot(-32, Token("First", 1), 8);
+        regs.SpillLiveOut(ctx, predA);
+
+        regs.EnterBlock(predB, isEntry: true);
+        regs.RspDelta = 0x40;
+        regs.SetSlot(-32, Token("Second", 2), 8);
+        regs.SpillLiveOut(ctx, predB);
+
+        regs.EnterBlock(join, isEntry: false);
+        var joined = Assert.IsType<LocalExpr>(regs.GetSlot(-32));
+        Assert.Equal("System.RuntimeFieldHandle", joined.Local.VariableType.FullName);
+        Assert.Equal(2, il.Count(i => i.OpCode.Code == CilCode.Ldtoken));
+        Assert.Equal(2, il.Count(i => i.OpCode.Code == CilCode.Stloc
+            && i.Operand is CilLocalVariable local && local == joined.Local));
+    }
+
+    [Fact]
+    public void UnresolvableFieldTokenInOneSlotDeclinesTheJoin()
+    {
+        var (ctx, il) = NewEmitContext(out var module);
+        var regs = new RegisterTracker(il.Owner, module.CorLibTypeFactory);
+        var predA = new NativeBlock { Va = 0x1000 };
+        var predB = new NativeBlock { Va = 0x1010 };
+        var join = new NativeBlock { Va = 0x1020 };
+        predA.Successors.Add(join);
+        predB.Successors.Add(join);
+        join.Predecessors.Add(predA);
+        join.Predecessors.Add(predB);
+
+        MarkerExpr Token(int index) => new(MarkerKind.FieldInfo, index, "field",
+            usage: new Il2CppStudio.Core.Registration.MetadataUsage(
+                0, Il2CppStudio.Core.Registration.MetadataUsageKind.FieldRva, index));
+
+        regs.EnterBlock(predA, isEntry: true);
+        regs.RspDelta = 0x40;
+        regs.SetSlot(-32, Token(1), 8);
+        regs.SpillLiveOut(ctx, predA);
+
+        regs.EnterBlock(predB, isEntry: true);
+        regs.RspDelta = 0x40;
+        regs.SetSlot(-32, Token(2), 8);
+        regs.SpillLiveOut(ctx, predB);
+
+        regs.EnterBlock(join, isEntry: false);
+        Assert.Null(regs.GetSlot(-32));
+        Assert.DoesNotContain(il, i => i.OpCode.Code == CilCode.Ldtoken);
+    }
+
+    [Fact]
     public void NegativeFloatZeroToAReferenceTargetKeepsTheReinterpret()
     {
         // -0f compares equal to 0f but its sign bit is set: those bits are not a null pointer.
@@ -1741,6 +1840,90 @@ public sealed class LifterStateTests
             Assert.DoesNotContain(il, ins => ins.OpCode == CilOpCodes.Ldstr && ins.Operand is "rbp");
             Assert.DoesNotContain(il, ins => ins.OpCode == CilOpCodes.Call && ins.Operand?.ToString()?.Contains("Asm", StringComparison.Ordinal) == true);
             // Genuine scalar slot still gets a phi local.
+            Assert.IsType<LocalExpr>(regs.GetSlot(32));
+        }
+        finally { ArgumentLocations.Abi = prevAbi; }
+    }
+
+    [Fact]
+    public void DeferredSlotPhi_RejectsNativeUnderAnyWrapper()
+    {
+        // Native residue under any wrapper — bit cast, math call, array
+        // element, unbox, type test — must not materialize into a phi local:
+        // the phi store would splice the Asm call into every predecessor.
+        // A load through a proven address and a plain constant still join.
+        var (regs, _, _) = NewTracker();
+        var (ctx, il) = NewEmitContext(out var module);
+        var corlib = module.CorLibTypeFactory;
+        var join = NewBlock();
+        join.Predecessors.AddRange([NewBlock(), NewBlock()]);
+
+        Expr Native(string text, ValueKind kind) => new NativeExpr(text, kind);
+        var wrapped = new (long Key, Expr Value)[]
+        {
+            (24, new BitCastExpr(Native("bits", ValueKind.I4), corlib.Int32)),
+            (32, new MathCallExpr("Abs", corlib.Int32, Native("absarg", ValueKind.I4))),
+            (40, new ArrayElementExpr(Native("arr", ValueKind.Ref), new ConstExpr(0, ValueKind.I4), corlib.Int32)),
+            (48, new UnboxExpr(Native("boxed", ValueKind.Ref), corlib.Int32)),
+            (56, new IsInstExpr(Native("candidate", ValueKind.Ref), corlib.String)),
+        };
+        foreach (var (key, value) in wrapped)
+            regs.SetSlot(key, value, width: 4);
+        var loadLocal = regs.NewLocal(corlib.Int32);
+        regs.SetSlot(64, new IndirectExpr(
+            new AddressExpr(new LocalExpr(loadLocal)), corlib.Int32), width: 4);
+        regs.SetSlot(72, new ConstExpr(0, ValueKind.I4), width: 4);
+
+        regs.EmitEntrySlotPhiStores(ctx, join);
+
+        foreach (var (key, value) in wrapped)
+            Assert.Same(value, regs.GetSlot(key));
+        Assert.DoesNotContain(il, ins => ins.OpCode == CilOpCodes.Ldstr);
+        Assert.IsType<LocalExpr>(regs.GetSlot(64));
+        Assert.IsType<LocalExpr>(regs.GetSlot(72));
+    }
+
+    [Fact]
+    public void MultiRecordSlotPhi_RejectsWrappedNative_OnWin32()
+    {
+        // Two lifted predecessors and one still unlifted: the deferred phi
+        // declines the wrapped native value, and the multi-record join must
+        // decline it too instead of splicing the Asm call into a predecessor.
+        var prevAbi = ArgumentLocations.Abi;
+        ArgumentLocations.Abi = NativeAbi.Win32;
+        try
+        {
+            var (regs, _, _) = NewTracker();
+            regs.AllowDeferredJoins = true;
+            var predA = NewBlock();
+            var predB = NewBlock();
+            var unlifted = NewBlock();
+            var join = NewBlock();
+            foreach (var pred in new[] { predA, predB, unlifted })
+            {
+                pred.Successors.Add(join);
+                join.Predecessors.Add(pred);
+            }
+
+            var (ctxA, ilA) = NewEmitContext(out var module);
+            var corlib = module.CorLibTypeFactory;
+            regs.EnterBlock(predA, isEntry: true);
+            regs.SetSlot(24, new ConvExpr(new NativeExpr("rbp", ValueKind.I8), corlib.Int32), width: 4);
+            regs.SetSlot(32, new ConstExpr(0, ValueKind.I4), width: 4);
+            regs.SpillLiveOut(ctxA, predA);
+
+            var (ctxB, ilB) = NewEmitContext(out _);
+            regs.EnterBlock(predB, isEntry: false);
+            regs.SetSlot(24, new ConstExpr(7, ValueKind.I4), width: 4);
+            regs.SetSlot(32, new ConstExpr(1, ValueKind.I4), width: 4);
+            regs.SpillLiveOut(ctxB, predB);
+
+            regs.EnterBlock(join, isEntry: false);
+
+            Assert.Null(regs.GetSlot(24));
+            Assert.DoesNotContain(ilA.Concat(ilB),
+                ins => ins.OpCode == CilOpCodes.Ldstr && ins.Operand is "rbp");
+            // The genuine differing scalar slot still joins into a phi local.
             Assert.IsType<LocalExpr>(regs.GetSlot(32));
         }
         finally { ArgumentLocations.Abi = prevAbi; }

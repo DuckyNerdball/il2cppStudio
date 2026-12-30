@@ -92,6 +92,18 @@ public sealed class ReturnEmitter(MethodShape shape, RegisterTracker regs, Entry
             ctx.IL.Add(CilOpCodes.Ret);
             return;
         }
+        if (type is GenericParameterSignature)
+        {
+            // default(T), not null: a bare ldnull neither verifies
+            // against !T nor compiles as a return of an unconstrained
+            // type parameter.
+            var temp = regs.NewLocal(type);
+            ctx.IL.Add(CilOpCodes.Ldloca, temp);
+            ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(type));
+            ctx.IL.Add(CilOpCodes.Ldloc, temp);
+            ctx.IL.Add(CilOpCodes.Ret);
+            return;
+        }
         switch (Expr.KindOf(type))
         {
             case ValueKind.Void: break;

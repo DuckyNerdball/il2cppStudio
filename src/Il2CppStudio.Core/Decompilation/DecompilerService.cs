@@ -348,7 +348,7 @@ public sealed class DecompilerService : IDisposable
             // qualification passes below and the late AmbiguousTypeQualification call in Finish qualify them.
             var tFixPass = ExportProfiler.Start();
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.Apply")) Transforms.CompileFixups.Apply(tree, in flags,
-                ReferenceDirectory is null ? null : IsVisibleInReference, compilation, _model, _is64Bit);
+                IsVisibleInReference, compilation, _model, _is64Bit);
             ExportProfiler.RecordFixCompileFixups(tFixPass);
             // A `value:` label can only come from a property setter the lifter resolved the call through (CS1739).
             if (Transforms.PassSwitch.IsEnabled("CompileFixups.DropUnmatchedArgumentLabels")) Transforms.CompileFixups.DropUnmatchedArgumentLabels(tree);
@@ -1661,11 +1661,14 @@ public sealed class DecompilerService : IDisposable
     /// Directory of the publicized reference copies the exported project compiles against (see
     /// <see cref="Workspace.ProjectReferences"/>). A member that the stub reports as inaccessible is checked against
     /// the copy the compiler actually sees: publicizing (and the project's reference set) is what decides whether the
-    /// lifted call binds or has to become a native call.
+    /// lifted call binds or has to become a native call. Null outside an export (inspect/GUI/MCP renders):
+    /// visibility is then computed from the publicizer's own rules, so an interactive render shows the same
+    /// bound call an export would instead of collapsing it into a native call for lack of a directory.
     /// </summary>
     public string? ReferenceDirectory { get; set; }
 
     private readonly ConcurrentDictionary<string, Dictionary<string, AsmResolver.DotNet.TypeDefinition>?> _referenceTypes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, HashSet<string>> _publicizeSkipSets = new(StringComparer.OrdinalIgnoreCase);
 
     private Dictionary<string, AsmResolver.DotNet.TypeDefinition>? LoadReferenceTypes(int imageIndex)
     {
@@ -1690,11 +1693,27 @@ public sealed class DecompilerService : IDisposable
     /// <summary>
     /// True when the compiled project can call this member directly: the publicized reference copy declares the same
     /// declaring type with a public member of that name. Such a call is exactly what the original source had, so it must
-    /// stay a call instead of becoming <c>CallNative("inaccessible:…")</c>.
+    /// stay a call instead of becoming <c>CallNative("inaccessible:…")</c>. During an export the materialized copy
+    /// on disk is the ground truth (it also covers a pristine copy that could not be publicized and was kept
+    /// as-is); with no reference directory the same answer is computed from the publicizer's rules, gated on
+    /// the assembly actually having a reference copy in an export (a stub image, or a pristine BCL assembly).
     /// </summary>
     public bool IsVisibleInReference(IMember member)
     {
         if (member.DeclaringTypeDefinition is not { } decl || member.ParentModule?.AssemblyName is not { } assemblyName) return false;
+        if (ReferenceDirectory is null)
+        {
+            var pristineBcl = BclReferenceProvider.IsBclAssembly(assemblyName) && _bcl.Find(assemblyName) is not null;
+            // No reference copy would exist for an unknown assembly, so a non-public member stays
+            // invisible; a public one needs no publicizing and stays callable as before.
+            if (!pristineBcl && _stubs.FindImage(assemblyName) < 0)
+                return member.Accessibility == Accessibility.Public;
+            // Mirror ProjectReferences: a pristine BCL copy skips duplicated types across both the model
+            // and the pristine BCL set; a stub reference skips only model duplicates.
+            var skip = _publicizeSkipSets.GetOrAdd(assemblyName, name =>
+                Workspace.ProjectReferences.SkipPublicizingFor(_model, name, pristineBcl ? _bcl : null));
+            return Workspace.ReferencePublicizer.IsVisibleAfterPublicizing(member, skip);
+        }
         var image = _stubs.FindImage(assemblyName);
         if (image < 0 || LoadReferenceTypes(image) is not { } types) return false;
         if (!types.TryGetValue(AsmResolverName(decl), out var type)) return false;

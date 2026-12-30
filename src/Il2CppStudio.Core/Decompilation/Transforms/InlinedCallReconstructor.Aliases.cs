@@ -381,10 +381,20 @@ public static partial class InlinedCallReconstructor
         _ => t.ToString(),
     };
 
-    private static bool DuplicateSingleStatementGotoTails(BlockStatement body)
+    internal static bool DuplicateSingleStatementGotoTails(BlockStatement body)
     {
         if (!AstWalk.HasAny<LabelStatement>(body) || !AstWalk.HasAny<GotoStatement>(body))
             return false;
+
+        // Labels are scoped to the lambda/local-function body that declares
+        // them, and independent bodies reuse the same IL_xxxx names. A goto
+        // in another lambda neither targets this label nor can receive its
+        // tail (the tail's locals are not in scope there), so every match
+        // below stays inside one boundary.
+        AstNode Boundary(AstNode node) =>
+            node.Ancestors.TakeWhile(a => a != body)
+                .FirstOrDefault(a => a is LambdaExpression or AnonymousMethodExpression
+                    or LocalFunctionDeclarationStatement) ?? body;
 
         var any = false;
         var progress = true;
@@ -427,7 +437,12 @@ public static partial class InlinedCallReconstructor
 
                     if (stmts[termIdx] is GotoStatement nextG && nextG.Label == lbl.Label) continue;
 
-                    var targetingGotos = AstWalk.Collect<GotoStatement>(body, g => g.Label == lbl.Label);
+                    if (AstWalk.Collect<LabelStatement>(body,
+                            other => other != lbl && other.Label == lbl.Label
+                                && Boundary(other) == Boundary(lbl)).Count > 0)
+                        continue;
+                    var targetingGotos = AstWalk.Collect<GotoStatement>(body,
+                        g => g.Label == lbl.Label && Boundary(g) == Boundary(lbl));
                     if (targetingGotos.Count == 0 || targetingGotos.Count > 6) continue;
                     if (targetingGotos.Any(g => g.Parent is not BlockStatement)) continue;
 
@@ -484,12 +499,10 @@ public static partial class InlinedCallReconstructor
 
             if (!progress)
             {
-                var usedLabels = new HashSet<string>(
-                    AstWalk.Collect<GotoStatement>(body).Select(static g => g.Label).OfType<string>(),
-                    StringComparer.Ordinal);
+                var gotos = AstWalk.Collect<GotoStatement>(body);
                 foreach (var lbl in AstWalk.Collect<LabelStatement>(body))
                 {
-                    if (!usedLabels.Contains(lbl.Label))
+                    if (!gotos.Any(g => g.Label == lbl.Label && Boundary(g) == Boundary(lbl)))
                     {
                         lbl.Remove();
                         progress = true;

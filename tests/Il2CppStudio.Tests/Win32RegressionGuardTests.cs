@@ -581,6 +581,108 @@ public sealed class Win32RegressionGuardTests
     }
 
     [Fact]
+    public void ReinterpretFixups_StringReadCursor_FoldsOn64Bit_DeclinesSignedAndWrongOffset()
+    {
+        var compilation = LoadSelfCompilation(out var pe);
+        using var _pe = pe;
+        var stringType = compilation.FindType(KnownTypeCode.String);
+
+        SyntaxTree Build(long offset, string castKeyword)
+        {
+            var text = new IdentifierExpression("text");
+            text.AddAnnotation(new ResolveResult(stringType));
+            var inner = NativeIntrinsicsAst.Reinterpret(new PrimitiveType("nint"), text);
+            var add = new BinaryOperatorExpression(inner, BinaryOperatorType.Add, new PrimitiveExpression(offset));
+            var declCur = new VariableDeclarationStatement(new SimpleType("nint"), "cur", add);
+            var deref = new UnaryOperatorExpression(
+                UnaryOperatorType.Dereference,
+                new CastExpression(new PrimitiveType(castKeyword).MakePointerType(), new IdentifierExpression("cur")));
+            var declCh = new VariableDeclarationStatement(new PrimitiveType("ushort"), "ch", deref);
+            var stride = new ExpressionStatement(
+                new AssignmentExpression(new IdentifierExpression("cur"), AssignmentOperatorType.Add, new PrimitiveExpression(2)));
+            var inc = new ExpressionStatement(
+                new UnaryOperatorExpression(UnaryOperatorType.PostIncrement, new IdentifierExpression("i")));
+            return Tree(declCur, declCh, stride, inc);
+        }
+
+        var folded = Build(20, "ushort");
+        ReinterpretFixups.Apply(folded, is64Bit: true);
+        Assert.Contains("text[i]", Render(folded));
+
+        var signed = Build(20, "short");
+        ReinterpretFixups.Apply(signed, is64Bit: true);
+        Assert.DoesNotContain("text[i]", Render(signed));
+
+        var wrongOffset = Build(32, "ushort");
+        ReinterpretFixups.Apply(wrongOffset, is64Bit: true);
+        Assert.DoesNotContain("text[i]", Render(wrongOffset));
+    }
+
+    [Fact]
+    public void SharedSetterProof_AcceptsStorePlusMarkingTail_DeclinesOtherShapes()
+    {
+        static IReadOnlyList<Instruction> Assemble64(Action<Assembler> build)
+        {
+            var asm = new Assembler(64);
+            build(asm);
+            using var stream = new MemoryStream();
+            asm.Assemble(new StreamCodeWriter(stream), 0x140001000UL);
+            var bytes = stream.ToArray();
+            var decoder = Iced.Intel.Decoder.Create(64, new ByteArrayCodeReader(bytes), 0x140001000UL);
+            var list = new List<Instruction>();
+            while (decoder.IP < 0x140001000UL + (ulong)bytes.Length)
+                list.Add(decoder.Decode());
+            return list;
+        }
+
+        var storeAndMarking = Assemble64(a =>
+        {
+            var done = a.CreateLabel();
+            a.mov(__qword_ptr[rcx + 0x18], rdx);
+            a.mov(rax, __qword_ptr[rcx]);
+            a.test(rax, rax);
+            a.je(done);
+            a.shr(rax, 8);
+            a.Label(ref done);
+            a.ret();
+        });
+        Assert.Equal((0x18L, 8), CallDispatcher.ProveSharedSetter(storeAndMarking));
+
+        var narrow = Assemble64(a =>
+        {
+            a.mov(__dword_ptr[rcx + 0x10], edx);
+            a.ret();
+        });
+        Assert.Equal((0x10L, 4), CallDispatcher.ProveSharedSetter(narrow));
+
+        var branchSkipsStore = Assemble64(a =>
+        {
+            var done = a.CreateLabel();
+            a.test(rdx, rdx);
+            a.je(done);
+            a.mov(__qword_ptr[rcx + 0x18], rdx);
+            a.Label(ref done);
+            a.ret();
+        });
+        Assert.Null(CallDispatcher.ProveSharedSetter(branchSkipsStore));
+
+        var secondStore = Assemble64(a =>
+        {
+            a.mov(__qword_ptr[rcx + 0x18], rdx);
+            a.mov(__qword_ptr[rcx + 0x20], rdx);
+            a.ret();
+        });
+        Assert.Null(CallDispatcher.ProveSharedSetter(secondStore));
+
+        var wrongValue = Assemble64(a =>
+        {
+            a.mov(__qword_ptr[rcx + 0x18], rax);
+            a.ret();
+        });
+        Assert.Null(CallDispatcher.ProveSharedSetter(wrongValue));
+    }
+
+    [Fact]
     public void Win32ClassInitGuard_AndInlinedCastClass_RecoverCleanlyOnX86()
     {
         var prevAbi = ArgumentLocations.Abi;

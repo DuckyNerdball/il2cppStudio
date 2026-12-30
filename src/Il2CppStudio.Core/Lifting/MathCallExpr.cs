@@ -8,6 +8,7 @@ namespace Il2CppStudio.Core.Lifting;
 /// <summary>Call to a System.Math method (Sqrt, Abs, Max, Min) reconstructed from a native instruction or CRT call.</summary>
 public sealed class MathCallExpr(string name, TypeSignature type, params Expr[] args) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => args;
     public string Name => name;
     public IReadOnlyList<Expr> Args => args;
 
@@ -49,6 +50,7 @@ public sealed class MathCallExpr(string name, TypeSignature type, params Expr[] 
 /// </summary>
 public sealed class BitOperationExpr(string name, TypeSignature operandType, TypeSignature resultType, Expr operand) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [operand];
     public string Name => name;
     public Expr Operand => operand;
     public override TypeSignature Type => resultType;
@@ -77,6 +79,7 @@ public sealed class BitOperationExpr(string name, TypeSignature operandType, Typ
 /// </summary>
 public sealed class MulHiExpr(Expr left, Expr right, bool signed, TypeSignature type) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [left, right];
     public Expr Left => left;
     public Expr Right => right;
     public bool Signed => signed;

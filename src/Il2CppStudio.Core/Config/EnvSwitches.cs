@@ -85,6 +85,7 @@ public static class EnvSwitches
     public const string NoDelegateGenericScope = "IL2CPPSTUDIO_NO_DELEGATE_GENERIC_SCOPE";
     public const string NoDelegateReturnBuffer = "IL2CPPSTUDIO_NO_DELEGATE_RETURN_BUFFER";
     public const string NoDelegateScalarForward = "IL2CPPSTUDIO_NO_DELEGATE_SCALAR_FORWARD";
+    public const string NoErasedPlaceholderDrop = "IL2CPPSTUDIO_NO_ERASED_PLACEHOLDER_DROP";
     public const string NoEvidenceShadow = "IL2CPPSTUDIO_NO_EVIDENCE_SHADOW";
     public const string NoExactBox = "IL2CPPSTUDIO_NO_EXACT_BOX";
     public const string NoExactKlassCast = "IL2CPPSTUDIO_NO_EXACT_KLASS_CAST";
@@ -109,6 +110,7 @@ public static class EnvSwitches
     public const string NoProvenNullLocal = "IL2CPPSTUDIO_NO_PROVEN_NULL_LOCAL";
     public const string NoRefNullCompare = "IL2CPPSTUDIO_NO_REF_NULL_COMPARE";
     public const string NoRgctxStackMarker = "IL2CPPSTUDIO_NO_RGCTX_STACK_MARKER";
+    public const string NoSharedSetter = "IL2CPPSTUDIO_NO_SHARED_SETTER";
     public const string NoSlotWitness = "IL2CPPSTUDIO_NO_SLOT_WITNESS";
     public const string NoStaticClassKlassPlace = "IL2CPPSTUDIO_NO_STATIC_CLASS_KLASS_PLACE";
     public const string NoStructCopy = "IL2CPPSTUDIO_NO_STRUCT_COPY";
@@ -165,6 +167,7 @@ public static class EnvSwitches
         new(NoDelegateGenericScope, EnvSwitchKind.KillSwitch, "Disable delegate generic-scope recovery.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoDelegateReturnBuffer, EnvSwitchKind.KillSwitch, "Disable delegate return-buffer recovery.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoDelegateScalarForward, EnvSwitchKind.KillSwitch, "Disable delegate scalar forwarding.", "mechanism enabled", "Delegate dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoErasedPlaceholderDrop, EnvSwitchKind.KillSwitch, "Disable erased generic placeholder argument dropping.", "mechanism enabled", "Decompilation", "erased placeholder drop", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoEvidenceShadow, EnvSwitchKind.KillSwitch, "Force-disable shared-evidence shadow fact production and decision differ even when IL2CPPSTUDIO_EVIDENCE_SHADOW is set.", "shadow off by default", "Evidence layer", "shared-evidence batches 0-3", "Remove once place binding, call dispatch and helper roles decide from facts and the shadow differ is retired for those families.", false),
         new(NoExactBox, EnvSwitchKind.KillSwitch, "Disable exact-box recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoExactKlassCast, EnvSwitchKind.KillSwitch, "Disable exact class-cast recovery.", "mechanism enabled", "Memory resolution", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
@@ -189,6 +192,7 @@ public static class EnvSwitches
         new(NoProvenNullLocal, EnvSwitchKind.KillSwitch, "Disable proven-null spill-local recovery on ARM64.", "mechanism enabled", "ARM64 lifting", "proven-null spill locals", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoRefNullCompare, EnvSwitchKind.KillSwitch, "Disable reference null-compare recovery.", "mechanism enabled", "Lifting expressions", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoRgctxStackMarker, EnvSwitchKind.KillSwitch, "Disable rgctx stack-marker recovery.", "mechanism enabled", "Call dispatch", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
+        new(NoSharedSetter, EnvSwitchKind.KillSwitch, "Disable shared field-store recovery for folded setter bodies.", "mechanism enabled", "Call dispatch", "shared setter", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoSlotWitness, EnvSwitchKind.KillSwitch, "Disable slot-witness propagation over proven producers on ARM64.", "mechanism enabled", "ARM64 lifting", "slot witness propagation", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoStaticClassKlassPlace, EnvSwitchKind.KillSwitch, "Disable static-class descriptor static-fields place recovery.", "mechanism enabled", "lifting", "static-class klass place", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),
         new(NoStructCopy, EnvSwitchKind.KillSwitch, "Disable struct-copy recovery in runtime-helper mapping.", "mechanism enabled", "Runtime helper mapping", "pre-registry", "Remove once the mechanism survives two gated slices with no regression blamed on it and no workflow sets it.", false),

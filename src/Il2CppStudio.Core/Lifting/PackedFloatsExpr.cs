@@ -12,6 +12,7 @@ namespace Il2CppStudio.Core.Lifting;
 /// </summary>
 public sealed class PackedFloatsExpr(Expr lane0, Expr lane1, TypeSignature single, Expr? wholeSource = null) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => NonNull(lane0, lane1, wholeSource);
     public Expr Lane0 => lane0;
     public Expr Lane1 => lane1;
     public Expr? WholeSource => wholeSource;
@@ -36,6 +37,7 @@ public sealed class PackedFloatsExpr(Expr lane0, Expr lane1, TypeSignature singl
 /// </summary>
 public sealed class PackedFloat4Expr(Expr lane0, Expr lane1, Expr lane2, Expr lane3, TypeSignature single, Expr? wholeSource = null) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => NonNull(lane0, lane1, lane2, lane3, wholeSource);
     public Expr Lane0 => lane0;
     public Expr Lane1 => lane1;
     public Expr Lane2 => lane2;
@@ -54,6 +56,7 @@ public sealed class PackedFloat4Expr(Expr lane0, Expr lane1, Expr lane2, Expr la
 /// </summary>
 public sealed class PackedIntsExpr(Expr lo, Expr hi, Expr? wholeSource = null) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => NonNull(lo, hi, wholeSource);
     public Expr Lo => lo;
     public Expr Hi => hi;
     public Expr? WholeSource => wholeSource;
@@ -76,6 +79,7 @@ public sealed class PackedIntsExpr(Expr lo, Expr hi, Expr? wholeSource = null) :
 /// <summary>Two 8-bit fields packed into a 16-bit register or stack slot (e.g. a 2-byte struct such as <c>SimulatedKeyState</c>).</summary>
 public sealed class PackedBytesExpr(Expr lo, Expr hi) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [lo, hi];
     public Expr Lo => lo;
     public Expr Hi => hi;
     public override ValueKind Kind => ValueKind.I4;
@@ -106,6 +110,7 @@ public readonly record struct PackedLane(int Offset, int Width, Expr Value);
 /// </summary>
 public sealed class PackedLanesExpr : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [.. Parts.Select(p => p.Value)];
     public IReadOnlyList<PackedLane> Parts { get; }
     public int TotalSize { get; }
 
@@ -198,6 +203,7 @@ public sealed class PackedLanesExpr : Expr
 /// </summary>
 public sealed class PackedChunkExpr(IReadOnlyList<PackedLane> lanes, int totalSize) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [.. lanes.Select(l => l.Value)];
     public IReadOnlyList<PackedLane> Lanes => lanes;
     public int TotalSize => totalSize;
     public override ValueKind Kind => ValueKind.I8;

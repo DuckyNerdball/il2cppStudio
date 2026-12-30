@@ -397,6 +397,113 @@ internal static class CompilePatterns
 
     internal static bool TryRemapInaccessibleBinding(InvocationExpression parentInv, MemberReferenceExpression mr, IMember member, ITypeDefinition declTd)
     {
+        // The standard dispose pattern inlined into a caller prints as a call to
+        // the protected Dispose(bool) with a literal true. The public
+        // parameterless Dispose() is exactly that call plus finalizer
+        // suppression, so respell it; Dispose(false) (finalizer path, managed
+        // state must not be touched) and a non-literal argument decline.
+        if (member is IMethod { Name: "Dispose", IsStatic: false } dispose
+            && dispose.Parameters.Count == 1
+            && dispose.Parameters[0].Type.IsKnownType(KnownTypeCode.Boolean)
+            && parentInv.Arguments.Count == 1
+            && UnwrapParens(parentInv.Arguments.First()) is PrimitiveExpression { Value: true }
+            && declTd.GetAllBaseTypes().Append(declTd).Any(t =>
+                t.GetMethods(m => m.Name == "Dispose" && m.Parameters.Count == 0
+                    && m.Accessibility == Accessibility.Public).Any()))
+        {
+            mr.MemberName = "Dispose";
+            parentInv.Arguments.Clear();
+            return true;
+        }
+
+        // Dictionary.TryInsert(key, value, behaviour) is the internal
+        // spelling an inlined public wrapper leaves behind. The literal
+        // behaviour is the discriminator: ThrowOnExisting is Add,
+        // None is TryAdd, OverwriteExisting is the indexer setter.
+        // Add and the indexer setter return void/value, so their
+        // respell requires the bool result to be discarded; TryAdd
+        // returns the same bool. A computed behaviour declines.
+        if (member is IMethod { Name: "TryInsert", IsStatic: false } tryInsert
+            && declTd.Name == "Dictionary" && declTd.TypeArguments.Count == 2
+            && declTd.Namespace == "System.Collections.Generic"
+            && tryInsert.Parameters.Count == 3
+            && parentInv.Arguments.Count == 3
+            && BehaviourName(UnwrapParens(parentInv.Arguments.ElementAt(2)), tryInsert) is { } behaviourName)
+        {
+            var discarded = parentInv.Parent is ExpressionStatement;
+            var insertArgs = parentInv.Arguments.ToList();
+            switch (behaviourName)
+            {
+                case "ThrowOnExisting" when discarded
+                    && declTd.GetMethods(m => m.Name == "Add" && m.Parameters.Count == 2).Any():
+                    mr.MemberName = "Add";
+                    mr.RemoveAnnotations<MemberResolveResult>();
+                    parentInv.RemoveAnnotations<InvocationResolveResult>();
+                    parentInv.Arguments.Clear();
+                    parentInv.Arguments.Add(insertArgs[0].Detach());
+                    parentInv.Arguments.Add(insertArgs[1].Detach());
+                    return true;
+                // TryAdd does not exist on older profiles; respell only
+                // when the bound dictionary definition declares it.
+                case "None" when declTd.GetMethods(
+                    m => m.Name == "TryAdd" && m.Parameters.Count == 2).Any():
+                    mr.MemberName = "TryAdd";
+                    mr.RemoveAnnotations<MemberResolveResult>();
+                    parentInv.RemoveAnnotations<InvocationResolveResult>();
+                    parentInv.Arguments.Clear();
+                    parentInv.Arguments.Add(insertArgs[0].Detach());
+                    parentInv.Arguments.Add(insertArgs[1].Detach());
+                    return true;
+                case "OverwriteExisting" when discarded:
+                    parentInv.ReplaceWith(new AssignmentExpression(
+                        new IndexerExpression(mr.Target.Detach(), insertArgs[0].Detach()),
+                        insertArgs[1].Detach()));
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        static string? BehaviourName(Expression behaviour, IMethod tryInsert)
+        {
+            switch (behaviour)
+            {
+                case MemberReferenceExpression memberRef
+                    when memberRef.MemberName is "None" or "OverwriteExisting" or "ThrowOnExisting":
+                    // Verify the member's declaring type is the behaviour
+                    // enum when annotated; unannotated, the target
+                    // spelling must name it.
+                    var annotated = memberRef.Annotation<MemberResolveResult>()?.Member
+                        ?.DeclaringTypeDefinition;
+                    if (annotated is not null)
+                        return annotated.Equals(tryInsert.Parameters[2].Type.GetDefinition())
+                            ? memberRef.MemberName
+                            : null;
+                    return memberRef.Target.ToString().EndsWith(
+                        "InsertionBehavior", StringComparison.Ordinal)
+                        ? memberRef.MemberName
+                        : null;
+                case CastExpression cast
+                    when cast.Type.ToString().EndsWith("InsertionBehavior", StringComparison.Ordinal)
+                        || cast.Type.ToString() is "int" or "long" or "System.Int32" or "System.Int64":
+                    return BehaviourName(UnwrapParens(cast.Expression), tryInsert);
+                case PrimitiveExpression { Value: int or long } primitive:
+                    // Derive the numeric mapping from the behaviour enum's
+                    // own metadata rather than hard-coding values.
+                    var enumDef = tryInsert.Parameters[2].Type.GetDefinition();
+                    if (enumDef is null) return null;
+                    var value = Convert.ToInt64(primitive.Value);
+                    foreach (var field in enumDef.GetFields())
+                        if (field.IsConst && field.GetConstantValue() is int or long or uint or ulong or short or ushort or byte or sbyte
+                            && Convert.ToInt64(field.GetConstantValue()) == value
+                            && field.Name is "None" or "OverwriteExisting" or "ThrowOnExisting")
+                            return field.Name;
+                    return null;
+                default:
+                    return null;
+            }
+        }
+
         var name = member.Name;
         string? propName = null;
         var isSet = false;

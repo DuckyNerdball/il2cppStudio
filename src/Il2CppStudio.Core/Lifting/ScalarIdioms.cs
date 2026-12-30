@@ -519,11 +519,26 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                     writer.Write(ctx, ins, new MathCallExpr("Abs", f.Single, src));
                 return true;
             }
-            case Mnemonic.Xorps or Mnemonic.Xorpd when !(ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register)
-                                                       && IsFloatSignMask(ins):
+            case Mnemonic.Xorps or Mnemonic.Xorpd when !(ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register):
             {
                 var src = ops.Read(ins, 0);
-                if (src is PackedFloatsExpr pf)
+                // The mask width must match the mnemonic: a double sign mask
+                // (low 32 bits zero) under xorps negates nothing, and a
+                // single sign mask under xorpd flips mantissa bits, not the
+                // sign. Packed sources additionally need the sign bit in
+                // every lane they carry, not just lane 0.
+                var lanes = src switch
+                {
+                    PackedFloat4Expr => 4,
+                    PackedFloatsExpr => 2,
+                    _ => 1,
+                };
+                if (!IsFloatSignMask(ins, lanes)) return false;
+                if (src is PackedFloat4Expr pf4)
+                    writer.Write(ctx, ins, new PackedFloat4Expr(
+                        new UnaryExpr(CilOpCodes.Neg, pf4.Lane0), new UnaryExpr(CilOpCodes.Neg, pf4.Lane1),
+                        new UnaryExpr(CilOpCodes.Neg, pf4.Lane2), new UnaryExpr(CilOpCodes.Neg, pf4.Lane3), f.Single));
+                else if (src is PackedFloatsExpr pf)
                     writer.Write(ctx, ins, new PackedFloatsExpr(new UnaryExpr(CilOpCodes.Neg, pf.Lane0), new UnaryExpr(CilOpCodes.Neg, pf.Lane1), f.Single));
                 else
                     writer.Write(ctx, ins, new UnaryExpr(CilOpCodes.Neg, src));
@@ -753,19 +768,21 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
 
     private bool TryMatchAbsMaskOperand(in Instruction ins, out bool isDouble, out int valueOperand)
     {
-        isDouble = false;
+        // Mask width must match the mnemonic (andps = single lanes,
+        // andpd = double lanes); a mismatched mask is a bit operation,
+        // not an absolute value.
+        isDouble = ins.Mnemonic == Mnemonic.Andpd;
         valueOperand = 0;
         if (TryStaticMemAddr(ins, out var memAddr))
-        {
-            if (reader.ReadU32(memAddr) == 0x7FFFFFFF) { isDouble = false; valueOperand = 0; return true; }
-            if (reader.ReadU64(memAddr) == 0x7FFF_FFFF_FFFF_FFFF) { isDouble = true; valueOperand = 0; return true; }
-        }
-        if (ins.Op1Kind == OpKind.Register && IsRegAbsMask(regs.Get(ins.Op1Register), out isDouble))
+            return isDouble
+                ? reader.ReadU64(memAddr) == 0x7FFF_FFFF_FFFF_FFFFUL
+                : reader.ReadU32(memAddr) == 0x7FFFFFFFu;
+        if (ins.Op1Kind == OpKind.Register && IsRegAbsMask(regs.Get(ins.Op1Register), isDouble))
         {
             valueOperand = 0;
             return true;
         }
-        if (ins.Op0Kind == OpKind.Register && IsRegAbsMask(regs.Get(ins.Op0Register), out isDouble))
+        if (ins.Op0Kind == OpKind.Register && IsRegAbsMask(regs.Get(ins.Op0Register), isDouble))
         {
             valueOperand = 1;
             return true;
@@ -773,43 +790,55 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
         return false;
     }
 
-    private static bool IsRegAbsMask(Expr e, out bool isDouble)
+    private static bool IsRegAbsMask(Expr e, bool isDouble)
     {
-        isDouble = false;
         switch (e)
         {
-            case VectorConstExpr vc when vc.Lanes.Count >= 2 && vc.Lanes[0] == 0xFFFFFFFFu && vc.Lanes[1] == 0x7FFFFFFFu:
-                isDouble = true;
-                return true;
-            case VectorConstExpr vc when vc.Lanes.Count > 0 && vc.Lanes[0] == 0x7FFFFFFFu:
-                return true;
-            case ConstExpr ce when (uint)ce.Value == 0x7FFFFFFFu:
-                return true;
-            case ConstExpr ce when (ulong)ce.Value == 0x7FFF_FFFF_FFFF_FFFFUL:
-                isDouble = true;
-                return true;
-            case FloatExpr fe when (uint)BitConverter.SingleToInt32Bits((float)fe.Value) is 0x7FFFFFFFu:
-                return true;
-            case FloatExpr { Kind: ValueKind.R8 } fd when (ulong)BitConverter.DoubleToInt64Bits(fd.Value) == 0x7FFF_FFFF_FFFF_FFFFUL:
-                isDouble = true;
-                return true;
+            case VectorConstExpr vc when isDouble:
+                return vc.Lanes.Count >= 2 && vc.Lanes[0] == 0xFFFFFFFFu && vc.Lanes[1] == 0x7FFFFFFFu;
+            case VectorConstExpr vc:
+                return vc.Lanes.Count > 0 && vc.Lanes[0] == 0x7FFFFFFFu;
+            case ConstExpr ce:
+                return isDouble
+                    ? (ulong)ce.Value == 0x7FFF_FFFF_FFFF_FFFFUL
+                    : (uint)ce.Value == 0x7FFFFFFFu;
+            case FloatExpr { Kind: ValueKind.R8 } fd when isDouble:
+                return (ulong)BitConverter.DoubleToInt64Bits(fd.Value) == 0x7FFF_FFFF_FFFF_FFFFUL;
+            case FloatExpr fe when !isDouble:
+                return (uint)BitConverter.SingleToInt32Bits((float)fe.Value) == 0x7FFFFFFFu;
             default:
                 return false;
         }
     }
 
-    private bool IsFloatSignMask(in Instruction ins)
+    private bool IsFloatSignMask(in Instruction ins, int lanes)
     {
+        var isDouble = ins.Mnemonic == Mnemonic.Xorpd;
         if (TryStaticMemAddr(ins, out var addr))
-            return reader.ReadU32(addr) == 0x80000000u || reader.ReadU64(addr) == 0x80000000_00000000UL;
-        if (ins.Op1Kind == OpKind.Register)
         {
-            var e = regs.Get(ins.Op1Register);
-            if (e is VectorConstExpr vc && vc.Lanes.Count > 0 && vc.Lanes[0] == 0x80000000u) return true;
-            if (e is FloatExpr fe && ((uint)BitConverter.SingleToInt32Bits((float)fe.Value) == 0x80000000u || (ulong)BitConverter.DoubleToInt64Bits(fe.Value) == 0x80000000_00000000UL)) return true;
-            if (e is ConstExpr ce && ((uint)ce.Value == 0x80000000u || (ulong)ce.Value == 0x80000000_00000000UL)) return true;
+            if (isDouble) return reader.ReadU64(addr) == 0x80000000_00000000UL;
+            for (var i = 0; i < lanes; i++)
+                if (reader.ReadU32(addr + (ulong)(i * 4)) != 0x80000000u) return false;
+            return true;
         }
-        return false;
+        if (ins.Op1Kind != OpKind.Register) return false;
+        switch (regs.Get(ins.Op1Register))
+        {
+            case VectorConstExpr vc when isDouble:
+                return vc.Lanes.Count >= 2 && vc.Lanes[0] == 0u && vc.Lanes[1] == 0x80000000u;
+            case VectorConstExpr vc:
+                return vc.Lanes.Count >= lanes && vc.Lanes.Take(lanes).All(l => l == 0x80000000u);
+            case FloatExpr { Kind: ValueKind.R8 } fd when isDouble:
+                return (ulong)BitConverter.DoubleToInt64Bits(fd.Value) == 0x80000000_00000000UL;
+            case FloatExpr fe when !isDouble && lanes == 1:
+                return (uint)BitConverter.SingleToInt32Bits((float)fe.Value) == 0x80000000u;
+            case ConstExpr ce when lanes == 1:
+                return isDouble
+                    ? (ulong)ce.Value == 0x80000000_00000000UL
+                    : (uint)ce.Value == 0x80000000u;
+            default:
+                return false;
+        }
     }
 
     private static bool IsSub(BinaryExpr e) => e.Op.Code == CilCode.Sub;

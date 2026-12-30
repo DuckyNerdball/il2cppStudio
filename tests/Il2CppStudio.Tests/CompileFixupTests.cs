@@ -77,6 +77,25 @@ public sealed class CompileFixupTests
         public void SetResult(System.Threading.Tasks.Task<string> task) => _ = task;
     }
 
+    private static class LoaderFixture
+    {
+        public delegate void Handler();
+        public static bool Load(Handler handler, string path, bool notify, Type? kind = null) => true;
+        public static bool Load(string path, Type? kind = null) => true;
+        public static bool Ambiguous(string first, string second, bool notify) => true;
+    }
+
+    private sealed class NodeFixture
+    {
+        public EntryFixture Item = default;
+    }
+
+    private struct EntryFixture
+    {
+        public Queue<object> Value { get; set; }
+        public int Key { get; set; }
+    }
+
     private sealed class ErasedMapHolder<T>
     {
         public sealed class Param
@@ -2820,6 +2839,102 @@ public sealed class CompileFixupTests
     }
 
     [Fact]
+    public void CastsDictionaryKeysFromAliasCastInSameMethod()
+    {
+        // obj is erased to object; its alias is cast to the one dictionary
+        // shape in the indexer read, which proves the Keys receiver type.
+        // A second shape for the same alias would decline.
+        var keys = new MemberReferenceExpression(new IdentifierExpression("obj"), "Keys");
+        var dictionaryType = new SimpleType("Dictionary",
+            new PrimitiveType("string"), new PrimitiveType("object"));
+        var aliasCast = new CastExpression(dictionaryType, new IdentifierExpression("alias"));
+        var tree = Tree(
+            new VariableDeclarationStatement(new PrimitiveType("object"), "obj", new NullReferenceExpression()),
+            new VariableDeclarationStatement(new PrimitiveType("object"), "alias", new IdentifierExpression("obj")),
+            new ExpressionStatement(keys),
+            new ExpressionStatement(new IndexerExpression(aliasCast, new PrimitiveExpression("k"))));
+
+        ErasedCollectionRepairs.FixErasedDictionaryMemberAccess(tree);
+
+        Assert.Contains("((Dictionary<string, object>)obj).Keys", Render(tree));
+    }
+
+    [Fact]
+    public void RestoreDroppedZeroArgumentsRealignsNamedCall()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var loader = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(LoaderFixture));
+        // The annotation is the mis-bound narrow overload; the named label
+        // exists only on the wider one.
+        var load = loader.GetMethods(m => m.Name == "Load" && m.Parameters.Count == 2).Single();
+        var target = new MemberReferenceExpression(new IdentifierExpression("LoaderFixture"), "Load");
+        target.AddAnnotation(new MemberResolveResult(null, load));
+        var call = new InvocationExpression(target,
+            new PrimitiveExpression("path"),
+            new NamedArgumentExpression("notify", new PrimitiveExpression(false)));
+
+        var ambiguousMethod = loader.GetMethods(m => m.Name == "Ambiguous").Single();
+        var ambiguousTarget = new MemberReferenceExpression(new IdentifierExpression("LoaderFixture"), "Ambiguous");
+        ambiguousTarget.AddAnnotation(new MemberResolveResult(null, ambiguousMethod));
+        var ambiguous = new InvocationExpression(ambiguousTarget,
+            new PrimitiveExpression("path"),
+            new NamedArgumentExpression("notify", new PrimitiveExpression(false)));
+
+        var tree = Tree(new ExpressionStatement(call), new ExpressionStatement(ambiguous));
+        CompileFixups.RestoreDroppedZeroArguments(tree);
+
+        var output = Render(tree);
+        Assert.True(output.Contains("LoaderFixture.Handler)null, \"path\", notify: false)"), output);
+        // Two string slots could take the positional argument: no guess.
+        Assert.Contains("Ambiguous(\"path\", notify: false)", output);
+    }
+
+    [Fact]
+    public void RestoreDefaultReceiverLocalsFollowsUniqueChain()
+    {
+        using var pe = new PEFile(typeof(CompileFixupTests).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var nodeType = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(NodeFixture));
+        var queueType = compilation.FindType(typeof(Queue<object>));
+        var enqueue = queueType.GetMethods(m => m.Name == "Enqueue").Single();
+
+        InvocationExpression MakeCall()
+        {
+            var slotType = new SimpleType(nameof(NodeFixture));
+            slotType.AddAnnotation(new TypeResolveResult(nodeType));
+            var slot = new DefaultValueExpression(slotType);
+            var target = new MemberReferenceExpression(
+                new ParenthesizedExpression(slot), "Enqueue");
+            target.AddAnnotation(new MemberResolveResult(null, enqueue));
+            return new InvocationExpression(target, new IdentifierExpression("value"));
+        }
+
+        var declType = new SimpleType(nameof(NodeFixture));
+        declType.AddAnnotation(new TypeResolveResult(nodeType));
+        var tree = Tree(
+            new VariableDeclarationStatement(declType, "node", new NullReferenceExpression()),
+            new ExpressionStatement(MakeCall()));
+        CompileFixups.RestoreDefaultReceiverLocals(tree);
+        var rendered = Render(tree);
+        Assert.True(rendered.Contains("node.Item.Value.Enqueue(value)"), rendered);
+
+        // Two locals of the slot type: which one held the value is unproven.
+        var declType2 = new SimpleType(nameof(NodeFixture));
+        declType2.AddAnnotation(new TypeResolveResult(nodeType));
+        var declType3 = new SimpleType(nameof(NodeFixture));
+        declType3.AddAnnotation(new TypeResolveResult(nodeType));
+        var ambiguousTree = Tree(
+            new VariableDeclarationStatement(declType2, "node", new NullReferenceExpression()),
+            new VariableDeclarationStatement(declType3, "other", new NullReferenceExpression()),
+            new ExpressionStatement(MakeCall()));
+        CompileFixups.RestoreDefaultReceiverLocals(ambiguousTree);
+        Assert.Contains("default(NodeFixture)", Render(ambiguousTree));
+    }
+
+    [Fact]
     public void ApplyEarlyRepairsDictionaryMembersAndCollectionMismatchesTogether()
     {
         var values = new MemberReferenceExpression(new IdentifierExpression("obj"), "Values");
@@ -3158,6 +3273,42 @@ public sealed class CompileFixupTests
         Assert.Contains(
             "new ErasedCtorHolder((global::System.Collections.Generic.Dictionary<string, object>)((object)typedData))",
             output);
+    }
+
+    [Fact]
+    public void GotoTailDuplicationDoesNotCrossLambdaBoundary()
+    {
+        // Independent bodies reuse IL_xxxx label names: a goto inside a
+        // lambda must not receive the outer label's tail (its locals are
+        // out of scope there) nor make the outer label look targeted.
+        static ExpressionStatement Call(string name) =>
+            new(new InvocationExpression(new IdentifierExpression(name)));
+        var lambda = new LambdaExpression
+        {
+            Body = new BlockStatement
+            {
+                new GotoStatement("IL_0001"),
+                Call("InnerSink"),
+                new LabelStatement("IL_0001"),
+                Call("InnerTail"),
+                new ReturnStatement(),
+            },
+        };
+        var tree = Tree(
+            new ExpressionStatement(new AssignmentExpression(
+                new IdentifierExpression("callback"), lambda)),
+            new ReturnStatement(),
+            new LabelStatement("IL_0001"),
+            Call("OuterSink"),
+            new ReturnStatement());
+        var method = (MethodDeclaration)((TypeDeclaration)tree.Members.First()).Members.First();
+
+        InlinedCallReconstructor.DuplicateSingleStatementGotoTails(method.Body!);
+
+        var output = Render(tree);
+        Assert.Contains("goto IL_0001;", output);
+        Assert.Equal(1, output.Split("OuterSink()").Length - 1);
+        Assert.Equal(1, output.Split("InnerTail()").Length - 1);
     }
 
     [Fact]
@@ -4191,6 +4342,45 @@ public sealed class CompileFixupTests
         var output = Render(tree);
         Assert.DoesNotContain("Action<object>", output);
         Assert.Contains("new Action<char, int>(Handler)", output);
+    }
+
+    [Fact]
+    public void BridgeCastRecovery_KeepsCastWhenValueIsOnlyKnownAsObject()
+    {
+        // The receiver resolves to a concrete instantiation, so the required
+        // parameter type is concrete — but the value is only known as object,
+        // and the bridge cast is the conversion that binds it there.
+        // Unwrapping would strand an object in the concrete slot (CS1503).
+        using var pe = new PEFile(typeof(EventBaseFixture<>).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var compilation = new DecompilerTypeSystem(pe, resolver);
+        var objType = compilation.FindType(KnownTypeCode.Object);
+        var erasedEventDef = compilation.MainModule.TypeDefinitions.Single(t => t.Name == "EventBaseFixture" && t.TypeParameterCount == 1);
+        var erasedEventType = new ParameterizedType(erasedEventDef, [objType]);
+        var erasedRemove = erasedEventType.GetMethods(m => m.Name == "RemoveListener").Single();
+        var holderType = compilation.MainModule.TypeDefinitions.Single(t => t.Name == nameof(EventHandlerHolderFixture));
+        var erasedActionDef = compilation.FindType(new TopLevelTypeName("System", "Action", 1)).GetDefinition()!;
+
+        var handler = new IdentifierExpression("handler");
+        handler.AddAnnotation(new ResolveResult(holderType));
+        var propRead = new MemberReferenceExpression(handler, nameof(EventHandlerHolderFixture.OnSelection));
+        var member = new MemberReferenceExpression(propRead, "RemoveListener");
+        member.AddAnnotation(new MemberResolveResult(null, erasedRemove));
+
+        var boxed = new IdentifierExpression("boxed");
+        boxed.AddAnnotation(new ResolveResult(objType));
+        var erasedDelegateAst = new SimpleType("Action");
+        erasedDelegateAst.TypeArguments.Add(new PrimitiveType("object"));
+        erasedDelegateAst.AddAnnotation(new TypeResolveResult(new ParameterizedType(erasedActionDef, [objType])));
+
+        var bridgeCast = new CastExpression(erasedDelegateAst,
+            new CastExpression(new PrimitiveType("object"), boxed));
+        var tree = Tree(new ExpressionStatement(new InvocationExpression(member, bridgeCast)));
+
+        var rewritten = BridgeCastRecovery.Apply(tree);
+
+        Assert.Equal(0, rewritten);
+        Assert.Contains("Action<object>", Render(tree), StringComparison.Ordinal);
     }
 
     [Fact]

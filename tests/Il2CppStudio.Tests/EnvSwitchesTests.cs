@@ -6,8 +6,9 @@ namespace Il2CppStudio.Tests;
 
 /// <summary>
 /// Shared non-parallel collection for every test class that mutates process
-/// environment variables. Environment state is process-global, so a switch
-/// toggled by one class is visible to every class running beside it: it can
+/// environment variables or the process-global export-profiler switch. That
+/// state is process-global, so a switch toggled by one class is visible to
+/// every class running beside it: it can
 /// drift a census report's non-default-switch provenance between the two
 /// generations of a determinism double-run, or change the behaviour another
 /// test is measuring. Classes in this collection never run beside any other
@@ -113,9 +114,11 @@ public sealed class EnvSwitchesTests
     [Fact]
     public void EnvironmentMutatingTestsShareTheNonParallelCollection()
     {
-        // A test class that sets an environment variable must run in the shared
+        // A test class that sets an environment variable or toggles the
+        // process-global export-profiler switch must run in the shared
         // non-parallel collection; otherwise its mutation is visible to whatever
-        // runs beside it (census provenance, cache and pass behaviour included).
+        // runs beside it (census provenance, cache and pass behaviour included,
+        // and fixup passes beside it record into the shared counter registry).
         var root = RepoRoot();
         var offenders = Directory
             .EnumerateFiles(Path.Combine(root, "tests"), "*.cs", SearchOption.AllDirectories)
@@ -124,7 +127,8 @@ public sealed class EnvSwitchesTests
             .Where(f =>
             {
                 var text = File.ReadAllText(f);
-                return text.Contains("SetEnvironmentVariable")
+                return (text.Contains("SetEnvironmentVariable")
+                        || Regex.IsMatch(text, @"ExportProfiler\.Enabled\s*="))
                        && !text.Contains("[Collection(EnvironmentSwitchCollection.Name)]");
             })
             .Select(f => Path.GetRelativePath(root, f))

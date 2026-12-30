@@ -500,11 +500,18 @@ public sealed partial class StubAssemblyBuilder
     {
         var f = module.CorLibTypeFactory;
         void EnsureMethod(string typeName, string methodName,
-            TypeSignature returnType, TypeSignature[] parameters)
+            TypeSignature returnType, TypeSignature[] parameters,
+            string ns = "System")
         {
             var type = module.TopLevelTypes.FirstOrDefault(
-                t => t.Namespace == "System" && t.Name == typeName);
-            if (type is null || type.Methods.Any(m => m.Name == methodName))
+                t => t.Namespace == ns && t.Name == typeName);
+            // Match the full parameter shape, not just arity: an existing
+            // same-arity overload (TryEnter(object, ref bool)) must not
+            // suppress restoring TryEnter(object, int).
+            if (type is null || type.Methods.Any(m => m.Name == methodName
+                    && m.Parameters.Count == parameters.Length
+                    && m.Parameters.Select(p => p.ParameterType.FullName)
+                        .SequenceEqual(parameters.Select(p => p.FullName))))
                 return;
             var method = new MethodDefinition(methodName,
                 MethodAttributes.Public | MethodAttributes.Static
@@ -519,6 +526,40 @@ public sealed partial class StubAssemblyBuilder
         EnsureMethod("BitConverter", "UInt32BitsToSingle", f.Single, [f.UInt32]);
         EnsureMethod("BitConverter", "SingleToUInt32Bits", f.UInt32, [f.Single]);
         EnsureMethod("Math", "Truncate", f.Double, [f.Double]);
+        // Reconstructed bodies name Monitor.TryEnter(object, int) when the
+        // inner runtime try-enter helper is recognised; the managed wrapper
+        // is stripped from metadata precisely because that helper bypasses it.
+        EnsureMethod("Monitor", "TryEnter", f.Boolean, [f.Object, f.Int32],
+            "System.Threading");
+        EnsureMethod("Monitor", "Enter", f.Void, [f.Object], "System.Threading");
+        EnsureMethod("Monitor", "Exit", f.Void, [f.Object], "System.Threading");
+        // Comparison operators on DateTimeOffset are stripped when every
+        // call site inlines to a tick comparison the lifter respells as
+        // the operator; without the declaration the respelling does not
+        // bind (CS0019).
+        var dateTimeOffset = module.TopLevelTypes.FirstOrDefault(
+            t => t.Namespace == "System" && t.Name == "DateTimeOffset");
+        if (dateTimeOffset is not null)
+        {
+            var self = dateTimeOffset.ToTypeSignature();
+            foreach (var op in new[]
+                     {
+                         "op_LessThan", "op_GreaterThan",
+                         "op_LessThanOrEqual", "op_GreaterThanOrEqual",
+                         "op_Equality", "op_Inequality",
+                     })
+            {
+                if (dateTimeOffset.Methods.Any(m => m.Name == op
+                        && m.Parameters.Count == 2))
+                    continue;
+                var method = new MethodDefinition(op,
+                    MethodAttributes.Public | MethodAttributes.Static
+                    | MethodAttributes.HideBySig | MethodAttributes.SpecialName,
+                    MethodSignature.CreateStatic(f.Boolean, [self, self]));
+                SetPlaceholderBody(method);
+                dateTimeOffset.Methods.Add(method);
+            }
+        }
     }
 
     /// <summary>

@@ -12,6 +12,7 @@ namespace Il2CppStudio.Core.Lifting;
 /// <summary>Address of an lvalue (struct local / argument / field), i.e. ldloca / ldarga / ldflda / ldsflda.</summary>
 public sealed class AddressExpr(Expr target) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [target];
     public Expr Target => target;
     public override ValueKind Kind => ValueKind.Native;
     public override void Emit(EmitContext ctx)
@@ -53,6 +54,7 @@ public sealed class AddressExpr(Expr target) : Expr
 /// </summary>
 public sealed class StructChunkExpr(Expr source, int offset, int size) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => NonNull(source, ProvenValue, PackedValue);
     public Expr Source => source;
     public int Offset => offset;
     public int Size => size;
@@ -195,6 +197,7 @@ public sealed partial class MemoryResolver
 /// <summary>string[index] via String::get_Chars.</summary>
 public sealed class StringCharExpr(Expr str, Expr index) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [str, index];
     public Expr String => str;
     public Expr Index => index;
     public override ValueKind Kind => ValueKind.I4;
@@ -211,6 +214,7 @@ public sealed class StringCharExpr(Expr str, Expr index) : Expr
 /// <summary>string.Length via String::get_Length.</summary>
 public sealed class StringLengthExpr(Expr str) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [str];
     public Expr String => str;
     public override ValueKind Kind => ValueKind.I4;
     public override void Emit(EmitContext ctx)
@@ -223,6 +227,7 @@ public sealed class StringLengthExpr(Expr str) : Expr
 
 public sealed class SystemArrayLengthExpr(Expr array, TypeSignature arrayType) : Expr
 {
+    internal override IReadOnlyList<Expr> Children => [array];
     public Expr Array => array;
     public override ValueKind Kind => ValueKind.I4;
     public override void Emit(EmitContext ctx)

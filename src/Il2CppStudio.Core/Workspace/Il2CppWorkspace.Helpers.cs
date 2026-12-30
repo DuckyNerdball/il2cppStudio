@@ -133,7 +133,11 @@ public sealed partial class Il2CppWorkspace
             if (status.ExactKeyEntries == 0 && status.ClosestUnityVersion is { } closest)
                 return (closest, arch);
         }
-        return (version, arch);
+        // Unknown version: key against a sentinel no generated entry carries,
+        // so signatures decline instead of matching every library version.
+        // Closest-version fallback cannot run either — there is no version to
+        // be closest to — and that stays stated in the library status.
+        return (version ?? "unknown", arch);
     }
 
     /// <summary>Loaded signature library keying status, or null when no library was supplied.</summary>
@@ -141,5 +145,6 @@ public sealed partial class Il2CppWorkspace
         Options.HelperSignatures?.StatusFor(
             Environment.UnityVersion, SignatureArchitecture,
             Options.HelperSignaturesClosestFallback
+            && Environment.UnityVersion is not null
             && SignatureKeying().UnityVersion != Environment.UnityVersion);
 }

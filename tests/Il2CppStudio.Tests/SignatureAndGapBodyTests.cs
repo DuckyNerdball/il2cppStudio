@@ -85,6 +85,35 @@ public sealed class SignatureAndGapBodyTests
     }
 
     [Fact]
+    public void Signature_PrefixTierMatchesPerInstanceBodyAndWholeBodyConfusableDeclines()
+    {
+        // Twelve shared prologue instructions, then the bodies diverge: the
+        // whole-body tiers cannot match, the unique-role prefix can. The same
+        // prefix under a second role declines as ambiguous.
+        var shared = string.Concat(Enumerable.Repeat("4889C8", 12));
+        var bodyA = Decode(shared + "4831C0C3", 0x1000);
+        var bodyB = Decode(shared + "4801C8C3", 0x2000);
+        var entry = HelperSignatureLibrary.Generate(
+            RuntimeHelperKind.IfaceSlotTailCall, bodyA, "1.0", "x64", "synthetic");
+        var library = new HelperSignatureLibrary([entry]);
+
+        var prefixMatch = library.Match(bodyB, "1.0", "x64", null, null);
+        Assert.Equal(HelperSignatureMatchStatus.Matched, prefixMatch.Status);
+        Assert.Equal(RuntimeHelperKind.IfaceSlotTailCall, prefixMatch.Role);
+
+        // A long throw body can exactly equal an interface-tail entry, so
+        // the whole-body tiers still decline the confusable pair; only the
+        // prefix tier identifies it.
+        Assert.Equal(HelperSignatureMatchStatus.Ambiguous,
+            library.Match(bodyA, "1.0", "x64", null, null).Status);
+
+        var ambiguous = new HelperSignatureLibrary(
+            [entry, entry with { Role = RuntimeHelperKind.WriteBarrier }]);
+        Assert.Equal(HelperSignatureMatchStatus.Ambiguous,
+            ambiguous.Match(bodyB, "1.0", "x64", null, null).Status);
+    }
+
+    [Fact]
     public void Signature_StatusForReportsClosestWithoutApplyingIt()
     {
         var library = new HelperSignatureLibrary(
@@ -104,6 +133,16 @@ public sealed class SignatureAndGapBodyTests
         Assert.Contains("NOT applied silently", miss.Describe());
         Assert.Contains("closest-version fallback explicitly enabled",
             library.StatusFor("6000.0.60f1", "x64", usingClosestFallback: true).Describe());
+
+        // Unknown version is not a wildcard: nothing keys exactly, there is
+        // no closest version to fall back to, and the status says signatures
+        // are not applied rather than claiming an exact match.
+        var unknown = library.StatusFor(null, "x64");
+        Assert.Equal(0, unknown.ExactKeyEntries);
+        Assert.Null(unknown.ClosestUnityVersion);
+        Assert.Contains("unknown", unknown.Describe());
+        Assert.Contains("not applied", unknown.Describe());
+        Assert.DoesNotContain("match this binary", unknown.Describe());
     }
 
     private sealed class GapFixture

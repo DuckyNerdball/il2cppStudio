@@ -146,9 +146,11 @@ internal static class ReinterpretFixups
     }
 
     /// <summary>
-    /// x64 read cursor over array data:
+    /// x64 read cursor over array or string data:
     /// <c>long cur = Reinterpret&lt;long&gt;(array) + 32; … *(ushort*)cur … cur += 2; i++</c>
-    /// is <c>array[i]</c> — indexed access also restores the element
+    /// is <c>array[i]</c>, and the same walk seeded at a string's character
+    /// data (+20, two-byte stride, unsigned/char dereference) is
+    /// <c>text[i]</c> — indexed access also restores the element
     /// signedness the pointer cast may have lost. Folds only with exactly
     /// one dereference, one cursor stride equal to the element size, and
     /// one unit index increment in the method; anything else declines.
@@ -168,7 +170,7 @@ internal static class ReinterpretFixups
                     continue;
                 var (pointerSide, offsetSide) = UnwrapParens(add.Right!) is PrimitiveExpression
                     ? (add.Left!, add.Right!) : (add.Right!, add.Left!);
-                if (UnwrapParens(offsetSide) is not PrimitiveExpression { Value: 32 or 32L }
+                if (UnwrapParens(offsetSide) is not PrimitiveExpression { Value: 32 or 32L or 20 or 20L } offset
                     || UnwrapParens(pointerSide) is not InvocationExpression inner
                     || inner.Arguments.Count != 1
                     || inner.Target is not MemberReferenceExpression { MemberName: "Reinterpret", TypeArguments.Count: 1 } innerMember
@@ -177,15 +179,30 @@ internal static class ReinterpretFixups
                     continue;
                 var arrayExpr = UnwrapParens(inner.Arguments.Single());
                 if (arrayExpr is not IdentifierExpression arrayId
-                    || arrayId.Annotation<ResolveResult>()?.Type is not ArrayType { Dimensions: 1 } arrayType)
+                    || arrayId.Annotation<ResolveResult>()?.Type is not { } baseType)
                     continue;
-                var elemSize = ElementSize(arrayType.ElementType);
+                // +32 seeds an array-data walk; +20 seeds a string character
+                // walk (header + length). The offset must match the base
+                // type exactly — a +20 array walk or +32 string walk is a
+                // different place and declines.
+                var dataOffset = Convert.ToInt64(offset.Value);
+                int elemSize;
+                if (baseType is ArrayType { Dimensions: 1 } arrayType && dataOffset == 32)
+                    elemSize = ElementSize(arrayType.ElementType);
+                else if (baseType.FullName == "System.String" && dataOffset == 20)
+                    elemSize = 2;
+                else
+                    continue;
                 if (elemSize <= 0) continue;
                 var cursor = variable.Name;
                 var derefs = AstWalk.Collect<UnaryOperatorExpression>(method.Body)
                     .Where(u => u.Operator == UnaryOperatorType.Dereference
                         && UnwrapParens(u.Expression) is CastExpression cast
-                        && cast.Type is ComposedType { PointerRank: > 0 }
+                        && cast.Type is ComposedType { PointerRank: > 0 } pointer
+                        // A string walk reads unsigned characters: a signed
+                        // 16-bit dereference sign-extends where text[i]
+                        // zero-extends, so only char/ushort casts fold.
+                        && (dataOffset != 20 || pointer.BaseType is PrimitiveType { Keyword: "char" or "ushort" })
                         && UnwrapParens(cast.Expression) is IdentifierExpression id && id.Identifier == cursor)
                     .ToList();
                 var strides = AstWalk.Collect<AssignmentExpression>(method.Body)
@@ -305,15 +322,16 @@ internal static class ReinterpretFixups
         foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
         {
             if (inv.Parent is null) continue;
-            // An unresolvable ldtoken field renders as the pseudo-call __ldtoken(member), which has
-            // no C# spelling. Spell the field handle as the same opaque placeholder the unsupported
-            // cast form produces, so the surrounding reflection call still binds.
+            // An ldtoken field renders as the pseudo-call __ldtoken(member), which has
+            // no C# spelling outside the reflection calls the decompiler folds.
+            // Spell the field handle as the same opaque placeholder the unsupported
+            // cast form produces, naming the member, so any surrounding context
+            // (reflection call, handle local assignment, phi join) still binds.
             if (inv.Target is IdentifierExpression { Identifier: "__ldtoken" }
-                && inv.Arguments.Count == 1
-                && inv.Parent is InvocationExpression { Target: MemberReferenceExpression { MemberName: "GetFieldFromHandle" } })
+                && inv.Arguments.Count == 1)
             {
                 inv.ReplaceWith(NativeIntrinsicsAst.Reinterpret(new SimpleType("RuntimeFieldHandle"),
-                    new PrimitiveExpression("unresolved member token")));
+                    new PrimitiveExpression("ldtoken " + inv.Arguments.Single())));
                 continue;
             }
             if (inv.Parent is ExpressionStatement or DirectionExpression

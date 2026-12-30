@@ -132,6 +132,54 @@ public sealed class CompileGateSdkDiscoveryTests
         }
     }
 
+    [Fact]
+    public void NewestSdkAndRefPackWinByVersionNotNameOrder()
+    {
+        // Ordinal name order ranks 8.0.134 above 11.0.101 (and net8.0 above
+        // net11.0), silently picking an older compiler whose Roslyn rejects
+        // newer language features. Version order must win.
+        var exe = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+        var temp = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), $"sdk-discovery-{Guid.NewGuid():N}"));
+        try
+        {
+            var installRoot = Path.Combine(temp.FullName, "install");
+            File.WriteAllBytes(Path.Combine(
+                Directory.CreateDirectory(installRoot).FullName, exe), []);
+            string? newestCsc = null;
+            foreach (var sdk in new[] { "8.0.134", "10.0.116", "11.0.101" })
+            {
+                var csc = Path.Combine(installRoot, "sdk", sdk, "Roslyn", "bincore", "csc.dll");
+                Directory.CreateDirectory(Path.GetDirectoryName(csc)!);
+                File.WriteAllBytes(csc, []);
+                newestCsc = csc;
+            }
+            foreach (var (pack, tfm) in new[] { ("8.0.0", "net8.0"), ("11.0.0", "net11.0") })
+            {
+                var refDir = Path.Combine(installRoot, "packs", "Microsoft.NETCore.App.Ref",
+                    pack, "ref", tfm);
+                Directory.CreateDirectory(refDir);
+                foreach (var name in new[]
+                         {
+                             "System.Runtime.dll", "System.Console.dll",
+                             "System.Runtime.InteropServices.dll", "netstandard.dll",
+                         })
+                    File.WriteAllBytes(Path.Combine(refDir, name), []);
+            }
+
+            var compiler = CompileGate.FindCompiler([installRoot]);
+
+            Assert.NotNull(compiler);
+            Assert.Equal(newestCsc, compiler.CscDll);
+            Assert.All(compiler.References, reference =>
+                Assert.Contains("net11.0", reference, StringComparison.Ordinal));
+        }
+        finally
+        {
+            temp.Delete(recursive: true);
+        }
+    }
+
     private static void TryCreateSymbolicLinkOrSkip(string path, string pathToTarget)
     {
         try

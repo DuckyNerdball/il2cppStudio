@@ -355,6 +355,7 @@ internal sealed partial class WasmMethodEmit
 
     private sealed class SelectExpr(WasmMethodEmit emitter, Expr cond, WValue trueArm, WValue falseArm, byte wasm, int depth) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [Cond, TrueArm.Expr, FalseArm.Expr];
         public Expr Cond { get; } = cond;
         public WValue TrueArm { get; } = trueArm;
         public WValue FalseArm { get; } = falseArm;
@@ -1600,6 +1601,7 @@ internal sealed partial class WasmMethodEmit
 
     private sealed class ShiftExpr(CilOpCode op, Expr value, Expr amount, bool is64) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [value, amount];
         public override ValueKind Kind => is64 ? ValueKind.I8 : ValueKind.I4;
         public override void Emit(EmitContext ctx)
         {
@@ -1611,6 +1613,7 @@ internal sealed partial class WasmMethodEmit
 
     private sealed class SignExtendExpr(Expr operand, CilOpCode narrowOp, ValueKind resultKind) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [operand];
         public override ValueKind Kind => resultKind;
         public override void Emit(EmitContext ctx)
         {

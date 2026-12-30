@@ -3347,6 +3347,7 @@ internal sealed partial class Arm64BlockTranslator
     /// <summary>Managed pointer to a boxed value: <c>unbox</c>, not a copy.</summary>
     private sealed class UnboxAddressExpr(Expr value, TypeSignature targetType) : Expr
     {
+        internal override IReadOnlyList<Expr> Children => [value];
         public override TypeSignature Type => targetType.MakeByReferenceType();
         public override ValueKind Kind => ValueKind.Native;
         internal override string DescribeAddress() => $"unbox({value.DescribeAddress()}, {targetType.Name})";
