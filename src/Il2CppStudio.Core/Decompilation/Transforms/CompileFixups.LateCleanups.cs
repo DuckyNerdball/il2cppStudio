@@ -385,8 +385,12 @@ public static partial class CompileFixups
                 inv.Arguments.First().Remove();
             // An erased generic placeholder cast around null spells the
             // shared-body instantiation (List<object>) where the call
-            // needs the concrete one (List<Widget>, CS1503); null itself
-            // converts to the parameter type, so the cast drops.
+            // needs the concrete one (List<Widget>, CS1503). When the
+            // call value is consumed, the placeholder is an extra
+            // argument the returning overload does not take (the void
+            // list-filling overload would bind instead, CS0029), so it
+            // drops entirely; in statement position null itself converts
+            // to the parameter type, so only the cast drops.
             foreach (var arg in inv.Arguments.ToList())
             {
                 var value = arg is NamedArgumentExpression named ? named.Expression : arg;
@@ -397,11 +401,13 @@ public static partial class CompileFixups
                         .Any(t => t.ToString() is "object" or "System.Object")
                     && erasedCast.Type.ToString().Contains('<'))
                 {
-                    var replacement = new NullReferenceExpression();
-                    if (arg is NamedArgumentExpression namedArg)
-                        namedArg.Expression = replacement;
+                    if (inv.Parent is not ExpressionStatement
+                        && arg is not NamedArgumentExpression)
+                        arg.Remove();
+                    else if (arg is NamedArgumentExpression namedArg)
+                        namedArg.Expression = new NullReferenceExpression();
                     else
-                        arg.ReplaceWith(replacement);
+                        arg.ReplaceWith(new NullReferenceExpression());
                 }
             }
         }

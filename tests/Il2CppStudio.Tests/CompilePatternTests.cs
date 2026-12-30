@@ -2175,6 +2175,27 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void ErasedGenericNullCastDropsWhenCallValueConsumed()
+    {
+        var member = new MemberReferenceExpression(
+            new IdentifierExpression("Finder"), "FindAll", new SimpleType("Widget"));
+        var listObject = new MemberType(
+            new MemberType(new MemberType(new SimpleType("System"), "Collections"), "Generic"),
+            "List", new PrimitiveType("object"));
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("found"),
+            new InvocationExpression(member,
+                new NamedArgumentExpression("includeInactive", new PrimitiveExpression(false)),
+                new CastExpression(listObject, new NullReferenceExpression())))));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("found = Finder.FindAll<Widget>(includeInactive: false);", output);
+        Assert.DoesNotContain("null", output);
+    }
+
+    [Fact]
     public void GenericIdentifierCallDropsErasedNullTypeBeforeNamedArgument()
     {
         var identifier = new IdentifierExpression("Find");
