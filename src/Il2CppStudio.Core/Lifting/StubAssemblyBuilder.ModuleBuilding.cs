@@ -533,6 +533,33 @@ public sealed partial class StubAssemblyBuilder
             "System.Threading");
         EnsureMethod("Monitor", "Enter", f.Void, [f.Object], "System.Threading");
         EnsureMethod("Monitor", "Exit", f.Void, [f.Object], "System.Threading");
+        // Comparison operators on DateTimeOffset are stripped when every
+        // call site inlines to a tick comparison the lifter respells as
+        // the operator; without the declaration the respelling does not
+        // bind (CS0019).
+        var dateTimeOffset = module.TopLevelTypes.FirstOrDefault(
+            t => t.Namespace == "System" && t.Name == "DateTimeOffset");
+        if (dateTimeOffset is not null)
+        {
+            var self = dateTimeOffset.ToTypeSignature();
+            foreach (var op in new[]
+                     {
+                         "op_LessThan", "op_GreaterThan",
+                         "op_LessThanOrEqual", "op_GreaterThanOrEqual",
+                         "op_Equality", "op_Inequality",
+                     })
+            {
+                if (dateTimeOffset.Methods.Any(m => m.Name == op
+                        && m.Parameters.Count == 2))
+                    continue;
+                var method = new MethodDefinition(op,
+                    MethodAttributes.Public | MethodAttributes.Static
+                    | MethodAttributes.HideBySig | MethodAttributes.SpecialName,
+                    MethodSignature.CreateStatic(f.Boolean, [self, self]));
+                SetPlaceholderBody(method);
+                dateTimeOffset.Methods.Add(method);
+            }
+        }
     }
 
     /// <summary>
