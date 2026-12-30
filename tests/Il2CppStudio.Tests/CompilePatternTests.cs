@@ -510,6 +510,26 @@ public sealed class CompilePatternTests
         protected virtual void Dispose(bool disposing) { }
     }
 
+    private sealed class Widget { }
+
+    private sealed class ErasedPlaceholderFixture
+    {
+        public Widget Find<T>(bool includeInactive) => new();
+        public Widget FindByType<T>(Type type, bool includeInactive) => new();
+        public void FindAll(bool includeInactive, List<Widget> results) { }
+        public void Genuine(Dictionary<string, object> map) { }
+    }
+
+    private static IMethod ResolvedFixtureMethod(string name)
+    {
+        // Not disposed: the returned method's metadata must outlive the helper.
+        var pe = new PEFile(typeof(ErasedPlaceholderFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new DecompilerTypeSystem(pe, resolver);
+        var td = ts.MainModule.TypeDefinitions.Single(t => t.Name == nameof(ErasedPlaceholderFixture));
+        return td.GetMethods(m => m.Name == name).Single();
+    }
+
     /// <summary>A class with no metadata behind it, for the receiver type the pattern pass has to look members up on.</summary>
     private sealed class ClassStub(string name, string ns) :
         ICSharpCode.Decompiler.TypeSystem.Implementation.UnknownType(name, ns, 0, false)
@@ -2188,10 +2208,12 @@ public sealed class CompilePatternTests
     {
         var member = new MemberReferenceExpression(
             new IdentifierExpression("Finder"), "Find", new SimpleType("Widget"));
-        var tree = Tree(new ExpressionStatement(new InvocationExpression(member,
+        var inv = new InvocationExpression(member,
             new CastExpression(new MemberType(new SimpleType("System"), "Type"),
                 new NullReferenceExpression()),
-            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(true)))));
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(true)));
+        inv.AddAnnotation(new InvocationResolveResult(null, ResolvedFixtureMethod("Find")));
+        var tree = Tree(new ExpressionStatement(inv));
 
         CompileFixups.RepairRefReadonlyAndInAssignments(tree);
 
@@ -2208,9 +2230,11 @@ public sealed class CompilePatternTests
         var listObject = new MemberType(
             new MemberType(new MemberType(new SimpleType("System"), "Collections"), "Generic"),
             "List", new PrimitiveType("object"));
-        var tree = Tree(new ExpressionStatement(new InvocationExpression(member,
+        var inv = new InvocationExpression(member,
             new NamedArgumentExpression("includeInactive", new PrimitiveExpression(false)),
-            new CastExpression(listObject, new NullReferenceExpression()))));
+            new CastExpression(listObject, new NullReferenceExpression()));
+        inv.AddAnnotation(new InvocationResolveResult(null, ResolvedFixtureMethod("FindAll")));
+        var tree = Tree(new ExpressionStatement(inv));
 
         CompileFixups.RepairRefReadonlyAndInAssignments(tree);
 
@@ -2227,11 +2251,12 @@ public sealed class CompilePatternTests
         var listObject = new MemberType(
             new MemberType(new MemberType(new SimpleType("System"), "Collections"), "Generic"),
             "List", new PrimitiveType("object"));
+        var inv = new InvocationExpression(member,
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(false)),
+            new CastExpression(listObject, new NullReferenceExpression()));
+        inv.AddAnnotation(new InvocationResolveResult(null, ResolvedFixtureMethod("FindAll")));
         var tree = Tree(new ExpressionStatement(new AssignmentExpression(
-            new IdentifierExpression("found"),
-            new InvocationExpression(member,
-                new NamedArgumentExpression("includeInactive", new PrimitiveExpression(false)),
-                new CastExpression(listObject, new NullReferenceExpression())))));
+            new IdentifierExpression("found"), inv)));
 
         CompileFixups.RepairRefReadonlyAndInAssignments(tree);
 
@@ -2245,16 +2270,78 @@ public sealed class CompilePatternTests
     {
         var identifier = new IdentifierExpression("Find");
         identifier.TypeArguments.Add(new SimpleType("Widget"));
-        var tree = Tree(new ExpressionStatement(new InvocationExpression(identifier,
+        var inv = new InvocationExpression(identifier,
             new CastExpression(new MemberType(new SimpleType("System"), "Type"),
                 new NullReferenceExpression()),
-            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(true)))));
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(true)));
+        inv.AddAnnotation(new InvocationResolveResult(null, ResolvedFixtureMethod("Find")));
+        var tree = Tree(new ExpressionStatement(inv));
 
         CompileFixups.RepairRefReadonlyAndInAssignments(tree);
 
         var output = Render(tree);
         Assert.Contains("Find<Widget>(includeInactive: true)", output);
         Assert.DoesNotContain("System.Type", output);
+    }
+
+    [Fact]
+    public void GenuineGenericObjectNullArgumentDeclinesErasedPlaceholderDrop()
+    {
+        var member = new MemberReferenceExpression(
+            new IdentifierExpression("Finder"), "Genuine");
+        var dictionaryObject = new MemberType(
+            new MemberType(new MemberType(new SimpleType("System"), "Collections"), "Generic"),
+            "Dictionary", new PrimitiveType("string"), new PrimitiveType("object"));
+        var inv = new InvocationExpression(member,
+            new CastExpression(dictionaryObject, new NullReferenceExpression()));
+        inv.AddAnnotation(new InvocationResolveResult(null, ResolvedFixtureMethod("Genuine")));
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("found"), inv)));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Dictionary", output);
+        Assert.Contains(")null", output);
+    }
+
+    [Fact]
+    public void GenuineTypeFirstArgumentDeclinesPlaceholderDrop()
+    {
+        var member = new MemberReferenceExpression(
+            new IdentifierExpression("Finder"), "FindByType", new SimpleType("Widget"));
+        var inv = new InvocationExpression(member,
+            new CastExpression(new MemberType(new SimpleType("System"), "Type"),
+                new NullReferenceExpression()),
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(true)));
+        inv.AddAnnotation(new InvocationResolveResult(null, ResolvedFixtureMethod("FindByType")));
+        var tree = Tree(new ExpressionStatement(inv));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("System.Type", output);
+    }
+
+    [Fact]
+    public void UnresolvedErasedPlaceholderShapeDeclines()
+    {
+        var member = new MemberReferenceExpression(
+            new IdentifierExpression("Finder"), "FindAll", new SimpleType("Widget"));
+        var listObject = new MemberType(
+            new MemberType(new MemberType(new SimpleType("System"), "Collections"), "Generic"),
+            "List", new PrimitiveType("object"));
+        var tree = Tree(new ExpressionStatement(new AssignmentExpression(
+            new IdentifierExpression("found"),
+            new InvocationExpression(member,
+                new NamedArgumentExpression("includeInactive", new PrimitiveExpression(false)),
+                new CastExpression(listObject, new NullReferenceExpression())))));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("List<object>", output);
+        Assert.Contains(")null", output);
     }
 
     private static SyntaxTree Tree(params Statement[] statements)

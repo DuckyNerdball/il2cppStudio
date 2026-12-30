@@ -375,7 +375,16 @@ public static partial class CompileFixups
                 IdentifierExpression id => id.TypeArguments.Count,
                 _ => 0,
             };
+            // The placeholder drops only with resolved-target proof: the
+            // callee's first parameter is not System.Type, so a genuine
+            // first argument of that type is never removed. Without a
+            // resolved target the shape is unproven and stays.
+            var resolved = inv.Annotation<InvocationResolveResult>()?.Member as IMethod
+                ?? (inv.Target as MemberReferenceExpression)?.Annotation<MemberResolveResult>()?.Member as IMethod;
             if (typeArgCount >= 1
+                && resolved is not null
+                && (resolved.Parameters.Count == 0
+                    || resolved.Parameters[0].Type.FullName != "System.Type")
                 && inv.Arguments.Count >= 2
                 && inv.Arguments.ElementAt(1) is NamedArgumentExpression
                 && UnwrapParens(inv.Arguments.First()) is CastExpression cast
@@ -391,15 +400,18 @@ public static partial class CompileFixups
             // list-filling overload would bind instead, CS0029), so it
             // drops entirely; in statement position null itself converts
             // to the parameter type, so only the cast drops.
-            foreach (var arg in inv.Arguments.ToList())
+            var argList = inv.Arguments.ToList();
+            for (var argIndex = 0; argIndex < argList.Count; argIndex++)
             {
+                var arg = argList[argIndex];
                 var value = arg is NamedArgumentExpression named ? named.Expression : arg;
                 if (UnwrapParens(value) is CastExpression erasedCast
                     && UnwrapParens(erasedCast.Expression) is NullReferenceExpression
                         or PrimitiveExpression { Value: null }
                     && erasedCast.Type.DescendantsAndSelf.OfType<AstType>()
                         .Any(t => t.ToString() is "object" or "System.Object")
-                    && erasedCast.Type.ToString().Contains('<'))
+                    && erasedCast.Type.ToString().Contains('<')
+                    && IsProvenErasedPlaceholder(resolved, arg, argIndex, erasedCast))
                 {
                     if (inv.Parent is not ExpressionStatement
                         && arg is not NamedArgumentExpression)
@@ -410,6 +422,57 @@ public static partial class CompileFixups
                         arg.ReplaceWith(new NullReferenceExpression());
                 }
             }
+        }
+
+        // Parameter-shape proof that a generic-object null cast is an
+        // erased placeholder rather than a genuine argument: the
+        // argument is extra (beyond the resolved parameter list), or
+        // the resolved parameter is the same generic definition
+        // instantiated with a non-object type argument. A parameter
+        // genuinely typed with object type arguments, or an unresolved
+        // target, declines.
+        static bool IsProvenErasedPlaceholder(
+            IMethod? resolved, Expression arg, int argIndex, CastExpression erasedCast)
+        {
+            if (resolved is null) return false;
+            IParameter? parameter;
+            if (arg is NamedArgumentExpression { Name: { } argName })
+                parameter = resolved.Parameters.FirstOrDefault(p => p.Name == argName);
+            else if (argIndex < resolved.Parameters.Count)
+                parameter = resolved.Parameters[argIndex];
+            else
+                return true;
+            if (parameter is null) return false;
+            var castText = erasedCast.Type.ToString();
+            var castDef = castText[..castText.IndexOf('<')].Split('.').Last();
+            if (parameter.Type is not ParameterizedType parameterized
+                || parameterized.GetDefinition()?.Name != castDef)
+                return false;
+            // Positional proof: every object type argument in the cast
+            // is instantiated concretely in the parameter, and every
+            // concrete cast argument matches. A parameter genuinely
+            // typed Dictionary<string, object> therefore declines.
+            var castArgs = erasedCast.Type switch
+            {
+                MemberType memberType => memberType.TypeArguments.ToList(),
+                SimpleType simpleType => simpleType.TypeArguments.ToList(),
+                _ => [],
+            };
+            if (castArgs.Count != parameterized.TypeArguments.Count)
+                return false;
+            for (var i = 0; i < castArgs.Count; i++)
+            {
+                var castArg = castArgs[i].ToString();
+                var paramArg = parameterized.TypeArguments[i];
+                if (castArg is "object" or "System.Object")
+                {
+                    if (paramArg.IsKnownType(KnownTypeCode.Object))
+                        return false;
+                }
+                else if (paramArg.Name != castArg.Split('.').Last())
+                    return false;
+            }
+            return true;
         }
 
         var bodies = new List<(BlockStatement Body, IEnumerable<ParameterDeclaration> Parameters)>();
