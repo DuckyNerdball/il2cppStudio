@@ -189,7 +189,7 @@ public sealed class Arm64Lifter(NativeSymbolizer sym, StubAssemblyBuilder stubs,
 
     public LiftResult Lift(int methodIndex)
     {
-        ArgumentLocations.Abi = NativeAbi.SysV;
+        using var _abiScope = ArgumentLocations.Push(NativeAbi.SysV);
         var md = sym.Metadata;
         var image = stubs.ImageOfType(md.Methods[methodIndex].DeclaringType);
         if (image < 0) return new(methodIndex, false, 0, 0, 0, 0, 0, "no image");

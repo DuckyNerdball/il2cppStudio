@@ -143,7 +143,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
     {
         rejected = null;
         inferredTypes = null;
-        ArgumentLocations.Abi = abi;   // per-thread: argument registers, volatile set, struct passing rules
+        using var _abiScope = ArgumentLocations.Push(abi);   // per-thread: argument registers, volatile set, struct passing rules
         var md = sym.Metadata;
         var image = stubs.ImageOfType(md.Methods[methodIndex].DeclaringType);
         if (image < 0) return new(methodIndex, false, 0, 0, 0, 0, 0, "no image")

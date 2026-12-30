@@ -45,7 +45,7 @@ public sealed class WasmLifter(NativeSymbolizer sym, StubAssemblyBuilder stubs, 
 
     public LiftResult Lift(int methodIndex)
     {
-        ArgumentLocations.Abi = NativeAbi.Wasm32;
+        using var _abiScope = ArgumentLocations.Push(NativeAbi.Wasm32);
         var md = sym.Metadata;
         var image = stubs.ImageOfType(md.Methods[methodIndex].DeclaringType);
         if (image < 0) return new(methodIndex, false, 0, 0, 0, 0, 0, "no image");

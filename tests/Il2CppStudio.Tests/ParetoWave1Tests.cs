@@ -217,6 +217,7 @@ public sealed class ParetoWave1Tests
     [Fact]
     public void BlockGraph_PairedInitFlagGuards_ElidesPurePairAndRejectsManagedCall()
     {
+        using var _abiScope = ArgumentLocations.Push(NativeAbi.Win64);
         const ulong initHelperVa = 0x1801A3CC0UL;
         const ulong managedVa = 0x180500000UL;
 
@@ -340,6 +341,60 @@ public sealed class ParetoWave1Tests
             a.ret();
         });
         Assert.Equal(w32Target, RuntimeHelperMap.TryUnwrapWin32ZeroFlagCallWrapper(w32));
+    }
+
+    [Fact]
+    public void ArgumentLocations_Push_RestoresPreviousAbiOnNormalExitAndException()
+    {
+        var original = ArgumentLocations.Abi;
+        try
+        {
+            ArgumentLocations.Abi = NativeAbi.Win64;
+            using (ArgumentLocations.Push(NativeAbi.SysV))
+            {
+                Assert.Equal(NativeAbi.SysV, ArgumentLocations.Abi);
+                using (ArgumentLocations.Push(NativeAbi.Win32))
+                {
+                    Assert.Equal(NativeAbi.Win32, ArgumentLocations.Abi);
+                    using (ArgumentLocations.Push(NativeAbi.Wasm32))
+                    {
+                        Assert.Equal(NativeAbi.Wasm32, ArgumentLocations.Abi);
+                    }
+                    Assert.Equal(NativeAbi.Win32, ArgumentLocations.Abi);
+                }
+                Assert.Equal(NativeAbi.SysV, ArgumentLocations.Abi);
+            }
+            Assert.Equal(NativeAbi.Win64, ArgumentLocations.Abi);
+
+            void ThrowInsideScope()
+            {
+                using var _ = ArgumentLocations.Push(NativeAbi.Win32);
+                Assert.Equal(NativeAbi.Win32, ArgumentLocations.Abi);
+                throw new InvalidOperationException("unwind");
+            }
+            Assert.Throws<InvalidOperationException>((Action)ThrowInsideScope);
+            Assert.Equal(NativeAbi.Win64, ArgumentLocations.Abi);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = original;
+        }
+    }
+
+    [Fact]
+    public void BlockGraph_PairedInitFlagGuards_IgnoresPriorThreadAbiWhenScoped()
+    {
+        var original = ArgumentLocations.Abi;
+        try
+        {
+            ArgumentLocations.Abi = NativeAbi.SysV;
+            BlockGraph_PairedInitFlagGuards_ElidesPurePairAndRejectsManagedCall();
+            Assert.Equal(NativeAbi.SysV, ArgumentLocations.Abi);
+        }
+        finally
+        {
+            ArgumentLocations.Abi = original;
+        }
     }
 
     private static Il2CppRegistration CreateSyntheticRegistration(ulong usageVa)

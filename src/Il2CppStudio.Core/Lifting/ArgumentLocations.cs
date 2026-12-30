@@ -36,6 +36,19 @@ public static class ArgumentLocations
     /// <summary>Calling convention of the method being lifted on this thread.</summary>
     public static NativeAbi Abi { get => _abi; set => _abi = value; }
 
+    public readonly struct AbiScope(NativeAbi previous) : IDisposable
+    {
+        public void Dispose() => _abi = previous;
+    }
+
+    /// <summary>Sets <see cref="Abi"/> for the current thread and restores the previous value on disposal.</summary>
+    public static AbiScope Push(NativeAbi abi)
+    {
+        var previous = _abi;
+        _abi = abi;
+        return new AbiScope(previous);
+    }
+
     /// <summary>Pointer size in bytes for the active calling convention (4 on Win32/Wasm32, 8 on 64-bit).</summary>
     public static int PointerSize => _abi is NativeAbi.Win32 or NativeAbi.Wasm32 ? 4 : 8;
 

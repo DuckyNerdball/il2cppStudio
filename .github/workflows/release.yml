@@ -115,13 +115,13 @@ jobs:
             archive: tar.gz
             run_tests: true
           - rid: osx-arm64
-            os: macos-26-intel
-            archive: tar.gz
-            run_tests: false
-          - rid: osx-x64
-            os: macos-26-intel
+            os: macos-26
             archive: tar.gz
             run_tests: true
+          - rid: osx-x64
+            os: macos-26
+            archive: tar.gz
+            run_tests: false
 
     steps:
       - name: Checkout
@@ -140,11 +140,12 @@ jobs:
           restore-keys: nuget-${{ runner.os }}-${{ matrix.rid }}-
 
       # Release gate: full tests + census/compile/determinism must pass on
-      # every native host platform before anything is published. osx-arm64
-      # cross-compiles on macos-26-intel and skips the redundant host-only
-      # x64 test run (already executed by osx-x64).
+      # every native host platform before anything is published. osx-x64
+      # cross-compiles on macos-26 and skips the redundant host-only
+      # test run (already executed by osx-arm64).
       - name: Build and run tests
         if: matrix.run_tests
+        timeout-minutes: 15
         shell: bash
         run: |
           set -o pipefail
@@ -174,6 +175,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang zlib1g-dev binutils
 
       - name: Publish portable CLI (${{ matrix.rid }})
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $tag = "${{ needs.prepare.outputs.tag }}"
@@ -206,6 +208,7 @@ jobs:
           Copy-Item LICENSE, README.md -Destination $stageCli
 
       - name: Publish portable GUI (${{ matrix.rid }})
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $tag = "${{ needs.prepare.outputs.tag }}"

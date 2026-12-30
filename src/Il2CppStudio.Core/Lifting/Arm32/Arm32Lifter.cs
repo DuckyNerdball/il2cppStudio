@@ -101,7 +101,7 @@ public sealed partial class Arm32Lifter(NativeSymbolizer sym, StubAssemblyBuilde
 
     public LiftResult Lift(int methodIndex)
     {
-        ArgumentLocations.Abi = NativeAbi.Win32;
+        using var _abiScope = ArgumentLocations.Push(NativeAbi.Win32);
         var md = sym.Metadata;
         var image = stubs.ImageOfType(md.Methods[methodIndex].DeclaringType);
         if (image < 0) return new(methodIndex, false, 0, 0, 0, 0, 0, "no image");

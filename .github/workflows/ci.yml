@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, ubuntu-26.04, macos-26-intel]  # win-x64, linux-x64, macos-x64 (pinned for reproducibility)
+        os: [windows-2025, ubuntu-26.04, macos-26]  # win-x64, linux-x64, macos-arm64 (pinned for reproducibility)
 
     steps:
       - name: Checkout
@@ -138,6 +138,7 @@ jobs:
           }
 
       - name: Run Tests
+        timeout-minutes: 15
         run: dotnet tests/Il2CppStudio.Tests/bin/Release/net11.0/Il2CppStudio.Tests.dll -noColor -xml test-results.xml
 
       # Skip ratchet: fixture-gated skips hide arch/pipeline/export paths,
