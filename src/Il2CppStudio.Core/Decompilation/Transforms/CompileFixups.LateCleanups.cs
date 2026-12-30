@@ -418,7 +418,9 @@ public static partial class CompileFixups
                     && IsProvenErasedPlaceholder(resolved, arg, argIndex, erasedCast))
                 {
                     if (inv.Parent is not ExpressionStatement
-                        && arg is not NamedArgumentExpression)
+                        && arg is not NamedArgumentExpression
+                        && (argIndex >= resolved!.Parameters.Count
+                            || resolved!.ReturnType.IsKnownType(KnownTypeCode.Void)))
                         arg.Remove();
                     else if (arg is NamedArgumentExpression namedArg)
                         namedArg.Expression = new NullReferenceExpression();

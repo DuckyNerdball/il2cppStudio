@@ -755,8 +755,8 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
         var widthOk = targetKind switch
         {
             ValueKind.Ref => allowReference && size == 8,
-            ValueKind.I4 => size == 4 && targetType.ElementType is ElementType.I4 or ElementType.U4,
-            ValueKind.I8 => size == 8 && targetType.ElementType is ElementType.I8 or ElementType.U8,
+            ValueKind.I4 => size == 4 && targetType.ElementType is ElementType.I4,
+            ValueKind.I8 => size == 8 && targetType.ElementType is ElementType.I8,
             _ => false,
         };
         if (!widthOk) return false;

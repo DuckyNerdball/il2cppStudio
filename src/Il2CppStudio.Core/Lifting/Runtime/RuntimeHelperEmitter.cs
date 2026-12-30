@@ -110,7 +110,8 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 // the same simple value through the same simple address,
                 // so emit it whenever both sides are side-effect-free to
                 // re-evaluate; anything richer keeps the prior elision.
-                if (rcx is AddressExpr { Target: var place } && rdx is not null
+                if (map.WriteBarrierPerformsStore(target)
+                    && rcx is AddressExpr { Target: var place } && rdx is not null
                     && IsSimplePlace(place) && IsSimpleValue(rdx))
                     EmitPlaceStore(ctx, place, rdx);
                 regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
@@ -1000,7 +1001,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 ae.Array.Emit(ctx);
                 Expr.EmitAs(ctx, ae.Index, module.CorLibTypeFactory.Int32);
                 Expr.EmitAs(ctx, value, ae.Type);
-                ctx.IL.Add(CilOpCodes.Stelem, ae.Type.ToTypeDefOrRef());
+                ctx.IL.Add(CilOpCodes.Stelem, Expr.TypeToken(ae.Type));
                 break;
         }
     }

@@ -31,6 +31,7 @@ public sealed partial class RuntimeHelperMap
     private readonly Dictionary<ulong, (string Op, int Width)> _interlockedInteger = [];
     private readonly HashSet<ulong> _interfaceInvokeDataLookups = [];
     private readonly HashSet<ulong> _bufferFirstInvokers = [];
+    private readonly HashSet<ulong> _writeBarrierStoresValue = [];
     private readonly HashSet<ulong> _provenObjectAllocators = [];
     private readonly Dictionary<ulong, Register[]?> _provenIncomingArgs = [];
     private readonly object _provenIncomingArgsLock = new();
@@ -135,6 +136,57 @@ public sealed partial class RuntimeHelperMap
     /// <c>(buffer, slot, …)</c>: the hidden return buffer occupies the first
     /// argument register and every invoker argument shifts by one.</summary>
     internal bool IsBufferFirstInvoker(ulong va) => _bufferFirstInvokers.Contains(va);
+
+    /// <summary>Whether this <see cref="RuntimeHelperKind.WriteBarrier"/> helper's body itself writes
+    /// <c>[arg0] = arg1</c> (the set-field form) rather than only marking the card after a caller store.</summary>
+    internal bool WriteBarrierPerformsStore(ulong va) => _writeBarrierStoresValue.Contains(va);
+
+    internal static bool IsWriteBarrierStoreBody(X64Disassembler disasm, ulong va, NativeAbi abi)
+    {
+        for (var hop = 0; hop < 3; hop++)
+        {
+            var fn = disasm.Disassemble(va, 0x40).Instructions;
+            if (fn.Count == 0) return false;
+            if (fn.Count <= 2 && fn[0].Mnemonic == Mnemonic.Jmp
+                && fn[0].Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
+            {
+                va = fn[0].NearBranchTarget;
+                continue;
+            }
+            return IsWriteBarrierStoreInstructions(fn, abi);
+        }
+        return false;
+    }
+
+    internal static bool IsWriteBarrierStoreInstructions(IReadOnlyList<Instruction> fn, NativeAbi abi)
+    {
+        var (baseReg, valReg) = abi switch
+        {
+            NativeAbi.Win64 => (Register.RCX, Register.RDX),
+            NativeAbi.SysV => (Register.RDI, Register.RSI),
+            _ => (Register.None, Register.None),
+        };
+        if (baseReg == Register.None) return false;
+        var limit = Math.Min(fn.Count, 12);
+        for (var i = 0; i < limit; i++)
+        {
+            var ins = fn[i];
+            if (ins.Mnemonic is Mnemonic.Call or Mnemonic.Ret or Mnemonic.Retf
+                || ins.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+                    or FlowControl.IndirectBranch)
+                return false;
+            if (ins.Mnemonic == Mnemonic.Mov
+                && ins.Op0Kind == OpKind.Memory
+                && ins.MemoryBase == baseReg
+                && ins.MemoryIndex == Register.None
+                && ins.SegmentPrefix == Register.None
+                && ins.MemoryDisplacement64 == 0
+                && ins.Op1Kind == OpKind.Register
+                && ins.Op1Register == valReg)
+                return true;
+        }
+        return false;
+    }
 
     internal bool IsProvenObjectAllocator(ulong va) => _provenObjectAllocators.Contains(va);
 
@@ -906,6 +958,9 @@ public sealed partial class RuntimeHelperMap
             $"{map._discovery.Values.Count(d => d.Status == HelperDiscoveryStatus.Ambiguous)} ambiguous, " +
             $"{map._discovery.Values.Count(d => d.Status == HelperDiscoveryStatus.InsufficientEvidence)} insufficient-evidence; " +
             $"{identifiedSites:N0}/{totalSites:N0} call sites role-identified");
+        foreach (var (va, info) in map._byVa)
+            if (info.Kind == RuntimeHelperKind.WriteBarrier && IsWriteBarrierStoreBody(disasm, va, abi))
+                map._writeBarrierStoresValue.Add(va);
         ObserveHelperShadow(orderedStats, bodyFactsByVa, chainProven, signatureEvidence, map);
         map._built = true;
         return map;

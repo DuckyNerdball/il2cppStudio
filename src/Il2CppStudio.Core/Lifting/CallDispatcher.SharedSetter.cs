@@ -98,6 +98,7 @@ public sealed partial class CallDispatcher
     internal static (long Offset, int Size)? ProveSharedSetter(IReadOnlyList<Instruction> instructions)
     {
         if (instructions.Count is 0 or > 64) return null;
+        var factory = new InstructionInfoFactory();
         (long Offset, int Size)? store = null;
         var sawReturn = false;
         for (var i = 0; i < instructions.Count; i++)
@@ -121,6 +122,10 @@ public sealed partial class CallDispatcher
                 default:
                     return null;
             }
+            // If RCX or RDX is overwritten before the store (e.g. `xor edx, edx; mov [rcx+0x18], rdx`),
+            // this is a zeroing/recomputing helper rather than storing the second argument into the first.
+            if (store is null && WritesRcxOrRdx(factory, ins))
+                return null;
             // A memory destination is a write unless the mnemonic only
             // reads it (compare/test/address/prefetch). The one write
             // allowed is the proven store itself.
@@ -153,5 +158,20 @@ public sealed partial class CallDispatcher
             }
         }
         return sawReturn ? store : null;
+    }
+
+    private static bool WritesRcxOrRdx(InstructionInfoFactory factory, in Instruction ins)
+    {
+        if (ins.Op0Kind == OpKind.Register
+            && ins.Op0Register.GetFullRegister() is Register.RCX or Register.RDX
+            && ins.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test))
+            return true;
+        foreach (var reg in factory.GetInfo(ins).GetUsedRegisters())
+        {
+            if (reg.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite
+                && reg.Register.GetFullRegister() is Register.RCX or Register.RDX)
+                return true;
+        }
+        return false;
     }
 }
