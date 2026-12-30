@@ -150,6 +150,15 @@ internal static class PatternBclRepair
             if (crossAsm && member is IField
                 && string.Equals(IdentifierEscaper.Escape(member.Name), member.Name, StringComparison.Ordinal))
                 continue;
+            // An inlined public dictionary wrapper leaves its internal
+            // TryInsert call in the caller even when the publicized
+            // reference makes that call bindable; wrapper selection is
+            // reconstruction, not accessibility repair, so it runs
+            // regardless of the member's printed accessibility.
+            if (crossAsm && parentInv is not null
+                && member is IMethod { Name: "TryInsert" }
+                && CompilePatterns.TryRemapInaccessibleBinding(parentInv, mr, member, declTd))
+                continue;
             var lockedProtectedOverride = member.Accessibility == Accessibility.Protected && member.IsOverride
                 && InheritanceHelper.GetBaseMembers(member, includeImplementedInterfaces: false).Any(bm => bm.ParentModule != enclosingTd.ParentModule);
             if ((crossAsm || lockedProtectedOverride) && member.Accessibility != Accessibility.Public)

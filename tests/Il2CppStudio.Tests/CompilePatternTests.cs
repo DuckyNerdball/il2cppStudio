@@ -375,6 +375,51 @@ public sealed class CompilePatternTests
     }
 
     [Fact]
+    public void TryInsertWrapperRecoverySelectsPublicWrapperByBehaviour()
+    {
+        using var pe = new PEFile(typeof(DisposableFixture).Assembly.Location);
+        var resolver = new UniversalAssemblyResolver(pe.FileName, false, ".NETCoreApp,Version=v11.0");
+        var ts = new DecompilerTypeSystem(pe, resolver);
+        var dictionary = ts.FindType(typeof(Dictionary<string, object>));
+        var dictionaryTd = dictionary.GetDefinition()!;
+        var tryInsert = dictionary.GetMethods(m => m.Name == "TryInsert").Single();
+
+        (InvocationExpression Inv, MemberReferenceExpression Mr) Make(Expression behaviour)
+        {
+            var mr = new MemberReferenceExpression(new IdentifierExpression("map"), "TryInsert");
+            return (new InvocationExpression(mr,
+                new IdentifierExpression("key"), new IdentifierExpression("value"), behaviour), mr);
+        }
+        static MemberReferenceExpression Behaviour(string name) =>
+            new(new IdentifierExpression("InsertionBehavior"), name);
+
+        var (addInv, addMr) = Make(Behaviour("ThrowOnExisting"));
+        var addStmt = new ExpressionStatement(addInv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(addInv, addMr, tryInsert, dictionaryTd));
+        Assert.Contains("map.Add", addStmt.ToString());
+
+        // Add returns void: a consumed bool result declines.
+        var (usedInv, usedMr) = Make(Behaviour("ThrowOnExisting"));
+        _ = new AssignmentExpression(new IdentifierExpression("ok"), usedInv);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(usedInv, usedMr, tryInsert, dictionaryTd));
+
+        var (tryAddInv, tryAddMr) = Make(Behaviour("None"));
+        _ = new AssignmentExpression(new IdentifierExpression("ok"), tryAddInv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(tryAddInv, tryAddMr, tryInsert, dictionaryTd));
+        Assert.Contains("map.TryAdd", tryAddInv.ToString());
+
+        // Numeric behaviour derives from the enum metadata.
+        var (numericInv, numericMr) = Make(new PrimitiveExpression(2));
+        var numericStmt = new ExpressionStatement(numericInv);
+        Assert.True(CompilePatterns.TryRemapInaccessibleBinding(numericInv, numericMr, tryInsert, dictionaryTd));
+        Assert.Contains("map.Add", numericStmt.ToString());
+
+        var (computedInv, computedMr) = Make(new IdentifierExpression("behaviour"));
+        _ = new ExpressionStatement(computedInv);
+        Assert.False(CompilePatterns.TryRemapInaccessibleBinding(computedInv, computedMr, tryInsert, dictionaryTd));
+    }
+
+    [Fact]
     public void TryRemapInaccessibleBindingDoesNotInferObjectFromPointerSetterNamespace()
     {
         using var pe = new ICSharpCode.Decompiler.Metadata.PEFile(typeof(UnityEngine.UnmarshalBindingFixture).Assembly.Location);
