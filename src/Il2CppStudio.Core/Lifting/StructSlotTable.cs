@@ -129,6 +129,45 @@ public sealed class StructSlotTable(RegisterTracker regs)
         }
     }
 
+    /// <summary>Unbinds every struct local whose byte range overlaps <c>[key, key + size)</c>.</summary>
+    public void ForgetRange(long key, int size)
+    {
+        if (size <= 0) return;
+        foreach (var k in _slots.Where(e => e.Key < key + size && key < e.Key + Math.Max(1, e.Value.Size)).Select(e => e.Key).ToList())
+        {
+            _slots.Remove(k);
+            _pathTouched.Add(k);
+        }
+    }
+
+    internal bool TryGetExact(long key, out CilLocalVariable local, out int size, out bool isMutableLvalue)
+    {
+        if (_slots.TryGetValue(key, out var v))
+        {
+            local = v.Local;
+            size = v.Size;
+            isMutableLvalue = v.IsMutableLvalue;
+            return true;
+        }
+        local = null!;
+        size = 0;
+        isMutableLvalue = false;
+        return false;
+    }
+
+    internal bool TryGetExitLocal(NativeBlock pred, long key, out CilLocalVariable local, out int size)
+    {
+        if (_exitSlots.TryGetValue(pred, out var map) && map.TryGetValue(key, out var v))
+        {
+            local = v.Local;
+            size = v.Size;
+            return true;
+        }
+        local = null!;
+        size = 0;
+        return false;
+    }
+
     /// <summary>
     /// Gets or creates the struct local for <paramref name="key"/>. For mutable by-reference (<c>out</c>/<c>ref</c>) slots,
     /// sibling paths that did not touch the slot on a shared ancestor reuse one local so post-branch joins see the merged

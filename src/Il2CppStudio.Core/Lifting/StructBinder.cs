@@ -66,31 +66,86 @@ public sealed class StructBinder(RegisterTracker regs, StructSlotTable slots, Me
     }
 
     /// <summary>
-    /// When the slot was filled piecewise (8-byte chunks / single fields) entirely from one struct value of the same
-    /// type at the same offsets — the native form of a struct copy — returns that source value.
+    /// When the slot was filled piecewise (8-byte chunks / single fields, including nested value-type fields)
+    /// entirely from one struct value of the same type at the same offsets — the native form of a struct copy —
+    /// returns that source value.
     /// </summary>
     private Expr? WholeCopySource(long key, TypeSignature structType)
     {
         var td = mem.TypeDefOf(structType);
         if (td < 0) return null;
         Expr? source = null;
-        foreach (var f in mem.FieldsOf(td, structType).Where(f => !f.IsStatic))
+        bool MatchLeaves(int curTd, TypeSignature curType, int baseOffset, int depth)
         {
-            Expr? from = null;
-            for (var o = f.Offset; o >= 0 && o > f.Offset - 16 && from is null; o--)
+            if (depth > 6) return false;
+            var anyLeaf = false;
+            foreach (var f in mem.FieldsOf(curTd, curType).Where(f => !f.IsStatic))
             {
-                switch (regs.GetSlot(key + o))
+                var ft = mem.FieldType(f, curType);
+                var off = baseOffset + f.Offset;
+                var fRef = mem.FieldRef(f, curType);
+                // Direct whole-field/chunk match at this offset first.
+                Expr? from = null;
+                var slotDirect = regs.GetSlot(key + off);
+                if (slotDirect is StructChunkExpr dc && dc.Offset == off && dc.Size >= Math.Max(1, mem.ValueSize(ft)))
+                    from = dc.Source;
+                else if (slotDirect is FieldExpr dfe && fRef is not null && dfe.Field.Name == fRef.Name)
+                    from = UnwrapMatchingRoot(dfe, curType, baseOffset, structType);
+                if (from is not null && from.Type is { } dft && SignatureComparer.Default.Equals(dft, structType))
                 {
-                    case StructChunkExpr c when c.Offset == o && f.Offset < o + c.Size: from = c.Source; break;
-                    case FieldExpr fe when o == f.Offset && fe.Field.Name == mem.FieldRef(f, structType)?.Name: from = fe.Instance; break;
-                    case not null when o == f.Offset: return null;   // some other value
+                    if (source is null) source = from;
+                    else if (!SameValue(source, from)) return false;
+                    anyLeaf = true;
+                    continue;
                 }
+                if (slotDirect is null && Expr.KindOf(ft) == ValueKind.Struct && !mem.IsEnum(ft)
+                    && mem.TypeDefOf(ft) is var subTd and >= 0)
+                {
+                    if (!MatchLeaves(subTd, ft, off, depth + 1)) return false;
+                    anyLeaf = true;
+                    continue;
+                }
+                for (var o = off; o >= 0 && o > off - 16 && from is null; o--)
+                {
+                    switch (regs.GetSlot(key + o))
+                    {
+                        case StructChunkExpr c when c.Offset == o && off < o + c.Size: from = c.Source; break;
+                        case FieldExpr fe when o == off && fRef is not null && fe.Field.Name == fRef.Name:
+                            from = UnwrapMatchingRoot(fe, curType, baseOffset, structType);
+                            break;
+                        case not null when o == off: return false;
+                    }
+                }
+                if (from is null && Expr.KindOf(ft) == ValueKind.Struct && !mem.IsEnum(ft)
+                    && mem.TypeDefOf(ft) is var nestedTd and >= 0)
+                {
+                    if (!MatchLeaves(nestedTd, ft, off, depth + 1)) return false;
+                    anyLeaf = true;
+                    continue;
+                }
+                if (from is null || from.Type is not { } ftSrc || !SignatureComparer.Default.Equals(ftSrc, structType))
+                    return false;
+                if (source is null) source = from;
+                else if (!SameValue(source, from)) return false;
+                anyLeaf = true;
             }
-            if (from is null || from.Type is not { } ft || !SignatureComparer.Default.Equals(ft, structType)) return null;
-            if (source is null) source = from;
-            else if (!SameValue(source, from)) return null;
+            return anyLeaf;
         }
-        return source;
+        return MatchLeaves(td, structType, 0, 0) ? source : null;
+
+        Expr? UnwrapMatchingRoot(FieldExpr fe, TypeSignature ownerType, int baseOffset, TypeSignature rootType)
+        {
+            var inst = fe.Instance;
+            if (inst.Type is { } it && SignatureComparer.Default.Equals(it, rootType) && baseOffset == 0)
+                return inst;
+            while (inst is FieldExpr parentField)
+            {
+                if (parentField.Instance.Type is { } pit && SignatureComparer.Default.Equals(pit, rootType))
+                    return parentField.Instance;
+                inst = parentField.Instance;
+            }
+            return null;
+        }
     }
 
     private static bool SameValue(Expr a, Expr b) =>
@@ -139,21 +194,108 @@ public sealed class StructBinder(RegisterTracker regs, StructSlotTable slots, Me
         }
         var td = mem.TypeDefOf(structType);
         if (td < 0) return local;
-        var target = new LocalExpr(local);
+        MaterializeFields(ctx, new LocalExpr(local), td, structType, key, baseOffset: 0, depth: 0);
+        return local;
+    }
+
+    private void MaterializeFields(EmitContext ctx, Expr rootTarget, int td, TypeSignature structType, long key, int baseOffset, int depth)
+    {
+        if (depth > 6) return;
         foreach (var f in mem.FieldsOf(td, structType).Where(f => !f.IsStatic))
         {
-            var pending = regs.GetSlot(key + f.Offset);
-            if (pending is null) continue;
+            var off = baseOffset + f.Offset;
+            var ft = mem.FieldType(f, structType);
+            var fsz = mem.ValueSize(ft);
+            var pending = regs.GetSlot(key + off);
             if (pending is StructChunkExpr chunk)
             {
-                mem.Store(ctx, new AddressExpr(target), null, 1, f.Offset, chunk.Size, chunk);
+                if (!mem.Store(ctx, new AddressExpr(rootTarget), null, 1, off, chunk.Size, chunk)
+                    && chunk.Source.Type is not null
+                    && mem.TypeDefOf(chunk.Source.Type) is var srcTd and >= 0
+                    && Expr.KindOf(ft) == ValueKind.Struct && !mem.IsEnum(ft)
+                    && mem.TypeDefOf(ft) is var dstSubTd and >= 0)
+                {
+                    MaterializeChunkIntoSubStruct(ctx, rootTarget, dstSubTd, ft, off, chunk, srcTd, key, depth + 1);
+                }
                 continue;
             }
-            if (mem.StructField(target, td, f.Offset) is not FieldExpr fe) continue;
-            new AddressExpr(fe.Instance).Emit(ctx);
-            Expr.EmitAs(ctx, pending, fe.Type!);
-            ctx.IL.Add(CilOpCodes.Stfld, fe.Field);
+            if (pending is not null)
+            {
+                var isNestedStruct = Expr.KindOf(ft) == ValueKind.Struct && !mem.IsEnum(ft);
+                var wholeMatch = pending.Type is { } pType && SignatureComparer.Default.Equals(pType, ft);
+                if (isNestedStruct && !wholeMatch && mem.TypeDefOf(ft) is var subTd and >= 0)
+                {
+                    if (WholeCopySource(key + off, ft) is { } subCopy
+                        && mem.StructField(rootTarget, td, off, stopAtExactField: true) is FieldExpr subCopyFe)
+                    {
+                        new AddressExpr(subCopyFe.Instance).Emit(ctx);
+                        subCopy.Emit(ctx);
+                        ctx.IL.Add(CilOpCodes.Stfld, subCopyFe.Field);
+                        continue;
+                    }
+                    if (mem.StructField(rootTarget, td, off, stopAtExactField: true) is FieldExpr subFe)
+                    {
+                        MaterializeFields(ctx, subFe, subTd, ft, key + off, baseOffset: 0, depth + 1);
+                        continue;
+                    }
+                }
+                if (mem.StructField(rootTarget, td, off, stopAtExactField: true) is FieldExpr exactFe
+                    && (!isNestedStruct || wholeMatch))
+                {
+                    new AddressExpr(exactFe.Instance).Emit(ctx);
+                    Expr.EmitAs(ctx, pending, exactFe.Type!);
+                    ctx.IL.Add(CilOpCodes.Stfld, exactFe.Field);
+                    continue;
+                }
+                if (mem.StructField(rootTarget, td, off, desiredSize: Math.Max(1, fsz)) is FieldExpr leafFe)
+                {
+                    new AddressExpr(leafFe.Instance).Emit(ctx);
+                    Expr.EmitAs(ctx, pending, leafFe.Type!);
+                    ctx.IL.Add(CilOpCodes.Stfld, leafFe.Field);
+                    continue;
+                }
+                continue;
+            }
+            // No direct slot at `key + off`: check whether nested scalar lanes exist inside this struct field.
+            if (Expr.KindOf(ft) == ValueKind.Struct && !mem.IsEnum(ft)
+                && mem.TypeDefOf(ft) is var nestedTd and >= 0 && fsz > 0)
+            {
+                if (WholeCopySource(key + off, ft) is { } subCopy
+                    && mem.StructField(rootTarget, td, off, stopAtExactField: true) is FieldExpr subCopyFe)
+                {
+                    new AddressExpr(subCopyFe.Instance).Emit(ctx);
+                    subCopy.Emit(ctx);
+                    ctx.IL.Add(CilOpCodes.Stfld, subCopyFe.Field);
+                    continue;
+                }
+                var hasAnySubSlot = false;
+                for (var delta = 1; delta < fsz; delta++)
+                    if (regs.GetSlot(key + off + delta) is not null) { hasAnySubSlot = true; break; }
+                if (hasAnySubSlot && mem.StructField(rootTarget, td, off, stopAtExactField: true) is FieldExpr subFe)
+                {
+                    MaterializeFields(ctx, subFe, nestedTd, ft, key + off, baseOffset: 0, depth + 1);
+                }
+            }
         }
-        return local;
+    }
+
+    private void MaterializeChunkIntoSubStruct(EmitContext ctx, Expr rootTarget, int subTd, TypeSignature subType, int baseOff, StructChunkExpr chunk, int srcTd, long key, int depth)
+    {
+        if (depth > 6) return;
+        foreach (var sf in mem.FieldsOf(subTd, subType).Where(f => !f.IsStatic))
+        {
+            var leafOff = baseOff + sf.Offset;
+            var sft = mem.FieldType(sf, subType);
+            var ssz = Math.Max(1, mem.ValueSize(sft));
+            var relOff = leafOff - baseOff;
+            if (relOff >= 0 && relOff + ssz <= chunk.Size
+                && mem.StructField(chunk.Source, srcTd, chunk.Offset + relOff, desiredSize: ssz) is { } srcField
+                && mem.StructField(rootTarget, mem.TypeDefOf(rootTarget.Type), leafOff, desiredSize: ssz) is FieldExpr dstField)
+            {
+                new AddressExpr(dstField.Instance).Emit(ctx);
+                Expr.EmitAs(ctx, srcField, dstField.Type!);
+                ctx.IL.Add(CilOpCodes.Stfld, dstField.Field);
+            }
+        }
     }
 }

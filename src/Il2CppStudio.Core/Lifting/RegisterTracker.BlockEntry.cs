@@ -63,6 +63,13 @@ public sealed partial class RegisterTracker
                 + $":rspdelta{(RspDelta == 0 ? "zero" : RspDelta > 0 ? "pos" : "neg")}");
         var preds = block.Predecessors.Where(p => p.IsEntryReachable).ToList();
         if (preds.Count == 0) preds = block.Predecessors;
+        if (!isEntry && preds.Count > 1)
+        {
+            // A predecessor that inlined this join block bypassed block.Label entirely;
+            // exclude it so its dead exit state does not pollute the merge at block.Label.
+            var nonInlined = preds.Where(p => !_inlineEdgeInputs.ContainsKey((p, block))).ToList();
+            if (nonInlined.Count > 0) preds = nonInlined;
+        }
         if (!isEntry && preds.Count == 1 && _pendingProvenBoxTypes.TryGetValue(block, out var proven))
             _provenBoxTypes.AddRange(proven);
         // Guard narrowing: snapshot the previous block's exit state, then
@@ -337,6 +344,12 @@ public sealed partial class RegisterTracker
             {
                 _regs[r] = deferredFirst;
                 _deferredJoins.Add((block, r, deferredFirst));
+            }
+            else if (allDone && values.Count == preds.Count
+                && values.All(v => v is AddressExpr or StackAddrPlaceholder)
+                && TryJoinStructAddresses(preds, values!, out var joinedAddr))
+            {
+                _regs[r] = joinedAddr;
             }
             else
             {

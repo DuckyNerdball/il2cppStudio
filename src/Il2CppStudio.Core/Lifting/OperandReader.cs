@@ -163,7 +163,9 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
             && mem.TryUnboxLoad(receiver, boxTd, disp, size) is { } unboxed)
             return unboxed;
         var fallbackKind = floatMemKind ?? (size == 4 || ArgumentLocations.PointerSize == 4 && size != 8 ? ValueKind.I4 : ValueKind.I8);
-        var loaded = mem.Load(receiver, index, ins.MemoryIndexScale, disp, size, floatMemKind);
+        var preferFloatVector = ins.Op0Kind == OpKind.Register && ins.Op0Register.IsXMM()
+            && ins.Mnemonic is Mnemonic.Movsd or Mnemonic.Movq or Mnemonic.Movups or Mnemonic.Movaps or Mnemonic.Movdqu or Mnemonic.Movdqa;
+        var loaded = mem.Load(receiver, index, ins.MemoryIndexScale, disp, size, floatMemKind, preferFloatVector);
         if (loaded is null && regs.NarrowedView(baseExpr) is { } narrowed)
         {
             // Producer+consumer constraint meet: the guard proved the base's

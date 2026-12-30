@@ -99,11 +99,6 @@ public static class CrtMathDiscovery
         foreach (var (otherVa, stats) in map.Stats.OrderBy(kv => kv.Key))
         {
             if (map.KindOf(otherVa) != RuntimeHelperKind.Unknown || map.ExportNames.ContainsKey(otherVa)) continue;
-            if (stats.FollowedByRad2Deg > 0 && stats.RcxSetJustBefore == 0)
-            {
-                map.ExportNames.TryAdd(otherVa, stats.Xmm1SetBefore > 0 ? "atan2f" : "acosf");
-                continue;
-            }
             var targetVa = otherVa;
             for (var hop = 0; hop < 3; hop++)
             {
@@ -115,6 +110,18 @@ public static class CrtMathDiscovery
             }
             var subFn = disasm.Disassemble(targetVa, 0x180);
             var isWin32 = reader.PointerSize == 4;
+            if (stats.FollowedByRad2Deg > 0 && stats.RcxSetJustBefore == 0)
+            {
+                // Prove unary (acosf) vs binary (atan2f) from whether the callee actually reads XMM1
+                // before overwriting it; callsite XMM1 setup may be dead residue from computing the input.
+                var usesXmm1 = !isWin32 && subFn.Instructions.Count > 0
+                    ? IsXmm1LiveIn(subFn.Instructions, va => disasm.Disassemble(va, 0x180).Instructions)
+                    : stats.Xmm1SetBefore > 0;
+                var mathName = usesXmm1 ? "atan2f" : "acosf";
+                map.ExportNames.TryAdd(otherVa, mathName);
+                if (targetVa != otherVa) map.ExportNames.TryAdd(targetVa, mathName);
+                continue;
+            }
             if (iatNames is { Count: > 0 } && TryMatchCrtIatThunk(subFn.Instructions, reader, iatNames, out var iatCrtName))
             {
                 map.ExportNames.TryAdd(otherVa, iatCrtName);
@@ -260,6 +267,145 @@ public static class CrtMathDiscovery
                 }
             }
         }
+    }
+
+    private static bool IsXmm1Family(Register r) =>
+        r is Register.XMM1 or Register.YMM1 or Register.ZMM1;
+
+    /// <summary>
+    /// Bounded forward CFG walk proving whether <c>XMM1</c> (the second floating-point argument in Win64 ABI)
+    /// is read before being overwritten on any reachable path from the callee entry. Follows direct jumps and
+    /// conditional branches (including CPU-feature dispatchers such as SSE/AVX thunks) and handles both SSE
+    /// and VEX/EVEX encodings.
+    /// </summary>
+    internal static bool IsXmm1LiveIn(
+        IReadOnlyList<Instruction> entryInsns,
+        Func<ulong, IReadOnlyList<Instruction>>? disasmAt = null)
+    {
+        if (entryInsns.Count == 0) return false;
+        const int MaxBlocks = 16;
+        const int MaxInstructions = 256;
+
+        var entryIndexByIp = new Dictionary<ulong, int>(entryInsns.Count);
+        for (var i = 0; i < entryInsns.Count; i++)
+            entryIndexByIp.TryAdd(entryInsns[i].IP, i);
+
+        var visited = new HashSet<ulong>();
+        var queue = new Queue<(IReadOnlyList<Instruction> Insns, int StartIndex)>();
+        visited.Add(entryInsns[0].IP);
+        queue.Enqueue((entryInsns, 0));
+
+        var blocksVisited = 0;
+        var insnsVisited = 0;
+        var factory = new InstructionInfoFactory();
+
+        void EnqueueTarget(IReadOnlyList<Instruction> current, ulong targetIp)
+        {
+            if (!visited.Add(targetIp)) return;
+            if (ReferenceEquals(current, entryInsns) && entryIndexByIp.TryGetValue(targetIp, out var localIdx))
+            {
+                queue.Enqueue((entryInsns, localIdx));
+                return;
+            }
+            if (!ReferenceEquals(current, entryInsns))
+            {
+                for (var k = 0; k < current.Count; k++)
+                {
+                    if (current[k].IP == targetIp)
+                    {
+                        queue.Enqueue((current, k));
+                        return;
+                    }
+                }
+            }
+            if (entryIndexByIp.TryGetValue(targetIp, out var entryIdx))
+            {
+                queue.Enqueue((entryInsns, entryIdx));
+                return;
+            }
+            if (disasmAt?.Invoke(targetIp) is { Count: > 0 } targetInsns)
+                queue.Enqueue((targetInsns, 0));
+        }
+
+        while (queue.Count > 0 && blocksVisited < MaxBlocks && insnsVisited < MaxInstructions)
+        {
+            var (insns, idx) = queue.Dequeue();
+            blocksVisited++;
+            for (var i = idx; i < insns.Count && insnsVisited < MaxInstructions; i++)
+            {
+                var ins = insns[i];
+                insnsVisited++;
+
+                if (ins.Mnemonic is Mnemonic.Int3 or Mnemonic.Ud2 or Mnemonic.Ret or Mnemonic.Retf)
+                    break;
+
+                // Self-zeroing idioms overwrite XMM1 without reading its incoming value.
+                var isSelfZero = ins.Op0Kind == OpKind.Register && IsXmm1Family(ins.Op0Register)
+                    && (ins.OpCount == 2
+                            && ins.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor
+                                or Mnemonic.Subps or Mnemonic.Subpd or Mnemonic.Psubb or Mnemonic.Psubw
+                                or Mnemonic.Psubd or Mnemonic.Psubq or Mnemonic.Pandn
+                            && ins.Op1Kind == OpKind.Register && IsXmm1Family(ins.Op1Register)
+                        || ins.OpCount >= 3
+                            && ins.Mnemonic is Mnemonic.Vxorps or Mnemonic.Vxorpd or Mnemonic.Vpxor
+                                or Mnemonic.Vpxord or Mnemonic.Vpxorq or Mnemonic.Vsubps or Mnemonic.Vsubpd
+                                or Mnemonic.Vpandn
+                            && ins.Op1Kind == OpKind.Register && ins.Op2Kind == OpKind.Register
+                            && ins.Op1Register == ins.Op2Register);
+                if (isSelfZero)
+                    break; // XMM1 is killed along this path.
+
+                var info = factory.GetInfo(ins);
+                var readsXmm1 = false;
+                var writesXmm1 = false;
+                foreach (var ur in info.GetUsedRegisters())
+                {
+                    if (!IsXmm1Family(ur.Register)) continue;
+                    switch (ur.Access)
+                    {
+                        case OpAccess.Read:
+                        case OpAccess.CondRead:
+                        case OpAccess.ReadWrite:
+                        case OpAccess.ReadCondWrite:
+                            readsXmm1 = true;
+                            break;
+                        case OpAccess.Write:
+                            writesXmm1 = true;
+                            break;
+                    }
+                }
+                if (readsXmm1)
+                    return true;
+                if (writesXmm1)
+                    break; // XMM1 is overwritten without reading its incoming value along this path.
+
+                if (ins.FlowControl == FlowControl.UnconditionalBranch
+                    && ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
+                {
+                    EnqueueTarget(insns, ins.NearBranchTarget);
+                    break;
+                }
+                if (ins.FlowControl == FlowControl.ConditionalBranch
+                    && ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
+                {
+                    EnqueueTarget(insns, ins.NearBranchTarget);
+                    continue;
+                }
+                if (ins.FlowControl == FlowControl.Call)
+                {
+                    if (ins.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32)
+                        EnqueueTarget(insns, ins.NearBranchTarget);
+                    // Wait: a direct call may read XMM1 inside the callee; keep scanning fallthrough only
+                    // if the callee itself doesn't prove a kill (queued above). An indirect call is unknown.
+                    if (ins.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32))
+                        return true;
+                    continue;
+                }
+                if (ins.FlowControl is FlowControl.IndirectBranch or FlowControl.Return or FlowControl.Exception)
+                    break;
+            }
+        }
+        return false;
     }
 
     private static Instruction FindRound(IReadOnlyList<Instruction> insns) =>

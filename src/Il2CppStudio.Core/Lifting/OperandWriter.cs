@@ -85,6 +85,20 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
         if (ArrayCursors?.TryWrite(ctx, ins, value) == true) return;
         if (ins.Op0Kind == OpKind.Register) { regs.Set(ins.Op0Register, value); return; }
         var size = Math.Max(1, ins.MemorySize.GetSize());
+        if (TryStackSlotKey(ins, 0) is { } wideDstKey
+            && value is PackedFloatsExpr or PackedIntsExpr or VectorConstExpr or PackedFloat4Expr
+            && size > 4
+            && slots.Overlaps(wideDstKey, size)
+            && !(slots.TryGetExact(wideDstKey, out _, out var exactSize, out _) && exactSize == size))
+        {
+            // A wide packed/vector store reusing a slot previously bound to a narrower struct
+            // (e.g. a 16-byte Quaternion overwriting a 12-byte Vector3) must unbind that narrower
+            // struct before writing individual lanes, otherwise lanes 0..2 mutate the old local
+            // while lane 3 lands in the raw slot.
+            slots.ForgetRange(wideDstKey, size);
+            for (var inner = 0; inner < size; inner++)
+                regs.ClearSlot(wideDstKey + inner, "wide-rebind");
+        }
         if (value is PackedFloatsExpr packed && size == 8)
         {
             // movsd/movq [mem], xmm after unpcklps: two adjacent float fields (Vector2, Vector3.x/y).

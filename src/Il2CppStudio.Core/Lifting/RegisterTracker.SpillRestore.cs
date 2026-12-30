@@ -831,7 +831,7 @@ public sealed partial class RegisterTracker
                         default:
                             // Piecewise contents: every field lane proven
                             // in the arm's exit record composes the phi.
-                            if (TryPiecewiseLanes(rec, cand) is { } lanes)
+                            if (TryPiecewiseLanes(rec, cand.Key, cand.Size, cand.Type) is { } lanes)
                             {
                                 sources.Add((pred, null, false, lanes));
                                 break;
@@ -867,26 +867,7 @@ public sealed partial class RegisterTracker
             foreach (var (pred, source, zero, lanes) in sources)
             {
                 var rec = _exitSlotRecords[pred];
-                if (zero || lanes is not null)
-                {
-                    var tempBody = new CilMethodBody();
-                    var tempCtx = rec.Ctx.CloneFor(tempBody.Instructions);
-                    tempBody.Instructions.Add(CilOpCodes.Ldloca, phi);
-                    tempBody.Instructions.Add(CilOpCodes.Initobj, Expr.TypeToken(cand.Type));
-                    if (lanes is not null)
-                    {
-                        foreach (var (field, fieldType, laneValue) in lanes)
-                        {
-                            tempBody.Instructions.Add(CilOpCodes.Ldloca, phi);
-                            Expr.EmitAs(tempCtx, laneValue, fieldType);
-                            tempBody.Instructions.Add(CilOpCodes.Stfld, field);
-                        }
-                    }
-                    var instrs = tempBody.Instructions.ToArray();
-                    InsertAfter(rec.Ctx.IL, rec.Anchor, instrs);
-                    rec.Anchor = instrs[^1];
-                }
-                else SplicePhiCopy(rec, source!, phi);
+                SpliceStructPhiArm(rec, phi, cand.Type, source, zero, lanes);
                 NotePhiStore(phi);
             }
             // The phi local is the slot's place now: drop any merged value
@@ -899,29 +880,183 @@ public sealed partial class RegisterTracker
         }
     }
 
+    private void SpliceStructPhiArm(
+        SlotExitRecord rec,
+        CilLocalVariable phi,
+        TypeSignature type,
+        Expr? source,
+        bool zero,
+        IReadOnlyList<(AsmResolver.DotNet.IFieldDescriptor Field, TypeSignature FieldType, Expr Value)>? lanes)
+    {
+        if (zero || lanes is not null)
+        {
+            var tempBody = new CilMethodBody();
+            var tempCtx = rec.Ctx.CloneFor(tempBody.Instructions);
+            tempBody.Instructions.Add(CilOpCodes.Ldloca, phi);
+            tempBody.Instructions.Add(CilOpCodes.Initobj, Expr.TypeToken(type));
+            if (lanes is not null)
+            {
+                foreach (var (field, fieldType, laneValue) in lanes)
+                {
+                    tempBody.Instructions.Add(CilOpCodes.Ldloca, phi);
+                    Expr.EmitAs(tempCtx, laneValue, fieldType);
+                    tempBody.Instructions.Add(CilOpCodes.Stfld, field);
+                }
+            }
+            var instrs = tempBody.Instructions.ToArray();
+            InsertAfter(rec.Ctx.IL, rec.Anchor, instrs);
+            if (instrs.Length > 0) rec.Anchor = instrs[^1];
+        }
+        else SplicePhiCopy(rec, source!, phi);
+    }
+
+    /// <summary>
+    /// Joins differing struct-typed addresses (<see cref="AddressExpr"/> or <see cref="StackAddrPlaceholder"/>)
+    /// across lifted predecessors into a single shared struct phi local by splicing a value copy at each
+    /// predecessor exit. Declines unless every predecessor resolves to the exact same value-type signature
+    /// with a storable whole value, zero init, or complete piecewise float lanes.
+    /// </summary>
+    private bool TryJoinStructAddresses(
+        List<NativeBlock> preds,
+        List<Expr?> values,
+        out AddressExpr joined)
+    {
+        joined = null!;
+        if (Mem is null || !KeepHomeSlotsEnabled || ArgumentLocations.Abi is not (NativeAbi.Win64 or NativeAbi.Win32))
+            return false;
+        if (preds.Count < 2 || values.Count != preds.Count) return false;
+        if (preds.Any(p => !p.IsEntryReachable || _inlinedBlocks.Contains(p) || !_exitSlotRecords.ContainsKey(p)))
+            return false;
+
+        TypeSignature? commonType = null;
+        bool AgreeType(TypeSignature? candidate)
+        {
+            if (candidate is null || Expr.KindOf(candidate) != ValueKind.Struct || Mem.ValueSize(candidate) <= 0)
+                return false;
+            if (commonType is null) { commonType = candidate; return true; }
+            return SignatureComparer.Default.Equals(commonType, candidate);
+        }
+
+        // Pass 1: discover the unique common struct type across predecessors.
+        for (var i = 0; i < preds.Count; i++)
+        {
+            var p = preds[i];
+            var v = values[i];
+            if (v is AddressExpr addr)
+            {
+                if (!AgreeType(addr.Target.Type)) return false;
+            }
+            else if (v is StackAddrPlaceholder sp)
+            {
+                if (Slots is not null && Slots.TryGetExitLocal(p, sp.Key, out var exitLocal, out _))
+                {
+                    if (!AgreeType(exitLocal.VariableType)) return false;
+                }
+                else if (_exitSlotRecords[p].Slots.GetValueOrDefault(sp.Key) is { } slotVal)
+                {
+                    var slotType = slotVal switch
+                    {
+                        StructChunkExpr { Offset: 0 } chunk => chunk.Source.Type,
+                        { Kind: ValueKind.Struct } whole => whole.Type,
+                        _ => null,
+                    };
+                    if (slotType is not null && !AgreeType(slotType)) return false;
+                }
+            }
+            else return false;
+        }
+        if (commonType is null) return false;
+        var size = Mem.ValueSize(commonType);
+        if (size <= 0) return false;
+
+        // Pass 2: prove every arm's source value (whole struct, zero, or complete piecewise lanes).
+        var arms = new List<(NativeBlock Pred, Expr? Source, bool Zero,
+            IReadOnlyList<(AsmResolver.DotNet.IFieldDescriptor Field, TypeSignature FieldType, Expr Value)>? Lanes)>(preds.Count);
+        for (var i = 0; i < preds.Count; i++)
+        {
+            var p = preds[i];
+            var rec = _exitSlotRecords[p];
+            var v = values[i];
+            if (v is AddressExpr addr)
+            {
+                var target = addr.Target;
+                if (!IsStorable(target) || target is NativeExpr || HasNativeOrUnstorable(target))
+                    return false;
+                arms.Add((p, target, false, null));
+            }
+            else if (v is StackAddrPlaceholder sp)
+            {
+                if (Slots is not null && Slots.TryGetExitLocal(p, sp.Key, out var exitLocal, out var exitSize)
+                    && exitSize == size && SignatureComparer.Default.Equals(exitLocal.VariableType, commonType))
+                {
+                    arms.Add((p, new LocalExpr(exitLocal), false, null));
+                    continue;
+                }
+                var slotVal = rec.Slots.GetValueOrDefault(sp.Key);
+                switch (slotVal)
+                {
+                    case StructChunkExpr { Offset: 0 } chunk
+                        when chunk.Size >= size && chunk.Source.Type is { } chunkType
+                            && SignatureComparer.Default.Equals(chunkType, commonType)
+                            && IsStorable(chunk.Source) && chunk.Source is not NativeExpr:
+                        arms.Add((p, chunk.Source, false, null));
+                        break;
+                    case ConstExpr { Value: 0 }
+                        when rec.SlotWidths.GetValueOrDefault(sp.Key) >= size:
+                        arms.Add((p, null, true, null));
+                        break;
+                    case { Kind: ValueKind.Struct } whole
+                        when whole.Type is { } wholeType
+                            && SignatureComparer.Default.Equals(wholeType, commonType)
+                            && IsStorable(whole) && whole is not NativeExpr:
+                        arms.Add((p, whole, false, null));
+                        break;
+                    default:
+                        if (TryPiecewiseLanes(rec, sp.Key, size, commonType) is { } lanes)
+                            arms.Add((p, null, false, lanes));
+                        else
+                            return false;
+                        break;
+                }
+            }
+            else return false;
+        }
+
+        var phi = NewLocal(commonType);
+        foreach (var (pred, source, zero, lanes) in arms)
+        {
+            var rec = _exitSlotRecords[pred];
+            SpliceStructPhiArm(rec, phi, commonType, source, zero, lanes);
+            NotePhiStore(phi);
+        }
+        ShapeCounters.Hit($"struct-addr-phi:preds{Math.Min(preds.Count, 8)}:size{size}:applied");
+        joined = new AddressExpr(new LocalExpr(phi));
+        return true;
+    }
+
     // Every instance field of the slot type proven as a clean lane value
     // at its exact offset in the arm's exit record. A missing, wide,
     // chunk or residue lane declines the whole composition.
     private IReadOnlyList<(AsmResolver.DotNet.IFieldDescriptor Field, TypeSignature FieldType, Expr Value)>? TryPiecewiseLanes(
-        SlotExitRecord rec, StructSlotTable.PhiCandidate cand)
+        SlotExitRecord rec, long key, int size, TypeSignature type)
     {
         if (Mem is null) return null;
-        var td = Mem.TypeDefOf(cand.Type);
+        var td = Mem.TypeDefOf(type);
         if (td < 0) return null;
-        var fields = Mem.FieldsOf(td, cand.Type).Where(f => !f.IsStatic).OrderBy(f => f.Offset).ToList();
+        var fields = Mem.FieldsOf(td, type).Where(f => !f.IsStatic).OrderBy(f => f.Offset).ToList();
         if (fields.Count == 0) return null;
         // Packed SIMD slot holding all 4 float lanes (e.g. Color / Vector4 / Quaternion).
-        if (cand.Size == 16 && fields.Count == 4
-            && rec.Slots.GetValueOrDefault(cand.Key) is PackedFloat4Expr pf4)
+        if (size == 16 && fields.Count == 4
+            && rec.Slots.GetValueOrDefault(key) is PackedFloat4Expr pf4)
         {
             var packedLanes = new List<(AsmResolver.DotNet.IFieldDescriptor, TypeSignature, Expr)>(4);
             var ok = true;
             for (var idx = 0; idx < 4; idx++)
             {
                 var f = fields[idx];
-                var ft = Mem.FieldType(f, cand.Type);
+                var ft = Mem.FieldType(f, type);
                 if (f.Offset != idx * 4 || Mem.ValueSize(ft) != 4 || Expr.KindOf(ft) != ValueKind.R4
-                    || Mem.FieldRef(f, cand.Type) is not { } member)
+                    || Mem.FieldRef(f, type) is not { } member)
                 { ok = false; break; }
                 var lane = idx switch { 0 => pf4.Lane0, 1 => pf4.Lane1, 2 => pf4.Lane2, _ => pf4.Lane3 };
                 if (lane is NativeExpr or MarkerExpr or AddressExpr or StackAddrPlaceholder || !IsStorable(lane))
@@ -933,14 +1068,14 @@ public sealed partial class RegisterTracker
         var lanes = new List<(AsmResolver.DotNet.IFieldDescriptor, TypeSignature, Expr)>();
         foreach (var f in fields)
         {
-            var fieldType = Mem.FieldType(f, cand.Type);
+            var fieldType = Mem.FieldType(f, type);
             var fieldSize = Mem.ValueSize(fieldType);
-            if (fieldSize <= 0 || f.Offset < 0 || f.Offset + fieldSize > cand.Size) return null;
-            var val = rec.Slots.GetValueOrDefault(cand.Key + f.Offset);
-            var width = rec.SlotWidths.GetValueOrDefault(cand.Key + f.Offset);
+            if (fieldSize <= 0 || f.Offset < 0 || f.Offset + fieldSize > size) return null;
+            var val = rec.Slots.GetValueOrDefault(key + f.Offset);
+            var width = rec.SlotWidths.GetValueOrDefault(key + f.Offset);
             // Extract scalar float lane from a 2-lane PackedFloatsExpr stored at an adjacent offset.
             if (val is null && f.Offset >= 4 && fieldSize == 4 && Expr.KindOf(fieldType) == ValueKind.R4
-                && rec.Slots.GetValueOrDefault(cand.Key + f.Offset - 4) is PackedFloatsExpr prevPair)
+                && rec.Slots.GetValueOrDefault(key + f.Offset - 4) is PackedFloatsExpr prevPair)
             {
                 val = prevPair.Lane1;
                 width = 4;
@@ -961,7 +1096,7 @@ public sealed partial class RegisterTracker
                 || Expr.KindOf(fieldType) is ValueKind.I4 or ValueKind.I8
                     or ValueKind.R4 or ValueKind.R8;
             if (!kindOk || !typeOk) return null;
-            if (Mem.FieldRef(f, cand.Type) is not { } member) return null;
+            if (Mem.FieldRef(f, type) is not { } member) return null;
             lanes.Add((member, fieldType, val));
         }
         return lanes.Count > 0 ? lanes : null;

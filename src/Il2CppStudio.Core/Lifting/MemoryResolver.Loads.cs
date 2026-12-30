@@ -58,7 +58,7 @@ public sealed partial class MemoryResolver
     /// <summary>
     /// Value loaded from [base + index*scale + disp] with the given access size, or null when unrecognized.
     /// </summary>
-    public Expr? Load(Expr baseExpr, Expr? index, int scale, long disp, int size, ValueKind? desiredKind = null)
+    public Expr? Load(Expr baseExpr, Expr? index, int scale, long disp, int size, ValueKind? desiredKind = null, bool preferFloatVector = false)
     {
         if (index is null && TryRebaseFieldAddress(baseExpr, disp, out var rb, out var rd)
             && (!ReferenceEquals(rb, baseExpr) || rd != disp))
@@ -265,14 +265,14 @@ public sealed partial class MemoryResolver
             {
                 var elem = new ArrayElementExpr(baseExpr, new ConstExpr((disp - ArrayDataOffset) / elemSize, ValueKind.I4), arr.BaseType);
                 var fieldOff = (disp - ArrayDataOffset) % elemSize;
-                return fieldOff == 0 && size >= elemSize ? elem : StructFieldOrChunk(elem, arr.BaseType, (int)fieldOff, size);
+                return fieldOff == 0 && size >= elemSize ? elem : StructFieldOrChunk(elem, arr.BaseType, (int)fieldOff, size, preferFloatVector);
             }
             if (index is not null && scale > 0 && elemSize % scale == 0 && disp >= ArrayDataOffset && Expr.KindOf(arr.BaseType) == ValueKind.Struct && TypeDefOf(arr.BaseType) is var etd and >= 0)
             {
                 var elemIdx = OffsetIndex(UnscaleIndex(index, elemSize / scale), (disp - ArrayDataOffset) / elemSize);
                 var elem = new ArrayElementExpr(baseExpr, elemIdx, arr.BaseType);
                 var fieldOff = (disp - ArrayDataOffset) % elemSize;
-                return fieldOff == 0 && size >= elemSize ? elem : StructFieldOrChunk(elem, arr.BaseType, (int)fieldOff, size);
+                return fieldOff == 0 && size >= elemSize ? elem : StructFieldOrChunk(elem, arr.BaseType, (int)fieldOff, size, preferFloatVector);
             }
             if (Expr.KindOf(arr.BaseType) == ValueKind.Struct && TypeDefOf(arr.BaseType) >= 0
                 && TryAffineElement(index, scale, disp, elemSize, size, out var affineIdx, out var affineOff)
@@ -281,7 +281,7 @@ public sealed partial class MemoryResolver
                 var elem = new ArrayElementExpr(baseExpr, affineIdx, arr.BaseType);
                 return affineOff == 0 && size >= elemSize
                     ? elem
-                    : StructFieldOrChunk(elem, arr.BaseType, affineOff, size);
+                    : StructFieldOrChunk(elem, arr.BaseType, affineOff, size, preferFloatVector);
             }
             // Array-element decline ceiling: which side of the element proof
             // failed (element size vs scale, displacement vs data offset,
@@ -395,11 +395,15 @@ public sealed partial class MemoryResolver
         return null;
     }
 
-    private Expr StructFieldOrChunk(Expr structValue, TypeSignature structType, int offset, int size)
+    private Expr StructFieldOrChunk(Expr structValue, TypeSignature structType, int offset, int size, bool preferFloatVector = false)
     {
         var td = TypeDefOf(structType);
         if (TryLoadPackedWordPair(structValue, td, offset, size, null) is { } wordPair) return wordPair;
         if (td >= 0 && StructField(structValue, td, offset, desiredSize: size) is { } f && FitsSingleField(td, offset, size, f)) return f;
+        if (preferFloatVector && size == 8 && TryLoadFloatPair(new AddressExpr(structValue), offset) is { } fPair)
+            return new PackedFloatsExpr(fPair.Lane0, fPair.Lane1, _module.CorLibTypeFactory.Single) { UpperZero = true };
+        if (preferFloatVector && size == 16 && TryLoadFloat4(new AddressExpr(structValue), offset) is { } f4)
+            return f4;
         return MakeChunk(structValue, structType, offset, size);
     }
 

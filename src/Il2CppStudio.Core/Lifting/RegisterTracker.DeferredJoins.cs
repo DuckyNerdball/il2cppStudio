@@ -18,8 +18,14 @@ public sealed partial class RegisterTracker
         IDictionary<DeferredJoinSite, TypeSignature>? inferredTypes = null)
     {
         var valid = true;
+        IEnumerable<NativeBlock> ValidationPreds(NativeBlock b, bool reachableOnly = true)
+        {
+            var basePreds = reachableOnly ? b.Predecessors.Where(p => p.IsEntryReachable).ToList() : b.Predecessors;
+            var nonInlined = basePreds.Where(p => !_inlineEdgeInputs.ContainsKey((p, b))).ToList();
+            return nonInlined.Count > 0 ? nonInlined : basePreds;
+        }
         foreach (var (block, reg, value) in _deferredJoins)
-            foreach (var pred in block.Predecessors.Where(p => p.IsEntryReachable))
+            foreach (var pred in ValidationPreds(block))
             {
                 var actual = _exit.GetValueOrDefault(pred)?.GetValueOrDefault(reg)
                     ?? _inlineEdgeInputs.GetValueOrDefault((pred, block))?.GetValueOrDefault(reg);
@@ -44,7 +50,7 @@ public sealed partial class RegisterTracker
         foreach (var (block, klassReg, objReg, classIndex, usage) in _deferredCorrelatedKlasses)
         {
             Expr UnwrapOrigin(Expr e) => e is LocalExpr le && GetSpillOrigin(le.Local) is { } origin ? origin : e;
-            foreach (var pred in block.Predecessors.Where(p => p.IsEntryReachable))
+            foreach (var pred in ValidationPreds(block))
             {
                 var actualKlass = _exit.GetValueOrDefault(pred)?.GetValueOrDefault(klassReg)
                     ?? _inlineEdgeInputs.GetValueOrDefault((pred, block))?.GetValueOrDefault(klassReg);
@@ -73,7 +79,7 @@ public sealed partial class RegisterTracker
             }
         }
         foreach (var (block, key, value) in _deferredEntrySlots)
-            foreach (var pred in block.Predecessors)
+            foreach (var pred in ValidationPreds(block, reachableOnly: false))
                 if (!AreStructurallyEqual(value, EntrySlotExit(pred, block, key)))
                 {
                     onConflict?.Invoke($"Deferred stack slot {key} at 0x{block.Va:X} disagrees with predecessor 0x{pred.Va:X}.");
@@ -111,7 +117,7 @@ public sealed partial class RegisterTracker
             valid = false;
         }
         foreach (var (block, key, width, expected) in _deferredSlotWidths)
-            foreach (var pred in block.Predecessors.Where(p => p.IsEntryReachable))
+            foreach (var pred in ValidationPreds(block))
             {
                 var ok = _exitSlotRecords.TryGetValue(pred, out var predRec)
                     && predRec.SlotWidths.TryGetValue(key, out var predWidth)
