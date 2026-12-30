@@ -154,6 +154,11 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                    && ins.Op0Kind == OpKind.Register && ins.Op0Register.IsXMM()
                 ? new PackedFloatsExpr(floatPair.Lane0, floatPair.Lane1, corlib.Single) { UpperZero = true }
                 : floatPair;
+        if (size == 16 && index is null
+            && ins.Mnemonic is Mnemonic.Movups or Mnemonic.Movaps or Mnemonic.Movdqu or Mnemonic.Movdqa
+            && ins.Op0Kind == OpKind.Register && ins.Op0Register.IsXMM()
+            && mem.TryLoadFloat4(receiver, disp) is { } float4)
+            return float4;
         if (index is null && disp == mem.ObjectHeaderSize && regs.TryGetProvenBoxType(receiver, out var boxTd)
             && mem.TryUnboxLoad(receiver, boxTd, disp, size) is { } unboxed)
             return unboxed;

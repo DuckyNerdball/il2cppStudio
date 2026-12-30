@@ -14,6 +14,7 @@ internal enum KlassPlace
     VTableEntry,
     VTableMethod,
     StackSlotSize,
+    FieldsTable,
 }
 
 /// <summary>Why a descriptor load was not resolved to a place.</summary>
@@ -104,6 +105,13 @@ public sealed partial class MemoryResolver
         {
             if (size == pointerSize) return KlassPlace.ElementClass;
             decline = KlassPlaceDecline.WidthMismatch;
+            return KlassPlace.None;
+        }
+        // 32-bit v29..v107 Il2CppClass::fields pointer (FieldInfo* array, 20 bytes/row).
+        if (pointerSize == 4 && versionMajor is >= 29 and < 108 && disp == 0x40 && size == 4)
+        {
+            if (exactIdentity) return KlassPlace.FieldsTable;
+            decline = KlassPlaceDecline.RuntimeIdentity;
             return KlassPlace.None;
         }
         // Stack-slot size: the 32-bit size a value of this type
@@ -234,6 +242,9 @@ public sealed partial class MemoryResolver
             // this value can recover which type it sizes.
             KlassPlace.StackSlotSize => new MarkerExpr(MarkerKind.StackSlotSize, m.Index,
                 $"{m.Describe()}.stack_slot_size", m, m.Usage)
+                { ResolvedType = m.ResolvedType, Origin = m.Origin },
+            KlassPlace.FieldsTable => new MarkerExpr(MarkerKind.FieldsTable, m.Index,
+                $"{name}.fields", m, m.Usage)
                 { ResolvedType = m.ResolvedType, Origin = m.Origin },
             _ => null,
         };

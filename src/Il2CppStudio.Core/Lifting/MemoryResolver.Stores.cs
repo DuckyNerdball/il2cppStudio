@@ -482,20 +482,23 @@ public sealed partial class MemoryResolver
             return true;
         }
 
-        var td = TypeDefOf(baseExpr.Type);
+        var effectiveType = baseExpr.Type is GenericParameterSignature gp && ResolveConstraintBase(gp) is { } baseSig
+            ? baseSig
+            : baseExpr.Type;
+        var td = TypeDefOf(effectiveType);
         if (td < 0 || index is not null) return false;
         if (size == 16 && value is Const128Expr c128Obj
-            && FindInstanceField(td, disp, baseExpr.Type) is not null && FindInstanceField(td, disp + 8, baseExpr.Type) is not null)
+            && FindInstanceField(td, disp, effectiveType) is not null && FindInstanceField(td, disp + 8, effectiveType) is not null)
         {
             return Store(ctx, baseExpr, null, 1, disp, 8, new ConstExpr(unchecked((long)c128Obj.Lo), ValueKind.I8))
                 && Store(ctx, baseExpr, null, 1, disp + 8, 8, new ConstExpr(unchecked((long)c128Obj.Hi), ValueKind.I8));
         }
-        if ((PlaceTypedStoreField(td, baseExpr.Type, statics: false, disp, size, value.Kind)
-                ?? FindInstanceField(td, disp, baseExpr.Type)) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
+        if ((PlaceTypedStoreField(td, effectiveType, statics: false, disp, size, value.Kind)
+                ?? FindInstanceField(td, disp, effectiveType)) is { } f && FieldRefForLoadedBase(f, effectiveType) is { } fr)
         {
-            var ft = FieldType(f, baseExpr.Type);
+            var ft = FieldType(f, effectiveType);
             if (size is 2 or 4 or 8 && ValueSize(ft) < size
-                && TryStorePackedScalarFields(ctx, baseExpr, isStructAddr: false, td, baseExpr.Type, disp, size, value))
+                && TryStorePackedScalarFields(ctx, baseExpr, isStructAddr: false, td, effectiveType, disp, size, value))
                 return true;
             if (IsZero(value) && size > ValueSize(ft)
                 && StoreZeros(ctx, baseExpr, td, disp, size, isRefObject: true))

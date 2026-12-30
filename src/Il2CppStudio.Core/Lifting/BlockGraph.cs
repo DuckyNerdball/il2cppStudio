@@ -316,6 +316,44 @@ public sealed class BlockGraph
                 }
                 continue;
             }
+            // Win32 MSVC register-cached flag load: mov bl, byte [flag]; ... (up to 8 unrelated insns) ... test bl, bl; jne skip
+            if (ArgumentLocations.Abi == NativeAbi.Win32
+                && c.Mnemonic == Mnemonic.Mov && c.MemorySize == MemorySize.UInt8
+                && c.Op0Kind == OpKind.Register && c.Op0Register.IsGPR8() && c.Op1Kind == OpKind.Memory
+                && DirectGlobalAddr(c) is var w32Flag and not 0)
+            {
+                var flagReg = c.Op0Register.GetFullRegister();
+                var flagVolatile = flagReg is Register.RAX or Register.RCX or Register.RDX;
+                var testIdx = -1;
+                var scanEnd = Math.Min(Instructions.Count, i + 24);
+                for (var t = i + 1; t < scanEnd; t++)
+                {
+                    var x = Instructions[t];
+                    if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                    {
+                        if (flagVolatile) break;
+                        continue;
+                    }
+                    if (x.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch or FlowControl.Return)
+                        break;
+                    if (x.Mnemonic == Mnemonic.Test && x.Op0Kind == OpKind.Register && x.Op1Kind == OpKind.Register
+                        && x.Op0Register.GetFullRegister() == flagReg && x.Op1Register.GetFullRegister() == flagReg)
+                    {
+                        testIdx = t;
+                        break;
+                    }
+                    if (InstructionTouchesReg(x, flagReg)) break;
+                }
+                if (testIdx >= 0 && FindBranchAfterCmp(testIdx, w32Flag) is >= 0 and var w32Br
+                    && Instructions[w32Br].Mnemonic == Mnemonic.Jne
+                    && _indexOfVa.TryGetValue(Instructions[w32Br].NearBranchTarget, out var w32End)
+                    && w32End > w32Br + 3
+                    && TryElideWin32MetadataGuard(reg, testIdx, w32Br, w32End, w32Flag, i))
+                {
+                    ElidedGuards++;
+                    continue;
+                }
+            }
             if (c.Mnemonic == Mnemonic.Movzx && c.MemorySize == MemorySize.UInt8
                 && c.Op0Kind == OpKind.Register && c.Op1Kind == OpKind.Memory
                 && DirectGlobalAddr(c) != 0)
@@ -2071,18 +2109,28 @@ public sealed class BlockGraph
             or (>= Register.R12 and <= Register.R15);
     }
 
-    private bool TryElideWin32MetadataGuard(Il2CppRegistration reg, int cmpIdx, int brIndex, int skipEnd, ulong flag)
+    private bool TryElideWin32MetadataGuard(Il2CppRegistration reg, int cmpIdx, int brIndex, int skipEnd, ulong flag, int flagLoadIdx = -1)
     {
         var store = Instructions[skipEnd - 1];
         if (store.Mnemonic != Mnemonic.Mov || store.Op0Kind != OpKind.Memory
-            || store.MemorySize != MemorySize.UInt8 || DirectGlobalAddr(store) != flag
-            || store.Op1Kind != OpKind.Immediate8 || store.Immediate8 != 1)
+            || store.MemorySize != MemorySize.UInt8 || DirectGlobalAddr(store) != flag)
             return false;
+        var flagDefIdx = -1;
+        if (store.Op1Kind == OpKind.Register && store.Op1Register.IsGPR8())
+        {
+            if (!TryProveFlagRegisterOneNoLiveness(store.Op1Register.GetFullRegister(), brIndex + 1, skipEnd, out flagDefIdx))
+                return false;
+        }
+        else if (store.Op1Kind != OpKind.Immediate8 || store.Immediate8 != 1)
+        {
+            return false;
+        }
 
         var usageRegs = new HashSet<Register>();
         var initCalls = 0;
         for (var k = brIndex + 1; k < skipEnd - 1; k++)
         {
+            if (k == flagDefIdx) continue;
             var x = Instructions[k];
             if (IsMemoryFenceOrNop(x)) continue;
             if (x.Mnemonic == Mnemonic.Push)
@@ -2115,6 +2163,37 @@ public sealed class BlockGraph
             return false;
         }
         if (initCalls == 0) return false;
+        if (flagLoadIdx >= 0)
+        {
+            var flagReg = Instructions[flagLoadIdx].Op0Register.GetFullRegister();
+            // Keep the load if a later paired guard tests flagReg again — wait for dead-check only when flagReg is unused outside.
+            if (!IsRegDeadFrom(flagReg, skipEnd))
+            {
+                // Still safe to elide if only a subsequent pure Win32 flag guard reads flagReg before it's overwritten.
+                var nextCheckOnly = false;
+                var scanEnd = Math.Min(Instructions.Count, skipEnd + 24);
+                for (var j = skipEnd; j < scanEnd; j++)
+                {
+                    var y = Instructions[j];
+                    if (y.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch or FlowControl.Return) break;
+                    if (y.Mnemonic == Mnemonic.Test && y.Op0Kind == OpKind.Register && y.Op1Kind == OpKind.Register
+                        && y.Op0Register.GetFullRegister() == flagReg && y.Op1Register.GetFullRegister() == flagReg
+                        && FindBranchAfterCmp(j, flag) is >= 0 and var br2
+                        && Instructions[br2].Mnemonic == Mnemonic.Jne
+                        && _indexOfVa.TryGetValue(Instructions[br2].NearBranchTarget, out var end2)
+                        && end2 > br2 + 3
+                        && TryElideWin32MetadataGuard(reg, j, br2, end2, flag))
+                    {
+                        nextCheckOnly = true;
+                        ElidedGuards++;
+                        break;
+                    }
+                    if (InstructionTouchesReg(y, flagReg)) break;
+                }
+                if (!nextCheckOnly) return false;
+            }
+            Elided.Add(flagLoadIdx);
+        }
         Elided.Add(cmpIdx);
         Elided.Add(brIndex);
         for (var k = brIndex + 1; k < skipEnd; k++) Elided.Add(k);

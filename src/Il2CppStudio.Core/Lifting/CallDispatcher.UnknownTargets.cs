@@ -566,9 +566,24 @@ public sealed partial class CallDispatcher
         return true;
     }
 
-    private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested, ValueKind? tailFloatKind, bool isCall, bool stelemProven = false)
+    internal static bool IsEmptyVoidRetBytes(ReadOnlySpan<byte> code) =>
+        (code.Length >= 1 && code[0] == 0xC3)
+        || (code.Length >= 3 && code[0] == 0xC2 && code[1] == 0x00 && code[2] == 0x00);
+
+    private bool TryElideEmptyVoidRetCall(ulong target, bool isCall, ValueKind? tailFloatKind, bool? returnValueUsed)
     {
-        if (TryElideEmptyInitCtorCall(target, returnValueUsed: null)) return false;
+        if (!isCall || tailFloatKind is not null || returnValueUsed == true) return false;
+        var span = sym.Registration.Reader.SliceMemory(target, 4).Span;
+        if (!IsEmptyVoidRetBytes(span)) return false;
+        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
+        Elided++;
+        return true;
+    }
+
+    private bool HandleUnknown(EmitContext ctx, ulong target, ulong ip, bool resultNullTested, ValueKind? tailFloatKind, bool isCall, bool stelemProven = false, bool? returnValueUsed = null)
+    {
+        if (TryElideEmptyVoidRetCall(target, isCall, tailFloatKind, returnValueUsed)) return false;
+        if (TryElideEmptyInitCtorCall(target, returnValueUsed)) return false;
         if (isCall && TryEmitDelegateCtorFusion(ctx, target)) return false;
         if (helperMap?.InterfaceTailArity(target) is >= 0 and var arity
             && (arity < 2 || isCall && (!IsIteratorMoveNext || arity == 2)) && TryEmitInterfaceTailCall(ctx, arity, target))

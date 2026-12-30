@@ -27,6 +27,59 @@ public sealed class OperandWriter(RegisterTracker regs, StructSlotTable slots, M
 
     internal void ForgetSlot(long key) => slots.Forget(key);
 
+    internal bool TryTranslateRepMovsd(EmitContext ctx, in Instruction ins)
+    {
+        if (mem.PointerSize != 4) return false;
+        if (regs.Get(Register.ECX) is not ConstExpr { Value: > 0 and <= 256 and var dwordCount })
+            return false;
+        var byteSize = (int)(dwordCount * 4);
+        var src = regs.Get(Register.ESI);
+        var dst = regs.Get(Register.EDI);
+        if (src is null || dst is null) return false;
+
+        TypeSignature? dstType = dst switch
+        {
+            AddressExpr { Target: LocalExpr { Local.VariableType: var lt } } when Expr.KindOf(lt) == ValueKind.Struct => lt,
+            AddressExpr { Target: FieldExpr { Type: { } ft } } when Expr.KindOf(ft) == ValueKind.Struct => ft,
+            StackAddrPlaceholder sp when slots.TryFind(sp.Key, out var dl, out var doff) && doff == 0 && Expr.KindOf(dl.VariableType) == ValueKind.Struct => dl.VariableType,
+            _ => null,
+        };
+        if (dstType is null || mem.ValueSize(dstType) != byteSize) return false;
+
+        Expr? srcVal = src switch
+        {
+            AddressExpr { Target: var t } when t.Type is { } st && SignatureComparer.Default.Equals(st, dstType) => t,
+            StackAddrPlaceholder sp when slots.TryFind(sp.Key, out var sl, out var soff) && soff == 0 && SignatureComparer.Default.Equals(sl.VariableType, dstType) => new LocalExpr(sl),
+            _ => null,
+        };
+        if (srcVal is null) return false;
+
+        switch (dst)
+        {
+            case AddressExpr { Target: LocalExpr dl }:
+                srcVal.Emit(ctx);
+                ctx.IL.Add(CilOpCodes.Stloc, dl.Local);
+                break;
+            case AddressExpr { Target: FieldExpr df }:
+                if (df.Instance.Kind == ValueKind.Struct) new AddressExpr(df.Instance).Emit(ctx);
+                else df.Instance.Emit(ctx);
+                srcVal.Emit(ctx);
+                ctx.IL.Add(CilOpCodes.Stfld, df.Field);
+                break;
+            case StackAddrPlaceholder dsp when slots.TryFind(dsp.Key, out var dsl, out var dsoff) && dsoff == 0:
+                for (var k = dsp.Key; k < dsp.Key + byteSize; k++) regs.ClearSlot(k);
+                srcVal.Emit(ctx);
+                ctx.IL.Add(CilOpCodes.Stloc, dsl);
+                break;
+            default:
+                return false;
+        }
+        regs.Set(Register.ECX, new ConstExpr(0, ValueKind.I4));
+        regs.Clobber(Register.ESI);
+        regs.Clobber(Register.EDI);
+        return true;
+    }
+
     public void Write(EmitContext ctx, in Instruction ins, Expr value)
     {
         if (ArrayCursors?.TryWrite(ctx, ins, value) == true) return;

@@ -166,14 +166,13 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                 if (imm is 0x00 or 0x55 or 0xAA or 0xFF
                     && SelectLane(a, imm & 3, allowNativeFallback: true) is { } singleBroadcast)
                 {
-                    // A self-shuffle broadcast (shufps xmm, xmm, 0) produces 4 identical lanes so packed
+                    // A self-shuffle broadcast (shufps xmm, xmm, 0x00/0x55/0xAA/0xFF) produces 4 identical lanes so packed
                     // arithmetic like mulps/addps can consume it without losing lanes 1..3.
-                    var isSelfBroadcast0 = imm == 0x00
-                        && (ins.OpCount == 3 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register
+                    var isSelfBroadcast = (ins.OpCount == 3 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register
                             || ins.OpCount == 4 && ins.Op1Kind == OpKind.Register && ins.Op2Kind == OpKind.Register && ins.Op1Register == ins.Op2Register)
                         && singleBroadcast is not NativeExpr
                         && singleBroadcast.Kind == ValueKind.R4;
-                    writer.Write(ctx, ins, isSelfBroadcast0
+                    writer.Write(ctx, ins, isSelfBroadcast
                         ? new PackedFloat4Expr(singleBroadcast, singleBroadcast, singleBroadcast, singleBroadcast, f.Single)
                         : singleBroadcast);
                     return true;

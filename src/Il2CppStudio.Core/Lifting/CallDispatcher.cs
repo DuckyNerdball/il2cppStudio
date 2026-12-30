@@ -215,7 +215,7 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                     context: icfCtx);
                 ctx.RecordAliasNote(s);
                 if (s is null)
-                    return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call, stelemProven);
+                    return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call, stelemProven, returnValueUsed);
                 if (ArgumentLocations.Abi == NativeAbi.Win64 && candidates.Count > 1
                     && regs.Get(Register.RCX) is StackAddrPlaceholder buffer && regs.Get(Register.RDX) is ConstExpr { Value: 0 }
                     && MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
@@ -231,13 +231,13 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
                     }
                     // This address aliases several members and the proposed instance argument is zero.
                     // Keep the call opaque when the static field proof fails.
-                    return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call, stelemProven);
+                    return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call, stelemProven, returnValueUsed);
                 }
                 if (emitter.Emit(ctx, s.MethodIndex, s.MethodSpecIndex, null)) return false;
                 Diagnostics.ShapeCounters.Hit(
                     $"icf-emit-decline:cands{(candidates.Count <= 1 ? "1" : candidates.Count <= 5 ? "2-5" : "6+")}");
             }
-            return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call, stelemProven);
+            return HandleUnknown(ctx, target, ins.IP, resultNullTested, tailFloatKind, ins.FlowControl == FlowControl.Call, stelemProven, returnValueUsed);
         }
 
         if (ins.FlowControl == FlowControl.IndirectCall
@@ -330,6 +330,17 @@ public sealed partial class CallDispatcher(NativeSymbolizer sym, CallEmitter emi
         else if (ins.Op0Kind == OpKind.Register && regs.ProvenanceMarker(regs.Get(ins.Op0Register)) is MarkerExpr { Marker: MarkerKind.VTableEntry, Base: { } regObj } vt)
         {
             if (TryDispatchVTableEntry(ctx, vt, regObj, ins.IP)) return false;
+        }
+        else if (ArgumentLocations.Abi == NativeAbi.Win32 && ins.Op0Kind == OpKind.Register
+            && regs.Get(ins.Op0Register) is MarkerExpr { Marker: MarkerKind.MethodPointer,
+                Base: MarkerExpr { Usage: { Kind: Registration.MetadataUsageKind.MethodRef, Index: var specIndex } } }
+            && (uint)specIndex < (uint)sym.Registration.MethodSpecs.Count)
+        {
+            var methodDefIndex = sym.Registration.MethodSpecs[specIndex].MethodDefinitionIndex;
+            var receiver = ArgumentLocations.ReadHelperArg(regs, 0);
+            if ((uint)methodDefIndex < (uint)sym.Metadata.Methods.Length && receiver is { Kind: ValueKind.Ref }
+                && emitter.Emit(ctx, methodDefIndex, specIndex, receiver))
+                return false;
         }
         else if (ins.Op0Kind == OpKind.Memory && ins.IsIPRelativeMemoryOperand)
         {

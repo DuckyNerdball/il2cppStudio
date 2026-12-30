@@ -111,6 +111,73 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 if (kind is RuntimeHelperKind.MetadataInit or RuntimeHelperKind.ClassInit && rcx is MarkerExpr or StringExpr) regs.Set(Register.RAX, rcx);
                 else if (kind is RuntimeHelperKind.ClassInit && map.ClassInitReturnsKlass(target)) regs.Set(Register.RAX, rcx);
                 return HelperOutcome.Handled;
+            case RuntimeHelperKind.RgctxClassInit:
+            {
+                if (mem is not null && rcx is MarkerExpr { Marker: MarkerKind.RgctxData } rgctx
+                    && rdx is ConstExpr { Value: >= 0 and < 1024 and var slotIdx }
+                    && mem.Load(rgctx, null, 1, slotIdx * mem.PointerSize, mem.PointerSize) is { } klass)
+                {
+                    regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
+                    regs.Set(Register.RAX, klass);
+                    return HelperOutcome.Handled;
+                }
+                Handled--;
+                return HelperOutcome.NotHandled;
+            }
+            case RuntimeHelperKind.GetGenericVirtualMethod:
+            {
+                var genericMethod = rdx is LocalExpr gml && regs.GetSpillOrigin(gml.Local) is MarkerExpr gmOrigin
+                    ? gmOrigin
+                    : rdx;
+                if (genericMethod is MarkerExpr { Marker: MarkerKind.MethodInfo, Usage: { Kind: MetadataUsageKind.MethodRef } } gm)
+                {
+                    regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
+                    regs.Set(Register.RAX, gm);
+                    return HelperOutcome.Handled;
+                }
+                Handled--;
+                return HelperOutcome.NotHandled;
+            }
+            case RuntimeHelperKind.GetFieldAddress when mem is not null:
+            {
+                if (TryResolveFieldFromTable(rcx, rdx) is { } fieldExpr)
+                {
+                    regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
+                    regs.Set(Register.RAX, new AddressExpr(fieldExpr));
+                    return HelperOutcome.Handled;
+                }
+                Handled--;
+                return HelperOutcome.NotHandled;
+            }
+            case RuntimeHelperKind.WriteField when mem is not null:
+            {
+                var srcPtr = ArgumentLocations.ReadHelperArg(regs, 2);
+                var sizeExpr = ArgumentLocations.ReadHelperArg(regs, 3);
+                if (TryResolveFieldFromTable(rcx, rdx) is { Type: { } ft } fieldExpr
+                    && srcPtr is not null && sizeExpr is ConstExpr { Value: > 0 and var sz }
+                    && mem.ValueSize(ft) == sz)
+                {
+                    Expr? srcVal = srcPtr switch
+                    {
+                        AddressExpr { Target: var t } => t,
+                        StackAddrPlaceholder sp => Expr.KindOf(ft) == ValueKind.Struct
+                            ? binder.BindValue(ctx, sp, ft)
+                            : regs.GetSlot(sp.Key),
+                        _ => null,
+                    };
+                    if (srcVal is not null)
+                    {
+                        if (fieldExpr.Instance.Kind == ValueKind.Struct) new AddressExpr(fieldExpr.Instance).Emit(ctx);
+                        else fieldExpr.Instance.Emit(ctx);
+                        Expr.EmitAs(ctx, srcVal, ft);
+                        ctx.IL.Add(CilOpCodes.Stfld, fieldExpr.Field);
+                        regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
+                        return HelperOutcome.Handled;
+                    }
+                }
+                Handled--;
+                return HelperOutcome.NotHandled;
+            }
             case RuntimeHelperKind.StructCopy:
             {
                 // Bounded memcpy(dst, src, size): an assignment only when both sides prove the
@@ -118,7 +185,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 // residue; copying bytes into an unproven destination would hide the field
                 // semantics the census is meant to keep visible.
                 var size = ArgumentLocations.ReadHelperArg(regs, 2);
-                if (size is not ConstExpr { Value: > 0 and <= 15 } constSize || mem is null || slots is null
+                if (size is not ConstExpr { Value: > 0 and <= 256 } constSize || mem is null || slots is null
                     || !TryStructCopy(ctx, rcx, rdx, (int)constSize.Value))
                 {
                     Handled--;
@@ -128,20 +195,31 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.Set(Register.RAX, rcx);
                 return HelperOutcome.Handled;
             }
-            case RuntimeHelperKind.ArrayElementAddress when rcx is not null && rdx is not null
-                && (rcx.Type is SzArrayTypeSignature || rcx.Kind == ValueKind.Ref || rcx is MarkerExpr or NativeExpr)
-                && rdx.Kind is ValueKind.I4 or ValueKind.I8:
+            case RuntimeHelperKind.ArrayElementAddress:
             {
-                // The receiver's array type is lost upstream when it arrives through a static-fields load
-                // or a Reinterpret slot (many sites carry an opaque marker). With no
-                // typed array signature the element type is unknown, so keep the bounds-checked access
-                // as an ArrayElementExpr over object rather than dropping to an opaque native call —
-                // later field resolution on the result still works.
-                var elemType = (rcx.Type as SzArrayTypeSignature)?.BaseType ?? module.CorLibTypeFactory.Object;
-                var elemExpr = new ArrayElementExpr(rcx, rdx, elemType);
-                regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
-                regs.Set(Register.RAX, Expr.KindOf(elemType) == ValueKind.Struct ? new AddressExpr(elemExpr) : elemExpr);
-                return HelperOutcome.Handled;
+                var popBytes = ArgumentLocations.Abi == NativeAbi.Win32 ? map.Win32ThiscallPopBytes(target) : 0;
+                var arrExpr = popBytes > 0 ? regs.Get(Register.RCX) : rcx;
+                var idxExpr = popBytes > 0 ? regs.GetSlot(regs.SlotKey(0)) : rdx;
+                if (arrExpr is not null && idxExpr is not null
+                    && (arrExpr.Type is SzArrayTypeSignature || arrExpr.Kind == ValueKind.Ref || arrExpr is MarkerExpr or NativeExpr)
+                    && idxExpr.Kind is ValueKind.I4 or ValueKind.I8)
+                {
+                    // The receiver's array type is lost upstream when it arrives through a static-fields load
+                    // or a Reinterpret slot (many sites carry an opaque marker). With no
+                    // typed array signature the element type is unknown, so keep the bounds-checked access
+                    // as an ArrayElementExpr over object rather than dropping to an opaque native call —
+                    // later field resolution on the result still works.
+                    var elemType = (arrExpr.Type as SzArrayTypeSignature)?.BaseType ?? module.CorLibTypeFactory.Object;
+                    var elemExpr = new ArrayElementExpr(arrExpr, idxExpr, elemType);
+                    if (popBytes > 0) regs.RspDelta -= popBytes;
+                    regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
+                    regs.Set(Register.RAX, popBytes > 0 || Expr.KindOf(elemType) == ValueKind.Struct
+                        ? new AddressExpr(elemExpr)
+                        : elemExpr);
+                    return HelperOutcome.Handled;
+                }
+                Handled--;
+                return HelperOutcome.NotHandled;
             }
             case RuntimeHelperKind.ArrayElementStoreByte:
                 if (TryEmitByteArrayStore(ctx, rcx, rdx, ArgumentLocations.ReadHelperArg(regs, 2)))
@@ -239,6 +317,22 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                     ctx.IL.Add(CilOpCodes.Ldloca, le.Local);
                     ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(le.Local.VariableType));
                 }
+                else if (rcx is AddressExpr { Target: FieldExpr fe } && fe.Type is not null
+                         && Expr.KindOf(fe.Type) == ValueKind.Struct
+                         && sz > 0 && mem?.ValueSize(fe.Type) == sz)
+                {
+                    if (fe.Instance.Kind == ValueKind.Struct) new AddressExpr(fe.Instance).Emit(ctx);
+                    else fe.Instance.Emit(ctx);
+                    ctx.IL.Add(CilOpCodes.Ldflda, fe.Field);
+                    ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(fe.Type));
+                }
+                else if (rcx is AddressExpr { Target: StaticFieldExpr sfe } && sfe.Type is not null
+                         && Expr.KindOf(sfe.Type) == ValueKind.Struct
+                         && sz > 0 && mem?.ValueSize(sfe.Type) == sz)
+                {
+                    ctx.IL.Add(CilOpCodes.Ldsflda, sfe.Field);
+                    ctx.IL.Add(CilOpCodes.Initobj, Expr.TypeToken(sfe.Type));
+                }
                 else
                 {
                     // Zeroing an unproven destination (heap/field address) has no honest
@@ -251,16 +345,49 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 regs.Set(Register.RAX, rcx);
                 return HelperOutcome.Handled;
             }
-            case RuntimeHelperKind.ArrayElementCopy when rcx.Type is SzArrayTypeSignature copyArr && mem is not null && slots is not null:
+            case RuntimeHelperKind.ArrayElementCopy when mem is not null && slots is not null:
             {
+                var popBytes = ArgumentLocations.Abi == NativeAbi.Win32 ? map.Win32ThiscallPopBytes(target) : 0;
+                if (popBytes > 4 && regs.Get(Register.RCX) is { Type: SzArrayTypeSignature setArr } arrExpr
+                    && regs.GetSlot(regs.SlotKey(0)) is { Kind: ValueKind.I4 or ValueKind.I8 } idxExpr)
+                {
+                    var elemType = setArr.BaseType;
+                    var elemSize = mem.ValueSize(elemType);
+                    if (elemSize > 0 && popBytes == 4 + ((elemSize + 3) / 4) * 4)
+                    {
+                        var valSlot = new StackAddrPlaceholder(regs.SlotKey(4));
+                        var valExpr = Expr.KindOf(elemType) == ValueKind.Struct
+                            ? binder.BindValue(ctx, valSlot, elemType)
+                            : regs.GetSlot(regs.SlotKey(4));
+                        if (valExpr is not null)
+                        {
+                            arrExpr.Emit(ctx);
+                            Expr.EmitAs(ctx, idxExpr, module.CorLibTypeFactory.Int32);
+                            Expr.EmitAs(ctx, valExpr, elemType);
+                            ctx.IL.Add(CilOpCodes.Stelem, elemType.ToTypeDefOrRef());
+                            for (var k = 0; k < popBytes; k += 4)
+                                regs.ClearSlot(regs.SlotKey(k));
+                            regs.RspDelta -= popBytes;
+                            regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
+                            return HelperOutcome.Handled;
+                        }
+                    }
+                    Handled--;
+                    return HelperOutcome.NotHandled;
+                }
+                if (rcx?.Type is not SzArrayTypeSignature copyArr)
+                {
+                    Handled--;
+                    return HelperOutcome.NotHandled;
+                }
                 var idx = ArgumentLocations.ReadHelperArg(regs, 2);
-                var elemType = copyArr.BaseType;
-                var elemExpr = new ArrayElementExpr(rcx, idx, elemType);
+                var elemType2 = copyArr.BaseType;
+                var elemExpr = new ArrayElementExpr(rcx, idx, elemType2);
                 if (rdx is StackAddrPlaceholder sp)
                 {
-                    var elemSize = mem.ValueSize(elemType);
+                    var elemSize = mem.ValueSize(elemType2);
                     for (var k = sp.Key; k < sp.Key + elemSize; k++) regs.ClearSlot(k);
-                    var local = slots.GetOrCreate(sp.Key, elemType, elemSize);
+                    var local = slots.GetOrCreate(sp.Key, elemType2, elemSize);
                     elemExpr.Emit(ctx);
                     ctx.IL.Add(CilOpCodes.Stloc, local);
                     regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
@@ -275,7 +402,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 }
                 else
                 {
-                    var temp = regs.NewLocal(elemType);
+                    var temp = regs.NewLocal(elemType2);
                     elemExpr.Emit(ctx);
                     ctx.IL.Add(CilOpCodes.Stloc, temp);
                     regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
@@ -501,10 +628,36 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         }
     }
 
+    private FieldExpr? TryResolveFieldFromTable(Expr? obj, Expr? fieldPtr)
+    {
+        if (obj is null || fieldPtr is null || mem is null || obj.Kind != ValueKind.Ref) return null;
+        MarkerExpr? table = null;
+        long byteOffset = 0;
+        if (fieldPtr is MarkerExpr { Marker: MarkerKind.FieldsTable } mt)
+        {
+            table = mt;
+            byteOffset = 0;
+        }
+        else if (fieldPtr is BinaryExpr { Op.Code: CilCode.Add, Left: MarkerExpr { Marker: MarkerKind.FieldsTable } ml, Right: ConstExpr rc })
+        {
+            table = ml;
+            byteOffset = rc.Value;
+        }
+        else if (fieldPtr is BinaryExpr { Op.Code: CilCode.Add, Left: ConstExpr lc, Right: MarkerExpr { Marker: MarkerKind.FieldsTable } mr })
+        {
+            table = mr;
+            byteOffset = lc.Value;
+        }
+        if (table is null || byteOffset < 0 || byteOffset % 20 != 0) return null;
+        var fieldOrdinal = (int)(byteOffset / 20);
+        return mem.ResolveFieldByOrdinal(obj, table.Index, fieldOrdinal, obj.Type ?? table.ResolvedType);
+    }
+
     private bool TryStructCopy(EmitContext ctx, Expr dst, Expr src, int size)
     {
-        // Destination local: a stack struct slot at offset 0 or the address of a struct local.
+        // Destination: a stack struct slot at offset 0, the address of a struct local, or a struct field address.
         AsmResolver.DotNet.Code.Cil.CilLocalVariable? dstLocal = null;
+        FieldExpr? dstField = null;
         TypeSignature? dstType = null;
         if (dst is StackAddrPlaceholder sp && slots!.TryFind(sp.Key, out var stackLocal, out var off)
             && off == 0 && Expr.KindOf(stackLocal.VariableType) == ValueKind.Struct)
@@ -518,7 +671,13 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
             dstLocal = local.Local;
             dstType = local.Local.VariableType;
         }
-        if (dstLocal is null || dstType is null || mem!.ValueSize(dstType) != size) return false;
+        else if (dst is AddressExpr { Target: FieldExpr field } && field.Type is { } ft
+                 && Expr.KindOf(ft) == ValueKind.Struct)
+        {
+            dstField = field;
+            dstType = ft;
+        }
+        if ((dstLocal is null && dstField is null) || dstType is null || mem!.ValueSize(dstType) != size) return false;
 
         // Source value of exactly the destination type: a struct local/field/element, its
         // address, or a stack slot the binder can materialise as that type.
@@ -534,8 +693,18 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
         if (srcValue is null) return false;
         if (dst is StackAddrPlaceholder dstSlot)
             for (var k = dstSlot.Key; k < dstSlot.Key + size; k++) regs.ClearSlot(k);
-        srcValue.Emit(ctx);
-        ctx.IL.Add(CilOpCodes.Stloc, dstLocal);
+        if (dstField is not null)
+        {
+            if (dstField.Instance.Kind == ValueKind.Struct) new AddressExpr(dstField.Instance).Emit(ctx);
+            else dstField.Instance.Emit(ctx);
+            srcValue.Emit(ctx);
+            ctx.IL.Add(CilOpCodes.Stfld, dstField.Field);
+        }
+        else
+        {
+            srcValue.Emit(ctx);
+            ctx.IL.Add(CilOpCodes.Stloc, dstLocal!);
+        }
         return true;
     }
 

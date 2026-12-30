@@ -713,8 +713,12 @@ public sealed partial class RuntimeHelperMap
         ins is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory,
             MemoryBase: Register.RAX, MemoryIndex: Register.None, MemoryDisplacement64: 8 } && ins.Op0Register == dest;
 
-    private static bool IsArrayElementAddress(X64Disassembler disasm, ulong va, int arrayLenOffset)
+    private static bool IsArrayElementAddress(X64Disassembler disasm, ulong va, int arrayLenOffset) =>
+        IsArrayElementAddress(disasm, va, arrayLenOffset, out _);
+
+    internal static bool IsArrayElementAddress(X64Disassembler disasm, ulong va, int arrayLenOffset, out int win32PopBytes)
     {
+        win32PopBytes = 0;
         for (var hop = 0; hop < 3; hop++)
         {
             var fn = disasm.Disassemble(va, 0x100).Instructions;
@@ -729,7 +733,8 @@ public sealed partial class RuntimeHelperMap
                 if (fn[k].Mnemonic == Iced.Intel.Mnemonic.Call) return false;
             }
             if (retIdx < 2) return false;
-            var retIp = fn[retIdx].IP;
+            var retIns = fn[retIdx];
+            var retIp = retIns.IP;
             for (var k = 0; k < retIdx - 1; k++)
             {
                 var cmp = fn[k];
@@ -741,15 +746,23 @@ public sealed partial class RuntimeHelperMap
                 if (j.Mnemonic is Iced.Intel.Mnemonic.Jae or Iced.Intel.Mnemonic.Ja or Iced.Intel.Mnemonic.Jb or Iced.Intel.Mnemonic.Jbe
                     && j.Op0Kind is Iced.Intel.OpKind.NearBranch64 or Iced.Intel.OpKind.NearBranch32
                     && j.NearBranchTarget > retIp)
+                {
+                    if (retIns.OpCount == 1 && retIns.Op0Kind is OpKind.Immediate16)
+                        win32PopBytes = retIns.Immediate16;
                     return true;
+                }
             }
             return false;
         }
         return false;
     }
 
-    private static bool IsArrayElementCopy(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset)
+    private static bool IsArrayElementCopy(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset) =>
+        IsArrayElementCopy(disasm, va, arrayLenOffset, arrayDataOffset, out _);
+
+    internal static bool IsArrayElementCopy(X64Disassembler disasm, ulong va, int arrayLenOffset, int arrayDataOffset, out int win32PopBytes)
     {
+        win32PopBytes = 0;
         for (var hop = 0; hop < 3; hop++)
         {
             var fn = disasm.Disassemble(va, 0x140).Instructions;
@@ -764,11 +777,13 @@ public sealed partial class RuntimeHelperMap
                 if (fn[k].Mnemonic == Iced.Intel.Mnemonic.Call) return false;
             }
             if (retIdx < 4) return false;
+            var retIns = fn[retIdx];
             var startIp = fn[0].IP;
-            var retIp = fn[retIdx].IP;
+            var retIp = retIns.IP;
             var hasBounds = false;
             var hasDataOffset = false;
             var hasStore = false;
+            var incIndexReg = Iced.Intel.Register.None;
             for (var k = 0; k < retIdx; k++)
             {
                 var ins = fn[k];
@@ -791,6 +806,19 @@ public sealed partial class RuntimeHelperMap
                             hasBounds = true;
                     }
                 }
+                if (hasBounds && ins.Mnemonic == Iced.Intel.Mnemonic.Inc && ins.Op0Kind == Iced.Intel.OpKind.Register)
+                    incIndexReg = ins.Op0Register;
+                else if (incIndexReg != Iced.Intel.Register.None && ins.Mnemonic == Iced.Intel.Mnemonic.Add
+                         && ins.Op0Kind == Iced.Intel.OpKind.Register && ins.Op1Kind == Iced.Intel.OpKind.Register
+                         && ins.Op0Register == incIndexReg && ins.Op1Register == incIndexReg)
+                {
+                    // (index + 1) * 2 used with scale 8 yields +16 bytes (arrayDataOffset for 16-byte structs).
+                    hasDataOffset |= k + 1 < retIdx
+                        && fn[k + 1].Op0Kind == Iced.Intel.OpKind.Memory
+                        && fn[k + 1].MemoryIndex == incIndexReg && fn[k + 1].MemoryIndexScale == 8
+                        && fn[k + 1].MemoryDisplacement64 == 0
+                        && fn[k + 1].Mnemonic is Iced.Intel.Mnemonic.Movups or Iced.Intel.Mnemonic.Movdqu or Iced.Intel.Mnemonic.Movaps;
+                }
                 if ((ins.Mnemonic == Iced.Intel.Mnemonic.Add && ins.Op1Kind is Iced.Intel.OpKind.Immediate8 or Iced.Intel.OpKind.Immediate8to64 or Iced.Intel.OpKind.Immediate32 or Iced.Intel.OpKind.Immediate32to64
                         && (long)ins.GetImmediate(1) == arrayDataOffset)
                     || (ins.Op1Kind == Iced.Intel.OpKind.Memory && !ins.IsIPRelativeMemoryOperand && (long)ins.MemoryDisplacement64 >= arrayDataOffset))
@@ -799,7 +827,13 @@ public sealed partial class RuntimeHelperMap
                     && ins.Mnemonic is Iced.Intel.Mnemonic.Movups or Iced.Intel.Mnemonic.Movdqu or Iced.Intel.Mnemonic.Movaps or Iced.Intel.Mnemonic.Movsd or Iced.Intel.Mnemonic.Movq or Iced.Intel.Mnemonic.Mov)
                     hasStore = true;
             }
-            return hasBounds && hasDataOffset && hasStore;
+            if (hasBounds && hasDataOffset && hasStore)
+            {
+                if (retIns.OpCount == 1 && retIns.Op0Kind is OpKind.Immediate16)
+                    win32PopBytes = retIns.Immediate16;
+                return true;
+            }
+            return false;
         }
         return false;
     }

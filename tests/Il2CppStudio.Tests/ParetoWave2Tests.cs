@@ -102,7 +102,7 @@ public sealed class ParetoWave2Tests
         Assert.False(Il2CppRegistration.IsWithinExcludedRange(dataVa, excluded));
         Assert.True(typeMap.ContainsKey(dataVa + 0x80));
         Assert.True(Il2CppRegistration.IsNearAnySortedVa(dataVa, encodedVas, 0x2000));
-        Assert.NotNull(ptr);
+        Assert.NotEqual(nint.Zero, ptr);
     }
 
     [Fact]
@@ -120,7 +120,6 @@ public sealed class ParetoWave2Tests
     [Fact]
     public void CallDispatcher_IsPureInitAndRet_AcceptsPureInitAndRejectsManagedCall()
     {
-        const ulong baseVa = 0x180000000UL;
         const ulong textVa = 0x180001000UL;
         const ulong initHelper = 0x180005000UL;
         const ulong classInitHelper = 0x180005100UL;

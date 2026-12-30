@@ -34,6 +34,8 @@ public sealed class InstructionTranslators(RegisterTracker regs, OperandReader o
             return true;   // Win32 SEH TIB ExceptionList chain maintenance (fs:[0])
         if (TranslateFrame(ins)) return true;
         if (idioms?.TryTranslate(ctx, ins) == true) return true;
+        if (m == Mnemonic.Movsd && ins.HasRepPrefix)
+            return writer.TryTranslateRepMovsd(ctx, ins);
         switch (m)
         {
             case Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movapd

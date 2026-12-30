@@ -126,8 +126,9 @@ public sealed partial class MemoryResolver
         {
             switch (m.Marker)
             {
-                case MarkerKind.MethodInfo when disp == 0 && index is null && size == _ptr
-                    && m.Base is MarkerExpr { Marker: MarkerKind.RgctxData }:
+                case MarkerKind.MethodInfo when index is null && size == _ptr
+                    && ((disp == 0 && m.Base is MarkerExpr { Marker: MarkerKind.RgctxData })
+                        || ((disp == 0 || (_ptr == 4 && disp == 4)) && m.Usage is { Kind: MetadataUsageKind.MethodRef })):
                     return new MarkerExpr(MarkerKind.MethodPointer, m.Index, $"*({m.Describe()})", m, m.Usage);
                 case MarkerKind.MethodInfo when index is null && size == _ptr && (disp == MethodInfoKlassOffset || (_ptr == 8 && disp is 0x18 or 0x20)):
                 {
@@ -352,33 +353,36 @@ public sealed partial class MemoryResolver
                 return new StringCharExpr(baseExpr, OffsetIndex(charIdx, charOff));
         }
 
-        var td = TypeDefOf(type);
+        var effectiveType = type is GenericParameterSignature gp && ResolveConstraintBase(gp) is { } baseSig
+            ? baseSig
+            : type;
+        var td = TypeDefOf(effectiveType);
         if (td >= 0 && index is not null && scale > 0 && IsBoolSelectIndex(index))
         {
-            if (FindInstanceField(td, disp, type) is { } f0 && FieldRef(f0, type) is { } fr0
-                && FindInstanceField(td, disp + scale, type) is { } f1 && FieldRef(f1, type) is { } fr1)
+            if (FindInstanceField(td, disp, effectiveType) is { } f0 && FieldRef(f0, effectiveType) is { } fr0
+                && FindInstanceField(td, disp + scale, effectiveType) is { } f1 && FieldRef(f1, effectiveType) is { } fr1)
             {
-                var ft0 = FieldType(f0, type);
-                var ft1 = FieldType(f1, type);
+                var ft0 = FieldType(f0, effectiveType);
+                var ft1 = FieldType(f1, effectiveType);
                 if (SignatureComparer.Default.Equals(ft0, ft1) && ValueSize(ft0) == size)
                     return new CondSelectExpr(index, new FieldExpr(baseExpr, fr1, ft1), new FieldExpr(baseExpr, fr0, ft0), ft0);
             }
         }
         if (td < 0 || index is not null) return null;
-        if (TryPlaceTypedLoad(baseExpr, td, type, statics: false, disp, size, desiredKind) is { } placeLoad)
+        if (TryPlaceTypedLoad(baseExpr, td, effectiveType, statics: false, disp, size, desiredKind) is { } placeLoad)
             return placeLoad;
         if (desiredKind is { } wanted
             && StructField(baseExpr, td, disp, desiredSize: size, desiredKind: wanted) is { } unionField)
             return unionField;
-        if (FindInstanceField(td, disp, type) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
+        if (FindInstanceField(td, disp, effectiveType) is { } f && FieldRefForLoadedBase(f, effectiveType) is { } fr)
         {
-            var ft = FieldType(f, type);
+            var ft = FieldType(f, effectiveType);
             var fe = new FieldExpr(baseExpr, fr, ft);
             return size < ValueSize(ft) && Expr.KindOf(ft) == ValueKind.Struct ? StructFieldOrChunk(fe, ft, 0, size) : fe;
         }
-        if (FindContainingInstance(td, disp, type) is { } of && FieldRefForLoadedBase(of, type) is { } ofr2)
+        if (FindContainingInstance(td, disp, effectiveType) is { } of && FieldRefForLoadedBase(of, effectiveType) is { } ofr2)
         {
-            var oft = FieldType(of, type);
+            var oft = FieldType(of, effectiveType);
             return StructFieldOrChunk(new FieldExpr(baseExpr, ofr2, oft), oft, (int)(disp - of.Offset), size);
         }
         return null;
@@ -470,7 +474,17 @@ public sealed partial class MemoryResolver
         }
         if (match is not null)
             ShapeCounters.Hit($"struct-chunk-field-read:width{width}:offset{(chunk.Offset == 0 ? "0" : "other")}");
-        return match;
+        if (match is not null) return match;
+        // Nested value-type field (e.g. outer.inner.scalar at outer+offset): only when the
+        // offset lands directly on one unique leaf field of the exact consumer width.
+        if (StructField(value, td, chunk.Offset, desiredSize: width) is FieldExpr { Type: { } nestedType } nested
+            && ValueSize(nestedType) == width
+            && ChunkFieldMatchesConsumer(nestedType, exactReferenceTarget, width, _ptr))
+        {
+            ShapeCounters.Hit($"struct-chunk-field-read:width{width}:offset{(chunk.Offset == 0 ? "0" : "other")}");
+            return nested;
+        }
+        return null;
     }
 
     /// <summary>Whether a chunk's low field can serve the consumer: a
@@ -927,6 +941,9 @@ public sealed partial class MemoryResolver
         BinaryExpr { Op.Code: CilCode.And or CilCode.Or } b =>
             (IsBoolSelectIndex(b.Left) && (IsBoolSelectIndex(b.Right) || b.Right is ConstExpr { Value: 0 or 1 }))
             || (b.Left is ConstExpr { Value: 0 or 1 } && IsBoolSelectIndex(b.Right)),
+        BinaryExpr { Op.Code: CilCode.Xor } x =>
+            (IsBoolSelectIndex(x.Left) && x.Right is ConstExpr { Value: 0 or 1 })
+            || (x.Left is ConstExpr { Value: 0 or 1 } && IsBoolSelectIndex(x.Right)),
         _ => false,
     };
 

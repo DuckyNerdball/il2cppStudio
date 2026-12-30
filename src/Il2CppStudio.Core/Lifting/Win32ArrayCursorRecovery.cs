@@ -224,19 +224,29 @@ internal sealed class Win32ArrayCursorRecovery(BlockGraph graph, RegisterTracker
                 continue;
             }
 
-            // Look for 4-byte reads through [activeReg] (disp 0, no index).
-            if (ins.OpCount >= 2 && ins.Op1Kind == OpKind.Memory
+            // Look for 4-byte reads through [activeReg] (disp 0, no index), including `push [activeReg]`.
+            var isPushRead = ins.OpCount == 1 && ins.Mnemonic == Mnemonic.Push
+                && ins.Op0Kind == OpKind.Memory
+                && ins.MemoryBase != Register.None
+                && BlockGraph.Normalize(ins.MemoryBase) == activeReg
+                && ins.MemoryIndex == Register.None && ins.SegmentPrefix == Register.None
+                && ins.MemoryDisplacement32 == 0
+                && ins.MemorySize == MemorySize.UInt32;
+            var isLoadRead = ins.OpCount >= 2 && ins.Op1Kind == OpKind.Memory
                 && ins.MemoryBase != Register.None
                 && BlockGraph.Normalize(ins.MemoryBase) == activeReg
                 && ins.MemoryIndex == Register.None && ins.SegmentPrefix == Register.None
                 && ins.MemoryDisplacement32 == 0
                 && ins.MemorySize is MemorySize.UInt32 or MemorySize.Int32 or MemorySize.Float32
-                && ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Fld)
+                && ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Fld
+                    or Mnemonic.Comiss or Mnemonic.Ucomiss
+                    or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss;
+            if (isPushRead || isLoadRead)
             {
                 if (incrementIndex >= 0) return null;
                 reads.Add(ins.IP);
                 // If this instruction also overwrote activeReg (e.g. `mov eax, [eax]`), activeReg is no longer live cursor.
-                if (ins.Op0Kind == OpKind.Register && BlockGraph.Normalize(ins.Op0Register) == activeReg)
+                if (isLoadRead && ins.Op0Kind == OpKind.Register && BlockGraph.Normalize(ins.Op0Register) == activeReg)
                 {
                     if (spillDisp is null) return null;
                     activeReg = Register.None;

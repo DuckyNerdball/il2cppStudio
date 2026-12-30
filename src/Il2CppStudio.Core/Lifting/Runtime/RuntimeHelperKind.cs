@@ -122,6 +122,18 @@ public enum RuntimeHelperKind
     /// are recorded per address in the map). Emitted as the matching <c>Interlocked</c> call only
     /// when the address argument proves a by-reference integer of that width.</summary>
     InterlockedInteger,
+    /// <summary>Win32 <c>il2cpp_codegen_get_field_address(obj, FieldInfo*)</c>: computes the managed
+    /// address of a field given an object/boxed-value pointer and a <c>FieldInfo*</c> row.</summary>
+    GetFieldAddress,
+    /// <summary>Win32 <c>il2cpp_codegen_write_field(obj, FieldInfo*, src, size)</c>: two-call wrapper
+    /// combining <see cref="GetFieldAddress"/> and <see cref="StructCopy"/>.</summary>
+    WriteField,
+    /// <summary>Win32 <c>il2cpp_codegen_get_generic_virtual_method(vtable_method, generic_method_info)</c>:
+    /// resolves the inflated generic virtual <c>MethodInfo*</c> for dispatch.</summary>
+    GetGenericVirtualMethod,
+    /// <summary>Win32 <c>rgctx_data[index]</c> class-init accessor: loads <c>table[index]</c>, runs
+    /// <c>il2cpp_runtime_class_init</c> if the cctor flag is clear, and returns the klass.</summary>
+    RgctxClassInit,
 }
 
 /// <summary>Classification of one helper address with the evidence used (logged for verification).</summary>

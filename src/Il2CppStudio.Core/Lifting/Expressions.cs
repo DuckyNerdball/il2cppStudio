@@ -1692,4 +1692,4 @@ public sealed class Const128Expr(ulong lo, ulong hi) : Expr
     public override string Describe() => $"0x{hi:X16}_{lo:X16}";
 }
 
-public enum MarkerKind { TypeInfo, StaticFields, MethodInfo, Klass, VTableEntry, FieldInfo, Il2CppType, ElementClass, InitFlag, RgctxData, MethodPointer, StackSlotSize }
+public enum MarkerKind { TypeInfo, StaticFields, MethodInfo, Klass, VTableEntry, FieldInfo, FieldsTable, Il2CppType, ElementClass, InitFlag, RgctxData, MethodPointer, StackSlotSize }

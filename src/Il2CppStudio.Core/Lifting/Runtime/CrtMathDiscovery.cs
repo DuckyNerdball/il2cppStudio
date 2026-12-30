@@ -138,6 +138,14 @@ public static class CrtMathDiscovery
                 if (targetVa != otherVa) map.ExportNames.TryAdd(targetVa, "roundf_even");
                 continue;
             }
+            if (isWin32 && TryMatchWin32RoundSingle(subFn.Instructions, va => disasm.Disassemble(va, 0x180).Instructions, map.ExportNames))
+            {
+                map.ExportNames.TryAdd(otherVa, "roundf_even");
+                if (targetVa != otherVa) map.ExportNames.TryAdd(targetVa, "roundf_even");
+                map.Win32MathAbis[otherVa] = Win32MathAbi.StackToSt0;
+                if (targetVa != otherVa) map.Win32MathAbis[targetVa] = Win32MathAbi.StackToSt0;
+                continue;
+            }
             if (!isWin32 && stats.RcxSetJustBefore == 0 && TryMatchModfDouble(subFn.Instructions))
             {
                 map.ExportNames.TryAdd(otherVa, "modf");
@@ -224,7 +232,14 @@ public static class CrtMathDiscovery
             }
             if (subFn.Instructions.Count > 12 || !subFn.Instructions.Any(x => x.Mnemonic == Mnemonic.Cvtsd2ss))
             {
-                if (isWin32 && TryMatchWin32Modf(subFn.Instructions))
+                if (isWin32 && TryMatchWin32Sse2Pow(subFn.Instructions))
+                {
+                    map.ExportNames.TryAdd(otherVa, "pow");
+                    if (targetVa != otherVa) map.ExportNames.TryAdd(targetVa, "pow");
+                    map.Win32MathAbis[otherVa] = Win32MathAbi.XmmToXmm;
+                    if (targetVa != otherVa) map.Win32MathAbis[targetVa] = Win32MathAbi.XmmToXmm;
+                }
+                else if (isWin32 && TryMatchWin32Modf(subFn.Instructions))
                 {
                     map.ExportNames.TryAdd(otherVa, "modf");
                     map.Win32MathAbis[otherVa] = ClassifyWin32MathAbi(disasm, targetVa);
@@ -443,18 +458,62 @@ public static class CrtMathDiscovery
         return cvts >= 2 && hasAbsMask && hasExpMask && hasExpRange && hasSignOrScale;
     }
 
-    private static bool TryMatchWin32Modf(IReadOnlyList<Instruction> insns)
+    /// <summary>
+    /// MSVC Win32 <c>__libm_sse2_pow(double xmm0, double xmm1)</c>: checks MXCSR (0x1F80) and x87 CW (0x7F),
+    /// saves both XMM0 and XMM1 doubles onto the stack (<c>movlpd [esp], xmm0; movlpd [esp+8], xmm1</c>),
+    /// and extracts exponent/table bits via <c>psrlq</c> / <c>pextrw</c>.
+    /// </summary>
+    internal static bool TryMatchWin32Sse2Pow(IReadOnlyList<Instruction> insns)
     {
         var hasStmxcsr = false;
         var hasFnstcw = false;
         var hasPsrlq = false;
+        var hasPextrw = false;
+        var savesXmm0 = false;
+        var savesXmm1 = false;
+        var checksMxcsr = false;
+        var checksCw = false;
         foreach (var x in insns)
         {
             if (x.Mnemonic == Mnemonic.Stmxcsr) hasStmxcsr = true;
             else if (x.Mnemonic == Mnemonic.Fnstcw) hasFnstcw = true;
             else if (x.Mnemonic == Mnemonic.Psrlq) hasPsrlq = true;
+            else if (x.Mnemonic == Mnemonic.Pextrw) hasPextrw = true;
+            else if (x.Mnemonic == Mnemonic.Cmp && x.Op1Kind is OpKind.Immediate32 or OpKind.Immediate16 or OpKind.Immediate8to16 or OpKind.Immediate8to32)
+            {
+                var imm = x.GetImmediate(1);
+                if (imm == 0x1F80) checksMxcsr = true;
+                else if (imm == 0x7F) checksCw = true;
+            }
+            else if (x.Mnemonic is Mnemonic.Movlpd or Mnemonic.Movsd
+                     && x.Op0Kind == OpKind.Memory && x.MemoryBase == Register.ESP && x.MemoryIndex == Register.None
+                     && x.Op1Kind == OpKind.Register)
+            {
+                if (x.Op1Register == Register.XMM0 && x.MemoryDisplacement32 == 0) savesXmm0 = true;
+                else if (x.Op1Register == Register.XMM1 && x.MemoryDisplacement32 == 8) savesXmm1 = true;
+            }
         }
-        return hasStmxcsr && hasFnstcw && hasPsrlq;
+        return hasStmxcsr && hasFnstcw && checksMxcsr && checksCw && hasPsrlq && hasPextrw && savesXmm0 && savesXmm1;
+    }
+
+    private static bool TryMatchWin32Modf(IReadOnlyList<Instruction> insns)
+    {
+        if (TryMatchWin32Sse2Pow(insns)) return false;
+        var hasStmxcsr = false;
+        var hasFnstcw = false;
+        var hasPsrlq = false;
+        var readsStackOutPtr = false;
+        foreach (var x in insns)
+        {
+            if (x.Mnemonic == Mnemonic.Stmxcsr) hasStmxcsr = true;
+            else if (x.Mnemonic == Mnemonic.Fnstcw) hasFnstcw = true;
+            else if (x.Mnemonic == Mnemonic.Psrlq) hasPsrlq = true;
+            else if (x.Mnemonic == Mnemonic.Mov && x.Op0Kind == OpKind.Register && x.Op1Kind == OpKind.Memory
+                     && x.MemoryBase is Register.ESP or Register.EBP && x.MemoryIndex == Register.None
+                     && x.MemoryDisplacement32 >= 0x0C)
+                readsStackOutPtr = true;
+        }
+        return hasStmxcsr && hasFnstcw && hasPsrlq && readsStackOutPtr;
     }
 
     internal static bool TryMatchWin32Ftol2(IReadOnlyList<Instruction> insns, out string name)
@@ -670,5 +729,66 @@ public static class CrtMathDiscovery
             }
         }
         return hasCvtss2sd && hasCallsModf && hasUcomisd && hasCvttsd2si && hasOddBitTest && hasFloatNarrowOrOp && !returnsIntInEax;
+    }
+
+    internal static bool TryMatchWin32RoundSingle(
+        IReadOnlyList<Instruction> insns,
+        Func<ulong, IReadOnlyList<Instruction>> disasmAt,
+        IReadOnlyDictionary<ulong, string> exportNames)
+    {
+        if (insns.Count is < 14 or > 120) return false;
+        var readsStackArg = false;
+        var widensToDouble = false;
+        var hasCallsModf = false;
+        var hasUcomisd = false;
+        var hasDoubleToInt = false;
+        var hasOddBitTest = false;
+        var narrowsToFloat = false;
+        var adjustsFloat = false;
+        var returnsX87Float = false;
+        var hasRet = false;
+        foreach (var x in insns)
+        {
+            if (x.Mnemonic is Mnemonic.Movss or Mnemonic.Vmovss
+                && x.Op1Kind == OpKind.Memory && x.MemoryBase == Register.EBP
+                && x.MemoryIndex == Register.None && x.MemoryDisplacement32 == 0x8)
+                readsStackArg = true;
+            else if (x.Mnemonic is Mnemonic.Cvtps2pd or Mnemonic.Cvtss2sd or Mnemonic.Vcvtps2pd or Mnemonic.Vcvtss2sd)
+                widensToDouble = true;
+            else if (x.Mnemonic is Mnemonic.Ucomisd or Mnemonic.Vucomisd)
+                hasUcomisd = true;
+            else if (x.Mnemonic is Mnemonic.Cvttsd2si or Mnemonic.Vcvttsd2si)
+                hasDoubleToInt = true;
+            else if (x.Mnemonic is Mnemonic.And or Mnemonic.Test
+                     && x.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32
+                     && x.GetImmediate(1) == 1)
+                hasOddBitTest = true;
+            else if (x.Mnemonic is Mnemonic.Cvtpd2ps or Mnemonic.Cvtsd2ss or Mnemonic.Vcvtpd2ps or Mnemonic.Vcvtsd2ss)
+                narrowsToFloat = true;
+            else if (x.Mnemonic is Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Vaddss or Mnemonic.Vsubss)
+                adjustsFloat = true;
+            else if (x.Mnemonic == Mnemonic.Fld && x.Op0Kind == OpKind.Memory && x.MemorySize == MemorySize.Float32)
+                returnsX87Float = true;
+            else if (x.Mnemonic is Mnemonic.Ret or Mnemonic.Retf)
+                hasRet = true;
+            else if (x.Mnemonic == Mnemonic.Call && x.Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64)
+            {
+                var t = x.NearBranchTarget;
+                if (exportNames.TryGetValue(t, out var name))
+                {
+                    if (name is "modf" or "modff") hasCallsModf = true;
+                    else if (name is "__dtol3" or "_ftol2" or "_ftol2_64") hasDoubleToInt = true;
+                }
+                else
+                {
+                    var callee = disasmAt(t);
+                    if (TryMatchWin32Modf(callee)) hasCallsModf = true;
+                    else if (TryMatchWin32Dtol3(callee)) hasDoubleToInt = true;
+                }
+            }
+        }
+        return readsStackArg && widensToDouble && hasCallsModf && hasUcomisd
+            && hasDoubleToInt && hasOddBitTest && narrowsToFloat && adjustsFloat
+            && returnsX87Float && hasRet;
     }
 }

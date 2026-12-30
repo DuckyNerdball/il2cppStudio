@@ -601,4 +601,266 @@ public sealed partial class RuntimeHelperMap
         return hasLockCmpxchg && hasRet;
     }
 
+    internal static bool IsWin32GetFieldAddress(X64Disassembler disasm, ulong va)
+    {
+        for (var hop = 0; hop < 3; hop++)
+        {
+            var fn = disasm.Disassemble(va, 0x40).Instructions;
+            if (fn.Count == 0) return false;
+            if (TryUnwrapWin32JumpThunk(fn, out var target)) { va = target; continue; }
+            return IsWin32GetFieldAddressInstructions(fn);
+        }
+        return false;
+    }
+
+    private static bool TryUnwrapWin32JumpThunk(IReadOnlyList<Instruction> fn, out ulong target)
+    {
+        target = 0;
+        if (fn.Count <= 2 && fn[0].Mnemonic == Mnemonic.Jmp && fn[0].Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64)
+        { target = fn[0].NearBranchTarget; return true; }
+        if (fn.Count >= 4
+            && fn[0].Mnemonic == Mnemonic.Push && fn[0].Op0Register == Register.EBP
+            && fn[1].Mnemonic == Mnemonic.Mov && fn[1].Op0Register == Register.EBP && fn[1].Op1Register == Register.ESP
+            && fn[2].Mnemonic == Mnemonic.Pop && fn[2].Op0Register == Register.EBP
+            && fn[3].Mnemonic == Mnemonic.Jmp && fn[3].Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64)
+        { target = fn[3].NearBranchTarget; return true; }
+        return false;
+    }
+
+    /// <summary>
+    /// Exact Win32 <c>il2cpp_codegen_get_field_address(obj, FieldInfo*)</c> body:
+    /// reads <c>[ebp+0xC]</c>, adds <c>[field+0xC]</c> to <c>[ebp+8]</c>, reads <c>parent = [field+8]</c>,
+    /// computes <c>addr - 8</c>, tests <c>cmp dword ptr [parent+0x14], 0</c>, selects <c>cmovge</c>, and returns.
+    /// </summary>
+    internal static bool IsWin32GetFieldAddressInstructions(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count < 10) return false;
+        var readsFieldPtr = false;
+        var readsFieldOffset = false;
+        var readsParent = false;
+        var adjustsValueType = false;
+        var checksByvalType = false;
+        var hasCmovge = false;
+        var hasRet = false;
+        var bodyCount = 0;
+        foreach (var ins in fn)
+        {
+            if (++bodyCount > 18) return false;
+            if (ins.Mnemonic == Mnemonic.Call) return false;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryBase == Register.EBP && ins.MemoryIndex == Register.None && ins.MemoryDisplacement32 == 0xC)
+                readsFieldPtr = true;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryBase is not (Register.EBP or Register.ESP or Register.None)
+                && ins.MemoryIndex == Register.None && ins.MemoryDisplacement32 == 0xC)
+                readsFieldOffset = true;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryBase is not (Register.EBP or Register.ESP or Register.None)
+                && ins.MemoryIndex == Register.None && ins.MemoryDisplacement32 == 0x8)
+                readsParent = true;
+            if (ins.Mnemonic == Mnemonic.Lea && ins.Op0Register == Register.EAX && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryIndex == Register.None && unchecked((int)ins.MemoryDisplacement32) == -8)
+                adjustsValueType = true;
+            if (ins.Mnemonic == Mnemonic.Cmp && ins.Op0Kind == OpKind.Memory
+                && ins.MemoryBase is not (Register.EBP or Register.ESP or Register.None)
+                && ins.MemoryIndex == Register.None && ins.MemoryDisplacement32 == 0x14
+                && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 && ins.GetImmediate(1) == 0)
+                checksByvalType = true;
+            if (ins.Mnemonic == Mnemonic.Cmovge && ins.Op0Register == Register.EAX)
+                hasCmovge = true;
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf)
+            {
+                hasRet = true;
+                break;
+            }
+        }
+        return readsFieldPtr && readsFieldOffset && readsParent && adjustsValueType && checksByvalType && hasCmovge && hasRet;
+    }
+
+    internal static bool IsWin32GetGenericVirtualMethod(X64Disassembler disasm, ulong va)
+    {
+        for (var hop = 0; hop < 3; hop++)
+        {
+            var fn = disasm.Disassemble(va, 0x60).Instructions;
+            if (fn.Count == 0) return false;
+            if (TryUnwrapWin32JumpThunk(fn, out var target)) { va = target; continue; }
+            return IsWin32GetGenericVirtualMethodInstructions(fn);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Exact Win32 <c>il2cpp_codegen_get_generic_virtual_method(vtable_method, generic_method_info)</c> body:
+    /// tests <c>is_inflated</c> bit (<c>test byte ptr [r+0x2F], 2</c>), reads <c>[generic_method_info+0x20]</c>
+    /// and <c>[genericMethod+8]</c>, calls one runtime helper, and returns.
+    /// </summary>
+    internal static bool IsWin32GetGenericVirtualMethodInstructions(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count < 10) return false;
+        var readsArg0 = false;
+        var readsArg1 = false;
+        var testsInflated = false;
+        var readsGenericMethod = false;
+        var readsGenericInst = false;
+        var calls = 0;
+        var hasRet = false;
+        var bodyCount = 0;
+        foreach (var ins in fn)
+        {
+            if (++bodyCount > 22) return false;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryBase == Register.EBP && ins.MemoryIndex == Register.None)
+            {
+                if (ins.MemoryDisplacement32 == 0x8) readsArg0 = true;
+                else if (ins.MemoryDisplacement32 == 0xC) readsArg1 = true;
+            }
+            if (ins.Mnemonic == Mnemonic.Test && ins.Op0Kind == OpKind.Memory
+                && ins.MemorySize == MemorySize.UInt8 && ins.MemoryIndex == Register.None
+                && ins.MemoryDisplacement32 == 0x2F
+                && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 && ins.GetImmediate(1) == 2)
+                testsInflated = true;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryBase is not (Register.EBP or Register.ESP or Register.None)
+                && ins.MemoryIndex == Register.None && ins.MemoryDisplacement32 == 0x20)
+                readsGenericMethod = true;
+            if (ins.Mnemonic == Mnemonic.Push && ins.Op0Kind == OpKind.Memory
+                && ins.MemoryBase is not (Register.EBP or Register.ESP or Register.None)
+                && ins.MemoryIndex == Register.None && ins.MemoryDisplacement32 == 0x8)
+                readsGenericInst = true;
+            if (ins.Mnemonic == Mnemonic.Call) calls++;
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf)
+            {
+                hasRet = true;
+                break;
+            }
+        }
+        return readsArg0 && readsArg1 && testsInflated && readsGenericMethod && readsGenericInst && calls == 1 && hasRet;
+    }
+
+    internal static bool IsWin32StructCopy(X64Disassembler disasm, ulong va)
+    {
+        for (var hop = 0; hop < 3; hop++)
+        {
+            var fn = disasm.Disassemble(va, 0x100).Instructions;
+            if (fn.Count == 0) return false;
+            if (TryUnwrapWin32JumpThunk(fn, out var target)) { va = target; continue; }
+            return IsWin32StructCopyInstructions(fn);
+        }
+        return false;
+    }
+
+    /// <summary>Win32 CRT <c>memcpy(dst, src, size)</c>: saves edi/esi, loads src=[esp+0x10], size=[esp+0x14], dst=[esp+0x0C], no calls, executes <c>rep movsb</c>.</summary>
+    internal static bool IsWin32StructCopyInstructions(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count < 8) return false;
+        if (fn[0].Mnemonic != Mnemonic.Push || fn[0].Op0Register != Register.EDI) return false;
+        if (fn[1].Mnemonic != Mnemonic.Push || fn[1].Op0Register != Register.ESI) return false;
+        var hasDst = false;
+        var hasSrc = false;
+        var hasSize = false;
+        var hasRepMovsb = false;
+        for (var i = 2; i < fn.Count; i++)
+        {
+            var ins = fn[i];
+            if (ins.Mnemonic == Mnemonic.Call) return false;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryBase == Register.ESP && ins.MemoryIndex == Register.None)
+            {
+                if (ins.Op0Register == Register.EDI && ins.MemoryDisplacement32 == 0x0C) hasDst = true;
+                else if (ins.Op0Register == Register.ESI && ins.MemoryDisplacement32 == 0x10) hasSrc = true;
+                else if (ins.Op0Register == Register.ECX && ins.MemoryDisplacement32 == 0x14) hasSize = true;
+            }
+            if (ins.HasRepPrefix && ins.Mnemonic == Mnemonic.Movsb)
+                hasRepMovsb = true;
+        }
+        return hasDst && hasSrc && hasSize && hasRepMovsb;
+    }
+
+    internal static bool IsWin32WriteField(X64Disassembler disasm, ulong va)
+    {
+        var fn = disasm.Disassemble(va, 0x40).Instructions;
+        if (fn.Count is < 10 or > 16) return false;
+        var calls = 0;
+        ulong firstTarget = 0, secondTarget = 0;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic == Mnemonic.Call && ins.Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64)
+            {
+                calls++;
+                if (calls == 1) firstTarget = ins.NearBranchTarget;
+                else if (calls == 2) secondTarget = ins.NearBranchTarget;
+                else return false;
+            }
+            else if (ins.Mnemonic == Mnemonic.Call)
+            {
+                return false;
+            }
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf) break;
+        }
+        return calls == 2 && IsWin32GetFieldAddress(disasm, firstTarget) && IsWin32StructCopy(disasm, secondTarget);
+    }
+
+    internal static bool IsWin32RgctxClassInit(X64Disassembler disasm, ulong va)
+    {
+        for (var hop = 0; hop < 3; hop++)
+        {
+            var fn = disasm.Disassemble(va, 0x40).Instructions;
+            if (fn.Count == 0) return false;
+            if (TryUnwrapWin32JumpThunk(fn, out var target)) { va = target; continue; }
+            return IsWin32RgctxClassInitInstructions(fn);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Exact Win32 <c>rgctx_data[index]</c> class-init accessor body:
+    /// <c>push ebp; mov ebp, esp; mov ecx, [ebp+0xC]; mov eax, [ebp+0x8]; mov eax, [eax+ecx*4];
+    /// test byte ptr [eax+flag], 1; jne done; push eax; call ClassInit; add esp, 4; pop ebp; ret</c>.
+    /// </summary>
+    internal static bool IsWin32RgctxClassInitInstructions(IReadOnlyList<Instruction> fn)
+    {
+        if (fn.Count is < 10 or > 16) return false;
+        if (fn[0].Mnemonic != Mnemonic.Push || fn[0].Op0Register != Register.EBP) return false;
+        if (fn[1].Mnemonic != Mnemonic.Mov || fn[1].Op0Register != Register.EBP || fn[1].Op1Register != Register.ESP) return false;
+        var readsArg0 = false;
+        var readsArg1 = false;
+        var readsScaledEntry = false;
+        var testsFlagBit = false;
+        var hasJneToRet = false;
+        var calls = 0;
+        var hasRet = false;
+        var retIp = 0UL;
+        foreach (var ins in fn)
+        {
+            if (ins.Mnemonic is Mnemonic.Ret or Mnemonic.Retf) { hasRet = true; retIp = ins.IP; break; }
+            if (ins.Mnemonic == Mnemonic.Call) calls++;
+        }
+        if (!hasRet || calls != 1) return false;
+        foreach (var ins in fn)
+        {
+            if (ins.IP >= retIp) break;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryBase == Register.EBP && ins.MemoryIndex == Register.None)
+            {
+                if (ins.MemoryDisplacement32 == 0x8) readsArg0 = true;
+                else if (ins.MemoryDisplacement32 == 0xC) readsArg1 = true;
+            }
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Register == Register.EAX
+                && ins.Op1Kind == OpKind.Memory && ins.MemoryBase != Register.None
+                && ins.MemoryIndex != Register.None && ins.MemoryIndexScale == 4
+                && ins.MemoryDisplacement32 == 0)
+                readsScaledEntry = true;
+            if (ins.Mnemonic == Mnemonic.Test && ins.Op0Kind == OpKind.Memory
+                && ins.MemoryBase == Register.EAX && ins.MemoryIndex == Register.None
+                && ins.MemorySize == MemorySize.UInt8
+                && ins.MemoryDisplacement32 is >= 0xB0 and <= 0xD0
+                && ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 && ins.GetImmediate(1) == 1)
+                testsFlagBit = true;
+            if (ins.Mnemonic == Mnemonic.Jne && ins.Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64
+                && ins.NearBranchTarget > ins.IP && ins.NearBranchTarget < retIp)
+                hasJneToRet = true;
+        }
+        return readsArg0 && readsArg1 && readsScaledEntry && testsFlagBit && hasJneToRet;
+    }
+
 }

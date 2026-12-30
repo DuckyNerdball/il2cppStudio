@@ -617,13 +617,16 @@ public sealed partial class MemoryResolver
             return null;
         }
         if (baseExpr.Kind != ValueKind.Ref || baseExpr.Type is null) return null;
-        var td = TypeDefOf(baseExpr.Type);
+        var effectiveType = baseExpr.Type is GenericParameterSignature gp && ResolveConstraintBase(gp) is { } baseSig
+            ? baseSig
+            : baseExpr.Type;
+        var td = TypeDefOf(effectiveType);
         if (td < 0) return null;
-        if (FindInstanceField(td, disp, baseExpr.Type) is { } f && FieldRefForLoadedBase(f, baseExpr.Type) is { } fr)
-            return new AddressExpr(new FieldExpr(baseExpr, fr, FieldType(f, baseExpr.Type)));
-        if (FindContainingInstance(td, disp, baseExpr.Type) is { } of && FieldRefForLoadedBase(of, baseExpr.Type) is { } ofr)
+        if (FindInstanceField(td, disp, effectiveType) is { } f && FieldRefForLoadedBase(f, effectiveType) is { } fr)
+            return new AddressExpr(new FieldExpr(baseExpr, fr, FieldType(f, effectiveType)));
+        if (FindContainingInstance(td, disp, effectiveType) is { } of && FieldRefForLoadedBase(of, effectiveType) is { } ofr)
         {
-            var oft = FieldType(of, baseExpr.Type);
+            var oft = FieldType(of, effectiveType);
             var outer = new FieldExpr(baseExpr, ofr, oft);
             var otd = TypeDefOf(oft);
             if (otd >= 0 && StructField(outer, otd, disp - of.Offset, stopAtExactField: true) is { } inner) return new AddressExpr(inner);

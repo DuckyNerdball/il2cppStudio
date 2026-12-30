@@ -215,7 +215,7 @@ public sealed partial class CallDispatcher
     internal bool TryEmitDelegateInvocation(EmitContext ctx, in Instruction ins, Func<Register, long, Expr?> memoryBase,
         bool resultUsed = false, TypeSignature? tailReturnType = null)
     {
-        if (IsIteratorMoveNext || ArgumentLocations.Abi != NativeAbi.Win64) return false;
+        if (IsIteratorMoveNext || ArgumentLocations.Abi is not (NativeAbi.Win64 or NativeAbi.Win32)) return false;
         bool Decline(string stage)
         {
             Diagnostics.ShapeCounters.Hit($"delegate-decline:{stage}");
@@ -235,7 +235,7 @@ public sealed partial class CallDispatcher
             OpKind.Register => regs.Get(ins.Op0Register),
             OpKind.Memory when !ins.IsIPRelativeMemoryOperand && ins.MemoryIndex == Register.None
                 && memoryBase(ins.MemoryBase, (long)ins.MemoryDisplacement64) is { } instance =>
-                emitter.Mem.Load(instance, null, 1, (long)ins.MemoryDisplacement64, sizeof(long)),
+                emitter.Mem.Load(instance, null, 1, (long)ins.MemoryDisplacement64, emitter.Mem.PointerSize),
             _ => null,
         };
         // Receiver provenance: the invoke_impl field's instance is the delegate
@@ -245,7 +245,8 @@ public sealed partial class CallDispatcher
         // delegate, still proves dispatch. The method field check below is the
         // third leg; all three must name the same receiver.
         var invokePointer = UnwrapSpillOrigin(target) as FieldExpr;
-        var methodCode = regs.Get(Register.RCX) as FieldExpr;
+        var methodCodeArg = UnwrapSpillOrigin(ArgumentLocations.ReadHelperArg(regs, 0));
+        var methodCode = methodCodeArg as FieldExpr;
         Expr? receiver = null;
         if (invokePointer is not null && IsDelegateField(invokePointer, "invoke_impl"))
             receiver = invokePointer.Instance;
@@ -288,10 +289,16 @@ public sealed partial class CallDispatcher
         var shape = MethodShape.Create(sym.Metadata, sym.Registration, emitter.Stubs, emitter.Mem, emitter.Module,
             methodIndex, -1, classArgsOverride: generic?.TypeArguments.ToArray());
         var returnKind = Expr.KindOf(shape.ReturnType);
+        var isWin32 = ArgumentLocations.Abi == NativeAbi.Win32;
+        var win32Offsets = isWin32 ? ComputeWin32DelegateArgOffsets(shape, emitter.Mem) : null;
+        if (isWin32 && (win32Offsets is null || tailReturnType is not null))
+            return Decline("win32-layout");
         var methodPosition = shape.FirstParameterPosition + shape.Parameters.Count;
-        var methodValue = methodPosition >= 4
-            ? ReadDelegateStackArgument(regs, methodPosition, sizeof(long))
-            : ArgumentLocations.ReadHelperArg(regs, methodPosition);
+        var methodValue = isWin32
+            ? ReadWin32DelegateSlot(regs, win32Offsets![^1], emitter.Mem.PointerSize)
+            : methodPosition >= 4
+                ? ReadDelegateStackArgument(regs, methodPosition, sizeof(long))
+                : ArgumentLocations.ReadHelperArg(regs, methodPosition);
         if ((shape.HasReturnBuffer
                 && (EnvSwitches.IsOn(EnvSwitches.NoDelegateReturnBuffer)
                     || shape.FirstParameterPosition != 2))
@@ -328,11 +335,13 @@ public sealed partial class CallDispatcher
                 || paramKind is not (ValueKind.Ref or ValueKind.I4 or ValueKind.I8 or ValueKind.R4 or ValueKind.R8 or ValueKind.Struct))
                 return Decline($"param-kind:{paramKind}:byref{(parameter is ByReferenceTypeSignature ? "yes" : "no")}");
             var position = shape.FirstParameterPosition + i;
-            var value = position >= 4
-                ? ReadDelegateStackArgument(regs, position, paramKind is ValueKind.I4 or ValueKind.R4 ? sizeof(int) : sizeof(long))
-                : paramKind is ValueKind.R4 or ValueKind.R8
-                    ? ArgumentLocations.Read(regs, position, isFloat: true)
-                    : ArgumentLocations.ReadHelperArg(regs, position);
+            var value = isWin32
+                ? ReadWin32DelegateSlot(regs, win32Offsets![i], paramKind is ValueKind.I8 or ValueKind.R8 ? 8 : emitter.Mem.ValueSize(parameter))
+                : position >= 4
+                    ? ReadDelegateStackArgument(regs, position, paramKind is ValueKind.I4 or ValueKind.R4 ? sizeof(int) : sizeof(long))
+                    : paramKind is ValueKind.R4 or ValueKind.R8
+                        ? ArgumentLocations.Read(regs, position, isFloat: true)
+                        : ArgumentLocations.ReadHelperArg(regs, position);
             if (value is PackedIntsExpr packed && paramKind == ValueKind.I4) value = packed.Lo;
             if (paramKind == ValueKind.Struct)
             {
@@ -375,6 +384,35 @@ public sealed partial class CallDispatcher
         if (ArgumentLocations.Abi != NativeAbi.Win64 || position is not (4 or 5)) return null;
         var key = regs.SlotKey(8L * position);
         return regs.GetSlotWidth(key) == width ? regs.GetSlot(key) : null;
+    }
+
+    /// <summary>
+    /// Computes Win32 cdecl outgoing stack offsets for a delegate invoke:
+    /// <c>[retBuf?][method_code][param_0..param_{n-1}][method]</c>.
+    /// Returns an array of length <c>Parameters.Count + 1</c> where the last element is <c>method</c>.
+    /// </summary>
+    private static int[]? ComputeWin32DelegateArgOffsets(MethodShape shape, MemoryResolver mem)
+    {
+        var offsets = new int[shape.Parameters.Count + 1];
+        var cursor = shape.HasReturnBuffer ? 8 : 4; // skip retBuf (if any) + method_code
+        for (var i = 0; i < shape.Parameters.Count; i++)
+        {
+            var p = shape.Parameters[i];
+            if (p is ByReferenceTypeSignature) return null;
+            var sz = Math.Max(4, ((mem.ValueSize(p) + 3) / 4) * 4);
+            offsets[i] = cursor;
+            cursor += sz;
+        }
+        offsets[^1] = cursor;
+        return offsets;
+    }
+
+    private static Expr? ReadWin32DelegateSlot(RegisterTracker regs, int offset, int width)
+    {
+        var key = regs.SlotKey(offset);
+        if (width > 4)
+            return new StackAddrPlaceholder(key);
+        return regs.GetSlot(key);
     }
 
     internal static bool CanForwardDelegateArgument(Expr value, TypeSignature parameter, MemoryResolver mem) =>

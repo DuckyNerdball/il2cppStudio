@@ -402,11 +402,12 @@ public static class IcfResolver
                 var (a, b) = (remaining[0], remaining[1]);
                 var aDef = md.Methods[a.EffectiveIndex];
                 var bDef = md.Methods[b.EffectiveIndex];
+                var isSealed = (uint)a.Decl < (uint)md.TypeDefinitions.Length && (md.TypeDefinitions[a.Decl].Flags & 0x0100) != 0;
                 var sameSignature = a.Decl == b.Decl
                     && a.ParamCount == b.ParamCount
                     && aDef.ReturnType == bDef.ReturnType
                     && ((a.Flags ^ b.Flags) & 0x0010) == 0
-                    && aDef.Slot == ushort.MaxValue && bDef.Slot == ushort.MaxValue
+                    && ((aDef.Slot == ushort.MaxValue && bDef.Slot == ushort.MaxValue) || isSealed)
                     && a.Symbol.MethodSpecIndex < 0 && b.Symbol.MethodSpecIndex < 0
                     && Enumerable.Range(0, a.ParamCount).All(p =>
                         md.Parameters[aDef.ParameterStart + p].TypeIndex
@@ -672,10 +673,13 @@ public static class IcfResolver
         ("UnityEngine.MonoBehaviour", "StartCoroutine", "StartCoroutine_Auto"),
         ("UnityEngine.GameObject", "FindGameObjectWithTag", "FindWithTag"),
         ("UnityEngine.Renderer", "set_material", "set_sharedMaterial"),
+        ("UnityEngine.Renderer", "GetPropertyBlock", "Internal_GetPropertyBlock"),
+        ("UnityEngine.Renderer", "SetPropertyBlock", "Internal_SetPropertyBlock"),
         ("UnityEngine.Transform", "get_parent", "get_parentInternal"),
         ("UnityEngine.Transform", "SetParent", "set_parentInternal"),
         ("UnityEngine.Rect", "get_x", "get_xMin"),
         ("UnityEngine.Rect", "get_y", "get_yMin"),
+        ("UnityEngine.ComputeBuffer", "Dispose", "Release"),
     ];
 
     private static readonly (string DeclaringType, string Canonical, string Alias)[] KnownImplicitlyConvertibleAliases =

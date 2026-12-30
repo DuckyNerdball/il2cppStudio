@@ -25,6 +25,7 @@ public sealed partial class RuntimeHelperMap
     private readonly Dictionary<ulong, int> _interfaceTailArities = [];
     private readonly Dictionary<ulong, int> _fixedVirtSlots = [];
     private readonly Dictionary<ulong, int> _fixedIfaceSlots = [];
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, int> _win32ThiscallPopBytes = new();
     private readonly Dictionary<ulong, (int TypeDefIndex, MetadataUsage Usage)> _fixedInterfaces = [];
     private readonly HashSet<ulong> _classInitReturnsKlass = [];
     private readonly Dictionary<ulong, (string Op, int Width)> _interlockedInteger = [];
@@ -42,7 +43,43 @@ public sealed partial class RuntimeHelperMap
     /// <summary>Cross-caller observations for ICF-folded metadata method addresses.</summary>
     public IcfCrossCallerProfile IcfProfile { get; private set; } = new();
 
-    public RuntimeHelperKind KindOf(ulong va) => _byVa.TryGetValue(va, out var h) ? h.Kind : RuntimeHelperKind.Unknown;
+    public RuntimeHelperKind KindOf(ulong va) =>
+        _byVa.TryGetValue(va, out var h) ? h.Kind : LazyWin32StructuralKind(va);
+
+    private bool _built;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, RuntimeHelperKind> _lazyWin32Kinds = new();
+
+    /// <summary>
+    /// Win32 runtime helpers whose identity is an exact body proof (field address, write field,
+    /// generic virtual method lookup, CRT memcpy, bounds-checked <c>__thiscall</c> array helpers)
+    /// can be called only from shared generic bodies the call-site scan does not visit, so they
+    /// never reach the statistical classifier. Classify them on first use after <see cref="Build"/>
+    /// completes from the same exact structural detectors; the result is a pure function of the
+    /// target bytes, so it is deterministic regardless of lifting order.
+    /// </summary>
+    private RuntimeHelperKind LazyWin32StructuralKind(ulong va)
+    {
+        if (!_built || _mapAbi != NativeAbi.Win32 || _argDisassembler is not { } disasm) return RuntimeHelperKind.Unknown;
+        return _lazyWin32Kinds.GetOrAdd(va, (target, d) =>
+        {
+            if (IsWin32GetFieldAddress(d, target)) return RuntimeHelperKind.GetFieldAddress;
+            if (IsWin32WriteField(d, target)) return RuntimeHelperKind.WriteField;
+            if (IsWin32GetGenericVirtualMethod(d, target)) return RuntimeHelperKind.GetGenericVirtualMethod;
+            if (IsWin32StructCopy(d, target)) return RuntimeHelperKind.StructCopy;
+            if (IsWin32RgctxClassInit(d, target)) return RuntimeHelperKind.RgctxClassInit;
+            if (IsArrayElementAddress(d, target, 0x0C, out var addrPop) && addrPop == 4)
+            {
+                _win32ThiscallPopBytes.TryAdd(target, addrPop);
+                return RuntimeHelperKind.ArrayElementAddress;
+            }
+            if (IsArrayElementCopy(d, target, 0x0C, 0x10, out var copyPop) && copyPop > 4)
+            {
+                _win32ThiscallPopBytes.TryAdd(target, copyPop);
+                return RuntimeHelperKind.ArrayElementCopy;
+            }
+            return RuntimeHelperKind.Unknown;
+        }, disasm);
+    }
 
     private readonly Dictionary<ulong, HelperDiscovery> _discovery = [];
 
@@ -71,6 +108,9 @@ public sealed partial class RuntimeHelperMap
 
     /// <summary>Baked-in interface slot for a fixed-slot <see cref="RuntimeHelperKind.IfaceSlotTailCall"/>, or -1.</summary>
     internal int FixedIfaceSlot(ulong va) => _fixedIfaceSlots.GetValueOrDefault(va, -1);
+
+    /// <summary>Stack bytes popped via <c>ret imm16</c> by a Win32 <c>__thiscall</c> array helper, or 0.</summary>
+    internal int Win32ThiscallPopBytes(ulong va) => _win32ThiscallPopBytes.GetValueOrDefault(va, 0);
 
     /// <summary>Baked-in interface identity for a fixed-interface
     /// <see cref="RuntimeHelperKind.IfaceSlotTailCall"/> whose body loads the
@@ -296,6 +336,18 @@ public sealed partial class RuntimeHelperMap
             else if (abi == NativeAbi.Win32 && s.Sites >= 2 && IsWin32CompareExchange(disasm, va))
                 map.Add(va, RuntimeHelperKind.ReferenceCompareExchange,
                     "Win32 locked compare-exchange helper (lock cmpxchg [reg], reg)", s.Sites);
+            else if (abi == NativeAbi.Win32 && s.Sites >= 2 && IsWin32GetFieldAddress(disasm, impl))
+                map.Add(va, RuntimeHelperKind.GetFieldAddress,
+                    "Win32 il2cpp_codegen_get_field_address(obj, FieldInfo*)", s.Sites);
+            else if (abi == NativeAbi.Win32 && s.Sites >= 2 && IsWin32WriteField(disasm, impl))
+                map.Add(va, RuntimeHelperKind.WriteField,
+                    "Win32 il2cpp_codegen_write_field(obj, FieldInfo*, src, size)", s.Sites);
+            else if (abi == NativeAbi.Win32 && s.Sites >= 2 && IsWin32GetGenericVirtualMethod(disasm, impl))
+                map.Add(va, RuntimeHelperKind.GetGenericVirtualMethod,
+                    "Win32 il2cpp_codegen_get_generic_virtual_method(vtable_method, generic_method_info)", s.Sites);
+            else if (abi == NativeAbi.Win32 && s.Sites >= 2 && s.FollowedByInt3 == 0 && IsWin32StructCopy(disasm, impl))
+                map.Add(va, RuntimeHelperKind.StructCopy,
+                    "Win32 CRT memcpy(dst, src, size) bounded struct copy", s.Sites);
             else if (abi == NativeAbi.Win64 && IsPreservingStackProbe(reader.SliceMemory(impl, 0x51).Span))
                 map.Add(va, RuntimeHelperKind.Win64StackProbe,
                     "Win64 stack probe reads RAX, probes from the TEB stack limit, and restores R10, R11 and RSP", s.Sites);
@@ -439,10 +491,16 @@ public sealed partial class RuntimeHelperMap
                     $"exact locked body for Interlocked.{atomicOp} on a {atomicWidth * 8}-bit integer", s.Sites);
                 map._interlockedInteger[va] = (atomicOp, atomicWidth);
             }
-            else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && Ratio(s.RaxUsedAfter + s.ResultDerefAfter, s) >= 0.5 && IsArrayElementAddress(disasm, va, arrayLenOff))
+            else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && Ratio(s.RaxUsedAfter + s.ResultDerefAfter, s) >= 0.5 && IsArrayElementAddress(disasm, va, arrayLenOff, out var addrPop))
+            {
                 map.Add(va, RuntimeHelperKind.ArrayElementAddress, $"bounds-checked [reg+0x{arrayLenOff:X}] array element address", s.Sites);
-            else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && IsArrayElementCopy(disasm, va, arrayLenOff, arrayDataOff))
+                if (abi == NativeAbi.Win32 && addrPop > 0) map._win32ThiscallPopBytes[va] = addrPop;
+            }
+            else if (s.Sites >= 2 && s.FollowedByInt3 == 0 && IsArrayElementCopy(disasm, va, arrayLenOff, arrayDataOff, out var copyPop))
+            {
                 map.Add(va, RuntimeHelperKind.ArrayElementCopy, $"bounds-checked [reg+0x{arrayLenOff:X}] array element copy", s.Sites);
+                if (abi == NativeAbi.Win32 && copyPop > 0) map._win32ThiscallPopBytes[va] = copyPop;
+            }
             if (exportNames.TryGetValue(va, out var api)) map.ExportNames[va] = api;
         }
 
@@ -824,6 +882,7 @@ public sealed partial class RuntimeHelperMap
             $"{map._discovery.Values.Count(d => d.Status == HelperDiscoveryStatus.InsufficientEvidence)} insufficient-evidence; " +
             $"{identifiedSites:N0}/{totalSites:N0} call sites role-identified");
         ObserveHelperShadow(orderedStats, bodyFactsByVa, chainProven, signatureEvidence, map);
+        map._built = true;
         return map;
     }
 

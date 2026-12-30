@@ -109,6 +109,54 @@ public sealed partial class MemoryResolver
         return null;
     }
 
+    /// <summary>
+    /// Resolves the unique non-interface, non-value-type class constraint declared on a generic parameter
+    /// in the current method's metadata scope (excluding <c>System.Object</c> and <c>System.ValueType</c>).
+    /// Returns null for unconstrained parameters, interface-only constraints, or ambiguous constraints.
+    /// </summary>
+    internal TypeSignature? ResolveConstraintBase(GenericParameterSignature gp)
+    {
+        if ((uint)CurrentMethodIndex >= (uint)_md.Methods.Length) return null;
+        var method = _md.Methods[CurrentMethodIndex];
+        int containerIndex;
+        if (gp.ParameterType == GenericParameterType.Method)
+        {
+            containerIndex = method.GenericContainerIndex;
+        }
+        else if (gp.ParameterType == GenericParameterType.Type)
+        {
+            if ((uint)method.DeclaringType >= (uint)_md.TypeDefinitions.Length) return null;
+            containerIndex = _md.TypeDefinitions[method.DeclaringType].GenericContainerIndex;
+        }
+        else
+        {
+            return null;
+        }
+        if ((uint)containerIndex >= (uint)_md.GenericContainers.Length) return null;
+        var container = _md.GenericContainers[containerIndex];
+        if (gp.Index < 0 || gp.Index >= container.TypeArgc) return null;
+        var gpIndex = container.GenericParameterStart + gp.Index;
+        if ((uint)gpIndex >= (uint)_md.GenericParameters.Length) return null;
+        var gpDef = _md.GenericParameters[gpIndex];
+
+        TypeSignature? found = null;
+        for (var ci = 0; ci < gpDef.ConstraintsCount; ci++)
+        {
+            var idx = gpDef.ConstraintsStart + ci;
+            if ((uint)idx >= (uint)_md.GenericParameterConstraints.Length) continue;
+            var constraint = _stubs.ToSig(_module, _md.GenericParameterConstraints[idx]);
+            if (constraint is null || constraint.ElementType is ElementType.Object) continue;
+            if (constraint.FullName is "System.Object" or "System.ValueType") continue;
+            var ctd = TypeDefOf(constraint);
+            if ((uint)ctd >= (uint)_md.TypeDefinitions.Length) continue;
+            var def = _md.TypeDefinitions[ctd];
+            if (def.IsInterface || def.IsValueType) continue;
+            if (found is not null) return null; // ambiguous
+            found = constraint;
+        }
+        return found;
+    }
+
     /// <summary>Typedef index of a signature's underlying type (generic instances → definition), or -1.</summary>
     public int TypeDefOf(TypeSignature? sig)
     {
@@ -312,6 +360,28 @@ public sealed partial class MemoryResolver
     }
 
     public IFieldDescriptor? FieldRef(ResolvedField f) => _stubs.FieldRefFor(_module, f.FieldIndex, f.DeclaringTypeDef);
+
+    /// <summary>
+    /// Resolves a declared instance field by its ordinal inside <paramref name="typeDef"/>'s
+    /// <c>FieldInfo*</c> table (used by Win32 <c>il2cpp_codegen_get_field_address</c>). Returns null
+    /// for out-of-range, static, or literal entries.
+    /// </summary>
+    internal FieldExpr? ResolveFieldByOrdinal(Expr obj, int typeDef, int ordinal, TypeSignature? ownerSig)
+    {
+        if ((uint)typeDef >= (uint)_md.TypeDefinitions.Length) return null;
+        var def = _md.TypeDefinitions[typeDef];
+        if (ordinal < 0 || ordinal >= def.FieldCount) return null;
+        var fieldIndex = def.FieldStart + ordinal;
+        if ((uint)fieldIndex >= (uint)_md.Fields.Length) return null;
+        var fd = _md.Fields[fieldIndex];
+        if (!_reg.TryGetType(fd.TypeIndex, out var nativeType) || (nativeType.Attrs & 0x50) != 0)
+            return null;
+        var rf = new ResolvedField(fieldIndex, typeDef, 0, fd.TypeIndex, false);
+        var fieldRef = FieldRef(rf, ownerSig);
+        if (fieldRef is null) return null;
+        var fieldType = FieldType(rf, ownerSig);
+        return new FieldExpr(obj, fieldRef, fieldType);
+    }
 
     /// <summary>
     /// An inherited generic field needs a member reference to its actual closed base. A reference to the open
