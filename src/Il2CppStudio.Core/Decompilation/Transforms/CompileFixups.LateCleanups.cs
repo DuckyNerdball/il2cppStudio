@@ -369,15 +369,41 @@ public static partial class CompileFixups
     {
         foreach (var inv in AstWalk.Collect<InvocationExpression>(tree))
         {
-            if (inv.Target is not MemberReferenceExpression { TypeArguments.Count: >= 1 }
-                || inv.Arguments.Count < 2
-                || inv.Arguments.ElementAt(1) is not NamedArgumentExpression)
-                continue;
-            if (UnwrapParens(inv.Arguments.First()) is CastExpression cast
+            var typeArgCount = inv.Target switch
+            {
+                MemberReferenceExpression mr => mr.TypeArguments.Count,
+                IdentifierExpression id => id.TypeArguments.Count,
+                _ => 0,
+            };
+            if (typeArgCount >= 1
+                && inv.Arguments.Count >= 2
+                && inv.Arguments.ElementAt(1) is NamedArgumentExpression
+                && UnwrapParens(inv.Arguments.First()) is CastExpression cast
                 && cast.Type.ToString().EndsWith("System.Type", StringComparison.Ordinal)
                 && UnwrapParens(cast.Expression) is NullReferenceExpression
                     or PrimitiveExpression { Value: null })
                 inv.Arguments.First().Remove();
+            // An erased generic placeholder cast around null spells the
+            // shared-body instantiation (List<object>) where the call
+            // needs the concrete one (List<Widget>, CS1503); null itself
+            // converts to the parameter type, so the cast drops.
+            foreach (var arg in inv.Arguments.ToList())
+            {
+                var value = arg is NamedArgumentExpression named ? named.Expression : arg;
+                if (UnwrapParens(value) is CastExpression erasedCast
+                    && UnwrapParens(erasedCast.Expression) is NullReferenceExpression
+                        or PrimitiveExpression { Value: null }
+                    && erasedCast.Type.DescendantsAndSelf.OfType<AstType>()
+                        .Any(t => t.ToString() is "object" or "System.Object")
+                    && erasedCast.Type.ToString().Contains('<'))
+                {
+                    var replacement = new NullReferenceExpression();
+                    if (arg is NamedArgumentExpression namedArg)
+                        namedArg.Expression = replacement;
+                    else
+                        arg.ReplaceWith(replacement);
+                }
+            }
         }
 
         var bodies = new List<(BlockStatement Body, IEnumerable<ParameterDeclaration> Parameters)>();

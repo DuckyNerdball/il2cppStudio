@@ -505,8 +505,13 @@ public sealed partial class StubAssemblyBuilder
         {
             var type = module.TopLevelTypes.FirstOrDefault(
                 t => t.Namespace == ns && t.Name == typeName);
+            // Match the full parameter shape, not just arity: an existing
+            // same-arity overload (TryEnter(object, ref bool)) must not
+            // suppress restoring TryEnter(object, int).
             if (type is null || type.Methods.Any(m => m.Name == methodName
-                    && m.Parameters.Count == parameters.Length))
+                    && m.Parameters.Count == parameters.Length
+                    && m.Parameters.Select(p => p.ParameterType.FullName)
+                        .SequenceEqual(parameters.Select(p => p.FullName))))
                 return;
             var method = new MethodDefinition(methodName,
                 MethodAttributes.Public | MethodAttributes.Static

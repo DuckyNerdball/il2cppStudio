@@ -2155,6 +2155,42 @@ public sealed class CompilePatternTests
         Assert.DoesNotContain("System.Type", output);
     }
 
+    [Fact]
+    public void ErasedGenericNullCastArgumentBecomesPlainNull()
+    {
+        var member = new MemberReferenceExpression(
+            new IdentifierExpression("Finder"), "FindAll", new SimpleType("Widget"));
+        var listObject = new MemberType(
+            new MemberType(new MemberType(new SimpleType("System"), "Collections"), "Generic"),
+            "List", new PrimitiveType("object"));
+        var tree = Tree(new ExpressionStatement(new InvocationExpression(member,
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(false)),
+            new CastExpression(listObject, new NullReferenceExpression()))));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("FindAll<Widget>(includeInactive: false, null)", output);
+        Assert.DoesNotContain("List<object>", output);
+    }
+
+    [Fact]
+    public void GenericIdentifierCallDropsErasedNullTypeBeforeNamedArgument()
+    {
+        var identifier = new IdentifierExpression("Find");
+        identifier.TypeArguments.Add(new SimpleType("Widget"));
+        var tree = Tree(new ExpressionStatement(new InvocationExpression(identifier,
+            new CastExpression(new MemberType(new SimpleType("System"), "Type"),
+                new NullReferenceExpression()),
+            new NamedArgumentExpression("includeInactive", new PrimitiveExpression(true)))));
+
+        CompileFixups.RepairRefReadonlyAndInAssignments(tree);
+
+        var output = Render(tree);
+        Assert.Contains("Find<Widget>(includeInactive: true)", output);
+        Assert.DoesNotContain("System.Type", output);
+    }
+
     private static SyntaxTree Tree(params Statement[] statements)
     {
         var body = new BlockStatement();
