@@ -300,24 +300,49 @@ public sealed class BlockGraph
             // requires only usage/init pairs between branch and flag store.
             if (c.Mnemonic == Mnemonic.Movzx && c.MemorySize == MemorySize.UInt8
                 && c.Op0Kind == OpKind.Register && c.Op1Kind == OpKind.Memory
-                && DirectGlobalAddr(c) is var loadFlag and not 0
-                && Instructions[i + 1] is { Mnemonic: Mnemonic.Test, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } test
-                && test.Op0Register.GetFullRegister() == c.Op0Register.GetFullRegister()
-                && test.Op1Register.GetFullRegister() == c.Op0Register.GetFullRegister())
+                && DirectGlobalAddr(c) is var loadFlag and not 0)
             {
-                var loadBrIndex = FindBranchAfterCmp(i + 1, loadFlag);
-                Diagnostics.ShapeCounters.Hit(
-                    $"init-guard-loadtest:branch{(loadBrIndex >= 0 ? Instructions[loadBrIndex].Mnemonic.ToString() : "none")}");
-                if (loadBrIndex >= 0 && TryElideMetadataGuardToBranchTarget(reg, i, loadBrIndex, loadFlag))
+                var flagReg = c.Op0Register.GetFullRegister();
+                var flagVolatile = ArgumentLocations.Abi == NativeAbi.Win32
+                    ? flagReg is Register.RAX or Register.RCX or Register.RDX
+                    : flagReg is Register.RAX or Register.RCX or Register.RDX or >= Register.R8 and <= Register.R11;
+                var testIdx = -1;
+                var scanEnd = Math.Min(Instructions.Count, i + 24);
+                for (var t = i + 1; t < scanEnd; t++)
                 {
-                    Elided.Add(i + 1);
-                    ElidedGuards++;
+                    var x = Instructions[t];
+                    if (x.Mnemonic == Mnemonic.Test && x.Op0Kind == OpKind.Register && x.Op1Kind == OpKind.Register
+                        && x.Op0Register.GetFullRegister() == flagReg && x.Op1Register.GetFullRegister() == flagReg)
+                    {
+                        testIdx = t;
+                        break;
+                    }
+                    if (x.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                    {
+                        if (flagVolatile) break;
+                        continue;
+                    }
+                    if (x.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch or FlowControl.Return)
+                        break;
+                    if (DirectGlobalAddr(x) == loadFlag || InstructionTouchesReg(x, flagReg))
+                        break;
                 }
-                else if (loadBrIndex >= 0 && TryElidePairedInitFlagGuards(reg, i, loadBrIndex, loadFlag))
+                if (testIdx >= 0)
                 {
-                    ElidedGuards += 2;
+                    var loadBrIndex = FindBranchAfterCmp(testIdx, loadFlag);
+                    Diagnostics.ShapeCounters.Hit(
+                        $"init-guard-loadtest:branch{(loadBrIndex >= 0 ? Instructions[loadBrIndex].Mnemonic.ToString() : "none")}");
+                    if (loadBrIndex >= 0 && TryElideMetadataGuardToBranchTarget(reg, i, loadBrIndex, loadFlag))
+                    {
+                        Elided.Add(testIdx);
+                        ElidedGuards++;
+                    }
+                    else if (loadBrIndex >= 0 && TryElidePairedInitFlagGuards(reg, i, testIdx, loadBrIndex, loadFlag))
+                    {
+                        ElidedGuards += 2;
+                    }
+                    continue;
                 }
-                continue;
             }
             // Win32 MSVC register-cached flag load: mov bl, byte [flag]; ... (up to 8 unrelated insns) ... test bl, bl; jne skip
             if (ArgumentLocations.Abi == NativeAbi.Win32
@@ -762,7 +787,7 @@ public sealed class BlockGraph
     /// proof (only usage leas, MetadataInit calls, optional usage loads kept unconditional, fences/nops,
     /// and the flag store — never managed calls or side effects).
     /// </summary>
-    private bool TryElidePairedInitFlagGuards(Il2CppRegistration reg, int loadIndex, int br1Index, ulong flag)
+    private bool TryElidePairedInitFlagGuards(Il2CppRegistration reg, int loadIndex, int test1Index, int br1Index, ulong flag)
     {
         var load = Instructions[loadIndex];
         var fullReg = load.Op0Register.GetFullRegister();
@@ -836,7 +861,7 @@ public sealed class BlockGraph
             return false;
 
         Elided.Add(loadIndex);
-        Elided.Add(loadIndex + 1);
+        Elided.Add(test1Index);
         Elided.Add(br1Index);
         for (var k = br1Index + 1; k < end1; k++)
             if (!keep1.Contains(k)) Elided.Add(k);

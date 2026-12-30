@@ -18,6 +18,7 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
     RegisterTracker regs, StructBinder binder, StructSlotTable? slots = null, MemoryResolver? mem = null)
 {
     public int Handled { get; private set; }
+    public MethodDefinition? CurrentMethod { get; init; }
 
     public HelperOutcome Emit(EmitContext ctx, ulong target, bool resultNullTested, bool stelemProven = false)
     {
@@ -517,6 +518,29 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
                 CompareExpr.EmitOperand(ctx, RefViewOf(rcx)!, ValueKind.Ref);
                 ctx.IL.Add(CilOpCodes.Isinst, Expr.TypeToken(t));
                 return Result(ctx, t);
+            case RuntimeHelperKind.IsInst when TypeOf(rdx) is GenericParameterSignature gp
+                && (rcx is ConstExpr { Value: 0 } || RefViewOf(rcx) is not null):
+            {
+                var refConstrained = IsReferenceConstrained(gp);
+                if (rcx is ConstExpr { Value: 0 })
+                {
+                    ctx.IL.Add(CilOpCodes.Ldnull);
+                    if (refConstrained)
+                    {
+                        ctx.IL.Add(CilOpCodes.Unbox_Any, Expr.TypeToken(gp));
+                        return Result(ctx, gp);
+                    }
+                    return Result(ctx, module.CorLibTypeFactory.Object);
+                }
+                CompareExpr.EmitOperand(ctx, RefViewOf(rcx)!, ValueKind.Ref);
+                ctx.IL.Add(CilOpCodes.Isinst, Expr.TypeToken(gp));
+                if (refConstrained)
+                {
+                    ctx.IL.Add(CilOpCodes.Unbox_Any, Expr.TypeToken(gp));
+                    return Result(ctx, gp);
+                }
+                return Result(ctx, module.CorLibTypeFactory.Object);
+            }
             case RuntimeHelperKind.InterfaceLookup when rdx is MarkerExpr { Marker: MarkerKind.TypeInfo } iface:
                 var slot = ArgumentLocations.ReadHelperArg(regs, 2) is ConstExpr c ? (int)c.Value : 0;
                 regs.ClobberVolatiles(CallEmitter.Volatile, clearOutBuffers: false);
@@ -1020,6 +1044,37 @@ public sealed class RuntimeHelperEmitter(RuntimeHelperMap map, StubAssemblyBuild
     }
 
     /// <summary>Exact type of a TypeInfo marker, from its runtime-metadata usage (Il2CppType index).</summary>
+    private bool IsReferenceConstrained(GenericParameterSignature gp)
+    {
+        var ownerParams = gp.ParameterType == GenericParameterType.Method
+            ? CurrentMethod?.GenericParameters
+            : CurrentMethod?.DeclaringType?.GenericParameters;
+        if (ownerParams is null || (uint)gp.Index >= (uint)ownerParams.Count) return false;
+        return IsReferenceConstrainedParameter(ownerParams[gp.Index], module.RuntimeContext);
+    }
+
+    internal static bool IsReferenceConstrainedParameter(GenericParameter param, RuntimeContext? runtimeContext = null)
+    {
+        if ((param.Attributes & AsmResolver.PE.DotNet.Metadata.Tables.GenericParameterAttributes.ReferenceTypeConstraint) != 0)
+            return true;
+        foreach (var c in param.Constraints)
+        {
+            if (c.Constraint is null) continue;
+            var fullName = c.Constraint.FullName;
+            if (fullName is "System.Object" or "System.ValueType") continue;
+            if (c.Constraint is TypeDefinition directTd)
+            {
+                if (!directTd.IsInterface && !directTd.IsValueType) return true;
+                continue;
+            }
+            if (runtimeContext is not null
+                && c.Constraint.Resolve(runtimeContext, out TypeDefinition? td) == ResolutionStatus.Success
+                && td is not null && !td.IsInterface && !td.IsValueType)
+                return true;
+        }
+        return false;
+    }
+
     private TypeSignature? TypeOf(Expr e)
     {
         // A TypeInfo marker spilled through a long local keeps its identity in

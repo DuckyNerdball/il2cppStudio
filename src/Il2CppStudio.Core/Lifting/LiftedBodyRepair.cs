@@ -97,6 +97,167 @@ public static class LiftedBodyRepair
         return repaired;
     }
 
+    /// <summary>
+    /// Replaces dead <c>ldstr "stack[...]"; call NativeIntrinsics::Asm; stloc V</c> sequences
+    /// with <c>nop</c> when <c>V</c> has zero reachable reads (or address-takes) along any CFG path
+    /// after the store (including exception handlers covering reachable instructions). Live reads
+    /// are always preserved verbatim.
+    /// </summary>
+    public static int DropDeadStackReadSpills(CilMethodBody body)
+    {
+        var ins = body.Instructions;
+        if (ins.Count < 3) return 0;
+
+        var indexOf = new Dictionary<CilInstruction, int>(ins.Count, ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < ins.Count; i++) indexOf[ins[i]] = i;
+
+        var targets = new HashSet<CilInstruction>(ReferenceEqualityComparer.Instance);
+        void MarkTarget(ICilLabel? label)
+        {
+            if (label is CilInstructionLabel { Instruction: { } t }) targets.Add(t);
+        }
+        foreach (var x in ins)
+        {
+            switch (x.Operand)
+            {
+                case CilInstructionLabel single:
+                    MarkTarget(single);
+                    break;
+                case IList<ICilLabel> cases:
+                    foreach (var l in cases) MarkTarget(l);
+                    break;
+                case IList<CilInstructionLabel> cases:
+                    foreach (var l in cases) MarkTarget(l);
+                    break;
+            }
+        }
+        var handlers = new List<(int TryStart, int TryEnd, int HandlerStart)>(body.ExceptionHandlers.Count);
+        foreach (var h in body.ExceptionHandlers)
+        {
+            MarkTarget(h.TryStart);
+            MarkTarget(h.TryEnd);
+            MarkTarget(h.HandlerStart);
+            MarkTarget(h.HandlerEnd);
+            MarkTarget(h.FilterStart);
+            if (h.TryStart is CilInstructionLabel { Instruction: { } ts } && indexOf.TryGetValue(ts, out var tsIdx)
+                && h.TryEnd is CilInstructionLabel { Instruction: { } te } && indexOf.TryGetValue(te, out var teIdx)
+                && h.HandlerStart is CilInstructionLabel { Instruction: { } hs } && indexOf.TryGetValue(hs, out var hsIdx))
+            {
+                handlers.Add((tsIdx, teIdx, hsIdx));
+            }
+        }
+
+        var dropped = 0;
+        for (var i = 0; i + 2 < ins.Count; i++)
+        {
+            if (ins[i].OpCode.Code != CilCode.Ldstr
+                || ins[i].Operand is not string s
+                || !s.StartsWith("stack[", StringComparison.Ordinal))
+                continue;
+            if (targets.Contains(ins[i + 1]) || targets.Contains(ins[i + 2]))
+                continue;
+            if (ins[i + 1].OpCode.Code != CilCode.Call
+                || ins[i + 1].Operand is not IMethodDescriptor callee
+                || callee.Name != "Asm"
+                || callee.DeclaringType?.FullName != "Il2CppStudio.Native.NativeIntrinsics")
+                continue;
+            if (!TryGetLocalAccess(body, ins[i + 2], out var targetLocal, out var isWrite) || !isWrite || targetLocal is null)
+                continue;
+
+            if (HasReachableLocalRead(body, indexOf, handlers, i + 3, targetLocal))
+                continue;
+
+            ins[i].OpCode = CilOpCodes.Nop;
+            ins[i].Operand = null;
+            ins[i + 1].OpCode = CilOpCodes.Nop;
+            ins[i + 1].Operand = null;
+            ins[i + 2].OpCode = CilOpCodes.Nop;
+            ins[i + 2].Operand = null;
+            dropped++;
+        }
+        return dropped;
+    }
+
+    private static bool HasReachableLocalRead(
+        CilMethodBody body,
+        Dictionary<CilInstruction, int> indexOf,
+        List<(int TryStart, int TryEnd, int HandlerStart)> handlers,
+        int startIndex,
+        CilLocalVariable targetLocal)
+    {
+        var ins = body.Instructions;
+        if (startIndex >= ins.Count) return false;
+        var visited = new HashSet<int>();
+        var stack = new Stack<int>();
+        stack.Push(startIndex);
+        while (stack.TryPop(out var idx))
+        {
+            if (idx < 0 || idx >= ins.Count || !visited.Add(idx)) continue;
+            var x = ins[idx];
+            if (TryGetLocalAccess(body, x, out var loc, out var isWrite) && ReferenceEquals(loc, targetLocal))
+            {
+                if (!isWrite) return true;
+                continue; // unconditional overwrite kills targetLocal on this path
+            }
+            for (var hi = 0; hi < handlers.Count; hi++)
+            {
+                var (ts, te, hs) = handlers[hi];
+                if (idx >= ts && idx < te) stack.Push(hs);
+            }
+            var code = x.OpCode.Code;
+            if (code is CilCode.Ret or CilCode.Throw or CilCode.Rethrow or CilCode.Endfinally or CilCode.Endfilter or CilCode.Jmp)
+                continue;
+            switch (x.Operand)
+            {
+                case CilInstructionLabel { Instruction: { } t } when indexOf.TryGetValue(t, out var tIdx):
+                    stack.Push(tIdx);
+                    break;
+                case IList<ICilLabel> cases:
+                    foreach (var l in cases)
+                        if (l is CilInstructionLabel { Instruction: { } ct } && indexOf.TryGetValue(ct, out var ctIdx))
+                            stack.Push(ctIdx);
+                    break;
+                case IList<CilInstructionLabel> cases:
+                    foreach (var l in cases)
+                        if (l.Instruction is { } ct && indexOf.TryGetValue(ct, out var ctIdx))
+                            stack.Push(ctIdx);
+                    break;
+            }
+            if (code is not (CilCode.Br or CilCode.Br_S or CilCode.Leave or CilCode.Leave_S))
+                stack.Push(idx + 1);
+        }
+        return false;
+    }
+
+    private static bool TryGetLocalAccess(CilMethodBody body, CilInstruction ins, out CilLocalVariable? local, out bool isWrite)
+    {
+        local = null;
+        isWrite = false;
+        switch (ins.OpCode.Code)
+        {
+            case CilCode.Stloc or CilCode.Stloc_S:
+                local = ins.Operand as CilLocalVariable;
+                isWrite = local is not null;
+                return isWrite;
+            case CilCode.Stloc_0: local = LocalAt(body, 0); isWrite = local is not null; return isWrite;
+            case CilCode.Stloc_1: local = LocalAt(body, 1); isWrite = local is not null; return isWrite;
+            case CilCode.Stloc_2: local = LocalAt(body, 2); isWrite = local is not null; return isWrite;
+            case CilCode.Stloc_3: local = LocalAt(body, 3); isWrite = local is not null; return isWrite;
+            case CilCode.Ldloc or CilCode.Ldloc_S or CilCode.Ldloca or CilCode.Ldloca_S:
+                local = ins.Operand as CilLocalVariable;
+                return local is not null;
+            case CilCode.Ldloc_0: local = LocalAt(body, 0); return local is not null;
+            case CilCode.Ldloc_1: local = LocalAt(body, 1); return local is not null;
+            case CilCode.Ldloc_2: local = LocalAt(body, 2); return local is not null;
+            case CilCode.Ldloc_3: local = LocalAt(body, 3); return local is not null;
+            default:
+                return false;
+        }
+
+        static CilLocalVariable? LocalAt(CilMethodBody b, int i) =>
+            (uint)i < (uint)b.LocalVariables.Count ? b.LocalVariables[i] : null;
+    }
+
     private static bool IsOwned(CilInstructionLabel? label, HashSet<CilInstruction> owned) =>
         label?.Instruction is { } target && owned.Contains(target);
 }

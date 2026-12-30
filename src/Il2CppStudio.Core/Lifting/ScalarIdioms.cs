@@ -357,6 +357,10 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
                     writer.Write(ctx, ins, new BinaryExpr(bop, aOp, bOp, ValueKind.R4));
                     return true;
                 }
+                Diagnostics.ShapeCounters.Hit(
+                    $"packed-arith-decline:{ins.Mnemonic}:a={aOp.GetType().Name}/{aOp.Kind}:b={bOp.GetType().Name}/{bOp.Kind}"
+                    + $":aorigin={(aOp is LocalExpr la ? regs.GetSpillOrigin(la.Local)?.GetType().Name ?? "none" : "-")}"
+                    + $":borigin={(bOp is LocalExpr lb ? regs.GetSpillOrigin(lb.Local)?.GetType().Name ?? "none" : "-")}");
                 return false;
             }
             case Mnemonic.Movlps or Mnemonic.Movhps:
@@ -612,10 +616,21 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
         return true;
     }
 
+    private bool IsFullXmmZero(Expr e) => e switch
+    {
+        FloatExpr { Value: 0, FullXmmZero: true } => true,
+        Const128Expr { Lo: 0, Hi: 0 } => true,
+        LocalExpr l => regs.GetSpillOrigin(l.Local) is FloatExpr { Value: 0, FullXmmZero: true } or Const128Expr { Lo: 0, Hi: 0 },
+        _ => false,
+    };
+
     private bool TryExtract2Lanes(Expr e, out Expr l0, out Expr l1)
     {
         l0 = l1 = null!;
-        if (e is not (PackedFloatsExpr or PackedFloat4Expr or VectorConstExpr { Lanes.Count: >= 2 } or { Kind: ValueKind.Struct, Type: not null }))
+        if (e is not (PackedFloatsExpr or PackedFloat4Expr or StructChunkExpr { Size: >= 8 }
+                or FloatExpr { Value: 0, FullXmmZero: true }
+                or VectorConstExpr { Lanes.Count: >= 2 } or { Kind: ValueKind.Struct, Type: not null })
+            && !IsFullXmmZero(e))
             return false;
         var s0 = SelectLane(e, 0);
         var s1 = SelectLane(e, 1);
@@ -737,8 +752,13 @@ public sealed class ScalarIdioms(RegisterTracker regs, OperandReader ops, Operan
         PackedFloat4Expr p4 => (p4.Lane0, p4.Lane1),
         VectorConstExpr vc when vc.Lanes.Count >= 2 => (vc.Lane(0), vc.Lane(1)),
         StructChunkExpr ch when ch.Size >= 8 && mem.TryLoadFloatPair(new AddressExpr(ch.Source), ch.Offset) is { } sp => (sp.Lane0, sp.Lane1),
+        StructChunkExpr ch when ch.Size >= 8
+            && ResolveFieldAt(ch.Source, ch.Offset, 4) is { } sc0
+            && ResolveFieldAt(ch.Source, ch.Offset + 4, 4) is { } sc1 => (sc0, sc1),
         LocalExpr l when Expr.KindOf(l.Type) == ValueKind.Struct && mem.TryLoadFloatPair(new AddressExpr(l), 0) is { } lp => (lp.Lane0, lp.Lane1),
+        LocalExpr l when IsFullXmmZero(l) => (new FloatExpr(0, true), new FloatExpr(0, true)),
         FloatExpr { Value: 0 } => (new FloatExpr(0, true), new FloatExpr(0, true)),
+        Const128Expr { Lo: 0, Hi: 0 } => (new FloatExpr(0, true), new FloatExpr(0, true)),
         ConstExpr { Value: 0 } => (new FloatExpr(0, true), new FloatExpr(0, true)),
         FloatExpr { Kind: ValueKind.R8 } fd => Unpack64ToFloatPair(unchecked((ulong)BitConverter.DoubleToInt64Bits(fd.Value))),
         ConstExpr { Kind: ValueKind.I8 } c => Unpack64ToFloatPair(unchecked((ulong)c.Value)),

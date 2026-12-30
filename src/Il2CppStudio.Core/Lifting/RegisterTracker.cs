@@ -579,6 +579,7 @@ public sealed partial class RegisterTracker(CilMethodBody body, CorLibTypeFactor
     internal Func<NativeBlock, Register, Expr, bool>? UnliftedDefinitionMatches { get; set; }
 
     private readonly List<(NativeBlock Block, Register Reg, Expr Value)> _deferredJoins = [];
+    private readonly List<(NativeBlock Block, Register KlassReg, Register ObjReg, int ClassIndex, Registration.MetadataUsage? Usage)> _deferredCorrelatedKlasses = [];
     private readonly Dictionary<(NativeBlock Block, Register Register), PackedLanesExpr> _deferredPackedEntries = [];
     private readonly List<(NativeBlock Block, long Key, MarkerExpr Value)> _deferredEntrySlots = [];
     private readonly List<(NativeBlock Block, long Key, int Width, Expr Value)> _deferredSlotWidths = [];

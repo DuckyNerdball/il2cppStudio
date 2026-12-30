@@ -1,5 +1,8 @@
 using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
+using AsmResolver.PE.DotNet.Metadata.Tables;
 using Iced.Intel;
 using Il2CppStudio.Core.Binary;
 using Il2CppStudio.Core.Lifting;
@@ -408,6 +411,378 @@ public sealed class ParetoWave4Tests
         Assert.Equal(99, decoded8[1].Index);
 
         Assert.Null(Il2CppStudio.Core.Metadata.GlobalMetadata.DecodeV108RgctxValues(ms8.ToArray(), 2, 6));
+    }
+
+    // --- Wave 4B Pure-Synthetic Unit Tests ---
+
+    [Fact]
+    public void RuntimeHelperEmitter_IsReferenceConstrainedParameter_ClassVsInterfaceVsUnconstrained()
+    {
+        var module = new ModuleDefinition("RefConstraintTest", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+
+        var baseClass = new TypeDefinition("Test", "MyBase", TypeAttributes.Public | TypeAttributes.Class, corlib.Object.ToTypeDefOrRef());
+        var iface = new TypeDefinition("Test", "IMyIface", TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+        var valType = new TypeDefinition("Test", "MyStruct", TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.Sealed, corlib.Object.ToTypeDefOrRef());
+        valType.BaseType = new TypeReference(module, corlib.CorLibScope, "System", "ValueType");
+        module.TopLevelTypes.Add(baseClass);
+        module.TopLevelTypes.Add(iface);
+        module.TopLevelTypes.Add(valType);
+
+        var tUnconstrained = new GenericParameter("T0", (GenericParameterAttributes)0);
+        var tClassAttr = new GenericParameter("T1", GenericParameterAttributes.ReferenceTypeConstraint);
+        var tBaseClass = new GenericParameter("T2", (GenericParameterAttributes)0);
+        tBaseClass.Constraints.Add(new GenericParameterConstraint(baseClass));
+        var tIface = new GenericParameter("T3", (GenericParameterAttributes)0);
+        tIface.Constraints.Add(new GenericParameterConstraint(iface));
+        var tObj = new GenericParameter("T4", (GenericParameterAttributes)0);
+        tObj.Constraints.Add(new GenericParameterConstraint(corlib.Object.ToTypeDefOrRef()));
+        var tValueType = new GenericParameter("T5", (GenericParameterAttributes)0);
+        tValueType.Constraints.Add(new GenericParameterConstraint(valType));
+
+        Assert.False(RuntimeHelperEmitter.IsReferenceConstrainedParameter(tUnconstrained, module.RuntimeContext));
+        Assert.True(RuntimeHelperEmitter.IsReferenceConstrainedParameter(tClassAttr, module.RuntimeContext));
+        Assert.True(RuntimeHelperEmitter.IsReferenceConstrainedParameter(tBaseClass, module.RuntimeContext));
+        Assert.False(RuntimeHelperEmitter.IsReferenceConstrainedParameter(tIface, module.RuntimeContext));
+        Assert.False(RuntimeHelperEmitter.IsReferenceConstrainedParameter(tObj, module.RuntimeContext));
+        Assert.False(RuntimeHelperEmitter.IsReferenceConstrainedParameter(tValueType, module.RuntimeContext));
+    }
+
+    [Fact]
+    public void OperandReader_AddressOf_ResolvesConstantOffsetArrayElementAddress()
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        try
+        {
+            ArgumentLocations.Abi = NativeAbi.Win64;
+            var module = new ModuleDefinition("AddrOfArrayTest", KnownCorLibs.SystemRuntime_v8_0_0_0);
+            var corlib = module.CorLibTypeFactory;
+            var mem = new MemoryResolver(null!, null!, null!, null!, null!, module, [], pointerSize: 8);
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, corlib);
+            var ops = new OperandReader(regs, null!, mem, null!, corlib);
+            var arrLocal = new LocalExpr(regs.NewLocal(new SzArrayTypeSignature(corlib.Single)));
+            regs.Set(Register.RCX, arrLocal);
+
+            // lea rax, [rcx + 0x20 + 3*4] -> &arr[3]
+            var ins = Assemble64(a =>
+            {
+                a.lea(rax, __[rcx + 0x20 + 12]);
+                a.lea(rax, __[rcx + 0x20 + 5]); // unaligned offset must decline
+            });
+
+            var addr = Assert.IsType<AddressExpr>(ops.AddressOf(ins[0]));
+            var elem = Assert.IsType<ArrayElementExpr>(addr.Target);
+            Assert.Same(arrLocal, elem.Array);
+            Assert.Equal(3, Assert.IsType<ConstExpr>(elem.Index).Value);
+
+            Assert.IsNotType<AddressExpr>(ops.AddressOf(ins[1]));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
+    public void ScalarIdioms_Addps_HandlesStructChunkAndFullXmmZeroOrSpilledZero()
+    {
+        var prevAbi = ArgumentLocations.Abi;
+        try
+        {
+            ArgumentLocations.Abi = NativeAbi.Win64;
+            var module = new ModuleDefinition("AddpsTest", KnownCorLibs.SystemRuntime_v8_0_0_0);
+            var corlib = module.CorLibTypeFactory;
+            var vec3 = new TypeDefinition("UnityEngine", "Vector3",
+                TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.Sealed,
+                new TypeReference(module, corlib.CorLibScope, "System", "ValueType"));
+            vec3.Fields.Add(new FieldDefinition("x", FieldAttributes.Public, corlib.Single));
+            vec3.Fields.Add(new FieldDefinition("y", FieldAttributes.Public, corlib.Single));
+            vec3.Fields.Add(new FieldDefinition("z", FieldAttributes.Public, corlib.Single));
+            module.TopLevelTypes.Add(vec3);
+            var vec3Sig = vec3.ToTypeSignature();
+
+            var mem = new MemoryResolver(null!, null!, null!, null!, null!, module, [], pointerSize: 8);
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, corlib);
+            var ops = new OperandReader(regs, null!, mem, null!, corlib);
+            var writer = new OperandWriter(regs, null!, mem);
+            using var image = new TestImage();
+            var idioms = new ScalarIdioms(regs, ops, writer, corlib, new VirtualReader(image), mem);
+
+            var arrLocal = new LocalExpr(regs.NewLocal(new SzArrayTypeSignature(vec3Sig)));
+            var elem = new ArrayElementExpr(arrLocal, new ConstExpr(1, ValueKind.I4), vec3Sig);
+            var yField = new FieldExpr(new AddressExpr(elem), vec3.Fields[1], corlib.Single);
+            var zField = new FieldExpr(new AddressExpr(elem), vec3.Fields[2], corlib.Single);
+            var pair = new PackedFloatsExpr(yField, zField, corlib.Single);
+            regs.Set(Register.XMM1, pair);
+            regs.Set(Register.XMM4, new FloatExpr(0, single: true, fullXmmZero: true));
+
+            var ins = Assemble64(a => a.addps(xmm1, xmm4));
+            var ctx = new EmitContext(body.Instructions, module, StubAssemblyBuilder.CreateIntrinsics(module));
+            Assert.True(idioms.TryTranslate(ctx, ins[0]));
+            var res = Assert.IsType<PackedFloatsExpr>(regs.Get(Register.XMM1));
+            Assert.IsType<BinaryExpr>(res.Lane0);
+            Assert.IsType<BinaryExpr>(res.Lane1);
+
+            // Also verify when xmm4 was spilled to a LocalExpr whose spill origin is FullXmmZero.
+            var zeroLocal = regs.NewLocal(corlib.Single);
+            var orig = new FloatExpr(0, single: true, fullXmmZero: true);
+            typeof(RegisterTracker).GetMethod("RecordSpillOrigin",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                ?.Invoke(regs, [zeroLocal, orig]);
+            regs.Set(Register.XMM1, pair);
+            regs.Set(Register.XMM4, new LocalExpr(zeroLocal));
+            Assert.True(idioms.TryTranslate(ctx, ins[0]));
+            Assert.IsType<PackedFloatsExpr>(regs.Get(Register.XMM1));
+
+            // Negative: an unproven scalar LocalExpr must decline addps rather than fabricating lane 1.
+            var unknownLocal = regs.NewLocal(corlib.Single);
+            regs.Set(Register.XMM1, pair);
+            regs.Set(Register.XMM4, new LocalExpr(unknownLocal));
+            Assert.False(idioms.TryTranslate(ctx, ins[0]));
+        }
+        finally
+        {
+            ArgumentLocations.Abi = prevAbi;
+        }
+    }
+
+    [Fact]
+    public void BlockGraph_HoistedWin64InitFlagGuard_ElidesSingleAndPairedAndRejectsClobber()
+    {
+        const ulong flagVa = 0x180200000;
+        const ulong otherFlagVa = 0x180200008;
+        const ulong usageVa = 0x180210000;
+        const ulong initVa = 0x180060000;
+
+        static BlockGraph Build(IReadOnlyList<Instruction> ins, Func<ulong, RuntimeHelperKind> callKind)
+        {
+            var prevAbi = ArgumentLocations.Abi;
+            try
+            {
+                ArgumentLocations.Abi = NativeAbi.Win64;
+                using var image = new TestImage();
+                var reg = Il2CppRegistration.CreateEmptyForTest(new VirtualReader(image));
+                ((Dictionary<ulong, MetadataUsage>)reg.MetadataUsages)[usageVa] = new MetadataUsage(usageVa, MetadataUsageKind.TypeInfo, 1);
+                return new BlockGraph(ins, reg, helperKind: callKind);
+            }
+            finally
+            {
+                ArgumentLocations.Abi = prevAbi;
+            }
+        }
+
+        RuntimeHelperKind KindOf(ulong va) => va == initVa ? RuntimeHelperKind.MetadataInit : RuntimeHelperKind.Unknown;
+
+        // Single hoisted guard: movzx r8d, [flag]; movaps xmm9, xmm0; test r8b, r8b; jne skip; lea rcx, [usage]; call init; mov r8b, 1; mov [flag], r8b
+        var singleHoisted = Assemble64(a =>
+        {
+            var skip = a.CreateLabel();
+            a.AddInstruction(Instruction.Create(Code.Movzx_r32_rm8, Register.R8D, new MemoryOperand(Register.RIP, (long)flagVa)));
+            a.movaps(xmm9, xmm0);
+            a.test(r8b, r8b);
+            a.jne(skip);
+            a.AddInstruction(Instruction.Create(Code.Lea_r64_m, Register.RCX, new MemoryOperand(Register.RIP, (long)usageVa)));
+            a.call(initVa);
+            a.mov(r8b, 1);
+            a.AddInstruction(Instruction.Create(Code.Mov_rm8_r8, new MemoryOperand(Register.RIP, (long)flagVa), Register.R8L));
+            a.Label(ref skip);
+            a.ret();
+        });
+        var gSingle = Build(singleHoisted, KindOf);
+        Assert.True(gSingle.ElidedGuards >= 1);
+        Assert.Contains(2, gSingle.Elided); // test r8b, r8b
+
+        // Paired hoisted guard with an unrelated flag store interleaved between load and test.
+        var pairedHoisted = Assemble64(a =>
+        {
+            var skip1 = a.CreateLabel();
+            var skip2 = a.CreateLabel();
+            a.AddInstruction(Instruction.Create(Code.Movzx_r32_rm8, Register.R8D, new MemoryOperand(Register.RIP, (long)flagVa)));
+            a.AddInstruction(Instruction.Create(Code.Mov_rm8_imm8, new MemoryOperand(Register.RIP, (long)otherFlagVa), (byte)1));
+            a.test(r8b, r8b);
+            a.jne(skip1);
+            a.AddInstruction(Instruction.Create(Code.Lea_r64_m, Register.RCX, new MemoryOperand(Register.RIP, (long)usageVa)));
+            a.call(initVa);
+            a.mov(r8b, 1);
+            a.AddInstruction(Instruction.Create(Code.Mov_rm8_r8, new MemoryOperand(Register.RIP, (long)flagVa), Register.R8L));
+            a.Label(ref skip1);
+            a.test(r8b, r8b);
+            a.jne(skip2);
+            a.AddInstruction(Instruction.Create(Code.Lea_r64_m, Register.RCX, new MemoryOperand(Register.RIP, (long)usageVa)));
+            a.call(initVa);
+            a.AddInstruction(Instruction.Create(Code.Mov_rm8_imm8, new MemoryOperand(Register.RIP, (long)flagVa), (byte)1));
+            a.Label(ref skip2);
+            a.ret();
+        });
+        var gPaired = Build(pairedHoisted, KindOf);
+        Assert.True(gPaired.ElidedGuards >= 2);
+
+        // Negative: flagReg clobbered between movzx and test.
+        var clobbered = Assemble64(a =>
+        {
+            var skip = a.CreateLabel();
+            a.AddInstruction(Instruction.Create(Code.Movzx_r32_rm8, Register.R8D, new MemoryOperand(Register.RIP, (long)flagVa)));
+            a.xor(r8d, r8d);
+            a.test(r8b, r8b);
+            a.jne(skip);
+            a.AddInstruction(Instruction.Create(Code.Lea_r64_m, Register.RCX, new MemoryOperand(Register.RIP, (long)usageVa)));
+            a.call(initVa);
+            a.AddInstruction(Instruction.Create(Code.Mov_rm8_imm8, new MemoryOperand(Register.RIP, (long)flagVa), (byte)1));
+            a.Label(ref skip);
+            a.ret();
+        });
+        var gClobbered = Build(clobbered, KindOf);
+        Assert.Equal(0, gClobbered.ElidedGuards);
+    }
+
+    [Fact]
+    public void LiftedBodyRepair_DropDeadStackReadSpills_DropsUnreadAndOverwrittenButPreservesLiveRead()
+    {
+        var module = new ModuleDefinition("DeadStackTest", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var nativeType = new TypeReference(module, "Il2CppStudio.Native", "NativeIntrinsics");
+        var asmMethod = new MemberReference(nativeType, "Asm", MethodSignature.CreateStatic(corlib.Int64, [corlib.String]));
+
+        // Case 1: Dead (unread before ret) -> dropped to NOPs.
+        var deadBody = new CilMethodBody();
+        var vDead = new CilLocalVariable(corlib.Int64);
+        deadBody.LocalVariables.Add(vDead);
+        deadBody.Instructions.Add(CilOpCodes.Ldstr, "stack[0xFFFFFFFFFFFFFE60]");
+        deadBody.Instructions.Add(CilOpCodes.Call, asmMethod);
+        deadBody.Instructions.Add(CilOpCodes.Stloc_S, vDead);
+        deadBody.Instructions.Add(CilOpCodes.Ret);
+        Assert.Equal(1, LiftedBodyRepair.DropDeadStackReadSpills(deadBody));
+        Assert.All(deadBody.Instructions.Take(3), i => Assert.Equal(CilCode.Nop, i.OpCode.Code));
+
+        // Case 2: Overwritten on every path before any read -> dropped to NOPs.
+        var overwrittenBody = new CilMethodBody();
+        var vOv = new CilLocalVariable(corlib.Int64);
+        overwrittenBody.LocalVariables.Add(vOv);
+        overwrittenBody.Instructions.Add(CilOpCodes.Ldstr, "stack[0x10]");
+        overwrittenBody.Instructions.Add(CilOpCodes.Call, asmMethod);
+        overwrittenBody.Instructions.Add(CilOpCodes.Stloc_0);
+        overwrittenBody.Instructions.Add(CilOpCodes.Ldc_I8, 42L);
+        overwrittenBody.Instructions.Add(CilOpCodes.Stloc_0);
+        overwrittenBody.Instructions.Add(CilOpCodes.Ldloc_0);
+        overwrittenBody.Instructions.Add(CilOpCodes.Ret);
+        Assert.Equal(1, LiftedBodyRepair.DropDeadStackReadSpills(overwrittenBody));
+        Assert.All(overwrittenBody.Instructions.Take(3), i => Assert.Equal(CilCode.Nop, i.OpCode.Code));
+
+        // Case 3: Read on a reachable branch -> PRESERVED verbatim.
+        var liveBody = new CilMethodBody();
+        var vLive = new CilLocalVariable(corlib.Int64);
+        liveBody.LocalVariables.Add(vLive);
+        liveBody.Instructions.Add(CilOpCodes.Ldstr, "stack[0x10]");
+        liveBody.Instructions.Add(CilOpCodes.Call, asmMethod);
+        liveBody.Instructions.Add(CilOpCodes.Stloc_S, vLive);
+        var readLabel = new CilInstructionLabel();
+        liveBody.Instructions.Add(CilOpCodes.Ldarg_0);
+        liveBody.Instructions.Add(CilOpCodes.Brtrue, readLabel);
+        liveBody.Instructions.Add(CilOpCodes.Ldc_I8, 0L);
+        liveBody.Instructions.Add(CilOpCodes.Ret);
+        var readIns = liveBody.Instructions.Add(CilOpCodes.Ldloc_S, vLive);
+        readLabel.Instruction = readIns;
+        liveBody.Instructions.Add(CilOpCodes.Ret);
+        Assert.Equal(0, LiftedBodyRepair.DropDeadStackReadSpills(liveBody));
+        Assert.Equal(CilCode.Ldstr, liveBody.Instructions[0].OpCode.Code);
+        Assert.Equal(CilCode.Call, liveBody.Instructions[1].OpCode.Code);
+        Assert.Equal(CilCode.Stloc_S, liveBody.Instructions[2].OpCode.Code);
+    }
+
+    [Fact]
+    public void RegisterTracker_CorrelatedKlassJoin_ReattachesToJoinedObjectAndValidatesDeferred()
+    {
+        var module = new ModuleDefinition("CorrelatedKlassTest", KnownCorLibs.SystemRuntime_v8_0_0_0);
+        var corlib = module.CorLibTypeFactory;
+        var tmpText = new TypeDefinition("TMPro", "TMP_Text", TypeAttributes.Public | TypeAttributes.Class, corlib.Object.ToTypeDefOrRef());
+        var owner = new TypeDefinition("", "Owner", TypeAttributes.Public | TypeAttributes.Class, corlib.Object.ToTypeDefOrRef());
+        var f1 = new FieldDefinition("questionText1", FieldAttributes.Public, tmpText.ToTypeSignature());
+        var f2 = new FieldDefinition("questionText2", FieldAttributes.Public, tmpText.ToTypeSignature());
+        owner.Fields.Add(f1);
+        owner.Fields.Add(f2);
+        var hostMethod = new MethodDefinition("Run", MethodAttributes.Public, MethodSignature.CreateInstance(corlib.Void));
+        owner.Methods.Add(hostMethod);
+        module.TopLevelTypes.Add(tmpText);
+        module.TopLevelTypes.Add(owner);
+        var intrinsics = StubAssemblyBuilder.CreateIntrinsics(module);
+
+        // Positive (deferred pass 1: pred1 only -> correlated join binds R9 to V_rcx->klass; pred2 matches).
+        {
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, corlib) { AllowDeferredJoins = true };
+            var thisArg = new ArgExpr(hostMethod.Parameters.ThisParameter!, owner.ToTypeSignature());
+            var fe1 = new FieldExpr(thisArg, f1, tmpText.ToTypeSignature());
+            var fe2 = new FieldExpr(thisArg, f2, tmpText.ToTypeSignature());
+
+            var pred1 = new NativeBlock { Va = 0x180001000, IsEntryReachable = true };
+            var pred2 = new NativeBlock { Va = 0x180001020, IsEntryReachable = true };
+            var join = new NativeBlock { Va = 0x180001040, IsEntryReachable = true };
+            pred1.LiveOut.UnionWith([Register.RCX, Register.R9]);
+            pred2.LiveOut.UnionWith([Register.RCX, Register.R9]);
+            join.LiveIn.UnionWith([Register.RCX, Register.R9]);
+            pred1.Successors.Add(join);
+            pred2.Successors.Add(join);
+            join.Predecessors.AddRange([pred1, pred2]);
+
+            regs.EnterBlock(pred1, isEntry: true);
+            regs.Set(Register.RCX, fe1);
+            regs.Set(Register.R9, new MarkerExpr(MarkerKind.Klass, 42, "fe1->klass", fe1));
+            regs.SpillLiveOut(new EmitContext(body.Instructions, module, intrinsics), pred1);
+
+            // Enter join before pred2 is lifted (deferred correlated klass!).
+            regs.EnterBlock(join, isEntry: false);
+            var joinedKlass = Assert.IsType<MarkerExpr>(regs.Get(Register.R9));
+            Assert.Equal(MarkerKind.Klass, joinedKlass.Marker);
+            Assert.Equal(42, joinedKlass.Index);
+            Assert.IsType<LocalExpr>(joinedKlass.Base);
+
+            // Lift pred2 with matching class typedef and correlated object fe2.
+            regs.EnterBlock(pred2, isEntry: true);
+            regs.Set(Register.RCX, fe2);
+            regs.Set(Register.R9, new MarkerExpr(MarkerKind.Klass, 42, "fe2->klass", fe2));
+            regs.SpillLiveOut(new EmitContext(body.Instructions, module, intrinsics), pred2);
+
+            var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+            Assert.True(regs.ValidateDeferredJoins(rejected: rejected));
+            Assert.Empty(rejected);
+        }
+
+        // Negative: pred2 has a DIFFERENT class typedef index -> ValidateDeferredJoins must reject (join, R9).
+        {
+            var body = new CilMethodBody();
+            var regs = new RegisterTracker(body, corlib) { AllowDeferredJoins = true };
+            var thisArg = new ArgExpr(hostMethod.Parameters.ThisParameter!, owner.ToTypeSignature());
+            var fe1 = new FieldExpr(thisArg, f1, tmpText.ToTypeSignature());
+            var fe2 = new FieldExpr(thisArg, f2, tmpText.ToTypeSignature());
+
+            var pred1 = new NativeBlock { Va = 0x180002000, IsEntryReachable = true };
+            var pred2 = new NativeBlock { Va = 0x180002020, IsEntryReachable = true };
+            var join = new NativeBlock { Va = 0x180002040, IsEntryReachable = true };
+            pred1.LiveOut.UnionWith([Register.RCX, Register.R9]);
+            pred2.LiveOut.UnionWith([Register.RCX, Register.R9]);
+            join.LiveIn.UnionWith([Register.RCX, Register.R9]);
+            pred1.Successors.Add(join);
+            pred2.Successors.Add(join);
+            join.Predecessors.AddRange([pred1, pred2]);
+
+            regs.EnterBlock(pred1, isEntry: true);
+            regs.Set(Register.RCX, fe1);
+            regs.Set(Register.R9, new MarkerExpr(MarkerKind.Klass, 42, "fe1->klass", fe1));
+            regs.SpillLiveOut(new EmitContext(body.Instructions, module, intrinsics), pred1);
+
+            regs.EnterBlock(join, isEntry: false);
+
+            regs.EnterBlock(pred2, isEntry: true);
+            regs.Set(Register.RCX, fe2);
+            regs.Set(Register.R9, new MarkerExpr(MarkerKind.Klass, 99, "fe2->klass", fe2));
+            regs.SpillLiveOut(new EmitContext(body.Instructions, module, intrinsics), pred2);
+
+            var rejected = new HashSet<RegisterTracker.DeferredJoinSite>();
+            Assert.False(regs.ValidateDeferredJoins(rejected: rejected));
+            Assert.Contains(new RegisterTracker.DeferredJoinSite(join.Va, Register.R9), rejected);
+        }
     }
 
     private sealed class TestImage : IBinaryImage

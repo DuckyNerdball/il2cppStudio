@@ -41,6 +41,37 @@ public sealed partial class RegisterTracker
                     break;
                 }
             }
+        foreach (var (block, klassReg, objReg, classIndex, usage) in _deferredCorrelatedKlasses)
+        {
+            Expr UnwrapOrigin(Expr e) => e is LocalExpr le && GetSpillOrigin(le.Local) is { } origin ? origin : e;
+            foreach (var pred in block.Predecessors.Where(p => p.IsEntryReachable))
+            {
+                var actualKlass = _exit.GetValueOrDefault(pred)?.GetValueOrDefault(klassReg)
+                    ?? _inlineEdgeInputs.GetValueOrDefault((pred, block))?.GetValueOrDefault(klassReg);
+                var ok = actualKlass is MarkerExpr { Marker: MarkerKind.Klass, Base: not null } mk
+                    && mk.Index == classIndex && mk.Usage == usage;
+                if (ok)
+                {
+                    var expectedBase = UnwrapOrigin(((MarkerExpr)actualKlass!).Base!);
+                    var actualObj = _exit.GetValueOrDefault(pred)?.GetValueOrDefault(objReg)
+                        ?? _inlineEdgeInputs.GetValueOrDefault((pred, block))?.GetValueOrDefault(objReg);
+                    ok = actualObj is not null && AreStructurallyEqual(UnwrapOrigin(actualObj), expectedBase);
+                    if (!ok && _exitSpills.TryGetValue(pred, out var spills) && spills.TryGetValue(objReg, out var recs))
+                    {
+                        foreach (var rec in recs)
+                            if (AreStructurallyEqual(UnwrapOrigin(rec.Value), expectedBase)) { ok = true; break; }
+                    }
+                }
+                if (!ok)
+                {
+                    onConflict?.Invoke($"Deferred correlated klass {klassReg} (obj {objReg}) at 0x{block.Va:X} disagrees with predecessor 0x{pred.Va:X}.");
+                    if (rejected is null) return false;
+                    rejected.Add(new DeferredJoinSite(block.Va, klassReg));
+                    valid = false;
+                    break;
+                }
+            }
+        }
         foreach (var (block, key, value) in _deferredEntrySlots)
             foreach (var pred in block.Predecessors)
                 if (!AreStructurallyEqual(value, EntrySlotExit(pred, block, key)))

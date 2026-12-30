@@ -290,7 +290,10 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
             writer.OnExprMaterialized = (old, rep) => branch.ReplaceExpr(old, rep);
             var binder = new StructBinder(regs, slots, mem);
             var emitter = new CallEmitter(md, sym.Registration, stubs, stub.Module, mem, regs, slots, binder) { CurrentTypeDef = md.Methods[methodIndex].DeclaringType };
-            var helperEmitter = helpers is null ? null : new Runtime.RuntimeHelperEmitter(helpers, stubs, stub.Module, regs, binder, slots, mem);
+            var helperEmitter = helpers is null ? null : new Runtime.RuntimeHelperEmitter(helpers, stubs, stub.Module, regs, binder, slots, mem)
+            {
+                CurrentMethod = method,
+            };
             Dictionary<ulong, int>? inlinedImports = null;
             HashSet<ulong>? elidedResolvers = null;
             List<Runtime.PInvokeStubReader.InlinedSite>? inlinedSites = null;
@@ -756,6 +759,7 @@ public sealed class LifterDriver(NativeSymbolizer sym, StubAssemblyBuilder stubs
                 notes.Add(fixMsg);
             }
             LiftedBodyRepair.DropByRefConversionOperandAddresses(body);
+            LiftedBodyRepair.DropDeadStackReadSpills(body);
             method.CilMethodBody = body;
             stub.MarkLifted(methodIndex);
             var result = new LiftResult(methodIndex, true, fn.Instructions.Count, body.Instructions.Count,

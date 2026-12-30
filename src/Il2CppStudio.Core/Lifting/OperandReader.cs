@@ -570,6 +570,13 @@ public sealed class OperandReader(RegisterTracker regs, StructSlotTable slots, M
                 && mem.Load(indexExpr, sum, 1, disp, mem.ValueSize(arrIdx.BaseType)) is ArrayElementExpr elemSwapped)
                 return new AddressExpr(elemSwapped);
         }
+        if (indexExpr is null && sum.Type is SzArrayTypeSignature arrDisp && disp >= mem.ArrayDataOffset)
+        {
+            var elemSize = mem.ValueSize(arrDisp.BaseType);
+            if (elemSize > 0 && (disp - mem.ArrayDataOffset) % elemSize == 0)
+                return new AddressExpr(new ArrayElementExpr(
+                    sum, new ConstExpr((disp - mem.ArrayDataOffset) / elemSize, ValueKind.I4), arrDisp.BaseType));
+        }
         var arithKind = is32 ? ValueKind.I4 : ValueKind.I8;
         if (ins.MemoryIndex != Register.None)
         {

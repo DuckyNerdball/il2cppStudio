@@ -168,6 +168,7 @@ public sealed partial class RegisterTracker
         Slots?.EnterBlock(block, isEntry);
         var allDone = preds.All(IsCompletePred);
         var predExitCount = preds.Count(HasPredExit);
+        List<(Register Reg, MarkerExpr Klass)>? deferredKlassFallbacks = null;
         foreach (var r in block.LiveIn)
         {
             if (isEntry && _regs.ContainsKey(r)) continue;
@@ -311,8 +312,19 @@ public sealed partial class RegisterTracker
                 && TryMergeKlassMarkersBySpillOrigin(values, out var mergedKlass)
                 && (allDone || AllowDeferredJoins && ExcludedDeferredJoins?.Contains(new(block.Va, r)) != true && values.Count == predExitCount))
             {
-                _regs[r] = mergedKlass;
-                if (!allDone) _deferredJoins.Add((block, r, mergedKlass));
+                if (allDone || mergedKlass.Base is LocalExpr)
+                {
+                    _regs[r] = mergedKlass;
+                    if (!allDone) _deferredJoins.Add((block, r, mergedKlass));
+                }
+                else
+                {
+                    // Defer to the correlated-klass post-pass first so a merged receiver
+                    // local (e.g. V_11) can carry the klass marker across differing arms
+                    // instead of prematurely deferring a single arm's FieldExpr base.
+                    deferredKlassFallbacks ??= [];
+                    deferredKlassFallbacks.Add((r, mergedKlass));
+                }
             }
             else if (AllowDeferredJoins && values.Count > 0 && values[0] is { } deferredFirst
                 && ExcludedDeferredJoins?.Contains(new(block.Va, r)) != true
@@ -379,9 +391,96 @@ public sealed partial class RegisterTracker
                     (_entryLocals.TryGetValue(block, out var m) ? m : _entryLocals[block] = [])[r] = entryLocal;
             }
         }
+        // Correlated MarkerKind.Klass join: when a register holds obj_i->klass across all
+        // predecessors with identical class typedef/usage, and another already-bound register
+        // holds obj_i itself (joined into a phi local/arg/field), re-attach the klass marker
+        // to the joined object so merged vtable dispatch blocks keep their exact receiver type.
+        if (predExitCount > 0)
+        {
+            foreach (var r in block.LiveIn)
+            {
+                if (_regs.ContainsKey(r)) continue;
+                if (!allDone && (!AllowDeferredJoins || ExcludedDeferredJoins?.Contains(new(block.Va, r)) == true))
+                    continue;
+                if (TryJoinCorrelatedKlass(block, preds, r, HasPredExit, PredExitValue, predExitCount, out var joinedKlass, out var objReg))
+                {
+                    _regs[r] = joinedKlass;
+                    if (!allDone) _deferredCorrelatedKlasses.Add((block, r, objReg, joinedKlass.Index, joinedKlass.Usage));
+                }
+            }
+        }
+        if (deferredKlassFallbacks is not null)
+        {
+            foreach (var (r, fallback) in deferredKlassFallbacks)
+            {
+                if (_regs.ContainsKey(r)) continue;
+                _regs[r] = fallback;
+                _deferredJoins.Add((block, r, fallback));
+            }
+        }
         // After registers and slots are restored, so a live address of an
         // arm's bound local is visible to the phi-copy proof.
         if (!isEntry) TryPhiCopyStructSlots(block);
+    }
+
+    private bool TryJoinCorrelatedKlass(
+        NativeBlock block,
+        IReadOnlyList<NativeBlock> preds,
+        Register klassReg,
+        Func<NativeBlock, bool> hasPredExit,
+        Func<NativeBlock, Register, Expr?> predExitValue,
+        int predExitCount,
+        out MarkerExpr joined,
+        out Register matchedObjReg)
+    {
+        joined = null!;
+        matchedObjReg = Register.None;
+        Expr UnwrapOrigin(Expr e) => e is LocalExpr le && GetSpillOrigin(le.Local) is { } origin ? origin : e;
+        var exitPreds = preds.Where(hasPredExit).ToList();
+        if (exitPreds.Count != predExitCount || exitPreds.Count == 0) return false;
+
+        MarkerExpr? first = null;
+        var bases = new Expr[exitPreds.Count];
+        for (var i = 0; i < exitPreds.Count; i++)
+        {
+            if (predExitValue(exitPreds[i], klassReg) is not MarkerExpr { Marker: MarkerKind.Klass, Base: not null } mk)
+                return false;
+            if (first is null) first = mk;
+            else if (mk.Index != first.Index || mk.Usage != first.Usage) return false;
+            bases[i] = UnwrapOrigin(mk.Base!);
+        }
+        if (first is null) return false;
+
+        bool ObjMatchesPred(NativeBlock pred, Register objReg, Expr expectedBase)
+        {
+            if (predExitValue(pred, objReg) is { } objVal
+                && AreStructurallyEqual(UnwrapOrigin(objVal), expectedBase))
+                return true;
+            if (_exitSpills.TryGetValue(pred, out var spills) && spills.TryGetValue(objReg, out var recs))
+                foreach (var rec in recs)
+                    if (AreStructurallyEqual(UnwrapOrigin(rec.Value), expectedBase))
+                        return true;
+            return false;
+        }
+
+        foreach (var (objReg, objBound) in _regs)
+        {
+            if (objReg == klassReg || objBound is not (LocalExpr or ArgExpr or FieldExpr)) continue;
+            var matches = true;
+            for (var i = 0; i < exitPreds.Count; i++)
+            {
+                if (!ObjMatchesPred(exitPreds[i], objReg, bases[i]))
+                {
+                    matches = false;
+                    break;
+                }
+            }
+            if (!matches) continue;
+            joined = new MarkerExpr(MarkerKind.Klass, first.Index, $"{objBound.Describe()}->klass", objBound, first.Usage);
+            matchedObjReg = objReg;
+            return true;
+        }
+        return false;
     }
 
     private static bool SameValue(Expr a, Expr b) => AreStructurallyEqual(a, b);
